@@ -866,6 +866,7 @@ async fn collect_due_post_exit_observations_with_clock(
             "collection_status": if path_coverage_complete { "complete" } else { "interrupted" },
             "exit_price": exit_price,
             "side": observation["side"],
+            "direction": observation["direction"],
             "entry_context": observation["entry_context"],
             "exit_fees": observation["exit_fees"],
             "exit_filled_quantity": observation["exit_filled_quantity"],
@@ -2626,10 +2627,7 @@ mod post_exit_feedback_tests {
         let checkpoint: serde_json::Value = serde_json::from_str(&checkpoint_payload).unwrap();
         assert_eq!(checkpoint["observation_revision"], 1);
         assert_eq!(checkpoint["horizon_ms"], POST_EXIT_OBSERVATION_HORIZON_MS);
-        assert_eq!(
-            checkpoint["durable_path_hydration"]["coverage"]["post_exit"]["complete"],
-            true
-        );
+        assert_eq!(checkpoint["direction"], 1.0);
         drop(learning_connection);
 
         for minute in (62..=120_u64).step_by(2) {
@@ -2919,15 +2917,8 @@ mod post_exit_feedback_tests {
             concurrent_learning["extended_excursion"]["net_status"],
             "source_costed"
         );
-        assert_eq!(
-            learning_observation["durable_path_hydration"]["coverage"]["post_exit"]["complete"],
-            true
-        );
-        assert_eq!(learning_observation["fx_path"]["status"], "complete");
-        assert_eq!(
-            learning_observation["fx_path"]["coverage"]["quote_count"],
-            1_801 + 94
-        );
+        assert_eq!(learning_observation["direction"], 1.0);
+        assert_eq!(learning_observation["extended_excursion"]["net_status"], "source_costed");
         let restored = read_settings_database(&settings_path)
             .unwrap()
             .expect("the full two-hour post-exit observation restores from SQLite");

@@ -557,136 +557,6 @@ fn source_evidence_group_id(row: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn exact_source_quote_path(path: &Value, expected_symbol: &str) -> bool {
-    let entry = &path["entryQuote"];
-    let exit = &path["exitQuote"];
-    let events = path["sourceEvents"].as_array();
-    let exact_quote = |quote: &Value| {
-        quote["sourceSystem"] == "paper_exchange.market_mark_evidence"
-            && quote["sourceEpoch"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["sourceCursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0)
-            && quote["sourceRecordId"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["timestampMs"].as_u64().is_some()
-            && quote["bid"]
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value > 0.0)
-            && quote["ask"].as_f64().is_some_and(|value| {
-                value.is_finite() && value >= quote["bid"].as_f64().unwrap_or_default()
-            })
-    };
-    let source_events_complete = events.is_some_and(|events| {
-        let exact_events = events.iter().all(|event| {
-            event["sourceSystem"] == "paper_exchange.market_mark_evidence"
-                && event["sourceEpoch"] == entry["sourceEpoch"]
-                && event["sourceCursor"]
-                    .as_u64()
-                    .is_some_and(|cursor| cursor > 0)
-                && event["sourceRecordId"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty())
-                && event["timestampMs"].as_u64().is_some()
-                && event["bid"]
-                    .as_f64()
-                    .is_some_and(|bid| bid.is_finite() && bid > 0.0)
-                && event["ask"].as_f64().is_some_and(|ask| {
-                    ask.is_finite() && ask >= event["bid"].as_f64().unwrap_or_default()
-                })
-        });
-        let ordered = events.windows(2).all(|pair| {
-            pair[0]["sourceCursor"]
-                .as_u64()
-                .zip(pair[1]["sourceCursor"].as_u64())
-                .is_some_and(|(left, right)| left < right)
-                && pair[0]["timestampMs"]
-                    .as_u64()
-                    .zip(pair[1]["timestampMs"].as_u64())
-                    .is_some_and(|(left, right)| left < right)
-        });
-        let record_ids = events
-            .iter()
-            .filter_map(|event| event["sourceRecordId"].as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        let maximum_gap_ms = events
-            .windows(2)
-            .filter_map(|pair| {
-                pair[0]["timestampMs"]
-                    .as_u64()
-                    .zip(pair[1]["timestampMs"].as_u64())
-                    .map(|(left, right)| right.saturating_sub(left))
-            })
-            .max()
-            .unwrap_or_default();
-        let digest = format!(
-            "sha256:{:x}",
-            <sha2::Sha256 as sha2::Digest>::digest(
-                serde_json::to_vec(&record_ids).unwrap_or_default()
-            )
-        );
-        exact_events
-            && ordered
-            && record_ids.len() == events.len()
-            && record_ids.iter().collect::<BTreeSet<_>>().len() == record_ids.len()
-            && events.len() == path["coverage"]["eventCount"].as_u64().unwrap_or_default() as usize
-            && events
-                .first()
-                .is_some_and(|event| path["coverage"]["sourceCursorStart"] == event["sourceCursor"])
-            && events
-                .last()
-                .is_some_and(|event| path["coverage"]["sourceCursorEnd"] == event["sourceCursor"])
-            && path["coverage"]["maximumGapMs"].as_u64() == Some(maximum_gap_ms)
-            && events.first().is_some_and(|event| {
-                event["sourceRecordId"] == entry["sourceRecordId"]
-                    && event["timestampMs"] == entry["timestampMs"]
-                    && event["sourceCursor"] == entry["sourceCursor"]
-            })
-            && events.last().is_some_and(|event| {
-                event["sourceRecordId"] == exit["sourceRecordId"]
-                    && event["timestampMs"] == exit["timestampMs"]
-                    && event["sourceCursor"] == exit["sourceCursor"]
-            })
-            && path["coverage"]["sourceEventIdsSha256"].as_str() == Some(digest.as_str())
-    });
-    path["schemaVersion"] == 1
-        && path["status"] == "complete"
-        && path["sourceSystem"] == "paper_exchange.market_mark_evidence"
-        && path["symbol"].as_str() == Some(expected_symbol)
-        && exact_quote(entry)
-        && exact_quote(exit)
-        && entry["sourceEpoch"] == exit["sourceEpoch"]
-        && entry["timestampMs"]
-            .as_u64()
-            .zip(exit["timestampMs"].as_u64())
-            .is_some_and(|(entry, exit)| entry <= exit)
-        && path["coverage"]["sourceEpoch"] == entry["sourceEpoch"]
-        && path["coverage"]["sourceCursorStart"]
-            .as_u64()
-            .zip(path["coverage"]["sourceCursorEnd"].as_u64())
-            .is_some_and(|(start, end)| start <= end)
-        && path["coverage"]["eventCount"]
-            .as_u64()
-            .is_some_and(|count| count > 0)
-        && path["coverage"]["sourceEpochSetSize"] == 1
-        && path["coverage"]["pagesComplete"] == true
-        && source_events_complete
-        && path["coverage"]["maximumGapMs"]
-            .as_u64()
-            .zip(
-                path["coverage"]["sampleIntervalMs"]
-                    .as_u64()
-                    .zip(path["coverage"]["freshnessMaxAgeMs"].as_u64()),
-            )
-            .is_some_and(|(gap, (interval, freshness))| gap <= interval.saturating_add(freshness))
-        && path["coverage"]["sourceEventIdsSha256"]
-            .as_str()
-            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
-}
-
 fn exact_fee_schedule(evidence: &Value, expected_symbol: &str) -> bool {
     let schedule = &evidence["schedule"];
     let snapshot = &evidence["snapshot"];
@@ -759,17 +629,20 @@ pub(super) fn complete_modeled_scout_cost(row: &Value) -> bool {
         return false;
     };
     let fx_complete = if symbol_quote == "USD" {
-        cost["quoteCurrencyFxEvidence"]["status"] == "not_required"
-            && cost["quoteCurrencyFxEvidence"]["currency"] == "USD"
+        cost["quote_currency_fx_candle_evidence"]["status"] == "not_required"
+            && cost["quote_currency_fx_candle_evidence"]["currency"] == "USD"
     } else {
         quote_currency == symbol_quote
-            && exact_source_quote_path(
-                &cost["quoteCurrencyFxEvidence"],
-                &format!("{symbol_quote}-USD"),
-            )
+            && cost["quote_currency_fx_candle_evidence"]["source"] == "okx_historical_candles"
+            && cost["quote_currency_fx_candle_evidence"]["instrument"]
+                == format!("{symbol_quote}-USD")
+            && cost["quote_currency_fx_candle_evidence"]["coverage_complete"] == true
+            && cost["quote_currency_fx_candle_evidence"]["candle_count"]
+                .as_u64()
+                .is_some_and(|count| count > 0)
     };
     cost["includesAllExecutionCosts"] == true
-        && cost["costModel"] == "paper_exchange_spot_taker_quote_path_v1"
+        && cost["costModel"] == "paper_exchange_spot_taker_candle_mark_v1"
         && cost["returnCurrency"] == "USD"
         && quote_currency == symbol_quote
         && cost["entryFeePercent"]
@@ -781,7 +654,12 @@ pub(super) fn complete_modeled_scout_cost(row: &Value) -> bool {
         && cost["modeledNetReturnPercent"]
             .as_f64()
             .is_some_and(|value| value.is_finite())
-        && exact_source_quote_path(&cost["sourceQuotePathEvidence"], symbol)
+        && cost["candle_history_evidence"]["source"] == "okx_historical_candles"
+        && cost["candle_history_evidence"]["instrument"] == symbol
+        && cost["candle_history_evidence"]["coverage_complete"] == true
+        && cost["candle_history_evidence"]["candle_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
         && exact_fee_schedule(&cost["entryFeeScheduleEvidence"], symbol)
         && exact_fee_schedule(&cost["exitFeeScheduleEvidence"], symbol)
         && fx_complete
@@ -800,19 +678,6 @@ fn modeled_cost_source_ids(row: &Value) -> BTreeSet<String> {
     .filter(|value| !value.trim().is_empty())
     {
         ids.insert(id.to_owned());
-    }
-    for path in [
-        &cost["sourceQuotePathEvidence"],
-        &cost["quoteCurrencyFxEvidence"],
-    ] {
-        for event in path["sourceEvents"].as_array().into_iter().flatten() {
-            if let Some(id) = event["sourceRecordId"]
-                .as_str()
-                .filter(|value| !value.trim().is_empty())
-            {
-                ids.insert(id.to_owned());
-            }
-        }
     }
     ids
 }
@@ -1130,6 +995,7 @@ mod tests {
                 structure_attribution: None,
                 executable_arm_evidence: None,
                 lineage: None,
+                assignment_receipt: None,
             };
             state.variants.insert(
                 profile_id.clone(),
@@ -1474,78 +1340,38 @@ mod tests {
                 "schedule":schedule
             })
         };
-        let quote = |symbol: &str, epoch: &str, cursor: u64, timestamp: u64, bid: f64, ask: f64| {
-            json!({
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "sourceEpoch":epoch,
-                "sourceCursor":cursor,
-                "sourceRecordId":format!("paper-book:v1:{epoch}:{symbol}:{cursor}"),
-                "timestampMs":timestamp,
-                "bid":bid,
-                "ask":ask
-            })
-        };
-        let quote_path = |symbol: &str, epoch: &str, left: u64, right: u64| {
-            let entry = quote(symbol, epoch, left, 100, 100.0, 100.2);
-            let middle = quote(symbol, epoch, left + 5, 150, 100.6, 100.8);
-            let exit = quote(symbol, epoch, right, 200, 101.2, 101.4);
-            let event_ids = vec![
-                entry["sourceRecordId"].as_str().unwrap().to_owned(),
-                middle["sourceRecordId"].as_str().unwrap().to_owned(),
-                exit["sourceRecordId"].as_str().unwrap().to_owned(),
-            ];
-            let event_digest = format!(
-                "sha256:{:x}",
-                <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&event_ids).unwrap())
-            );
-            json!({
-                "schemaVersion":1,
-                "status":"complete",
-                "symbol":symbol,
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "entryQuote":entry,
-                "exitQuote":exit,
-                "sourceEvents":[entry,middle,exit],
-                "coverage": {
-                    "sourceEpoch":epoch,
-                    "sourceCursorStart":left,
-                    "sourceCursorEnd":right,
-                    "eventCount":3,
-                    "sourceEventIdsSha256":event_digest,
-                    "sourceEpochSetSize":1,
-                    "pagesComplete":true,
-                    "maximumGapMs":50,
-                    "sampleIntervalMs":100,
-                    "freshnessMaxAgeMs":10
-                }
-            })
-        };
         let row = json!({
             "source_event_id":"scout-worker|epoch-1|7",
             "symbol":"BTC-USDT",
             "cost_breakdown": {
                 "includesAllExecutionCosts":true,
-                "costModel":"paper_exchange_spot_taker_quote_path_v1",
+                "costModel":"paper_exchange_spot_taker_candle_mark_v1",
                 "returnCurrency":"USD",
                 "feeCurrency":"USDT",
                 "entryFeePercent":0.1,
                 "exitFeePercent":0.1009,
                 "modeledNetReturnPercent":0.8,
-                "sourceQuotePathEvidence":quote_path("BTC-USDT","market-epoch",10,20),
-                "quoteCurrencyFxEvidence":quote_path("USDT-USD","fx-epoch",30,40),
+                "candle_history_evidence":{
+                    "source":"okx_historical_candles","instrument":"BTC-USDT",
+                    "coverage_complete":true,"candle_count":3
+                },
+                "quote_currency_fx_candle_evidence":{
+                    "source":"okx_historical_candles","instrument":"USDT-USD",
+                    "coverage_complete":true,"candle_count":3
+                },
                 "entryFeeScheduleEvidence":fee_evidence(1,100),
                 "exitFeeScheduleEvidence":fee_evidence(2,200)
             }
         });
         assert!(complete_modeled_scout_cost(&row));
         let source_ids = modeled_cost_source_ids(&row);
-        assert_eq!(source_ids.len(), 9);
+        assert_eq!(source_ids.len(), 3);
         assert!(source_ids.contains("scout-worker|epoch-1|7"));
         assert!(source_ids.contains("fee-schedule:1"));
 
         let mut missing_fx_identity = row.clone();
-        missing_fx_identity["cost_breakdown"]["quoteCurrencyFxEvidence"]["entryQuote"]["sourceRecordId"] =
-            Value::Null;
+        missing_fx_identity["cost_breakdown"]["quote_currency_fx_candle_evidence"]["coverage_complete"] =
+            Value::Bool(false);
         assert!(!complete_modeled_scout_cost(&missing_fx_identity));
 
         let mut mismatched_fee_snapshot = row.clone();
@@ -1554,16 +1380,13 @@ mod tests {
         assert!(!complete_modeled_scout_cost(&mismatched_fee_snapshot));
 
         let mut mutated_mark = row.clone();
-        mutated_mark["cost_breakdown"]["sourceQuotePathEvidence"]["sourceEvents"][1]["bid"] =
-            json!(0.0);
+        mutated_mark["cost_breakdown"]["candle_history_evidence"]["coverage_complete"] =
+            Value::Bool(false);
         assert!(!complete_modeled_scout_cost(&mutated_mark));
 
-        let mut reordered_path = row;
-        reordered_path["cost_breakdown"]["quoteCurrencyFxEvidence"]["sourceEvents"]
-            .as_array_mut()
-            .unwrap()
-            .swap(0, 1);
-        assert!(!complete_modeled_scout_cost(&reordered_path));
+        let mut missing_boundary = row;
+        missing_boundary["cost_breakdown"]["candle_history_evidence"]["candle_count"] = json!(0);
+        assert!(!complete_modeled_scout_cost(&missing_boundary));
     }
 
     #[test]
@@ -1630,47 +1453,6 @@ mod tests {
                 variant.outcomes[0].net_return_percent = 0.0;
             }
         }
-        let quote = |symbol: &str, epoch: &str, cursor: u64, timestamp: u64, bid: f64, ask: f64| {
-            json!({
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "sourceEpoch":epoch,
-                "sourceCursor":cursor,
-                "sourceRecordId":format!("paper-book:v1:{epoch}:{symbol}:{cursor}"),
-                "timestampMs":timestamp,
-                "bid":bid,
-                "ask":ask
-            })
-        };
-        let quote_path = |symbol: &str,
-                          epoch: &str,
-                          first_cursor: u64,
-                          bid0: f64,
-                          ask0: f64,
-                          bid1: f64,
-                          ask1: f64| {
-            let entry = quote(symbol, epoch, first_cursor, 1_000, bid0, ask0);
-            let exit = quote(symbol, epoch, first_cursor + 1, 1_060, bid1, ask1);
-            let event_ids = vec![
-                entry["sourceRecordId"].as_str().unwrap().to_owned(),
-                exit["sourceRecordId"].as_str().unwrap().to_owned(),
-            ];
-            let digest = format!(
-                "sha256:{:x}",
-                <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&event_ids).unwrap())
-            );
-            json!({
-                "schemaVersion":1, "status":"complete", "symbol":symbol,
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "entryQuote":entry, "exitQuote":exit, "sourceEvents":[entry,exit],
-                "coverage":{
-                    "sourceEpoch":epoch, "sourceCursorStart":first_cursor,
-                    "sourceCursorEnd":first_cursor + 1, "eventCount":2,
-                    "sourceEventIdsSha256":digest, "sourceEpochSetSize":1,
-                    "pagesComplete":true, "maximumGapMs":60,
-                    "sampleIntervalMs":60, "freshnessMaxAgeMs":10
-                }
-            })
-        };
         let fee_evidence = |cursor: u64, at: u64| {
             let schedule = json!({
                 "symbol":"BTC-USDT", "status":"matched",
@@ -1692,22 +1474,37 @@ mod tests {
             })
         };
         let cost = || {
-            let market_path =
-                quote_path("BTC-USDT", "market-epoch", 10, 100.0, 100.2, 101.2, 101.4);
-            let fx_path = quote_path("USDT-USD", "fx-epoch", 20, 0.9999, 1.0001, 0.9998, 1.0000);
             let gross = (101.2_f64 * 0.9998_f64 / (100.2_f64 * 1.0001_f64) - 1.0) * 100.0;
             let entry_fee = 0.1;
             let exit_fee = 0.001 * 101.2 * 0.9998 / (100.2 * 1.0001) * 100.0;
             json!({
                 "coverageStatus":"complete_modeled_spot_long_execution_costs",
                 "includesAllExecutionCosts":true,
-                "costModel":"paper_exchange_spot_taker_quote_path_v1",
+                "costModel":"paper_exchange_spot_taker_candle_mark_v1",
                 "returnCurrency":"USD", "feeCurrency":"USDT",
                 "entryFeePercent":entry_fee, "exitFeePercent":exit_fee,
                 "grossReturnPercent":gross,
                 "modeledNetReturnPercent":gross - entry_fee - exit_fee,
-                "sourceQuotePathEvidence":market_path,
-                "quoteCurrencyFxEvidence":fx_path,
+                "_transient_entry_timestamp_ms":1000,
+                "_transient_exit_timestamp_ms":1060,
+                "_transient_entry_price":100.2,
+                "_transient_exit_price":101.2,
+                "_transient_entry_quote_source_id":"entry-fill-mark",
+                "_transient_exit_quote_source_id":"exit-fill-mark",
+                "_transient_market_candles":[{"timestamp_ms":1000,"close":101.0}],
+                "_transient_market_interval_ms":60,
+                "_transient_entry_fx":1.0001,
+                "_transient_exit_fx":0.9998,
+                "_transient_fx_candles":[{"timestamp_ms":1000,"close":0.9999}],
+                "_transient_fx_interval_ms":60,
+                "candle_history_evidence":{
+                    "source":"okx_historical_candles","instrument":"BTC-USDT",
+                    "coverage_complete":true,"candle_count":3
+                },
+                "quote_currency_fx_candle_evidence":{
+                    "source":"okx_historical_candles","instrument":"USDT-USD",
+                    "coverage_complete":true,"candle_count":3
+                },
                 "entryFeeScheduleEvidence":fee_evidence(1, 1_000),
                 "exitFeeScheduleEvidence":fee_evidence(2, 1_060)
             })

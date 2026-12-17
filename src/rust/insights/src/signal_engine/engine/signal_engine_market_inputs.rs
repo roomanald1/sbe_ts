@@ -33,13 +33,109 @@ fn scout_return_percent(direction: &str, entry: f64, execution_price: f64) -> f6
     }
 }
 
+// Bounded shadow evidence. Gross executable returns, not fee-adjusted returns.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ScoutLearningAccumulator {
+    count: u64,
+    last: Option<(u64, f64)>,
+    high: Option<(u64, f64)>,
+    low: Option<(u64, f64)>,
+    first_positive_ms: Option<u64>,
+    max_drawdown_percent: f64,
+    // Signed threshold in basis points; first timestamp and observed return.
+    crossings: BTreeMap<i32, (u64, f64)>,
+}
+
+impl ScoutLearningAccumulator {
+    fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1, "return_basis": "gross_executable_percent",
+            "observation_count": self.count, "high_timestamp_and_return": self.high,
+            "low_timestamp_and_return": self.low, "first_positive_ms": self.first_positive_ms,
+            "maximum_drawdown_percent": self.max_drawdown_percent,
+            "first_crossings_bps": self.crossings,
+        })
+    }
+
+    fn observe(&mut self, timestamp: u64, value: f64) {
+        if !value.is_finite() || self.last.is_some_and(|(t, _)| timestamp < t) {
+            return;
+        }
+        let new_extreme = self.high.is_none_or(|(_, v)| value > v)
+            || self.low.is_none_or(|(_, v)| value < v);
+        self.count = self.count.saturating_add(1);
+        self.last = Some((timestamp, value));
+        if self.high.is_none_or(|(_, v)| value > v) {
+            self.high = Some((timestamp, value));
+        }
+        if self.low.is_none_or(|(_, v)| value < v) {
+            self.low = Some((timestamp, value));
+        }
+        if value > 0.0 && self.first_positive_ms.is_none() {
+            self.first_positive_ms = Some(timestamp);
+        }
+        if let Some((_, peak)) = self.high {
+            self.max_drawdown_percent = self.max_drawdown_percent.max(peak - value);
+        }
+        if !new_extreme { return; }
+        let thresholds = (5..=50).step_by(5)
+            .chain((60..=200).step_by(10))
+            .chain((225..=500).step_by(25))
+            .chain((550..=1000).step_by(50));
+        for bps in thresholds {
+            let level = f64::from(bps) / 100.0;
+            if value >= level {
+                self.crossings.entry(bps).or_insert((timestamp, value));
+            } else if value <= -level {
+                self.crossings.entry(-bps).or_insert((timestamp, value));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compact_scout_learning_tests {
+    use super::*;
+
+    #[test]
+    fn compact_evidence_matches_reference_extrema_and_crossings() {
+        let values = [-0.3, 0.6, -0.8, 1.2, 0.1, 1.5, -0.2];
+        let mut evidence = ScoutLearningAccumulator::default();
+        for (i, value) in values.iter().copied().enumerate() {
+            evidence.observe(i as u64, value);
+        }
+        assert_eq!(evidence.count, values.len() as u64);
+        assert_eq!(evidence.high, Some((5, 1.5)));
+        assert_eq!(evidence.low, Some((2, -0.8)));
+        assert_eq!(evidence.first_positive_ms, Some(1));
+        assert!((evidence.max_drawdown_percent - 1.7).abs() < 1e-12);
+        for (bps, (timestamp, observed)) in &evidence.crossings {
+            let level = f64::from(*bps) / 100.0;
+            let first = values.iter().position(|v| if *bps > 0 { *v >= level } else { *v <= level });
+            assert_eq!(first, Some(*timestamp as usize));
+            assert_eq!(*observed, values[*timestamp as usize]);
+        }
+    }
+
+    #[test]
+    fn compact_evidence_is_bounded_and_preserves_first_crossing() {
+        let mut evidence = ScoutLearningAccumulator::default();
+        for i in 0..10_000 {
+            evidence.observe(i, if i % 2 == 0 { 11.0 } else { -11.0 });
+        }
+        assert_eq!(evidence.crossings.len(), 94);
+        assert_eq!(evidence.crossings[&5], (0, 11.0));
+        assert_eq!(evidence.crossings[&-5], (1, -11.0));
+        assert_eq!(evidence.count, 10_000);
+    }
+}
+
 fn apply_scout_path_sample(
     path: &mut ScoutPathAccumulator,
     sample: &ScoutPathSample,
     return_percent: f64,
-    retention_limit: usize,
 ) {
-    if path.retained_samples.back().is_some_and(|previous| {
+    if path.latest_sample.as_ref().is_some_and(|previous| {
         (previous.path_epoch, previous.sequence) >= (sample.path_epoch, sample.sequence)
     }) {
         return;
@@ -53,6 +149,7 @@ fn apply_scout_path_sample(
     } else {
         path.first_source_timestamp = Some(sample.timestamp);
     }
+    path.learning.observe(sample.timestamp, return_percent);
     path.sample_count = path.sample_count.saturating_add(1);
     path.last_source_timestamp = Some(sample.timestamp);
     path.last_sequence = sample.sequence;
@@ -65,13 +162,7 @@ fn apply_scout_path_sample(
         path.maximum_adverse_excursion_percent
             .map_or(return_percent, |current| current.min(return_percent)),
     );
-    if retention_limit > 0 && path.retained_samples.len() == retention_limit {
-        path.retained_samples.pop_front();
-        path.truncated = true;
-    }
-    if retention_limit > 0 {
-        path.retained_samples.push_back(sample.clone());
-    }
+
 }
 
 fn feature_vector(components: &SignalComponents) -> Option<[f64; 4]> {
@@ -217,11 +308,6 @@ impl SignalEngine {
                     path,
                     sample,
                     return_percent,
-                    if pending.scout_observation_only {
-                        0
-                    } else {
-                        Self::MAX_RETAINED_SCOUT_PATH_SAMPLES
-                    },
                 );
                 path.latest_sample = Some((**sample).clone());
                 last_restored = Some(*sample);
@@ -248,6 +334,51 @@ impl SignalEngine {
             path.latest_freshness_ms = freshness_ms;
             path.interrupted_by_process_restart = true;
         }
+    }
+
+    /// Snapshot each horizon independently; no raw observation history is retained.
+    pub fn scout_checkpoints(&mut self, now: u64) -> Vec<(String, u64, String)> {
+        let mut groups = BTreeMap::<String, Vec<&mut PendingOutcome>>::new();
+        for pending in &mut self.pending {
+            if let Some(id) = pending.sample_id.clone() {
+                groups.entry(id).or_default().push(pending);
+            }
+        }
+        let mut result = Vec::new();
+        for (id, mut group) in groups {
+            if !group.iter().any(|p| p.scout_path.sample_count > 0 &&
+                now.saturating_sub(p.scout_path.checkpoint_at_ms) >= 60_000) { continue; }
+            if let Ok(payload) = serde_json::to_string(&group) {
+                for p in &mut group { p.scout_path.checkpoint_at_ms = now; }
+                result.push((id, now, payload));
+            }
+        }
+        result
+    }
+
+    pub fn restore_scout_checkpoint(&mut self, id: &str, payload: &str) -> bool {
+        let Ok(saved) = serde_json::from_str::<Vec<PendingOutcome>>(payload) else { return false; };
+        let mut restored = false;
+        for p in self.pending.iter_mut().filter(|p| p.sample_id.as_deref() == Some(id)) {
+            if let Some(old) = saved.iter().find(|old| old.sample_id == p.sample_id
+                && old.symbol == p.symbol && old.timestamp == p.timestamp
+                && old.direction == p.direction && old.base_price == p.base_price
+                && old.horizon_seconds == p.horizon_seconds
+                && old.scout_observation_only == p.scout_observation_only) {
+                p.scout_path = old.scout_path.clone();
+                p.scout_path.interrupted_by_process_restart = true;
+                p.entry_bid = old.entry_bid;
+                p.entry_ask = old.entry_ask;
+                p.entry_quote_timestamp = old.entry_quote_timestamp;
+                p.first_long_positive_net_timestamp = old.first_long_positive_net_timestamp;
+                p.first_short_positive_net_timestamp = old.first_short_positive_net_timestamp;
+                p.trailing_peak_return_percent = old.trailing_peak_return_percent;
+                p.profit_protection_peak_return_percent = old.profit_protection_peak_return_percent;
+                p.breakeven_armed = old.breakeven_armed;
+                restored = true;
+            }
+        }
+        restored
     }
 
     /// Returns one newly observed sample per active Scout identity. Multiple
@@ -838,11 +969,6 @@ impl SignalEngine {
                     path,
                     &sample,
                     scout_return_percent(pending.direction.as_str(), entry, execution_price),
-                    if pending.scout_observation_only {
-                        0
-                    } else {
-                        Self::MAX_RETAINED_SCOUT_PATH_SAMPLES
-                    },
                 );
                 // Observation horizons share the durable Scout path row set;
                 // mark them truncated when that bounded set no longer covers
@@ -859,9 +985,6 @@ impl SignalEngine {
                     path.maximum_favorable_excursion_percent;
                 sample.maximum_adverse_excursion_percent = path.maximum_adverse_excursion_percent;
                 sample.sample_count = path.sample_count;
-                if let Some(retained) = path.retained_samples.back_mut() {
-                    *retained = sample.clone();
-                }
                 path.latest_sample = Some(sample);
             }
             if !advances_current_quote {
@@ -1229,12 +1352,9 @@ mod scout_tests {
             engine.on_book(timestamp, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         }
         let path = &engine.pending[0].scout_path;
-        assert_eq!(
-            path.retained_samples.len(),
-            SignalEngine::MAX_RETAINED_SCOUT_PATH_SAMPLES
-        );
+        assert!(path.latest_sample.is_some());
         assert!(path.truncated);
-        assert!(path.sample_count > path.retained_samples.len() as u64);
+        assert!(path.sample_count > SignalEngine::MAX_RETAINED_SCOUT_PATH_SAMPLES as u64);
         let outcomes = engine.on_price(61_000, 100.0, 0.0);
         let evidence = outcomes
             .iter()

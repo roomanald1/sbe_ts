@@ -17,14 +17,16 @@ pub(super) fn retained_scout_abstention_evidence(state: &LearningState) -> Vec<s
         .into_iter()
         .flat_map(|cohort| cohort.executable_arm_evidence.iter())
         .filter_map(|record| {
-            let evidence = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
-                record.evidence.clone(),
-            )
-            .ok()?;
-            (evidence.disposition == strategy::ExecutableEvidenceDisposition::Abstention
-                && evidence.is_source_lineage_complete()
-                && !evidence.is_certification_eligible())
-            .then_some(record.evidence.clone())
+            (record.evidence["disposition"] == "abstention"
+                && record.source_lineage_complete
+                && !record.certification_eligible)
+                .then(|| {
+                    let mut evidence = record.evidence.clone();
+                    if let Some(object) = evidence.as_object_mut() {
+                        object.remove("quote_path_evidence");
+                    }
+                    evidence
+                })
         })
         .collect()
 }
@@ -44,20 +46,10 @@ pub(super) fn retained_structure_action_assignment_census(
     for (cohort_key, cohort) in &state.execution_outcome_cohorts {
         truncated |= cohort.executable_arm_evidence_truncated;
         for record in &cohort.executable_arm_evidence {
-            let Ok(evidence) = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
-                record.evidence.clone(),
-            ) else {
-                malformed = malformed.saturating_add(1);
+            let assignment = &record.evidence["actual_fill_disposition"]["evidence"]["scout_execution_assignment"];
+            if !assignment.is_object() {
                 continue;
-            };
-            let Some(assignment) = evidence
-                .actual_fill_disposition
-                .evidence
-                .as_ref()
-                .and_then(|value| value.get("scout_execution_assignment"))
-            else {
-                continue;
-            };
+            }
             let request_id = assignment["request_id"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty());
@@ -72,7 +64,7 @@ pub(super) fn retained_structure_action_assignment_census(
             }
             let action_hash = assignment["paired_action_sha256"].as_str();
             let action_matches = match (
-                assignment["arm_role"].as_str(),
+                record.arm_role.as_deref(),
                 assignment["action"]["kind"].as_str(),
             ) {
                 (Some("baseline"), Some("baseline")) => true,
@@ -87,10 +79,11 @@ pub(super) fn retained_structure_action_assignment_census(
             let identity_matches = assignment["source_insight_event_id"]
                 .as_str()
                 .is_some_and(|value| !value.trim().is_empty())
-                && assignment["opportunity_cluster_id"] == evidence.opportunity_cluster_id
-                && assignment["comparison_id"] == evidence.comparison_id
-                && assignment["arm_id"] == evidence.arm_id
-                && assignment["arm_role"] == evidence.arm_role
+                && assignment["opportunity_cluster_id"]
+                    == record.evidence["opportunity_cluster_id"]
+                && assignment["comparison_id"] == record.evidence["comparison_id"]
+                && assignment["arm_id"] == record.arm_id.as_deref().unwrap_or_default()
+                && assignment["arm_role"] == record.arm_role.as_deref().unwrap_or_default()
                 && assignment["profile_id"]
                     .as_str()
                     .is_some_and(|value| !value.trim().is_empty())
@@ -101,7 +94,11 @@ pub(super) fn retained_structure_action_assignment_census(
                     .as_str()
                     .is_some_and(|value| !value.trim().is_empty())
                 && action_matches;
-            let encoded_evidence = serde_json::to_vec(&record.evidence).unwrap_or_default();
+            let mut path_free_evidence = record.evidence.clone();
+            if let Some(object) = path_free_evidence.as_object_mut() {
+                object.remove("quote_path_evidence");
+            }
+            let encoded_evidence = serde_json::to_vec(&path_free_evidence).unwrap_or_default();
             use sha2::Digest;
             let evidence_sha256 = format!(
                 "sha256:{:x}",
@@ -125,20 +122,20 @@ pub(super) fn retained_structure_action_assignment_census(
                 "evidence_disposition":record.evidence_disposition,
                 "certification_eligible":record.certification_eligible,
                 "identity_status":if identity_matches { "exact" } else { "mismatched_or_incomplete" },
-                "source_lineage_complete":evidence.is_source_lineage_complete(),
-                "synthetic":evidence.synthetic,
+                "source_lineage_complete":record.source_lineage_complete,
+                "synthetic":record.evidence["synthetic"],
                 "assignment":assignment,
                 "evidence_sha256":evidence_sha256,
                 "evidence_bytes":encoded_evidence.len(),
                 "slot_statuses":{
-                    "depth":evidence.depth_evidence.status,
-                    "modeled_fill_eligibility":evidence.modeled_fill_eligibility.status,
-                    "actual_fill_disposition":evidence.actual_fill_disposition.status,
-                    "fee":evidence.fee_evidence.status,
-                    "slippage":evidence.slippage_evidence.status,
-                    "fx":evidence.fx_evidence.status,
-                    "exit_trigger_execution":evidence.exit_trigger_execution.status,
-                    "exit_cost":evidence.exit_cost_evidence.status,
+                    "depth":record.evidence["depth_evidence"]["status"],
+                    "modeled_fill_eligibility":record.evidence["modeled_fill_eligibility"]["status"],
+                    "actual_fill_disposition":record.evidence["actual_fill_disposition"]["status"],
+                    "fee":record.evidence["fee_evidence"]["status"],
+                    "slippage":record.evidence["slippage_evidence"]["status"],
+                    "fx":record.evidence["fx_evidence"]["status"],
+                    "exit_trigger_execution":record.evidence["exit_trigger_execution"]["status"],
+                    "exit_cost":record.evidence["exit_cost_evidence"]["status"],
                 }
             });
             records.entry(record_key).or_insert(row);
@@ -188,9 +185,29 @@ pub(super) struct DurableExecutableArmEvidence {
     /// Missing means no source actual-fill disposition was carried. A source
     /// `nonfill` remains distinct from a trade that simply has no close data.
     pub actual_fill_disposition: Option<String>,
+    /// Strict path-dependent source validation performed before persistence.
+    /// The value remains diagnostic; assignment census eligibility is checked
+    /// independently from executable-price certification.
+    #[serde(default)]
+    pub source_lineage_complete: bool,
+    #[serde(serialize_with = "serialize_path_free_evidence")]
     pub evidence: serde_json::Value,
     pub evidence_disposition: String,
     pub certification_eligible: bool,
+}
+
+fn serialize_path_free_evidence<S>(
+    evidence: &serde_json::Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut evidence = evidence.clone();
+    if let Some(object) = evidence.as_object_mut() {
+        object.insert("quote_path_evidence".to_owned(), serde_json::Value::Null);
+    }
+    evidence.serialize(serializer)
 }
 
 pub(super) async fn execution_decision(
@@ -455,6 +472,7 @@ fn record_unlinked_execution_arm_evidence(
                 .evidence
                 .as_ref()
                 .and_then(|value| value["disposition"].as_str().map(str::to_owned)),
+            source_lineage_complete: evidence.is_source_lineage_complete(),
             evidence: serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
             evidence_disposition,
             certification_eligible: false,
@@ -638,6 +656,7 @@ fn record_execution_cohort_coverage(
                         .evidence
                         .as_ref()
                         .and_then(|value| value["disposition"].as_str().map(str::to_owned)),
+                    source_lineage_complete: evidence.is_source_lineage_complete(),
                     evidence: serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
                     evidence_disposition,
                     certification_eligible,
@@ -1808,7 +1827,9 @@ mod tests {
         assert_eq!(durable_cohort.executable_arm_evidence.len(), 2);
         let arm_evidence = &durable_cohort.executable_arm_evidence[0];
         assert_eq!(arm_evidence.event_id, "complete-event");
-        assert_eq!(arm_evidence.evidence, original_arm_evidence);
+        let mut path_free_original = original_arm_evidence.clone();
+        path_free_original["quote_path_evidence"] = serde_json::Value::Null;
+        assert_eq!(arm_evidence.evidence, path_free_original);
         assert_eq!(arm_evidence.evidence_disposition, "synthetic_ineligible");
         assert!(!arm_evidence.certification_eligible);
         assert!(!durable_cohort.executable_arm_evidence_truncated);
@@ -1871,6 +1892,7 @@ mod tests {
             retained[0].evidence_disposition,
             "abstention_unlinked_exact_execution_identity"
         );
+        assert!(retained[0].evidence["quote_path_evidence"].is_null());
         assert!(!retained[0].certification_eligible);
         let assignment_census = retained_structure_action_assignment_census(&recovered);
         assert_eq!(assignment_census["status"], "complete");

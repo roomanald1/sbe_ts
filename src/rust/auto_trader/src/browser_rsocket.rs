@@ -316,10 +316,6 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/positions/auto-trader/activity")
             | (&Method::GET, "/positions/auto-trader/trade-price-path")
             | (&Method::GET, "/positions/auto-trader/dated-carry/path")
-            | (
-                &Method::POST,
-                "/positions/auto-trader/trade-price-path/what-if"
-            )
             | (&Method::GET, "/internal/monitoring-metrics")
             | (&Method::GET, "/internal/learning-feedback-queues")
             | (&Method::GET, "/internal/strategy/open-position-counts")
@@ -542,7 +538,7 @@ mod tests {
             &Method::GET,
             "/positions/auto-trader/dated-carry/path?future_symbol=BTCUSDT_261225&entry_ms=1"
         ));
-        assert!(is_allowed_route(
+        assert!(!is_allowed_route(
             &Method::POST,
             "/positions/auto-trader/trade-price-path/what-if"
         ));

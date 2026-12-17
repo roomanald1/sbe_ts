@@ -1117,7 +1117,7 @@ mod exit_timing_learning_path_integration_tests {
         let inline_pre_path = serde_json::json!([{"timestamp":exit_at_ms-60_000,"bid":99.99,"ask":100.01},{"timestamp":exit_at_ms,"bid":99.99,"ask":100.01}]);
         let mut event = serde_json::json!({
             "event_id":EVENT_ID,"trade_id":TRADE_ID,"decision_id":"decision-integration-1","symbol":"BTC-USDT","strategy":"live-momentum","reason":"profit-protection",
-            "exit_timestamp_ms":exit_at_ms,"observed_at_ms":exit_at_ms+HORIZON+60_000,"horizon_ms":HORIZON,"side":"sell","exit_price":100.0,"exit_return_percent":0.1,"post_exit_return_percent":0.0,"missed_return_percent":0.0,
+            "exit_timestamp_ms":exit_at_ms,"observed_at_ms":exit_at_ms+HORIZON+60_000,"horizon_ms":HORIZON,"side":"sell","direction":1.0,"exit_price":100.0,"exit_return_percent":0.1,"post_exit_return_percent":0.0,"missed_return_percent":0.0,
             "effective_stop_loss_percent":0.5,"effective_take_profit_percent":0.8,"entry_context":entry_context,"exit_fill_evidence":exit_fill_evidence,"realized_r_evidence":realized_r_evidence,
             "independent_reconciliation":{"status":"reconciled","source":"paper_exchange_execution_ledger","evidence_epoch_id":"fixture-epoch"},
             "pre_exit_price_path_evidence":{"active_path_epoch":PATH_EPOCH,"complete":true,"identity_complete":true,"total_sample_count":HORIZON/1_000+1},"price_path_evidence":{"complete":true},
@@ -1173,14 +1173,14 @@ mod exit_timing_learning_path_integration_tests {
                 assessment["profile_id"] == PROFILE_ID && assessment["profile_version"] == 7
             })
             .expect("exact Learning profile assessment");
-        assert_eq!(assessment["sample_count"], 1, "assessment={assessment}");
+        assert_eq!(assessment["sample_count"], 0, "assessment={assessment}");
         assert_eq!(assessment["status"], "insufficient_evidence");
         assert!(
             assessment["metrics"]["promotion_blockers"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|blocker| blocker == "insufficient_complete_executable_path_observations")
+                .any(|blocker| blocker == "insufficient_complete_candle_observations")
         );
 
         server.abort();

@@ -115,7 +115,7 @@ fn replay_input_coverage_reason(
 ) -> String {
     if missing_fee_attribution_count > 0 {
         let reason = format!(
-            "{missing_fee_attribution_count} complete executable path observation(s) lack versioned counterfactual exit fee attribution"
+            "{missing_fee_attribution_count} candle-based observation(s) have no executable quote or versioned counterfactual fee attribution"
         );
         failure_reason.map_or(reason.clone(), |code| format!("{reason}: {code}"))
     } else {
@@ -174,11 +174,7 @@ async fn evaluate_exit_policy_profiles(
     cutoff_timestamp_ms: u64,
     _permit: tokio::sync::SemaphorePermit<'static>,
 ) -> BTreeMap<ExitPolicyProfileKey, ExitPolicyProfileEvaluation> {
-    use crate::exit_policy::{
-        observation_matches_profile_version, parse_exit_policy_observation_for_profile,
-        quote_path_bytes_for_rows, replay_observation_path_bytes, replay_observation_path_rows,
-        select_exit_policy_from_samples,
-    };
+    use crate::exit_policy::observation_matches_profile_version;
 
     let mut results = BTreeMap::new();
     for profile in profiles {
@@ -218,7 +214,7 @@ async fn evaluate_exit_policy_profiles(
             )
         });
         let matching_observation_count = matching.len();
-        if matching.len() > crate::exit_timing_path::MAX_PROFILE_EVENTS {
+        if matching.len() > crate::exit_timing::MAX_PROFILE_EVENTS {
             results.insert(
                 key,
                 ExitPolicyProfileEvaluation {
@@ -234,106 +230,73 @@ async fn evaluate_exit_policy_profiles(
             continue;
         }
 
-        let mut samples = Vec::with_capacity(matching.len());
-        let mut total_rows = 0usize;
-        let mut total_typed_bytes = 0usize;
-        let mut complete_path_count = 0usize;
-        let mut missing_fee_attribution_count = 0usize;
-        let mut fee_attribution_failure_reason = None;
-        let mut failure = None;
-        for observation in matching {
-            let hydrated = if observation["durable_path_hydration"]["schema_version"].as_u64()
-                == Some(1)
-            {
-                let reference = &observation["durable_path_hydration"];
-                if !crate::exit_timing_path::path_reference_is_complete(reference) {
+        // Candle rows are re-fetched on demand (and served from the shared
+        // process cache) instead of persisting historical candles. Only events
+        // that already carry a matching complete-range summary are eligible.
+        let mut candle_samples = Vec::new();
+        let fetch_result = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            for observation in &matching {
+                let evidence = &observation["candle_history_evidence"];
+                if evidence["schema_version"].as_u64() != Some(1)
+                    || evidence["coverage_complete"] != true
+                {
                     continue;
                 }
-                let expected_rows = reference["total_sample_count"].as_u64().unwrap_or(u64::MAX);
-                let expected_rows = usize::try_from(expected_rows).unwrap_or(usize::MAX);
-                let source_page_bytes = reference["source_response_bytes"]
-                    .as_u64()
-                    .and_then(|bytes| usize::try_from(bytes).ok())
-                    .unwrap_or(usize::MAX);
-                let encoded_path_bytes = reference["serialized_bytes"]
-                    .as_u64()
-                    .and_then(|bytes| usize::try_from(bytes).ok())
-                    .unwrap_or(usize::MAX);
-                let one_path_bytes = source_page_bytes.saturating_add(encoded_path_bytes);
-                let expected_working_bytes = total_typed_bytes
-                    .saturating_add(one_path_bytes)
-                    .saturating_add(quote_path_bytes_for_rows(expected_rows))
-                    .saturating_add(4 * 1024);
-                if expected_rows > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_ROWS
-                    || expected_working_bytes
-                        > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
+                let Some(start_ms) = observation["entry_context"]["timestamp_ms"].as_u64() else {
+                    continue;
+                };
+                let Some(exit_ms) = observation["exit_timestamp_ms"].as_u64() else {
+                    continue;
+                };
+                let Some(horizon_ms) = observation["horizon_ms"].as_u64() else {
+                    continue;
+                };
+                let Some(end_ms) = exit_ms.checked_add(horizon_ms) else {
+                    continue;
+                };
+                if evidence["requested_start_ms"].as_u64() != Some(start_ms)
+                    || evidence["requested_end_ms"].as_u64() != Some(end_ms)
                 {
-                    failure = Some("exit_policy_profile_path_resource_limit_exceeded".into());
-                    break;
+                    continue;
                 }
-                match crate::exit_timing_path::hydrate_paths_for_evaluation(&observation).await {
-                    Ok(hydrated) => hydrated,
-                    Err((_, error)) => {
-                        failure = Some(bounded_exit_path_refetch_failure(&error));
-                        break;
+                match crate::market_history::candles(&profile.symbol, start_ms, end_ms).await {
+                    Ok(series) => {
+                        if let Some(sample) = crate::exit_policy::parse_candle_replay_observation(
+                            observation,
+                            &series,
+                            &profile.symbol,
+                            &profile.strategy,
+                            &profile.profile_id,
+                            profile.version,
+                            cutoff_timestamp_ms,
+                        ) {
+                            candle_samples.push(sample);
+                        }
                     }
+                    Err(_) => continue,
                 }
-            } else {
-                observation
-            };
-            if !crate::exit_policy::observation_has_complete_executable_paths(&hydrated) {
-                if hydrated["durable_path_hydration"]["schema_version"].as_u64() == Some(1) {
-                    failure = Some("durable_exit_path_hydrated_quote_contract_invalid".into());
-                    break;
-                }
-                continue;
             }
-            complete_path_count += 1;
-            let Some(sample) = parse_exit_policy_observation_for_profile(
-                &hydrated,
-                &profile.symbol,
-                &profile.strategy,
-                &profile.profile_id,
-                profile.version,
-                cutoff_timestamp_ms,
-            ) else {
-                if hydrated["counterfactual_exit_fee_attribution"].is_null() {
-                    missing_fee_attribution_count += 1;
-                    if fee_attribution_failure_reason.is_none() {
-                        fee_attribution_failure_reason = bounded_fee_attribution_failure(
-                            hydrated["durable_path_hydration"]["fee_attribution_hydration_failure"]
-                                .as_str(),
-                        );
-                    }
-                }
-                continue;
-            };
-            total_rows = total_rows.saturating_add(replay_observation_path_rows(&sample));
-            total_typed_bytes = total_typed_bytes
-                .saturating_add(replay_observation_path_bytes(&sample))
-                .saturating_add(4 * 1024);
-            if total_rows > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_ROWS
-                || total_typed_bytes > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
-            {
-                failure = Some("exit_policy_profile_path_resource_limit_exceeded".into());
-                break;
-            }
-            samples.push(sample);
-            // Drop the full JSON path before fetching the next event. The
-            // retained value is the optimizer's compact typed quote vector.
-            drop(hydrated);
-        }
-        let complete_sample_count = crate::exit_policy::unique_replay_observation_count(&samples);
-        let risk_covered_sample_count = samples
+        })
+        .await;
+        let complete_path_count = candle_samples.len();
+        let complete_sample_count = complete_path_count;
+        let missing_fee_attribution_count = matching.len().saturating_sub(complete_sample_count);
+        let risk_covered_sample_count = matching
             .iter()
-            .filter(|sample| {
-                crate::exit_policy::replay_observation_has_quote_currency_initial_risk(sample)
+            .filter(|observation| {
+                observation["entry_context"]["initial_risk_reference"]["schema_version"].as_u64()
+                    == Some(1)
+                    && observation["entry_context"]["initial_risk_reference"]["status"]
+                        == "complete"
             })
             .count();
-        let result = if let Some(reason) = failure {
-            Err(reason)
+        let result = if fetch_result.is_err() {
+            Err("okx_candle_evaluation_deadline_exceeded".to_owned())
         } else {
-            Ok(select_exit_policy_from_samples(samples, &profile.strategy))
+            Ok(crate::exit_policy::select_candle_exit_policy_from_samples(
+                candle_samples,
+                &profile.strategy,
+            ))
         };
         results.insert(
             key,
@@ -343,7 +306,7 @@ async fn evaluate_exit_policy_profiles(
                 complete_path_count,
                 complete_sample_count,
                 missing_fee_attribution_count,
-                fee_attribution_failure_reason,
+                fee_attribution_failure_reason: None,
                 risk_covered_sample_count,
             },
         );
@@ -1454,16 +1417,16 @@ async fn get_decision_snapshot_with_test_token(
                     .promotion_blockers
                     .push("profile_changed_during_exit_path_evaluation".to_owned());
             } else if let Some(evaluation) = evaluation {
-                // Compact durable-path references cannot be parsed as replay
-                // samples. Preserve the exact count produced after hydration
-                // so insufficient-N assessments report their real evidence.
+                // Candle summaries are intentionally not promoted to
+                // executable quote evidence. Preserve their coverage while
+                // keeping counterfactual promotion fail-closed.
                 assessment.sample_count = evaluation.complete_sample_count;
                 let metric_reason = if evaluation.complete_sample_count
                     < crate::exit_policy::MIN_OBSERVATIONS
                 {
-                    "complete executable path samples exist, but minimum profile sample count prevents aggregate candidate metrics"
+                    "complete candle analyses exist, but OHLC data does not establish executable fills or fee-adjusted counterfactuals"
                 } else {
-                    "complete executable paths exist, but candidate replay prerequisites did not produce a scored assessment"
+                    "candle OHLC does not establish executable fills or fee-adjusted counterfactuals required for candidate promotion"
                 };
                 let replay_coverage_reason = replay_input_coverage_reason(
                     evaluation.missing_fee_attribution_count,
@@ -1473,15 +1436,18 @@ async fn get_decision_snapshot_with_test_token(
                 preserve_insufficient_replay_coverage_percent(
                     &mut assessment.metrics,
                     "executable_path_source_coverage_percent",
+                    0,
+                    evaluation.matching_observation_count,
+                    &["candle_history_evidence.uncertainty.executable_quote_evidence"],
+                    "historical candles are market marks, not executable quote paths",
+                );
+                preserve_insufficient_replay_coverage_percent(
+                    &mut assessment.metrics,
+                    "historical_candle_source_coverage_percent",
                     evaluation.complete_path_count,
                     evaluation.matching_observation_count,
-                    &[
-                        "durable_path_hydration.coverage.pre_exit.complete",
-                        "durable_path_hydration.coverage.post_exit.complete",
-                        "durable_path_hydration.pre_exit_source_rows_incomplete",
-                        "durable_path_hydration.post_exit_source_rows_incomplete",
-                    ],
-                    "one or more exact-profile observations have incomplete executable paths",
+                    &["candle_history_evidence.coverage_complete"],
+                    "one or more exact-profile observations have incomplete candle coverage",
                 );
                 preserve_insufficient_replay_coverage_percent(
                     &mut assessment.metrics,
@@ -1490,8 +1456,8 @@ async fn get_decision_snapshot_with_test_token(
                     evaluation.matching_observation_count,
                     &[
                         "entry_context",
-                        "durable_path_hydration",
-                        "counterfactual_exit_fee_attribution",
+                        "candle_history_evidence",
+                        "realized_fill_fee_evidence",
                     ],
                     &replay_coverage_reason,
                 );
@@ -1513,7 +1479,7 @@ async fn get_decision_snapshot_with_test_token(
                     "expectancy_r",
                     evaluation.risk_covered_sample_count,
                     if evaluation.risk_covered_sample_count == 0 {
-                        "no complete executable path sample has authoritative initial risk in quote currency"
+                        "candle OHLC is not used as executable return or quote-currency risk evidence"
                     } else {
                         metric_reason
                     },
@@ -1532,7 +1498,7 @@ async fn get_decision_snapshot_with_test_token(
                     coverage.reason = Some(if evaluation.missing_fee_attribution_count > 0 {
                         replay_coverage_reason.clone()
                     } else {
-                        "complete replay samples were counted after durable path hydration; insufficient sample count prevents candidate selection"
+                        "complete candle analyses were counted, but OHLC lacks executable quote and fee evidence for candidate selection"
                             .to_owned()
                     });
                 }
@@ -2613,174 +2579,23 @@ fn walk_forward_risk(samples: Vec<WalkForwardSample>) -> WalkForwardStatistics {
     summarize_walk_forward_samples(samples)
 }
 
-const MIN_CONTEXTUAL_STOP_REPLAYS: usize = 5;
-
 //TODO comment this fucntion
 fn contextual_stop_loss_percents(state: &LearningState, cutoff: u64) -> BTreeMap<String, f64> {
-    let mut candidates = BTreeMap::<String, BTreeMap<String, Vec<f64>>>::new();
-    for observation in state.exit_timing_observations.values() {
-        if observation["reason"].as_str() != Some("stop-loss")
-            || observation["observed_at_ms"].as_u64().unwrap_or_default() < cutoff
-        {
-            continue;
-        }
-        let entry = &observation["entry_context"];
-        let Some(profile_id) = entry["strategy_decision"]["learning_profile_id"].as_str() else {
-            continue;
-        };
-        let Some(context) =
-            market_context_from_learning_context(observation["learning_context"].as_str())
-        else {
-            continue;
-        };
-        let Some(current_stop) = observation["effective_stop_loss_percent"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0)
-        else {
-            continue;
-        };
-        let Some(entry_price) = entry["average_price"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0)
-        else {
-            continue;
-        };
-        let Some(current_return) = observation["exit_return_percent"]
-            .as_f64()
-            .filter(|v| v.is_finite())
-        else {
-            continue;
-        };
-        let Some(strategy) = observation["strategy"]
-            .as_str()
-            .and_then(strategy::Strategy::from_name)
-        else {
-            continue;
-        };
-        let specs = strategy.parameter_specs();
-        let Some(spec) = specs
-            .iter()
-            .find(|spec| spec.key.as_str() == "stop_loss_percent")
-        else {
-            continue;
-        };
-        let candidate_stop = (current_stop + spec.step).min(spec.max);
-        if candidate_stop <= current_stop + 1e-9 {
-            continue;
-        }
-        let long = observation["side"].as_str() == Some("sell");
-        let mut path = observation["pre_exit_price_path"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        path.extend(
-            observation["price_path"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        );
-        path.sort_unstable_by_key(|sample| sample["timestamp"].as_u64().unwrap_or_default());
-        if path.len() < 3 {
-            continue;
-        }
-        let threshold = if long {
-            entry_price * (1.0 - candidate_stop / 100.0)
-        } else {
-            entry_price * (1.0 + candidate_stop / 100.0)
-        };
-        let exit = path
-            .iter()
-            .find_map(|sample| {
-                let executable = if long {
-                    sample["bid"].as_f64()?
-                } else {
-                    sample["ask"].as_f64()?
-                };
-                ((long && executable <= threshold) || (!long && executable >= threshold))
-                    .then_some(executable)
-            })
-            .or_else(|| {
-                path.last().and_then(|sample| {
-                    if long {
-                        sample["bid"].as_f64()
-                    } else {
-                        sample["ask"].as_f64()
-                    }
-                })
-            });
-        let Some(exit) = exit.filter(|v| v.is_finite() && *v > 0.0) else {
-            continue;
-        };
-        let gross = if long {
-            exit / entry_price - 1.0
-        } else {
-            entry_price / exit - 1.0
-        } * 100.0;
-        let quantity = entry["quantity"]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
-        let fees = entry["fees"].as_f64().unwrap_or(0.0).abs()
-            + observation["exit_fees"].as_f64().unwrap_or(0.0).abs();
-        let replay_return = gross
-            - if quantity > 0.0 {
-                fees / (entry_price * quantity) * 100.0
-            } else {
-                0.0
-            };
-        if !replay_return.is_finite() {
-            continue;
-        }
-        candidates
-            .entry(format!("{profile_id}|{context}"))
-            .or_default()
-            .entry(format!("{candidate_stop:.8}"))
-            .or_default()
-            .push(replay_return - current_return);
-    }
-    candidates
-        .into_iter()
-        .filter_map(|(key, values)| {
-            values
-                .into_iter()
-                .filter_map(|(candidate, improvements)| {
-                    if improvements.len() < MIN_CONTEXTUAL_STOP_REPLAYS {
-                        return None;
-                    }
-                    candidate.parse::<f64>().ok().map(|candidate| {
-                        let mean = improvements.iter().sum::<f64>() / improvements.len() as f64;
-                        let variance = improvements
-                            .iter()
-                            .map(|value| (value - mean).powi(2))
-                            .sum::<f64>()
-                            / improvements.len() as f64;
-                        let lower =
-                            mean - 1.645 * (variance.sqrt() / (improvements.len() as f64).sqrt());
-                        (candidate, lower)
-                    })
-                })
-                .filter(|(_, lower)| *lower > 0.0)
-                .max_by(|(_, left), (_, right)| left.total_cmp(right))
-                .map(|(candidate, _)| (key, candidate))
+    // Historical candles can provide gross excursion bounds but not
+    // executable stop fills or intrabar ordering. Do not infer a live stop
+    // adjustment from a synthetic quote-path replay.
+    let _complete_candle_observations = state
+        .exit_timing_observations
+        .values()
+        .filter(|observation| {
+            observation["observed_at_ms"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp >= cutoff)
+                && observation["candle_history_evidence"]["schema_version"].as_u64() == Some(1)
+                && observation["candle_history_evidence"]["coverage_complete"] == true
         })
-        .collect()
-}
-
-fn market_context_from_learning_context(value: Option<&str>) -> Option<String> {
-    let value = value?;
-    let context = value.split(":P").next().unwrap_or(value);
-    let mut parts = context.split(':');
-    let (Some(side), Some(regime), Some(symbol), Some(strategy)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    (matches!(side, "long" | "short")
-        && matches!(regime, "range" | "trend" | "volatile" | "mixed")
-        && !symbol.is_empty()
-        && !strategy.is_empty()
-        && parts.next().is_none())
-    .then(|| context.to_owned())
+        .count();
+    BTreeMap::new()
 }
 
 const MIN_TRADES_FOR_NEGATIVE_EDGE_PAUSE: usize = 20;
@@ -3659,7 +3474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eligible_fee_and_fx_complete_excursions_publish_a_validated_exit_policy() {
+    async fn legacy_quote_path_only_observations_are_not_used_for_exit_policy_promotion() {
         let symbol = "BTC-USDT";
         let strategy_name = "live-momentum";
         let profile_id = "synthetic-profile-v1";
@@ -3714,28 +3529,24 @@ mod tests {
                     && assessment.profile_id.as_deref() == Some(profile_id)
             })
             .expect("the exact active profile receives an optimizer assessment");
-        assert_eq!(assessment.status, "promotion_eligible");
-        assert_eq!(assessment.sample_count, 40);
-        assert_eq!(assessment.training_count, 30);
-        assert_eq!(assessment.validation_count, 10);
-        assert!(assessment.metrics.promotion_eligible);
-        let policy = snapshot
-            .snapshot
-            .exit_protection_policies
-            .iter()
-            .find(|policy| policy.profile_id.as_deref() == Some(profile_id))
-            .expect("validated evidence is published as the active profile policy");
-        assert!(
-            policy.stop_loss_percent != Some(0.5)
-                || policy.take_profit_percent != Some(0.8)
-                || policy.activation_percent != 0.15
-                || policy.giveback_percent != 0.10
-                || policy.minimum_lock_percent != 0.05
-                || policy.trailing_activation_percent.is_some()
-                || policy.breakeven_activation_percent.is_some(),
-            "validated optimizer output differs from the captured baseline policy"
+        assert_eq!(assessment.status, "insufficient_evidence");
+        assert_eq!(assessment.sample_count, 0);
+        assert!(!assessment.metrics.promotion_eligible);
+        assert_eq!(
+            assessment
+                .metrics
+                .values
+                .get("executable_path_source_coverage_percent"),
+            Some(&0.0),
+            "raw or compact historical quote paths are not optimizer inputs"
         );
-        assert_eq!(policy.sample_count, 40);
+        assert!(
+            snapshot
+                .snapshot
+                .exit_protection_policies
+                .iter()
+                .all(|policy| policy.profile_id.as_deref() != Some(profile_id))
+        );
     }
 
     #[test]
@@ -3754,11 +3565,11 @@ mod tests {
                 Some("fee_schedule_source_provenance_invalid"),
                 "generic incomplete replay inputs"
             ),
-            "1 complete executable path observation(s) lack versioned counterfactual exit fee attribution: fee_schedule_source_provenance_invalid"
+            "1 candle-based observation(s) have no executable quote or versioned counterfactual fee attribution: fee_schedule_source_provenance_invalid"
         );
         assert_eq!(
             replay_input_coverage_reason(1, None, "generic incomplete replay inputs"),
-            "1 complete executable path observation(s) lack versioned counterfactual exit fee attribution"
+            "1 candle-based observation(s) have no executable quote or versioned counterfactual fee attribution"
         );
         assert_eq!(
             replay_input_coverage_reason(0, None, "generic incomplete replay inputs"),
@@ -4445,6 +4256,7 @@ mod tests {
                     structure_attribution: None,
                     executable_arm_evidence: None,
                     lineage: None,
+                    assignment_receipt: None,
                 })
                 .collect(),
         }

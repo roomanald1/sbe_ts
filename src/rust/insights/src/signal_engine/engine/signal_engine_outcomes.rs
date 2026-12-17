@@ -447,6 +447,8 @@ impl SignalEngine {
                                 .maximum_favorable_excursion_percent,
                             maximum_adverse_excursion_percent: path
                                 .maximum_adverse_excursion_percent,
+                            compact_learning_evidence: (completeness_reason == "complete")
+                                .then(|| path.learning.evidence()),
                             complete: completeness_reason == "complete",
                             completeness_reason: completeness_reason.into(),
                         }

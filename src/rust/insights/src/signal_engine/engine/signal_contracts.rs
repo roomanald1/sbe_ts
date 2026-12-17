@@ -1022,6 +1022,8 @@ pub struct ScoutPathEvidence {
     pub source_timestamps_monotonic: bool,
     pub maximum_favorable_excursion_percent: Option<f64>,
     pub maximum_adverse_excursion_percent: Option<f64>,
+    #[serde(default)]
+    pub compact_learning_evidence: Option<serde_json::Value>,
     pub complete: bool,
     pub completeness_reason: String,
 }

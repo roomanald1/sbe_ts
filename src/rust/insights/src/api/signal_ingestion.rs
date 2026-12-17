@@ -767,6 +767,17 @@ async fn register_scout(
             restored_entry_quote,
         );
     }
+    if let Some(store) = runtime.signal_store.as_ref() {
+        match store.load_scout_checkpoint(&decision_id).await {
+            Ok(Some(payload)) => {
+                if !engine.restore_scout_checkpoint(&decision_id, &payload) {
+                    engine.mark_scout_path_capture_failed(&decision_id);
+                }
+            }
+            Ok(None) => {},
+            Err(_) => engine.mark_scout_path_capture_failed(&decision_id),
+        }
+    }
     let path_epoch = restored_samples
         .last()
         .map(|sample| sample.path_epoch.saturating_add(1))
@@ -1526,12 +1537,7 @@ async fn ingest_signal_event(
                     &bid_levels,
                     &ask_levels,
                 );
-                path_samples.extend(engine.latest_scout_path_samples(
-                    timestamp,
-                    best_bid,
-                    best_ask,
-                    now_ms().saturating_sub(timestamp),
-                ));
+                path_samples.extend(engine.scout_checkpoints(now_ms()));
                 crate::latency::record_engine_work("book", engine_work_started.elapsed());
                 if best_bid.is_finite()
                     && best_ask.is_finite()
@@ -1718,10 +1724,10 @@ async fn ingest_signal_event(
     if !path_samples.is_empty() {
         let sample_ids = path_samples
             .iter()
-            .map(|sample| sample.decision_id.clone())
+            .map(|sample| sample.0.clone())
             .collect::<std::collections::BTreeSet<_>>();
         if let Some(store) = runtime.signal_store.as_ref() {
-            if let Err(error) = store.persist_scout_path_samples(path_samples).await {
+            if let Err(error) = store.persist_scout_checkpoints(path_samples).await {
                 crate::service_log!(
                     "ERROR",
                     "Scout path persistence failed; path marked incomplete: {error}"
@@ -1893,6 +1899,8 @@ fn scout_path_evidence_payload(
         "source_timestamps_monotonic": evidence.source_timestamps_monotonic,
         "maximum_favorable_excursion_percent": evidence.maximum_favorable_excursion_percent,
         "maximum_adverse_excursion_percent": evidence.maximum_adverse_excursion_percent,
+        "complete": evidence.complete,
+        "compact_learning_evidence": evidence.compact_learning_evidence,
         "completeness_reason": evidence.completeness_reason,
     })
 }

@@ -201,6 +201,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             let mut audit_rows = Vec::new();
             let mut scout_registrations = Vec::new();
             let mut scout_path_samples = Vec::new();
+            let mut scout_checkpoints = Vec::new();
             let mut failed_scout_paths = Vec::new();
             let mut completed_scout_paths = Vec::new();
             let mut structure_identity_checkpoints = Vec::new();
@@ -322,6 +323,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                         scout_registrations.push((decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp));
                     }
                     WriteOperation::ScoutPathSamples(samples) => scout_path_samples.extend(samples.iter()),
+                    WriteOperation::ScoutCheckpoints(rows) => scout_checkpoints.extend(rows.iter()),
                     WriteOperation::ScoutPathFailure(decision_ids) => failed_scout_paths.extend(decision_ids.iter()),
                     WriteOperation::ScoutPathComplete(decision_id) => completed_scout_paths.push(decision_id),
                 }
@@ -667,6 +669,9 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                         [excess],
                     )?;
                 }
+            }
+            for (id, saved_at, payload) in scout_checkpoints {
+                transaction.execute("INSERT INTO scout_compact_checkpoints(decision_id,saved_at,payload) SELECT ?1,?2,?3 WHERE EXISTS (SELECT 1 FROM scout_path_registrations WHERE decision_id=?1 AND active=1) ON CONFLICT(decision_id) DO UPDATE SET saved_at=excluded.saved_at,payload=excluded.payload WHERE excluded.saved_at >= scout_compact_checkpoints.saved_at", params![id, *saved_at as i64, payload])?;
             }
             for decision_id in completed_scout_paths {
                 transaction.execute("UPDATE scout_path_registrations SET active=0 WHERE decision_id=?1", [&decision_id])?;

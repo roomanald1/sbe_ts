@@ -384,6 +384,24 @@ impl SignalStore {
         Ok(restored)
     }
 
+    pub async fn persist_scout_checkpoints(&self, rows: Vec<(String, u64, String)>) -> Result<()> {
+        for chunk in rows.chunks(128) {
+            self.send_write(WriteOperation::ScoutCheckpoints(chunk.to_vec())).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn load_scout_checkpoint(&self, id: &str) -> Result<Option<String>> {
+        let path = self.path.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let connection = Self::open_database_path(&path)?;
+            let mut statement = connection.prepare("SELECT payload FROM scout_compact_checkpoints WHERE decision_id=?1")?;
+            let mut rows = statement.query([id])?;
+            Ok(match rows.next()? { Some(row) => Some(row.get(0)?), None => None })
+        }).await?
+    }
+
     pub async fn persist_scout_path_samples(&self, samples: Vec<ScoutPathSample>) -> Result<()> {
         if samples.is_empty() {
             return Ok(());

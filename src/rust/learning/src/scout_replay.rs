@@ -390,7 +390,7 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "candidate_search_found": candidate_search_found,
             "baseline": baseline_leg,
             "candidate": candidate_leg,
-            "executablePathEvidence": {
+            "candleHistoryEvidence": {
                 "baseline": baseline_path,
                 "candidate": candidate_path,
                 "comparisonEligible": paired_path_eligible,
@@ -528,15 +528,15 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 || pair["candidate"]["portfolio_weight"].as_f64().is_none()
         })
         .count();
-    let pairs_with_complete_executable_path = pairs
+    let pairs_with_complete_candle_history = pairs
         .iter()
-        .filter(|pair| pair["executablePathEvidence"]["comparisonEligible"] == true)
+        .filter(|pair| pair["candleHistoryEvidence"]["comparisonEligible"] == true)
         .count();
     let pairs_with_unknown_executable_path = pairs
         .iter()
         .filter(|pair| {
-            pair["executablePathEvidence"]["baseline"]["evidence"]["status"] == "unknown"
-                || pair["executablePathEvidence"]["candidate"]["evidence"]["status"] == "unknown"
+            pair["candleHistoryEvidence"]["baseline"]["evidence"]["status"] == "unknown"
+                || pair["candleHistoryEvidence"]["candidate"]["evidence"]["status"] == "unknown"
         })
         .count();
     let config = crate::ScoutWalkForwardReplayConfig::default();
@@ -575,8 +575,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         "pairsMissingUtcDay": pairs_missing_utc_day,
         "pairsMissingArmReturns": pairs_missing_arm_returns,
         "pairsMissingAllocationMetadata": pairs_missing_allocation_metadata,
-        "pairsWithCompleteExecutablePathEvidence": pairs_with_complete_executable_path,
-        "pairsMissingExecutableMarkPathEvidence": pairs.len().saturating_sub(pairs_with_complete_executable_path),
+        "pairsWithCompleteCandleHistoryEvidence": pairs_with_complete_candle_history,
+        "pairsMissingCandleHistoryEvidence": pairs.len().saturating_sub(pairs_with_complete_candle_history),
         "pairsWithUnknownExecutablePathEvidence": pairs_with_unknown_executable_path,
         "pairsWithPartialCostBreakdowns": pairs
             .iter()
@@ -4269,8 +4269,14 @@ struct ScoutPortfolioPosition {
     entry_fee_percent: f64,
     exit_fee_percent: f64,
     net_return_percent: f64,
-    source_quote_path: Value,
-    fx_quote_path: Value,
+    source_candles: Value,
+    fx_candles: Value,
+    market_interval_ms: u64,
+    fx_interval_ms: u64,
+    entry_price: f64,
+    entry_quote_source_id: String,
+    exit_quote_source_id: String,
+    fx_entry: f64,
     entry_fee_schedule_id: String,
     exit_fee_schedule_id: String,
     entry_fee_source_record_id: String,
@@ -4532,12 +4538,10 @@ fn build_scout_arm_account(
             return json!({"status":"partial","reason":"arm_execution_fee_fx_or_quote_path_incomplete"});
         }
         let cost = &leg["cost_breakdown"];
-        let source_path = &cost["sourceQuotePathEvidence"];
-        let fx_path = &cost["quoteCurrencyFxEvidence"];
-        let Some(start_ms) = pair["signal_timestamp_ms"].as_u64() else {
-            return json!({"status":"partial","reason":"arm_signal_timestamp_missing"});
+        let Some(start_ms) = cost["_transient_entry_timestamp_ms"].as_u64() else {
+            return json!({"status":"partial","reason":"arm_entry_mark_timestamp_missing"});
         };
-        let Some(closed_at_ms) = source_path["exitQuote"]["timestampMs"].as_u64() else {
+        let Some(closed_at_ms) = cost["_transient_exit_timestamp_ms"].as_u64() else {
             return json!({"status":"partial","reason":"arm_exit_mark_timestamp_missing"});
         };
         let quote_is_usd = cost["feeCurrency"] == "USD";
@@ -4545,12 +4549,12 @@ fn build_scout_arm_account(
             (Some(1.0), Some(1.0))
         } else {
             (
-                fx_path["entryQuote"]["ask"].as_f64(),
-                fx_path["exitQuote"]["bid"].as_f64(),
+                cost["_transient_entry_fx"].as_f64(),
+                cost["_transient_exit_fx"].as_f64(),
             )
         };
-        let entry_price = source_path["entryQuote"]["ask"].as_f64();
-        let exit_price = source_path["exitQuote"]["bid"].as_f64();
+        let entry_price = cost["_transient_entry_price"].as_f64();
+        let exit_price = cost["_transient_exit_price"].as_f64();
         let entry_fee_rate = cost["entryFeeScheduleEvidence"]["schedule"]["taker_rate"].as_f64();
         let exit_fee_rate = cost["exitFeeScheduleEvidence"]["schedule"]["taker_rate"].as_f64();
         let source_gross_return = entry_price.zip(exit_price).zip(entry_fx.zip(exit_fx)).map(
@@ -4600,9 +4604,8 @@ fn build_scout_arm_account(
         {
             return json!({"status":"partial","reason":"arm_cap_or_return_reconciliation_failed"});
         }
-        let entry_quote = &source_path["entryQuote"];
         let entry_fx = entry_fx.unwrap_or(f64::NAN);
-        let entry_price = entry_quote["ask"].as_f64().unwrap_or(f64::NAN);
+        let entry_price = entry_price.unwrap_or(f64::NAN);
         if !entry_price.is_finite()
             || entry_price <= 0.0
             || !entry_fx.is_finite()
@@ -4624,8 +4627,24 @@ fn build_scout_arm_account(
             entry_fee_percent,
             exit_fee_percent,
             net_return_percent,
-            source_quote_path: source_path.clone(),
-            fx_quote_path: fx_path.clone(),
+            source_candles: cost["_transient_market_candles"].clone(),
+            fx_candles: cost["_transient_fx_candles"].clone(),
+            market_interval_ms: cost["_transient_market_interval_ms"]
+                .as_u64()
+                .unwrap_or_default(),
+            fx_interval_ms: cost["_transient_fx_interval_ms"]
+                .as_u64()
+                .unwrap_or_default(),
+            entry_price,
+            entry_quote_source_id: cost["_transient_entry_quote_source_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            exit_quote_source_id: cost["_transient_exit_quote_source_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            fx_entry: entry_fx,
             entry_fee_schedule_id: cost["entryFeeScheduleEvidence"]["schedule"]["fee_schedule_id"]
                 .as_str()
                 .unwrap_or_default()
@@ -5108,9 +5127,14 @@ fn simulate_scout_cash_ledger(
     for position in &positions {
         timeline.insert(position.opened_at_ms);
         timeline.insert(position.closed_at_ms);
-        for path in [&position.source_quote_path, &position.fx_quote_path] {
-            for event in path["sourceEvents"].as_array().into_iter().flatten() {
-                if let Some(timestamp) = event["timestampMs"].as_u64()
+        for (candles, interval_ms) in [
+            (&position.source_candles, position.market_interval_ms),
+            (&position.fx_candles, position.fx_interval_ms),
+        ] {
+            for candle in candles.as_array().into_iter().flatten() {
+                if let Some(timestamp) = candle["timestamp_ms"]
+                    .as_u64()
+                    .and_then(|value| value.checked_add(interval_ms))
                     && timestamp >= position.opened_at_ms
                     && timestamp <= position.closed_at_ms
                 {
@@ -5190,60 +5214,57 @@ fn simulate_scout_cash_ledger(
         let mut active_source_ids = Vec::new();
         for index in &active {
             let position = &positions[*index];
-            let Some(market_mark) = latest_source_mark(&position.source_quote_path, timestamp)
-            else {
-                return json!({"status":"partial","reason":"open_arm_position_mark_unavailable"});
+            let market_mark = latest_candle_close(
+                &position.source_candles,
+                timestamp,
+                position.market_interval_ms,
+            );
+            let (market_price, market_timestamp) = if let Some((price, at)) = market_mark {
+                (price, at)
+            } else if timestamp == position.opened_at_ms {
+                (position.entry_price, position.opened_at_ms)
+            } else {
+                return json!({"status":"partial","reason":"open_arm_position_candle_mark_unavailable"});
             };
-            let mark_age =
-                timestamp.saturating_sub(market_mark["timestampMs"].as_u64().unwrap_or_default());
-            let market_freshness = position.source_quote_path["coverage"]["freshnessMaxAgeMs"]
-                .as_u64()
-                .unwrap_or_default();
+            let mark_age = timestamp.saturating_sub(market_timestamp);
+            let market_freshness = position.market_interval_ms.saturating_mul(2);
             if mark_age > market_freshness {
                 return json!({"status":"partial","reason":"open_arm_position_mark_stale"});
             }
-            let entry_price = position.source_quote_path["entryQuote"]["ask"]
-                .as_f64()
-                .unwrap_or(f64::NAN);
-            let quote_currency = position.source_quote_path["symbol"]
-                .as_str()
-                .and_then(|symbol| symbol.split_once('-').map(|(_, quote)| quote));
-            let (entry_fx, mark_fx, fx_id) = if quote_currency == Some("USD") {
+            let quote_is_usd = position.fx_interval_ms == 0;
+            let (entry_fx, mark_fx, fx_id) = if quote_is_usd {
                 (1.0, 1.0, "not_required".to_owned())
             } else {
-                let Some(fx_entry) = position.fx_quote_path["entryQuote"]["ask"].as_f64() else {
-                    return json!({"status":"partial","reason":"open_arm_position_entry_fx_missing"});
-                };
-                let Some(fx_mark) = latest_source_mark(&position.fx_quote_path, timestamp) else {
-                    return json!({"status":"partial","reason":"open_arm_position_fx_mark_missing"});
-                };
-                let fx_age =
-                    timestamp.saturating_sub(fx_mark["timestampMs"].as_u64().unwrap_or_default());
-                let fx_freshness = position.fx_quote_path["coverage"]["freshnessMaxAgeMs"]
-                    .as_u64()
-                    .unwrap_or_default();
-                if fx_age > fx_freshness {
-                    return json!({"status":"partial","reason":"open_arm_position_fx_mark_stale"});
+                let fx_entry = position.fx_entry;
+                let fx_mark =
+                    latest_candle_close(&position.fx_candles, timestamp, position.fx_interval_ms);
+                match fx_mark {
+                    Some((mark, at)) => {
+                        let fx_age = timestamp.saturating_sub(at);
+                        let fx_freshness = position.fx_interval_ms.saturating_mul(2);
+                        if fx_age > fx_freshness {
+                            return json!({"status":"partial","reason":"open_arm_position_fx_mark_stale"});
+                        }
+                        (fx_entry, mark, format!("candle-close:{at}"))
+                    }
+                    None if timestamp == position.opened_at_ms => {
+                        (fx_entry, fx_entry, "entry_fx_mark".to_owned())
+                    }
+                    None => {
+                        return json!({"status":"partial","reason":"open_arm_position_fx_candle_mark_missing"});
+                    }
                 }
-                (
-                    fx_entry,
-                    fx_mark["bid"].as_f64().unwrap_or(f64::NAN),
-                    fx_mark["sourceRecordId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                )
             };
-            let bid = market_mark["bid"].as_f64().unwrap_or(f64::NAN);
-            let units = position.notional_usd / (entry_price * entry_fx);
-            let value_usd = units * bid * mark_fx;
+            let units = position.notional_usd / (position.entry_price * entry_fx);
+            let value_usd = units * market_price * mark_fx;
             if !value_usd.is_finite() || value_usd <= 0.0 {
                 return json!({"status":"partial","reason":"open_arm_position_usd_mark_invalid"});
             }
             position_values.push(json!({
                 "decisionId": position.decision_id,
                 "outcomeSourceEventId": position.source_event_id,
-                "markSourceEventId": market_mark["sourceRecordId"],
+                "markSource": "okx_historical_candle_close",
+                "markTimestampMs": market_timestamp,
                 "fxSourceEventId": fx_id,
                 "timestampMs": timestamp,
                 "positionValueUsd": value_usd,
@@ -5330,12 +5351,10 @@ fn simulate_scout_cash_ledger(
                 "exitFeeSourceRecordId": position.exit_fee_source_record_id,
                 "grossReturnPercent": position.gross_return_percent,
                 "netReturnPercent": position.net_return_percent,
-                "entryQuoteSourceRecordId": position.source_quote_path["entryQuote"]["sourceRecordId"],
-                "exitQuoteSourceRecordId": position.source_quote_path["exitQuote"]["sourceRecordId"],
-                "quotePathDigest": position.source_quote_path["coverage"]["sourceEventIdsSha256"],
-                "fxEntrySourceRecordId": position.fx_quote_path["entryQuote"]["sourceRecordId"],
-                "fxExitSourceRecordId": position.fx_quote_path["exitQuote"]["sourceRecordId"],
-                "fxPathDigest": position.fx_quote_path["coverage"]["sourceEventIdsSha256"],
+                "entryQuoteSourceRecordId": position.entry_quote_source_id,
+                "exitQuoteSourceRecordId": position.exit_quote_source_id,
+                "marketCandleCount": position.source_candles.as_array().map_or(0, Vec::len),
+                "fxCandleCount": position.fx_candles.as_array().map_or(0, Vec::len),
             })
         }).collect::<Vec<_>>(),
         "cashPeriods": cash_periods,
@@ -5347,16 +5366,20 @@ fn simulate_scout_cash_ledger(
     })
 }
 
-fn latest_source_mark(path: &Value, timestamp_ms: u64) -> Option<&Value> {
-    path["sourceEvents"]
+fn latest_candle_close(candles: &Value, timestamp_ms: u64, interval_ms: u64) -> Option<(f64, u64)> {
+    candles
         .as_array()?
         .iter()
-        .filter(|event| {
-            event["timestampMs"]
-                .as_u64()
-                .is_some_and(|at| at <= timestamp_ms)
+        .filter_map(|candle| {
+            let start = candle["timestamp_ms"].as_u64()?;
+            let close_at = start.checked_add(interval_ms)?;
+            if close_at <= timestamp_ms {
+                Some((candle["close"].as_f64()?, close_at))
+            } else {
+                None
+            }
         })
-        .max_by_key(|event| event["timestampMs"].as_u64().unwrap_or_default())
+        .max_by_key(|(_, close_at)| *close_at)
 }
 
 fn daily_portfolio_returns(equity_curve: &[Value], starting_capital_usd: f64) -> Vec<Value> {
@@ -5404,28 +5427,25 @@ fn daily_portfolio_returns(equity_curve: &[Value], starting_capital_usd: f64) ->
 }
 
 fn executable_path_comparison(cost_breakdown: &Value) -> Value {
-    let source_quote_path = cost_breakdown.get("sourceQuotePathEvidence");
-    let evidence = source_quote_path
+    let evidence = cost_breakdown
+        .get("candle_history_evidence")
         .filter(|value| value.is_object())
-        .or_else(|| cost_breakdown.get("scoutPathEvidence"))
         .cloned()
         .unwrap_or_else(|| {
             json!({
                 "schema_version": 1,
+                "source": "okx_historical_candles",
                 "status": "unknown",
-                "reason": "legacy_markout_missing_path_evidence",
-                "maximum_favorable_excursion_percent": null,
-                "maximum_adverse_excursion_percent": null,
+                "reason": "candle_history_unavailable",
+                "uncertainty": {"executable_quote_evidence": false, "intrabar_ordering_known": false},
             })
         });
-    let quote_path_complete = (evidence["schemaVersion"] == 1
-        && evidence["status"] == "complete"
-        && evidence["coverage"]["eventCount"]
+    let candle_history_complete = evidence["schema_version"] == 1
+        && evidence["source"] == "okx_historical_candles"
+        && evidence["coverage_complete"] == true
+        && evidence["candle_count"]
             .as_u64()
-            .is_some_and(|count| count > 0))
-        || (evidence["schema_version"] == 1
-            && evidence["status"] == "complete"
-            && evidence["complete"] == true);
+            .is_some_and(|count| count > 0);
     let arm_evidence = cost_breakdown.get("executable_arm_evidence");
     let arm_evidence_valid = arm_evidence
         .cloned()
@@ -5437,22 +5457,23 @@ fn executable_path_comparison(cost_breakdown: &Value) -> Value {
                 && cost_breakdown["opportunity_cluster_id"].as_str()
                     == Some(contract.opportunity_cluster_id.as_str())
         });
-    // Quote paths remain valid for counterfactual replay. Strict policy
-    // assessment separately requires the complete actual per-arm contract.
-    let complete = quote_path_complete;
+    // OHLC market marks support comparative historical analysis, not
+    // executable quote or fill claims.
+    let complete = candle_history_complete;
     let disposition = arm_evidence
         .and_then(|value| value["disposition"].as_str())
         .unwrap_or("missing");
     json!({
         "comparisonEligible": complete,
-        "quotePathComplete": quote_path_complete,
+        "candleHistoryComplete": candle_history_complete,
+        "observation_only": true,
         "armEvidenceDisposition": disposition,
         "armEvidenceContractValid": arm_evidence_valid,
-        "quotePathIneligibilityReason": if !quote_path_complete { "complete_executable_quote_path_missing" } else { "" },
+        "candleHistoryIneligibilityReason": if !candle_history_complete { "complete_candle_history_missing" } else { "" },
         "armEvidenceIneligibilityReason": if !arm_evidence_valid { "executable_arm_evidence_missing_malformed_synthetic_incomplete_or_cluster_mismatched" } else { "" },
         "evidence": evidence,
-        "maximumFavorableExcursionPercent": if complete { evidence["maximum_favorable_excursion_percent"].as_f64() } else { None },
-        "maximumAdverseExcursionPercent": if complete { evidence["maximum_adverse_excursion_percent"].as_f64() } else { None },
+        "maximumFavorableExcursionPercent": if complete { evidence["gross_mfe_percent"].as_f64() } else { None },
+        "maximumAdverseExcursionPercent": if complete { evidence["gross_mae_percent"].as_f64() } else { None },
     })
 }
 
@@ -5730,8 +5751,8 @@ fn pm_explicitly_flat_symbols(interval: &Value) -> bool {
 fn paired_executable_path_comparison_eligible(baseline: &Value, candidate: &Value) -> bool {
     baseline["comparisonEligible"] == true
         && candidate["comparisonEligible"] == true
-        && baseline["evidence"]["observation_only"].as_bool().is_some()
-        && baseline["evidence"]["observation_only"] == candidate["evidence"]["observation_only"]
+        && baseline["observation_only"] == true
+        && candidate["observation_only"] == true
 }
 
 /// Build observed-only UTC-period containers. Each arm stream preserves unique
@@ -5884,7 +5905,7 @@ fn build_arm_return_rows(
                 .filter(|value| value.is_finite());
             let cost_complete = leg["cost_breakdown"]["includesAllExecutionCosts"] == true;
             let mark_complete = linked_pairs.iter().all(|pair| {
-                pair["executablePathEvidence"]["comparisonEligible"] == true
+                pair["candleHistoryEvidence"]["comparisonEligible"] == true
             });
             let search_complete_for_leg = linked_pairs
                 .iter()
@@ -5900,7 +5921,7 @@ fn build_arm_return_rows(
                 blockers.push("observed_net_return_missing");
             }
             if !mark_complete {
-                blockers.push("complete_executable_mark_path_missing");
+                blockers.push("complete_candle_history_missing");
             }
             if !cost_complete {
                 blockers.push("complete_execution_costs_missing");
@@ -5935,7 +5956,7 @@ fn build_arm_return_rows(
                 "notionalUsd": leg["notional_usd"],
                 "portfolioWeight": leg["portfolio_weight"],
                 "observedNetReturnPercent": observed_return,
-                "markCoverageStatus": if mark_complete { "complete_executable_path" } else { "missing_or_incomplete_executable_path" },
+                "markCoverageStatus": if mark_complete { "complete_candle_history" } else { "missing_or_incomplete_candle_history" },
                 "costCoverageStatus": if cost_complete { "all_execution_costs_declared" } else { "incomplete_or_unreported_execution_costs" },
                 "searchCoverageStatus": if search_complete_for_leg && searches_history_complete { "selected_search_history_complete" } else { "selected_search_history_incomplete_or_missing" },
                 "outcomeHistoryStatus": if outcomes_history_complete { "complete" } else { "incomplete_or_unreported" },
@@ -8830,15 +8851,6 @@ mod tests {
 
     #[test]
     fn scout_arm_cash_ledger_reconciles_modeled_capital_and_position_marks() {
-        let source_quote_path = json!({
-            "status":"complete", "symbol":"BTC-USD",
-            "entryQuote":{"ask":100.0},
-            "coverage":{"freshnessMaxAgeMs":10},
-            "sourceEvents":[
-                {"sourceRecordId":"mark-entry","timestampMs":100,"bid":100.0,"ask":100.0},
-                {"sourceRecordId":"mark-exit","timestampMs":200,"bid":102.0,"ask":102.0}
-            ]
-        });
         let position = ScoutPortfolioPosition {
             source_event_id: "worker|epoch|outcome-1".into(),
             evidence_group_id: "opportunity-1".into(),
@@ -8850,8 +8862,17 @@ mod tests {
             entry_fee_percent: 0.1,
             exit_fee_percent: 0.1,
             net_return_percent: 1.8,
-            source_quote_path,
-            fx_quote_path: json!({"status":"not_required","currency":"USD"}),
+            source_candles: json!([
+                {"timestamp_ms":100,"close":100.0},
+                {"timestamp_ms":150,"close":102.0}
+            ]),
+            fx_candles: Value::Null,
+            market_interval_ms: 50,
+            fx_interval_ms: 0,
+            entry_price: 100.0,
+            entry_quote_source_id: "entry-fill-mark".into(),
+            exit_quote_source_id: "exit-fill-mark".into(),
+            fx_entry: 1.0,
             entry_fee_schedule_id: "fees-v1".into(),
             exit_fee_schedule_id: "fees-v1".into(),
             entry_fee_source_record_id: "fee-source-entry".into(),
@@ -9179,224 +9200,43 @@ mod tests {
     }
 
     #[test]
-    fn executable_path_replay_exposes_mfe_mae_only_for_complete_v1_coverage() {
-        let source_slot = |mut evidence: Value| {
-            evidence["source_lineage"] = json!({
-                "source_epoch":"epoch-1","source_cursor":10,"source_record_id":"source-10"
-            });
-            json!({
-                "status":"available",
-                "source_system":"paper_exchange.test_source",
-                "evidence":evidence
-            })
-        };
-        let executable_arm_evidence = json!({
-            "schema_version":1,
-            "symbol":"BTC-USD",
-            "opportunity_cluster_id":"cluster-1",
-            "comparison_id":"comparison-1",
-            "arm_id":"arm-1",
-            "arm_role":"candidate",
-            "signal_timestamp_ms":100,
-            "decision_timestamp_ms":125,
-            "evaluated_timestamp_ms":200,
-            "disposition":"complete",
-            "certification_eligible":true,
-            "synthetic":true,
-            "entry_quote":{
-                "source_system":"paper_exchange.market_mark_evidence",
-                "source_epoch":"epoch-1","source_cursor":10,"source_record_id":"quote-10",
-                "timestamp_ms":120,"bid":99.0,"ask":100.0
-            },
-            "exit_quote":{
-                "source_system":"paper_exchange.market_mark_evidence",
-                "source_epoch":"epoch-1","source_cursor":11,"source_record_id":"quote-11",
-                "timestamp_ms":200,"bid":101.0,"ask":102.0
-            },
-            "quote_path_evidence":{
-                "schemaVersion":1,"status":"complete",
-                "symbol":"BTC-USD",
-                "sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1",
-                "entryQuote":{"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":10,"sourceRecordId":"quote-10","timestampMs":120,"bid":99.0,"ask":100.0},
-                "exitQuote":{"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":11,"sourceRecordId":"quote-11","timestampMs":200,"bid":101.0,"ask":102.0},
-                "sourceEvents":[
-                    {"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":10,"sourceRecordId":"quote-10","timestampMs":120,"bid":99.0,"ask":100.0},
-                    {"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":11,"sourceRecordId":"quote-11","timestampMs":200,"bid":101.0,"ask":102.0}
-                ],
-                "coverage":{"sourceEpoch":"epoch-1","eventCount":2,"sourceCursorStart":10,"sourceCursorEnd":11,"maximumGapMs":80,"sampleIntervalMs":100,"freshnessMaxAgeMs":100,"sourceEventIdsSha256":format!("sha256:{}", "a".repeat(64))}
-            },
-            "depth_evidence":source_slot(json!({
-                "status":"complete","source_epoch":"epoch-1","source_cursor":10,
-                "source_record_id":"depth-10"
-            })),
-            "modeled_fill_eligibility":source_slot(json!({
-                "eligibility":"eligible","model_id":"fill-model-v1","source_lineage":{"source_epoch":"epoch-1","source_cursor":10,"source_record_id":"depth-10"}
-            })),
-            "actual_fill_disposition":source_slot(json!({
-                "execution_kind":"actual","disposition":"partially_filled","source_order_id":"order-1",
-                "source_lineage":{"source_epoch":"epoch-1","source_cursor":10,"source_record_id":"fill-10"}
-            })),
-            "fee_evidence":source_slot(json!({"fee_schedule_id":"fees-1"})),
-            "slippage_evidence":source_slot(json!({"execution_id":"execution-1"})),
-            "fx_evidence":{"status":"not_required","reason":"quote_currency_is_usd"},
-            "exit_trigger_execution":source_slot(json!({
-                "trigger_kind":"target","trigger_timestamp_ms":200,"source_record_id":"exit-1",
-                "source_lineage":{"source_epoch":"epoch-1","source_cursor":11,"source_record_id":"exit-1"}
-            })),
-            "exit_cost_evidence":source_slot(json!({"fee_schedule_id":"fees-1"})),
-            "blockers":[]
-        });
-        let typed_fixture: strategy::ExecutableAlternativeEvidence =
-            serde_json::from_value(executable_arm_evidence.clone()).unwrap();
-        assert!(typed_fixture.is_source_lineage_complete());
-        assert!(!typed_fixture.is_certification_eligible());
-
-        let mut missing_comparison_id = typed_fixture.clone();
-        missing_comparison_id.comparison_id.clear();
-        assert!(!missing_comparison_id.is_source_lineage_complete());
-        let mut missing_arm_id = typed_fixture.clone();
-        missing_arm_id.arm_id.clear();
-        assert!(!missing_arm_id.is_source_lineage_complete());
-        let mut missing_cluster_id = typed_fixture.clone();
-        missing_cluster_id.opportunity_cluster_id.clear();
-        assert!(!missing_cluster_id.is_source_lineage_complete());
-        let mut signal_time_used_as_entry_deadline = typed_fixture.clone();
-        signal_time_used_as_entry_deadline.decision_timestamp_ms =
-            signal_time_used_as_entry_deadline.signal_timestamp_ms;
-        assert!(!signal_time_used_as_entry_deadline.is_source_lineage_complete());
-        assert!(
-            typed_fixture.entry_quote.as_ref().unwrap().timestamp_ms
-                > typed_fixture.signal_timestamp_ms
-        );
-        assert!(
-            typed_fixture.entry_quote.as_ref().unwrap().timestamp_ms
-                <= typed_fixture.decision_timestamp_ms
-        );
-        let mut future_exit_trigger = typed_fixture.clone();
-        future_exit_trigger
-            .exit_trigger_execution
-            .evidence
-            .as_mut()
-            .unwrap()["trigger_timestamp_ms"] =
-            json!(future_exit_trigger.evaluated_timestamp_ms + 1);
-        assert!(!future_exit_trigger.is_source_lineage_complete());
-        let mut predecision_exit_trigger = typed_fixture.clone();
-        predecision_exit_trigger
-            .exit_trigger_execution
-            .evidence
-            .as_mut()
-            .unwrap()["trigger_timestamp_ms"] =
-            json!(predecision_exit_trigger.decision_timestamp_ms - 1);
-        assert!(!predecision_exit_trigger.is_source_lineage_complete());
-
+    fn candle_comparison_uses_market_marks_and_ignores_legacy_paths() {
         let complete = executable_path_comparison(&json!({
-            "executable_arm_evidence":executable_arm_evidence,
-            "opportunity_cluster_id":"cluster-1",
-            "scoutPathEvidence": {
-                "schema_version": 1,
-                "status": "complete",
-                "complete": true,
-                "maximum_favorable_excursion_percent": 0.8,
-                "maximum_adverse_excursion_percent": -0.3,
-                "observation_only": true
+            "candle_history_evidence": {
+                "schema_version":1,"source":"okx_historical_candles",
+                "coverage_complete":true,"candle_count":2,
+                "gross_mfe_percent":0.8,"gross_mae_percent":-0.3,
+                "uncertainty":{"executable_quote_evidence":false,"intrabar_ordering_known":false}
             }
         }));
         assert_eq!(complete["comparisonEligible"], true);
-        assert_eq!(complete["armEvidenceContractValid"], false);
         assert_eq!(complete["maximumFavorableExcursionPercent"], 0.8);
         assert_eq!(complete["maximumAdverseExcursionPercent"], -0.3);
+        assert_eq!(
+            complete["evidence"]["uncertainty"]["executable_quote_evidence"],
+            false
+        );
 
-        let missing_lineage = executable_path_comparison(&json!({
-            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        let path_only = executable_path_comparison(&json!({
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true},
+            "sourceQuotePathEvidence":{"schemaVersion":1,"status":"complete"}
         }));
-        assert_eq!(missing_lineage["comparisonEligible"], true);
-        assert_eq!(missing_lineage["armEvidenceContractValid"], false);
-
-        let mut synthetic_fixture = executable_arm_evidence.clone();
-        synthetic_fixture["synthetic"] = json!(true);
-        let synthetic = executable_path_comparison(&json!({
-            "executable_arm_evidence":synthetic_fixture,
-            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
-        }));
-        assert_eq!(synthetic["comparisonEligible"], true);
-        assert_eq!(synthetic["armEvidenceContractValid"], false);
-
-        let mut malformed_lineage = executable_arm_evidence.clone();
-        malformed_lineage["entry_quote"]["source_cursor"] = json!(0);
-        let malformed = executable_path_comparison(&json!({
-            "executable_arm_evidence":malformed_lineage,
-            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
-        }));
-        assert_eq!(malformed["comparisonEligible"], true);
-
-        let mut complete_no_trigger = executable_arm_evidence.clone();
-        complete_no_trigger["exit_trigger_execution"]["evidence"]["trigger_kind"] = json!("none");
-        complete_no_trigger["exit_trigger_execution"]["evidence"]["trigger_timestamp_ms"] =
-            Value::Null;
-        complete_no_trigger["exit_trigger_execution"]["evidence"]["observation_window_complete"] =
-            json!(true);
-        complete_no_trigger["exit_trigger_execution"]["evidence"]["path_status"] =
-            json!("complete");
-        let no_trigger = executable_path_comparison(&json!({
-            "executable_arm_evidence":complete_no_trigger,
-            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
-        }));
-        assert_eq!(no_trigger["comparisonEligible"], true);
-
-        let not_required =
-            json!({"status":"not_required","reason":"source_confirms_no_execution_cost"});
-        let mut confirmed_nonfill = executable_arm_evidence;
-        confirmed_nonfill["actual_fill_disposition"]["evidence"]["disposition"] = json!("nonfill");
-        confirmed_nonfill["exit_trigger_execution"] = not_required.clone();
-        confirmed_nonfill["fee_evidence"] = not_required.clone();
-        confirmed_nonfill["slippage_evidence"] = not_required.clone();
-        confirmed_nonfill["exit_cost_evidence"] = not_required;
-        let nonfill = executable_path_comparison(&json!({
-            "executable_arm_evidence":confirmed_nonfill,
-            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
-        }));
-        assert_eq!(nonfill["comparisonEligible"], true);
+        assert_eq!(path_only["comparisonEligible"], false);
 
         let incomplete = executable_path_comparison(&json!({
-            "scoutPathEvidence": {
-                "schema_version": 1,
-                "status": "incomplete",
-                "complete": false,
-                "maximum_favorable_excursion_percent": 2.0,
-                "maximum_adverse_excursion_percent": -1.0
+            "candle_history_evidence": {
+                "schema_version":1,"source":"okx_historical_candles",
+                "coverage_complete":false,"candle_count":0
             }
         }));
         assert_eq!(incomplete["comparisonEligible"], false);
         assert_eq!(incomplete["maximumFavorableExcursionPercent"], Value::Null);
-        assert_eq!(incomplete["maximumAdverseExcursionPercent"], Value::Null);
 
-        let unknown = executable_path_comparison(&json!({}));
-        assert_eq!(unknown["evidence"]["status"], "unknown");
-        assert_eq!(unknown["maximumFavorableExcursionPercent"], Value::Null);
-
-        let executable = executable_path_comparison(&json!({
-            "scoutPathEvidence": {
-                "schema_version": 1,
-                "status": "complete",
-                "complete": true,
-                "observation_only": false
-            }
-        }));
+        let mut different_mode = complete.clone();
+        different_mode["observation_only"] = Value::Bool(false);
         assert!(!paired_executable_path_comparison_eligible(
             &complete,
-            &executable
-        ));
-
-        let missing_observation_mode = executable_path_comparison(&json!({
-            "scoutPathEvidence": {
-                "schema_version": 1,
-                "status": "complete",
-                "complete": true
-            }
-        }));
-        assert!(!paired_executable_path_comparison_eligible(
-            &missing_observation_mode,
-            &missing_observation_mode
+            &different_mode
         ));
     }
 
@@ -10073,7 +9913,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|reason| reason == "complete_executable_mark_path_missing")
+                .any(|reason| reason == "complete_candle_history_missing")
         );
         assert_eq!(
             day["opportunityGroups"][0]["candidateReturnRows"][0]["costCoverageStatus"],
@@ -10111,18 +9951,19 @@ mod tests {
 
     #[test]
     fn complete_paired_legs_emit_aligned_observed_rows_but_not_portfolio_estimates() {
-        let path_evidence = json!({
+        let candle_evidence = json!({
             "schema_version": 1,
-            "status": "complete",
-            "complete": true,
-            "observation_only": true,
-            "maximum_favorable_excursion_percent": 0.8,
-            "maximum_adverse_excursion_percent": -0.2
+            "source":"okx_historical_candles",
+            "coverage_complete":true,
+            "candle_count":2,
+            "gross_mfe_percent":0.8,
+            "gross_mae_percent":-0.2,
+            "uncertainty":{"executable_quote_evidence":false,"intrabar_ordering_known":false}
         });
         let cost_breakdown = |return_percent| {
             json!({
                 "includesAllExecutionCosts": true,
-                "scoutPathEvidence": path_evidence.clone(),
+                "candle_history_evidence": candle_evidence.clone(),
                 "outcomeNetReturnPercent": return_percent
             })
         };
@@ -10153,7 +9994,7 @@ mod tests {
         assert_eq!(candidate["marketRegime"], "trend");
         assert_eq!(baseline["observedNetReturnPercent"], 0.2);
         assert_eq!(candidate["observedNetReturnPercent"], 0.4);
-        assert_eq!(baseline["markCoverageStatus"], "complete_executable_path");
+        assert_eq!(baseline["markCoverageStatus"], "complete_candle_history");
         assert_eq!(
             candidate["costCoverageStatus"],
             "all_execution_costs_declared"

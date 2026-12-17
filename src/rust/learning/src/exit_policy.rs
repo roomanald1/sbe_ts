@@ -1,11 +1,9 @@
 //! Point-in-time replay for Learning-owned profit-protection policy selection.
 //!
-//! This module deliberately fails closed: observations missing the effective
-//! baseline parameters, executable quote path, fee data, or observation time
-//! are excluded. The persisted live path is sampled (typically once per
-//! minute after exit), so trigger timing is approximate at quote cadence. A
-//! caller must wire it into profile generation and only publish a selected
-//! profile when `select_exit_policy` returns `Some`.
+//! This module deliberately fails closed: the legacy replay helpers require
+//! effective baseline parameters, executable quote paths, fee data, and
+//! observation time. The Learning production path now stores candle summaries
+//! instead; OHLC alone cannot establish executable fills or intrabar order.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,9 +21,6 @@ const MAX_CANDIDATES_PER_PARAMETER: usize = 16;
 const MIN_POST_EXIT_PATH_SAMPLES: usize = 10;
 const MIN_HORIZON_COVERAGE_PERCENT: u64 = 80;
 const MAX_POST_EXIT_PATH_GAP_PERCENT: u64 = 20;
-// AutoTrader persists post-exit observations at 60s and declares a 120s
-// maximum gap; pre-exit replay remains subject to the 1s executable-path rule.
-const MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS: u64 = 120_000;
 const MAX_COUNTERFACTUAL_EXIT_FEE_RATE: f64 = 0.1;
 const MS_PER_DAY: f64 = 86_400_000.0;
 
@@ -107,6 +102,27 @@ pub(crate) struct ReplayObservation {
     #[allow(dead_code)]
     exit_reason: String,
     path: Vec<Quote>,
+}
+
+/// Transient mark-only replay input. OHLC is kept out of persistent Learning
+/// state and is never represented as a bid/ask quote path.
+#[derive(Clone, Debug)]
+pub(crate) struct CandleReplayObservation {
+    event_id: String,
+    observed_at_ms: u64,
+    exit_timestamp_ms: u64,
+    entry_timestamp_ms: u64,
+    entry_price: f64,
+    direction: f64,
+    entry_fee_percent: f64,
+    taker_fee_rate: f64,
+    candles: Vec<crate::market_history::Candle>,
+    baseline: ProfitProtectionParameters,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    profile_id: Option<String>,
+    profile_version: Option<u64>,
+    maximum_holding_duration_days: Option<f64>,
 }
 
 pub(crate) fn unique_replay_observation_count(samples: &[ReplayObservation]) -> usize {
@@ -746,6 +762,12 @@ pub(crate) fn select_exit_policy_from_samples(
             ) {
                 continue;
             }
+            if matches!(
+                dimension,
+                ExitPolicyDimension::TrailingActivation | ExitPolicyDimension::TrailingDistance
+            ) {
+                continue;
+            }
             for value in candidates.values(dimension) {
                 let mut parameters = best.parameters;
                 parameters.set(dimension, *value);
@@ -946,6 +968,644 @@ pub(crate) fn select_exit_policy_from_samples(
     })
 }
 
+/// Build a transient, fee-sourced candle replay row. Partial/missing candle
+/// coverage and unsupported fee currencies are excluded rather than imputed.
+pub(crate) fn parse_candle_replay_observation(
+    value: &Value,
+    series: &crate::market_history::CandleSeries,
+    symbol: &str,
+    strategy_name: &str,
+    profile_id: &str,
+    profile_version: u64,
+    cutoff_timestamp_ms: u64,
+) -> Option<CandleReplayObservation> {
+    if value["symbol"].as_str() != Some(symbol)
+        || value["strategy"].as_str() != Some(strategy_name)
+        || !observation_matches_profile_version(value, profile_id, profile_version)
+        || value["observed_at_ms"].as_u64()? > cutoff_timestamp_ms
+        || !series.coverage_complete
+        || series.candles.is_empty()
+        || series.interval_ms == 0
+    {
+        return None;
+    }
+    let entry = &value["entry_context"];
+    let entry_timestamp_ms = entry["timestamp_ms"].as_u64()?;
+    let exit_timestamp_ms = value["exit_timestamp_ms"].as_u64()?;
+    let horizon_ms = value["horizon_ms"].as_u64()?;
+    let requested_end = exit_timestamp_ms.checked_add(horizon_ms)?;
+    if entry_timestamp_ms != series.requested_start_ms
+        || requested_end != series.requested_end_ms
+        || exit_timestamp_ms <= entry_timestamp_ms
+    {
+        return None;
+    }
+    let candles = series
+        .candles
+        .iter()
+        .filter(|candle| {
+            candle.timestamp_ms >= entry_timestamp_ms
+                && candle
+                    .timestamp_ms
+                    .checked_add(series.interval_ms)
+                    .is_some_and(|bar_end| bar_end <= requested_end)
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    if candles.is_empty() {
+        return None;
+    }
+    let quote_currency = symbol.rsplit_once('-')?.1;
+    let entry_price = entry["average_price"].as_f64()?;
+    let entry_fee_quote = entry_fee_quote(entry, Some(quote_currency))?;
+    let quantity = entry["quantity"].as_f64()?;
+    let direction = value["direction"].as_f64()?;
+    if !entry_price.is_finite()
+        || entry_price <= 0.0
+        || !quantity.is_finite()
+        || quantity <= 0.0
+        || !direction.is_finite()
+        || direction == 0.0
+    {
+        return None;
+    }
+    let entry_notional = entry_price * quantity;
+    if !entry_notional.is_finite() || entry_notional <= 0.0 {
+        return None;
+    }
+    let exit_fill = value["exit_fill_evidence"]["fills"].as_array()?.first()?;
+    let schedule = &exit_fill["paper_exchange_fee_schedule_evidence"];
+    let schedule_id = exit_fill["paper_exchange_fee_schedule_id"].as_str()?;
+    let schedule_version = exit_fill["paper_exchange_fee_schedule_version"].as_str()?;
+    let taker_fee_rate = schedule["taker_rate"].as_f64()?;
+    let schedule_start = schedule["effective_from_utc_ms"].as_u64()?;
+    let schedule_end = schedule["effective_to_utc_ms"].as_u64();
+    let first_candle_ms = series.candles.first()?.timestamp_ms;
+    let last_candle_ms = series.candles.last()?.timestamp_ms;
+    if schedule["event_type"].as_str() != Some("fee_schedule")
+        || schedule["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
+        || schedule["symbol"].as_str() != Some(symbol)
+        || schedule["fee_schedule_id"].as_str() != Some(schedule_id)
+        || schedule["fee_schedule_version"].as_str() != Some(schedule_version)
+        || schedule["source_event_id"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || schedule["source_epoch"].as_str().is_none_or(str::is_empty)
+        || schedule["source_record_id"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || schedule_start > first_candle_ms
+        || schedule_end.is_some_and(|end| end < last_candle_ms)
+        || !valid_counterfactual_exit_fee_rate(taker_fee_rate)
+        || exit_fill["paper_exchange_fee_currency"].as_str() != Some(quote_currency)
+        || value["exit_fill_evidence"]["fees_complete"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    let parameters = &entry["strategy_decision"]["strategy_parameters"];
+    let optional_parameter = |key: &str| -> Option<Option<f64>> {
+        match parameters[key].as_f64() {
+            Some(value) if value.is_finite() && value == 0.0 => Some(None),
+            Some(value) if value.is_finite() && value > 0.0 => Some(Some(value)),
+            None => Some(None),
+            _ => None,
+        }
+    };
+    let baseline = ProfitProtectionParameters {
+        stop_loss_percent: value["effective_stop_loss_percent"].as_f64()?,
+        take_profit_percent: value["effective_take_profit_percent"].as_f64()?,
+        activation_percent: parameters[ACTIVATION_KEY].as_f64()?,
+        giveback_percent: parameters[GIVEBACK_KEY].as_f64()?,
+        minimum_lock_percent: parameters[MINIMUM_LOCK_KEY].as_f64()?,
+        trailing_activation_percent: optional_parameter(TRAILING_ACTIVATION_KEY)?,
+        trailing_distance_percent: optional_parameter(TRAILING_DISTANCE_KEY)?,
+        breakeven_activation_percent: optional_parameter(BREAKEVEN_ACTIVATION_KEY)?,
+    };
+    if !valid_exit_policy_inputs(
+        strategy_name,
+        baseline.stop_loss_percent,
+        baseline.take_profit_percent,
+        baseline,
+    ) {
+        return None;
+    }
+    Some(CandleReplayObservation {
+        event_id: value["event_id"].as_str()?.to_owned(),
+        observed_at_ms: value["observed_at_ms"].as_u64()?,
+        exit_timestamp_ms,
+        entry_timestamp_ms,
+        entry_price,
+        direction: direction.signum(),
+        entry_fee_percent: entry_fee_quote / entry_notional * 100.0,
+        taker_fee_rate,
+        // Only candles fully contained in the position's requested interval
+        // can establish in-range OHLC. The first/last partial bars may include
+        // prices from before entry or after the analysis horizon; exclude them
+        // rather than leak lookback/lookahead into the counterfactual.
+        candles,
+        baseline,
+        stop_loss_percent: baseline.stop_loss_percent,
+        take_profit_percent: baseline.take_profit_percent,
+        profile_id: value["exit_parameter_provenance"]["profile_id"]
+            .as_str()
+            .or_else(|| entry["strategy_decision"]["learning_profile_id"].as_str())
+            .map(str::to_owned),
+        profile_version: value["exit_parameter_provenance"]["profile_version"]
+            .as_u64()
+            .or_else(|| entry["strategy_decision"]["learning_profile_version"].as_u64()),
+        maximum_holding_duration_days: parameters["maximum_hold_days"]
+            .as_f64()
+            .filter(|days| valid_maximum_hold_days(strategy_name, *days)),
+    })
+}
+
+/// Candle-based chronological policy search. A candle that can trigger more
+/// than one exit class for a candidate is ambiguous and invalidates that
+/// candidate/sample pair; no intrabar ordering or executable fill is inferred.
+pub(crate) fn select_candle_exit_policy_from_samples(
+    mut samples: Vec<CandleReplayObservation>,
+    strategy_name: &str,
+) -> Option<ExitPolicyEvidence> {
+    let policy_strategy = strategy::Strategy::from_name(strategy_name)?;
+    samples.sort_by_key(|sample| (sample.exit_timestamp_ms, sample.observed_at_ms));
+    let mut seen = BTreeSet::new();
+    samples.retain(|sample| seen.insert(sample.event_id.clone()));
+    if samples.len() < MIN_OBSERVATIONS {
+        return None;
+    }
+    let grids = policy_parameter_grids(policy_strategy);
+    let validation_count = (samples.len() / 4).max(MIN_VALIDATION_OBSERVATIONS);
+    let split = samples.len().checked_sub(validation_count)?;
+    if split < MIN_TRAIN_OBSERVATIONS || validation_count < MIN_VALIDATION_OBSERVATIONS {
+        return None;
+    }
+    let (training, validation) = samples.split_at(split);
+    let baseline = median_candle_baseline(training)?;
+    if !valid_policy_parameters_with_grids(baseline, &grids) {
+        return None;
+    }
+    let base_returns = candle_returns(training, baseline, None)?;
+    let baseline_mean = mean(&base_returns)?;
+    let mut best_parameters = baseline;
+    let mut best_hold = baseline_maximum_candle_hold(training);
+    let mut best_mean = baseline_mean;
+    let candidates = ExitPolicyDimension::ALL
+        .into_iter()
+        .filter_map(|dimension| {
+            let key = dimension.parameter_key();
+            let grid = grids.get(key)?;
+            Some((key, candle_candidate_values(baseline, dimension, *grid)))
+        })
+        .collect::<BTreeMap<_, _>>();
+    for _ in 0..16 {
+        let mut improved = false;
+        for dimension in ExitPolicyDimension::ALL {
+            if matches!(
+                dimension,
+                ExitPolicyDimension::TrailingActivation | ExitPolicyDimension::TrailingDistance
+            ) {
+                continue;
+            }
+            let Some(_grid) = grids.get(dimension.parameter_key()) else {
+                continue;
+            };
+            let Some(values) = candidates.get(dimension.parameter_key()) else {
+                continue;
+            };
+            for value in values {
+                let mut candidate = best_parameters;
+                candidate.set(dimension, *value);
+                if !valid_candidate_policy_parameters(candidate, baseline, &grids) {
+                    continue;
+                }
+                let Some(returns) = candle_returns(training, candidate, best_hold) else {
+                    continue;
+                };
+                let Some(candidate_mean) = mean(&returns) else {
+                    continue;
+                };
+                if candidate_mean > best_mean + f64::EPSILON {
+                    best_parameters = candidate;
+                    best_mean = candidate_mean;
+                    improved = true;
+                }
+            }
+        }
+        if let (Some(activations), Some(distances)) = (
+            candidates.get(TRAILING_ACTIVATION_KEY),
+            candidates.get(TRAILING_DISTANCE_KEY),
+        ) {
+            for activation in activations {
+                for distance in distances {
+                    let mut candidate = best_parameters;
+                    candidate.trailing_activation_percent = Some(*activation);
+                    candidate.trailing_distance_percent = Some(*distance);
+                    if !valid_candidate_policy_parameters(candidate, baseline, &grids) {
+                        continue;
+                    }
+                    let Some(returns) = candle_returns(training, candidate, best_hold) else {
+                        continue;
+                    };
+                    let Some(candidate_mean) = mean(&returns) else {
+                        continue;
+                    };
+                    if candidate_mean > best_mean + f64::EPSILON {
+                        best_parameters = candidate;
+                        best_mean = candidate_mean;
+                        improved = true;
+                    }
+                }
+            }
+        }
+        for hold in candle_hold_candidates(training, strategy_name) {
+            let Some(returns) = candle_returns(training, best_parameters, Some(hold)) else {
+                continue;
+            };
+            let Some(candidate_mean) = mean(&returns) else {
+                continue;
+            };
+            if candidate_mean > best_mean + f64::EPSILON {
+                best_hold = Some(hold);
+                best_mean = candidate_mean;
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+    let baseline_validation = candle_returns(validation, baseline, None)?;
+    let selected_validation = candle_returns(validation, best_parameters, best_hold)?;
+    let differences = selected_validation
+        .iter()
+        .zip(&baseline_validation)
+        .map(|(selected, baseline)| selected - baseline)
+        .collect::<Vec<_>>();
+    if differences.len() < MIN_VALIDATION_OBSERVATIONS {
+        return None;
+    }
+    let baseline_validation_mean = mean(&baseline_validation)?;
+    let selected_validation_mean = mean(&selected_validation)?;
+    let gain = selected_validation_mean - baseline_validation_mean;
+    let mut sorted = differences.clone();
+    sorted.sort_by(f64::total_cmp);
+    let tenth = nearest_rank_percentile(&sorted, 0.10)?;
+    let worst = *sorted.first()?;
+    let lower_bound = mean_lower_bound_95(&differences)?;
+    let training_improved = best_mean > baseline_mean;
+    let positive_rate =
+        differences.iter().filter(|value| **value > 0.0).count() as f64 / differences.len() as f64;
+    let negative_rate =
+        differences.iter().filter(|value| **value < 0.0).count() as f64 / differences.len() as f64;
+    let profile_id = samples.first()?.profile_id.clone();
+    let profile_version = samples.first()?.profile_version;
+    let identity_complete = profile_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        && profile_version.is_some()
+        && samples.iter().all(|sample| {
+            sample.profile_id == profile_id && sample.profile_version == profile_version
+        });
+    let mut metrics = strategy::ExitPolicyMetricReport::default();
+    metrics.values.insert(
+        "candle_modeled_net_expectancy_percent".into(),
+        selected_validation_mean,
+    );
+    metrics
+        .values
+        .insert("candle_modeled_validation_gain_percent".into(), gain);
+    metrics
+        .values
+        .insert("ambiguous_intrabar_sample_count".into(), 0.0);
+    metrics.coverage.insert("candle_counterfactual_coverage_percent".into(), metric_coverage(
+        strategy::ExitPolicyMetricCoverageStatus::Complete,
+        samples.len(),
+        &["candle_history_evidence", "exit_fill_evidence.fills.paper_exchange_fee_schedule_evidence"],
+        Some("mark-price replay with schedule-backed modeled taker fees; no executable fills inferred"),
+    ));
+    // Preserve the existing live-safety gates: this optimizer emits useful
+    // candle research candidates, but OHLC cannot prove an executable fill,
+    // measured slippage, independent reconciliation, or account-currency PnL.
+    metrics
+        .promotion_blockers
+        .push("candle_mark_replay_is_not_executable_evidence".into());
+    metrics
+        .promotion_blockers
+        .push("measured_slippage_not_available_from_candle_history".into());
+    metrics
+        .promotion_blockers
+        .push("independent_execution_reconciliation_required".into());
+    if !identity_complete {
+        metrics
+            .promotion_blockers
+            .push("profile_version_identity_unavailable_or_mixed".into());
+    }
+    if !training_improved {
+        metrics
+            .promotion_blockers
+            .push("training_expectancy_did_not_improve_over_captured_baseline".into());
+    }
+    if gain < MIN_VALIDATION_GAIN_PERCENT {
+        metrics
+            .promotion_blockers
+            .push("validation_gain_below_minimum".into());
+    }
+    if lower_bound <= 0.0 {
+        metrics
+            .promotion_blockers
+            .push("validation_confidence_interval_not_positive".into());
+    }
+    if selected_validation_mean < baseline_validation_mean - MAX_VALIDATION_LOSS_PERCENT {
+        metrics
+            .promotion_blockers
+            .push("validation_mean_exceeds_allowed_loss".into());
+    }
+    if !passes_downside_gate(negative_rate, tenth, worst) {
+        metrics
+            .promotion_blockers
+            .push("validation_downside_gate_failed".into());
+    }
+    metrics.promotion_blockers.sort();
+    metrics.promotion_blockers.dedup();
+    metrics.promotion_eligible = metrics.promotion_blockers.is_empty();
+    Some(ExitPolicyEvidence {
+        profile_id,
+        profile_version,
+        as_of_ms: samples.iter().map(|sample| sample.observed_at_ms).max()?,
+        sample_count: samples.len(),
+        training_count: training.len(),
+        validation_count: differences.len(),
+        baseline_validation_mean_percent: baseline_validation_mean,
+        selected_validation_mean_percent: selected_validation_mean,
+        validation_gain_percent: gain,
+        validation_positive_rate: positive_rate,
+        validation_negative_difference_rate: negative_rate,
+        validation_tenth_percentile_difference_percent: tenth,
+        validation_worst_difference_percent: worst,
+        stop_loss_percent: best_parameters.stop_loss_percent,
+        take_profit_percent: best_parameters.take_profit_percent,
+        parameters: best_parameters,
+        maximum_holding_duration_ms: best_hold.and_then(|days| hold_duration_days_to_ms(days)),
+        metrics,
+    })
+}
+
+fn candle_candidate_values(
+    baseline: ProfitProtectionParameters,
+    dimension: ExitPolicyDimension,
+    grid: ParameterGrid,
+) -> Vec<f64> {
+    let center = match dimension {
+        ExitPolicyDimension::StopLoss => baseline.stop_loss_percent,
+        ExitPolicyDimension::TakeProfit => baseline.take_profit_percent,
+        ExitPolicyDimension::Activation => baseline.activation_percent,
+        ExitPolicyDimension::Giveback => baseline.giveback_percent,
+        ExitPolicyDimension::MinimumLock => baseline.minimum_lock_percent,
+        ExitPolicyDimension::TrailingActivation => {
+            baseline.trailing_activation_percent.unwrap_or(grid.min)
+        }
+        ExitPolicyDimension::TrailingDistance => {
+            baseline.trailing_distance_percent.unwrap_or(grid.min)
+        }
+        ExitPolicyDimension::BreakevenActivation => {
+            baseline.breakeven_activation_percent.unwrap_or(grid.min)
+        }
+    };
+    let center_step = ((center - grid.min) / grid.step).round();
+    let mut values = (-8..8)
+        .filter_map(|offset| {
+            snap_to_grid(
+                grid,
+                grid.min + (center_step + f64::from(offset)) * grid.step,
+            )
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    values.dedup_by(|left, right| (*left - *right).abs() <= f64::EPSILON);
+    values
+}
+
+fn mean(values: &[f64]) -> Option<f64> {
+    (!values.is_empty() && values.iter().all(|value| value.is_finite()))
+        .then(|| values.iter().sum::<f64>() / values.len() as f64)
+}
+
+fn median_candle_baseline(
+    samples: &[CandleReplayObservation],
+) -> Option<ProfitProtectionParameters> {
+    let median = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values.get(values.len() / 2).copied()
+    };
+    let med_opt = |values: Vec<Option<f64>>| -> Option<Option<f64>> {
+        if values.iter().any(Option::is_none) {
+            Some(None)
+        } else {
+            median(values.into_iter().flatten().collect()).map(Some)
+        }
+    };
+    Some(ProfitProtectionParameters {
+        stop_loss_percent: median(samples.iter().map(|s| s.stop_loss_percent).collect())?,
+        take_profit_percent: median(samples.iter().map(|s| s.take_profit_percent).collect())?,
+        activation_percent: median(
+            samples
+                .iter()
+                .map(|s| s.baseline.activation_percent)
+                .collect(),
+        )?,
+        giveback_percent: median(
+            samples
+                .iter()
+                .map(|s| s.baseline.giveback_percent)
+                .collect(),
+        )?,
+        minimum_lock_percent: median(
+            samples
+                .iter()
+                .map(|s| s.baseline.minimum_lock_percent)
+                .collect(),
+        )?,
+        trailing_activation_percent: med_opt(
+            samples
+                .iter()
+                .map(|s| s.baseline.trailing_activation_percent)
+                .collect(),
+        )?,
+        trailing_distance_percent: med_opt(
+            samples
+                .iter()
+                .map(|s| s.baseline.trailing_distance_percent)
+                .collect(),
+        )?,
+        breakeven_activation_percent: med_opt(
+            samples
+                .iter()
+                .map(|s| s.baseline.breakeven_activation_percent)
+                .collect(),
+        )?,
+    })
+}
+
+fn baseline_maximum_candle_hold(samples: &[CandleReplayObservation]) -> Option<f64> {
+    let values = samples
+        .iter()
+        .map(|sample| sample.maximum_holding_duration_days)
+        .collect::<Vec<_>>();
+    if values.iter().any(Option::is_none) {
+        return None;
+    }
+    let mut values = values.into_iter().flatten().collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
+}
+
+fn candle_hold_candidates(samples: &[CandleReplayObservation], strategy_name: &str) -> Vec<f64> {
+    let mut values = samples
+        .iter()
+        .filter_map(|sample| sample.maximum_holding_duration_days)
+        .filter(|days| valid_maximum_hold_days(strategy_name, *days))
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    values.dedup_by(|left, right| (*left - *right).abs() <= 1e-9);
+    values
+}
+
+fn candle_returns(
+    samples: &[CandleReplayObservation],
+    parameters: ProfitProtectionParameters,
+    maximum_hold_days: Option<f64>,
+) -> Option<Vec<f64>> {
+    samples
+        .iter()
+        .map(|sample| candle_replay_return(sample, parameters, maximum_hold_days))
+        .collect()
+}
+
+fn candle_replay_return(
+    sample: &CandleReplayObservation,
+    parameters: ProfitProtectionParameters,
+    maximum_hold_days: Option<f64>,
+) -> Option<f64> {
+    let mut peak = f64::NEG_INFINITY;
+    for candle in &sample.candles {
+        let high_price_return = candle_net_percent(sample, candle.high)?;
+        let low_price_return = candle_net_percent(sample, candle.low)?;
+        let open = candle_net_percent(sample, candle.open)?;
+        let favorable = high_price_return.max(low_price_return);
+        let adverse = high_price_return.min(low_price_return);
+        let next_peak = peak.max(favorable);
+        let stop_triggered = adverse <= -parameters.stop_loss_percent;
+        let take_triggered = favorable >= parameters.take_profit_percent;
+        let breakeven_triggered = parameters
+            .breakeven_activation_percent
+            .is_some_and(|activation| next_peak >= activation && adverse <= 0.0);
+        let trailing_triggered = parameters
+            .trailing_activation_percent
+            .zip(parameters.trailing_distance_percent)
+            .is_some_and(|(activation, distance)| {
+                next_peak >= activation && adverse <= next_peak - distance
+            });
+        let protection_triggered = next_peak >= parameters.activation_percent
+            && adverse
+                <= (next_peak - parameters.giveback_percent).max(parameters.minimum_lock_percent);
+        let activated_inside_bar = peak < parameters.activation_percent
+            && (trailing_triggered || breakeven_triggered || protection_triggered);
+        let triggers = [
+            stop_triggered,
+            take_triggered,
+            breakeven_triggered,
+            trailing_triggered,
+            protection_triggered,
+        ]
+        .into_iter()
+        .filter(|triggered| *triggered)
+        .count();
+        if let (Some(hold_days), Some(elapsed)) = (
+            maximum_hold_days,
+            candle.timestamp_ms.checked_sub(sample.entry_timestamp_ms),
+        ) {
+            let hold_ms = hold_duration_days_to_ms(hold_days)?;
+            if elapsed >= hold_ms {
+                return candle_mark_net(sample, candle.open, candle.timestamp_ms);
+            }
+        }
+        if triggers > 1 || activated_inside_bar {
+            return None;
+        }
+        if triggers == 1 {
+            // A unique market-mark trigger is evaluated at its policy
+            // threshold, not claimed as an actual or executable fill.
+            let gross_mark = if stop_triggered {
+                -parameters.stop_loss_percent
+            } else if take_triggered {
+                parameters.take_profit_percent
+            } else if breakeven_triggered {
+                0.0
+            } else if trailing_triggered {
+                let (_, distance) = parameters
+                    .trailing_activation_percent
+                    .zip(parameters.trailing_distance_percent)?;
+                next_peak - distance
+            } else {
+                (next_peak - parameters.giveback_percent).max(parameters.minimum_lock_percent)
+            };
+            let threshold_price = candle_price_for_net_target(sample, gross_mark)?;
+            let open_return = candle_net_percent(sample, candle.open)?;
+            // If a gap has already crossed the selected exit level, use the
+            // first observed market mark at the bar open instead of granting
+            // the strategy a fill at a better, skipped-through threshold.
+            // For protective exits this is the conservative of open/level;
+            // OHLC remains research evidence, never executable fill evidence.
+            let protective_trigger =
+                stop_triggered || breakeven_triggered || trailing_triggered || protection_triggered;
+            let gap_through = (stop_triggered && open_return <= -parameters.stop_loss_percent)
+                || (protective_trigger && open_return <= gross_mark);
+            let price = if gap_through {
+                candle.open
+            } else {
+                threshold_price
+            };
+            return candle_mark_net(sample, price, candle.timestamp_ms);
+        }
+        peak = next_peak.max(open);
+    }
+    let last = sample.candles.last()?;
+    candle_mark_net(sample, last.close, last.timestamp_ms)
+}
+
+fn candle_mark_net(
+    sample: &CandleReplayObservation,
+    exit_price: f64,
+    timestamp_ms: u64,
+) -> Option<f64> {
+    let result = candle_net_percent(sample, exit_price)?;
+    (timestamp_ms > 0 && result.is_finite()).then_some(result)
+}
+
+fn candle_net_percent(sample: &CandleReplayObservation, price: f64) -> Option<f64> {
+    if !price.is_finite() || price <= 0.0 || sample.entry_price <= 0.0 {
+        return None;
+    }
+    let gross = (price / sample.entry_price - 1.0) * sample.direction * 100.0;
+    let exit_fee_percent = sample.taker_fee_rate * price / sample.entry_price * 100.0;
+    let net = gross - sample.entry_fee_percent - exit_fee_percent;
+    net.is_finite().then_some(net)
+}
+
+fn candle_price_for_net_target(sample: &CandleReplayObservation, target: f64) -> Option<f64> {
+    if !target.is_finite() || sample.entry_price <= 0.0 || sample.taker_fee_rate < 0.0 {
+        return None;
+    }
+    let gross_target = target + sample.entry_fee_percent;
+    let price_ratio = if sample.direction > 0.0 {
+        (1.0 + gross_target / 100.0) / (1.0 - sample.taker_fee_rate)
+    } else {
+        (1.0 - gross_target / 100.0) / (1.0 + sample.taker_fee_rate)
+    };
+    let price = sample.entry_price * price_ratio;
+    (price.is_finite() && price > 0.0).then_some(price)
+}
+
 pub(crate) fn observation_matches_profile_version(
     value: &Value,
     profile_id: &str,
@@ -1044,16 +1704,24 @@ where
     let complete_samples = matching
         .iter()
         .filter(|value| {
-            parse_observation(value, symbol, strategy_name, cutoff_timestamp_ms).is_some()
+            value["observed_at_ms"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp <= cutoff_timestamp_ms)
+                && value["candle_history_evidence"]["schema_version"].as_u64() == Some(1)
+                && value["candle_history_evidence"]["coverage_complete"] == true
+                && value["candle_history_evidence"]["boundaries_aligned_to_candles"] == true
+                && value["candle_history_evidence"]["candle_count"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
         })
         .count();
     let mut metrics = strategy::ExitPolicyMetricReport::default();
     let reason = if matching.is_empty() {
-        "no matching executable exit observations are available"
+        "no matching exit observations with candle history are available"
     } else if complete_samples < MIN_OBSERVATIONS {
-        "fewer than the minimum complete fee- and path-covered observations are available"
+        "fewer than the minimum complete candle-covered observations are available"
     } else {
-        "no candidate score passed the effective-sample and chronological validation prerequisites"
+        "candle OHLC does not establish executable fills, intrabar order, or fee-adjusted counterfactuals required for policy promotion"
     };
     for key in [
         "net_expectancy_percent",
@@ -1088,15 +1756,24 @@ where
     }
     let gross_only_excursions = matching
         .iter()
-        .filter_map(|value| gross_only_excursion_for_observation(value, symbol, strategy_name))
+        .filter_map(|value| {
+            if value["observed_at_ms"]
+                .as_u64()
+                .is_none_or(|timestamp| timestamp > cutoff_timestamp_ms)
+            {
+                return None;
+            }
+            let evidence = &value["candle_history_evidence"];
+            Some([
+                evidence["gross_mfe_percent"].as_f64()?,
+                evidence["gross_mae_percent"].as_f64()?,
+            ])
+        })
         .collect::<Vec<_>>();
-    let fee_schedule_covered = matching
-        .iter()
-        .filter(|value| counterfactual_exit_fee_contract_complete(value))
-        .count();
+    let fee_schedule_covered = 0usize;
     for (key, index) in [
-        ("gross_executable_mfe_percent", 0),
-        ("gross_executable_mae_percent", 1),
+        ("gross_candle_mfe_percent", 0),
+        ("gross_candle_mae_percent", 1),
     ] {
         let values = gross_only_excursions
             .iter()
@@ -1117,12 +1794,11 @@ where
                 },
                 values.len(),
                 &[
-                    "pre_exit_price_path.bid",
-                    "pre_exit_price_path.ask",
-                    "entry_context.average_price",
+                    "candle_history_evidence.gross_mfe_percent",
+                    "candle_history_evidence.gross_mae_percent",
                 ],
                 Some(
-                    "gross excursion only; fee-adjusted attribution requires a sourced versioned schedule",
+                    "OHLC market excursion only; no executable quote, intrabar ordering, or fee-adjusted return is inferred",
                 ),
             ),
         );
@@ -1136,13 +1812,15 @@ where
             entry_fee_quote(&value["entry_context"], quote_currency).is_some()
         })
         .count();
-    let path_covered = matching
+    let candle_covered = matching
         .iter()
         .filter(|value| {
-            value["pre_exit_price_path_evidence"]["complete"].as_bool() == Some(true)
-                && value["price_path_evidence"]["complete"].as_bool() == Some(true)
-                && is_supported_quote_path(&value["pre_exit_price_path"])
-                && is_supported_quote_path(&value["price_path"])
+            value["observed_at_ms"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp <= cutoff_timestamp_ms)
+                && value["candle_history_evidence"]["schema_version"].as_u64() == Some(1)
+                && value["candle_history_evidence"]["coverage_complete"] == true
+                && value["candle_history_evidence"]["boundaries_aligned_to_candles"] == true
         })
         .count();
     let initial_risk_covered = matching
@@ -1196,9 +1874,15 @@ where
         ),
         (
             "executable_path_source_coverage_percent",
-            path_covered,
-            "pre_exit_price_path_evidence,price_path_evidence",
-            "complete pre-exit identity/path and post-exit path evidence are required",
+            0,
+            "candle_history_evidence.uncertainty.executable_quote_evidence",
+            "historical OHLC candles do not constitute executable quote evidence",
+        ),
+        (
+            "historical_candle_source_coverage_percent",
+            candle_covered,
+            "candle_history_evidence.coverage_complete",
+            "complete OKX candle coverage is required for candle-based analysis",
         ),
         (
             "authoritative_initial_risk_source_coverage_percent",
@@ -1258,22 +1942,18 @@ where
                 strategy::ExitPolicyMetricCoverageStatus::Partial
             },
             complete_samples,
-            &[
-                "entry_context",
-                "pre_exit_price_path_evidence",
-                "price_path_evidence",
-            ],
+            &["entry_context", "candle_history_evidence"],
             (!matching.is_empty() && complete_samples < matching.len()).then_some(
-                "one or more matching observations lack complete executable replay inputs",
+                "one or more matching observations lack complete candle-analysis inputs",
             ),
         ),
     );
     metrics
         .promotion_blockers
         .push(if complete_samples < MIN_OBSERVATIONS {
-            "insufficient_complete_executable_path_observations".to_owned()
+            "insufficient_complete_candle_observations".to_owned()
         } else {
-            "candidate_training_or_validation_prerequisite_not_met".to_owned()
+            "candle_ohlc_lacks_executable_fill_and_intrabar_order_evidence".to_owned()
         });
     strategy::LearnedExitPolicyAssessment {
         symbol: symbol.to_owned(),
@@ -2278,828 +2958,6 @@ fn parse_observation(
         exit_reason: value["reason"].as_str()?.to_owned(),
         path,
     })
-}
-
-fn replay_exit_reason_name(reason: ReplayExitReason) -> &'static str {
-    match reason {
-        ReplayExitReason::StopLoss => "stop_loss",
-        ReplayExitReason::BreakevenProtection => "breakeven_protection",
-        ReplayExitReason::TrailingStop => "trailing_stop",
-        ReplayExitReason::ProfitProtection => "profit_protection",
-        ReplayExitReason::MaximumHold => "maximum_hold",
-        ReplayExitReason::TakeProfit => "take_profit",
-        ReplayExitReason::Horizon => "horizon",
-    }
-}
-
-#[derive(Clone)]
-struct DurableReplayFeeSchedule {
-    id: String,
-    version: String,
-    effective_from_ms: u64,
-    effective_to_ms: Option<u64>,
-    maker_rate: f64,
-    taker_rate: f64,
-    source_event_id: String,
-    source_epoch: String,
-    source_cursor: u64,
-    source_record_id: String,
-    source_timestamp_ms: u64,
-}
-
-impl DurableReplayFeeSchedule {
-    fn covers(&self, timestamp_ms: u64) -> bool {
-        self.effective_from_ms <= timestamp_ms
-            && self.effective_to_ms.is_none_or(|to| timestamp_ms < to)
-    }
-}
-
-#[derive(Clone)]
-struct StreamingPolicyState {
-    parameters: ProfitProtectionParameters,
-    peak_net_return_percent: f64,
-    outcome: Option<ReplayOutcome>,
-    exit_source: Option<Value>,
-}
-
-impl StreamingPolicyState {
-    fn new(parameters: ProfitProtectionParameters) -> Self {
-        Self {
-            parameters,
-            peak_net_return_percent: f64::NEG_INFINITY,
-            outcome: None,
-            exit_source: None,
-        }
-    }
-
-    fn observe(
-        &mut self,
-        timestamp_ms: u64,
-        executable_price: f64,
-        net_return_percent: f64,
-        entry_timestamp_ms: u64,
-        maximum_hold_ms: Option<u64>,
-        sample: &Value,
-    ) {
-        if self.outcome.is_some() {
-            return;
-        }
-        self.peak_net_return_percent = self.peak_net_return_percent.max(net_return_percent);
-        let parameters = self.parameters;
-        let reason = if net_return_percent <= -parameters.stop_loss_percent {
-            Some(ReplayExitReason::StopLoss)
-        } else if parameters
-            .breakeven_activation_percent
-            .is_some_and(|activation| {
-                self.peak_net_return_percent >= activation && net_return_percent <= 0.0
-            })
-        {
-            Some(ReplayExitReason::BreakevenProtection)
-        } else if let (Some(activation), Some(distance)) = (
-            parameters.trailing_activation_percent,
-            parameters.trailing_distance_percent,
-        ) && self.peak_net_return_percent >= activation
-            && net_return_percent <= self.peak_net_return_percent - distance
-        {
-            Some(ReplayExitReason::TrailingStop)
-        } else if self.peak_net_return_percent >= parameters.activation_percent
-            && net_return_percent
-                <= (self.peak_net_return_percent - parameters.giveback_percent)
-                    .max(parameters.minimum_lock_percent)
-        {
-            Some(ReplayExitReason::ProfitProtection)
-        } else if maximum_hold_ms
-            .is_some_and(|maximum| timestamp_ms.saturating_sub(entry_timestamp_ms) >= maximum)
-        {
-            Some(ReplayExitReason::MaximumHold)
-        } else if net_return_percent >= parameters.take_profit_percent {
-            Some(ReplayExitReason::TakeProfit)
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            self.outcome = Some(ReplayOutcome {
-                net_return_percent,
-                exit_price: executable_price,
-                exit_timestamp_ms: timestamp_ms,
-                exit_reason: reason,
-            });
-            self.exit_source = Some(sample.clone());
-        }
-    }
-
-    fn finish(
-        &mut self,
-        last_timestamp_ms: u64,
-        last_executable_price: f64,
-        last_net_return_percent: f64,
-        last_sample: &Value,
-    ) -> Option<()> {
-        if self.outcome.is_none() {
-            self.outcome = Some(ReplayOutcome {
-                net_return_percent: last_net_return_percent,
-                exit_price: last_executable_price,
-                exit_timestamp_ms: last_timestamp_ms,
-                exit_reason: ReplayExitReason::Horizon,
-            });
-            self.exit_source = Some(last_sample.clone());
-        }
-        Some(())
-    }
-}
-
-/// Bounded-memory replay state. Callers stream chronological SQLite pages via
-/// `push_sample`; no full path vector or per-quote fee map is retained.
-pub struct DurableTradeWhatIfReplay {
-    context: Value,
-    trade_id: String,
-    symbol: String,
-    strategy_name: String,
-    quote_currency: String,
-    path_epoch: String,
-    total_sample_count: u64,
-    entry_price: f64,
-    quantity: f64,
-    direction: f64,
-    entry_fees: f64,
-    entry_notional: f64,
-    entry_timestamp_ms: u64,
-    exit_timestamp_ms: u64,
-    horizon_ms: u64,
-    baseline_maximum_hold_ms: Option<u64>,
-    baseline_maximum_hold_days: Option<f64>,
-    candidate_maximum_hold_ms: Option<u64>,
-    candidate_maximum_hold_days: Option<f64>,
-    schedules: Vec<DurableReplayFeeSchedule>,
-    baseline: StreamingPolicyState,
-    candidate: StreamingPolicyState,
-    candidate_policy_id: String,
-    candidate_policy_version: String,
-    threshold_crossings: Vec<Value>,
-    matched_threshold_crossings: usize,
-    sample_count: u64,
-    post_exit_sample_count: u64,
-    previous_timestamp_ms: Option<u64>,
-    previous_sequence: Option<u64>,
-    first_timestamp_ms: Option<u64>,
-    last_timestamp_ms: Option<u64>,
-    first_post_exit_ms: Option<u64>,
-    last_post_exit_ms: Option<u64>,
-    previous_post_exit_ms: Option<u64>,
-    maximum_post_exit_gap_ms: u64,
-    last_sample: Option<Value>,
-    last_net_return_percent: Option<f64>,
-}
-
-impl DurableTradeWhatIfReplay {
-    pub fn new(
-        context: &Value,
-        path_metadata: &Value,
-        candidate_policy_id: &str,
-        candidate_policy_version: &str,
-        candidate: ProfitProtectionParameters,
-    ) -> Option<Self> {
-        Self::new_with_maximum_holding_duration(
-            context,
-            path_metadata,
-            candidate_policy_id,
-            candidate_policy_version,
-            candidate,
-            None,
-        )
-    }
-
-    pub fn new_with_maximum_holding_duration(
-        context: &Value,
-        path_metadata: &Value,
-        candidate_policy_id: &str,
-        candidate_policy_version: &str,
-        candidate: ProfitProtectionParameters,
-        candidate_maximum_holding_duration_days: Option<f64>,
-    ) -> Option<Self> {
-        let trade_id = context["trade_id"].as_str()?.trim();
-        let symbol = context["symbol"].as_str()?;
-        let strategy_name = context["strategy"].as_str()?;
-        let policy_strategy = strategy::Strategy::from_name(strategy_name)?;
-        let parameter_grids = policy_parameter_grids(policy_strategy);
-        let quote_currency = symbol.rsplit_once('-')?.1;
-        let path_epoch = path_metadata["path_epoch"].as_str()?;
-        let total_sample_count = path_metadata["sample_count"].as_u64()?;
-        if trade_id.is_empty()
-            || context["durable_context_schema_version"].as_u64() != Some(1)
-            || path_metadata["trade_id"].as_str()? != trade_id
-            || path_metadata["history_complete"].as_bool() != Some(true)
-            || path_metadata["complete"].as_bool() != Some(true)
-            || path_metadata["segment_count"].as_u64() != Some(1)
-            || total_sample_count == 0
-            || !valid_evidence_identifier(Some(candidate_policy_id))
-            || !valid_evidence_identifier(Some(candidate_policy_version))
-        {
-            return None;
-        }
-        let entry = &context["entry_context"];
-        let entry_price = entry["average_price"].as_f64()?;
-        let quantity = entry["quantity"].as_f64()?;
-        let entry_timestamp_ms = entry["timestamp_ms"].as_u64()?;
-        let entry_fees = entry_fee_quote(entry, Some(quote_currency))?;
-        let entry_notional = entry_price * quantity;
-        let direction = match context["side"].as_str()? {
-            "sell" => 1.0,
-            "buy" => -1.0,
-            _ => return None,
-        };
-        if !entry_price.is_finite()
-            || entry_price <= 0.0
-            || !quantity.is_finite()
-            || quantity <= 0.0
-            || !entry_notional.is_finite()
-            || entry_notional <= 0.0
-        {
-            return None;
-        }
-        let exit_timestamp_ms = context["exit_timestamp_ms"].as_u64()?;
-        let horizon_ms = context["horizon_ms"].as_u64()?;
-        if exit_timestamp_ms == 0
-            || horizon_ms == 0
-            || context["observed_at_ms"].as_u64()? < exit_timestamp_ms
-            || context["exit_fill_evidence"]["fees_complete"].as_bool() != Some(true)
-            || context["exit_fill_evidence"]["fills"]
-                .as_array()?
-                .is_empty()
-            || context["independent_reconciliation"]["status"].as_str() != Some("reconciled")
-            || context["independent_reconciliation"]["source"].as_str()
-                != Some("paper_exchange_execution_ledger")
-            || !valid_evidence_identifier(
-                context["independent_reconciliation"]["evidence_epoch_id"].as_str(),
-            )
-        {
-            return None;
-        }
-        let provenance = &context["exit_parameter_provenance"];
-        let entry_decision = &entry["strategy_decision"];
-        if provenance["schema_version"].as_u64() != Some(1)
-            || provenance["profile_id"].as_str().is_none_or(str::is_empty)
-            || provenance["profile_version"].as_u64().is_none()
-            || provenance["profile_id"] != entry_decision["learning_profile_id"]
-            || provenance["profile_version"] != entry_decision["learning_profile_version"]
-            || (provenance["exit_policy_profile_id"].is_string()
-                != provenance["exit_policy_profile_version"].is_u64())
-        {
-            return None;
-        }
-        let initial_risk = &entry["initial_risk_reference"];
-        if initial_risk["schema_version"].as_u64() != Some(1)
-            || initial_risk["status"].as_str() != Some("complete")
-            || initial_risk["quote_currency"].as_str() != Some(quote_currency)
-            || initial_risk["quote_amount"]
-                .as_f64()
-                .is_none_or(|risk| !risk.is_finite() || risk <= 0.0)
-        {
-            return None;
-        }
-        let stop_loss = context["effective_stop_loss_percent"].as_f64()?;
-        let take_profit = context["effective_take_profit_percent"].as_f64()?;
-        let parameters = &entry_decision["strategy_parameters"];
-        let baseline = ProfitProtectionParameters {
-            stop_loss_percent: stop_loss,
-            take_profit_percent: take_profit,
-            activation_percent: parameters[ACTIVATION_KEY].as_f64()?,
-            giveback_percent: parameters[GIVEBACK_KEY].as_f64()?,
-            minimum_lock_percent: parameters[MINIMUM_LOCK_KEY].as_f64()?,
-            trailing_activation_percent: optional_enabled_policy_parameter(
-                &parameters[TRAILING_ACTIVATION_KEY],
-            )?,
-            trailing_distance_percent: optional_enabled_policy_parameter(
-                &parameters[TRAILING_DISTANCE_KEY],
-            )?,
-            breakeven_activation_percent: optional_enabled_policy_parameter(
-                &parameters[BREAKEVEN_ACTIVATION_KEY],
-            )?,
-        };
-        if !valid_exit_policy_inputs(strategy_name, stop_loss, take_profit, baseline) {
-            return None;
-        }
-        if !valid_candidate_policy_parameters(candidate, baseline, &parameter_grids) {
-            return None;
-        }
-        let captured_maximum_hold_spec = captured_maximum_hold_days_spec(context);
-        let captured_baseline_maximum_hold_ms =
-            context["exit_parameter_provenance"]["maximum_holding_duration"]["effective_ms"]
-                .as_u64()
-                .or_else(|| {
-                    context["exit_parameter_provenance"]["maximum_holding_duration"]["selected_ms"]
-                        .as_u64()
-                });
-        let baseline_maximum_hold_ms = if let Some(duration_ms) = captured_baseline_maximum_hold_ms
-        {
-            if duration_ms == 0 {
-                return None;
-            }
-            Some(duration_ms)
-        } else if let Some(days) = parameters["maximum_hold_days"].as_f64() {
-            if !days.is_finite() || days <= 0.0 {
-                return None;
-            }
-            Some(hold_duration_days_to_ms(days)?)
-        } else {
-            None
-        };
-        let baseline_maximum_hold_days =
-            baseline_maximum_hold_ms.map(|duration_ms| duration_ms as f64 / MS_PER_DAY);
-        let candidate_maximum_hold_ms = if let Some(days) = candidate_maximum_holding_duration_days
-        {
-            let (_, min, max, step) = captured_maximum_hold_spec?;
-            if !valid_hold_days_in_captured_spec(days, min, max, step) {
-                return None;
-            }
-            Some(hold_duration_days_to_ms(days)?)
-        } else {
-            baseline_maximum_hold_ms
-        };
-        let candidate_maximum_hold_days =
-            candidate_maximum_holding_duration_days.or(baseline_maximum_hold_days);
-        let schedules = durable_replay_fee_schedules(
-            &context["counterfactual_exit_fee_attribution"],
-            symbol,
-            quote_currency,
-        )?;
-        validate_durable_replay_fills(context, quote_currency, &schedules)?;
-        let threshold_crossings = context["pre_exit_price_path_evidence"]["threshold_crossings"]
-            .as_array()?
-            .clone();
-        let mut prior_crossing = None;
-        for crossing in &threshold_crossings {
-            let timestamp = crossing["timestamp_ms"].as_u64()?;
-            let threshold = crossing["threshold_percent"].as_f64()?;
-            let observed = crossing["observed_net_return_percent"].as_f64()?;
-            let expected_quote_side = if direction > 0.0 { "bid" } else { "ask" };
-            let threshold_contract_valid = match crossing["threshold_type"].as_str()? {
-                "stop_loss" => {
-                    threshold < 0.0
-                        && crossing["threshold_comparator"].as_str() == Some("less_than_or_equal")
-                        && observed <= threshold
-                }
-                "take_profit" => {
-                    threshold > 0.0
-                        && crossing["threshold_comparator"].as_str()
-                            == Some("greater_than_or_equal")
-                        && observed >= threshold
-                }
-                _ => false,
-            };
-            if crossing["schema_version"].as_u64() != Some(1)
-                || timestamp < entry_timestamp_ms
-                || timestamp > exit_timestamp_ms
-                || prior_crossing.is_some_and(|prior| timestamp < prior)
-                || crossing["position_path_epoch"].as_str() != Some(path_epoch)
-                || crossing["quote_side"].as_str() != Some(expected_quote_side)
-                || !threshold_contract_valid
-                || !valid_evidence_identifier(crossing["quote_source_system"].as_str())
-                || !valid_evidence_identifier(crossing["quote_source_epoch"].as_str())
-                || crossing["quote_source_cursor"]
-                    .as_u64()
-                    .is_none_or(|cursor| cursor == 0)
-                || !valid_evidence_identifier(crossing["quote_source_record_id"].as_str())
-            {
-                return None;
-            }
-            prior_crossing = Some(timestamp);
-        }
-        Some(Self {
-            context: context.clone(),
-            trade_id: trade_id.to_owned(),
-            symbol: symbol.to_owned(),
-            strategy_name: strategy_name.to_owned(),
-            quote_currency: quote_currency.to_owned(),
-            path_epoch: path_epoch.to_owned(),
-            total_sample_count,
-            entry_price,
-            quantity,
-            direction,
-            entry_fees,
-            entry_notional,
-            entry_timestamp_ms,
-            exit_timestamp_ms,
-            horizon_ms,
-            baseline_maximum_hold_ms,
-            baseline_maximum_hold_days,
-            candidate_maximum_hold_ms,
-            candidate_maximum_hold_days,
-            schedules,
-            baseline: StreamingPolicyState::new(baseline),
-            candidate: StreamingPolicyState::new(candidate),
-            candidate_policy_id: candidate_policy_id.to_owned(),
-            candidate_policy_version: candidate_policy_version.to_owned(),
-            threshold_crossings,
-            matched_threshold_crossings: 0,
-            sample_count: 0,
-            post_exit_sample_count: 0,
-            previous_timestamp_ms: None,
-            previous_sequence: None,
-            first_timestamp_ms: None,
-            last_timestamp_ms: None,
-            first_post_exit_ms: None,
-            last_post_exit_ms: None,
-            previous_post_exit_ms: None,
-            maximum_post_exit_gap_ms: 0,
-            last_sample: None,
-            last_net_return_percent: None,
-        })
-    }
-
-    pub fn push_sample(&mut self, sample: &Value) -> bool {
-        let Some(timestamp) = sample["timestamp"].as_u64() else {
-            return false;
-        };
-        let Some(sequence) = sample["sequence"].as_u64() else {
-            return false;
-        };
-        let Some(epoch) = sample["epoch"].as_str() else {
-            return false;
-        };
-        let Some(bid) = sample["bid"].as_f64() else {
-            return false;
-        };
-        let Some(ask) = sample["ask"].as_f64() else {
-            return false;
-        };
-        let Some(source_updated_at) = sample["source_updated_at_ms"].as_u64() else {
-            return false;
-        };
-        let Some(max_age) = sample["freshness_max_age_ms"].as_u64() else {
-            return false;
-        };
-        let post_exit_gap_policy_applies = timestamp > self.exit_timestamp_ms
-            || self
-                .previous_timestamp_ms
-                .is_some_and(|previous| previous > self.exit_timestamp_ms);
-        let maximum_sample_gap_ms = if post_exit_gap_policy_applies {
-            MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS
-        } else {
-            1_000
-        };
-        if timestamp == 0
-            || timestamp > self.context["observed_at_ms"].as_u64().unwrap_or_default()
-            || sequence == 0
-            || epoch != self.path_epoch
-            || !bid.is_finite()
-            || bid <= 0.0
-            || !ask.is_finite()
-            || ask < bid
-            || sample["source_fresh"].as_bool() != Some(true)
-            || sample["freshness_contract_version"].as_u64() != Some(1)
-            || max_age == 0
-            || source_updated_at > timestamp
-            || timestamp.saturating_sub(source_updated_at) > max_age
-            || !valid_evidence_identifier(sample["quote_source_system"].as_str())
-            || !valid_evidence_identifier(sample["quote_source_epoch"].as_str())
-            || sample["quote_source_cursor"]
-                .as_u64()
-                .is_none_or(|cursor| cursor == 0)
-            || !valid_evidence_identifier(sample["quote_source_record_id"].as_str())
-            || self.previous_timestamp_ms.is_some_and(|previous| {
-                timestamp <= previous || timestamp.saturating_sub(previous) > maximum_sample_gap_ms
-            })
-            || self
-                .previous_sequence
-                .is_some_and(|previous| sequence != previous.saturating_add(1))
-            || (self.sample_count == 0 && sequence != 1)
-            || (self.sample_count == 0 && timestamp.saturating_sub(self.entry_timestamp_ms) > 1_000)
-        {
-            return false;
-        }
-        let covering = self
-            .schedules
-            .iter()
-            .filter(|schedule| {
-                schedule.covers(timestamp) && schedule.source_timestamp_ms <= timestamp
-            })
-            .collect::<Vec<_>>();
-        if covering.len() != 1 {
-            return false;
-        }
-        let fee_rate = covering[0].taker_rate;
-        let executable = if self.direction > 0.0 { bid } else { ask };
-        let exit_fee_quote = executable * self.quantity * fee_rate;
-        let net_return_percent = ((executable - self.entry_price) * self.quantity * self.direction
-            - self.entry_fees
-            - exit_fee_quote)
-            / self.entry_notional
-            * 100.0;
-        if !net_return_percent.is_finite() {
-            return false;
-        }
-        let expected_quote_side = if self.direction > 0.0 { "bid" } else { "ask" };
-        while let Some(crossing) = self
-            .threshold_crossings
-            .get(self.matched_threshold_crossings)
-        {
-            let crossing_timestamp = crossing["timestamp_ms"].as_u64().unwrap_or_default();
-            if crossing_timestamp < timestamp {
-                return false;
-            }
-            if crossing_timestamp > timestamp {
-                break;
-            }
-            if crossing["quote_source_epoch"] != sample["quote_source_epoch"]
-                || crossing["quote_source_system"] != sample["quote_source_system"]
-                || crossing["quote_source_cursor"] != sample["quote_source_cursor"]
-                || crossing["quote_source_record_id"] != sample["quote_source_record_id"]
-                || crossing["quote_side"].as_str() != Some(expected_quote_side)
-                || crossing["close_mark"].as_f64().is_none_or(|mark| {
-                    !mark.is_finite()
-                        || (mark - executable).abs()
-                            > 1e-12 * mark.abs().max(executable.abs()).max(1.0)
-                })
-            {
-                return false;
-            }
-            self.matched_threshold_crossings += 1;
-        }
-        self.baseline.observe(
-            timestamp,
-            executable,
-            net_return_percent,
-            self.entry_timestamp_ms,
-            self.baseline_maximum_hold_ms,
-            sample,
-        );
-        self.candidate.observe(
-            timestamp,
-            executable,
-            net_return_percent,
-            self.entry_timestamp_ms,
-            self.candidate_maximum_hold_ms,
-            sample,
-        );
-        if timestamp >= self.exit_timestamp_ms {
-            self.post_exit_sample_count = self.post_exit_sample_count.saturating_add(1);
-            if let Some(previous) = self.previous_post_exit_ms {
-                self.maximum_post_exit_gap_ms = self
-                    .maximum_post_exit_gap_ms
-                    .max(timestamp.saturating_sub(previous));
-            } else {
-                self.first_post_exit_ms = Some(timestamp);
-            }
-            self.last_post_exit_ms = Some(timestamp);
-            self.previous_post_exit_ms = Some(timestamp);
-        }
-        self.first_timestamp_ms.get_or_insert(timestamp);
-        self.last_timestamp_ms = Some(timestamp);
-        self.previous_timestamp_ms = Some(timestamp);
-        self.previous_sequence = Some(sequence);
-        self.sample_count = self.sample_count.saturating_add(1);
-        self.last_sample = Some(sample.clone());
-        self.last_net_return_percent = Some(net_return_percent);
-        true
-    }
-
-    pub fn processed_sample_count(&self) -> u64 {
-        self.sample_count
-    }
-
-    pub fn finish(mut self) -> Option<Value> {
-        if self.sample_count != self.total_sample_count
-            || self.matched_threshold_crossings != self.threshold_crossings.len()
-            || self
-                .first_timestamp_ms
-                .is_none_or(|first| first.saturating_sub(self.entry_timestamp_ms) > 1_000)
-        {
-            return None;
-        }
-        let first_post = self.first_post_exit_ms?;
-        let last_post = self.last_post_exit_ms?;
-        let edge_gap_limit = self
-            .horizon_ms
-            .saturating_mul(MAX_POST_EXIT_PATH_GAP_PERCENT)
-            / 100;
-        let coverage_required = self.horizon_ms.saturating_mul(MIN_HORIZON_COVERAGE_PERCENT) / 100;
-        if self.post_exit_sample_count < MIN_POST_EXIT_PATH_SAMPLES as u64
-            || first_post.saturating_sub(self.exit_timestamp_ms) > edge_gap_limit
-            || last_post.saturating_sub(self.exit_timestamp_ms) < coverage_required
-            || self.maximum_post_exit_gap_ms > edge_gap_limit
-        {
-            return None;
-        }
-        let last_sample = self.last_sample.as_ref()?;
-        let last_timestamp = self.last_timestamp_ms?;
-        let last_executable = if self.direction > 0.0 {
-            last_sample["bid"].as_f64()?
-        } else {
-            last_sample["ask"].as_f64()?
-        };
-        let last_net = self.last_net_return_percent?;
-        self.baseline
-            .finish(last_timestamp, last_executable, last_net, last_sample)?;
-        self.candidate
-            .finish(last_timestamp, last_executable, last_net, last_sample)?;
-        let baseline = self.baseline.outcome?;
-        let candidate = self.candidate.outcome?;
-        let exit_sample = self.candidate.exit_source.as_ref()?;
-        let fee_schedule_versions = self
-            .schedules
-            .iter()
-            .map(|schedule| {
-                serde_json::json!({
-                    "fee_schedule_id": schedule.id,
-                    "fee_schedule_version": schedule.version,
-                    "source_event_id": schedule.source_event_id,
-                    "source_epoch": schedule.source_epoch,
-                    "source_cursor": schedule.source_cursor,
-                    "source_record_id": schedule.source_record_id,
-                    "source_timestamp_utc_ms": schedule.source_timestamp_ms
-                })
-            })
-            .collect::<Vec<_>>();
-        Some(serde_json::json!({
-            "schema_version":1,"status":"complete","scope":"research_only_historical_what_if",
-            "learning_eligible":false,"trade_id":self.trade_id,
-            "source_event_id":self.context["event_id"],"symbol":self.symbol,"strategy":self.strategy_name,
-            "durable_path_sample_count":self.sample_count,"path_epoch":self.path_epoch,
-            "source_threshold_crossings":self.threshold_crossings,
-            "baseline_policy":{
-                "profile_id":self.context["exit_parameter_provenance"]["profile_id"],
-                "profile_version":self.context["exit_parameter_provenance"]["profile_version"],
-                "policy_profile_id":self.context["exit_parameter_provenance"]["exit_policy_profile_id"],
-                "policy_profile_version":self.context["exit_parameter_provenance"]["exit_policy_profile_version"],
-                "policy_as_of_ms":self.context["exit_parameter_provenance"]["exit_policy_as_of_ms"],
-                "parameters":self.baseline.parameters,
-                "maximum_holding_duration_days":self.baseline_maximum_hold_days,
-                "maximum_holding_duration_ms":self.baseline_maximum_hold_ms,
-                "maximum_holding_duration_specification":self.context["exit_parameter_provenance"]["strategy_parameter_specification"]["maximum_hold_days"],
-                "duration_unit":"days"
-            },
-            "candidate_policy":{"policy_id":self.candidate_policy_id,"policy_version":self.candidate_policy_version,
-                "parameters":self.candidate.parameters,
-                "maximum_holding_duration_days":self.candidate_maximum_hold_days,
-                "maximum_holding_duration_ms":self.candidate_maximum_hold_ms,
-                "duration_unit":"days"},
-            "baseline_replay_net_return_percent":baseline.net_return_percent,
-            "candidate_replay_net_return_percent":candidate.net_return_percent,
-            "candidate_minus_baseline_net_return_percent":candidate.net_return_percent-baseline.net_return_percent,
-            "candidate_exit":{"timestamp_ms":candidate.exit_timestamp_ms,"price":candidate.exit_price,
-                "reason":replay_exit_reason_name(candidate.exit_reason),
-                "quote_source_system":exit_sample["quote_source_system"],
-                "quote_source_epoch":exit_sample["quote_source_epoch"],
-                "quote_source_cursor":exit_sample["quote_source_cursor"],
-                "quote_source_record_id":exit_sample["quote_source_record_id"]},
-            "fee_schedule_versions":fee_schedule_versions,"fx_conversion_count":0,
-            "actual_exit_net_return_percent":self.context["exit_return_percent"],
-            "actual_exit_reason":self.context["reason"],"quote_currency":self.quote_currency
-        }))
-    }
-}
-
-fn durable_replay_fee_schedules(
-    attribution: &Value,
-    symbol: &str,
-    quote_currency: &str,
-) -> Option<Vec<DurableReplayFeeSchedule>> {
-    if attribution["schema_version"].as_u64() != Some(1) {
-        return None;
-    }
-    let mut schedules = Vec::new();
-    let mut identities = BTreeSet::new();
-    for schedule in attribution["fee_schedules"].as_array()? {
-        let id = schedule["fee_schedule_id"].as_str()?;
-        let version = schedule["fee_schedule_version"].as_str()?;
-        let effective_from_ms = schedule["effective_from_utc_ms"].as_u64()?;
-        let source_timestamp = schedule["source_timestamp_utc_ms"].as_u64()?;
-        let source_event_id = schedule["source_event_id"].as_str()?;
-        let maker_rate = schedule["maker_rate"].as_f64()?;
-        let taker_rate = schedule["taker_rate"].as_f64()?;
-        let source_epoch = schedule["source_epoch"].as_str()?;
-        let source_cursor = schedule["source_cursor"].as_u64()?;
-        let source_record_id = schedule["source_record_id"].as_str()?;
-        if schedule["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
-            || schedule["source_schema_version"].as_str()
-                != Some("paper_exchange_financial_evidence:v1")
-            || schedule["symbol"].as_str() != Some(symbol)
-            || !valid_evidence_identifier(Some(id))
-            || !valid_evidence_identifier(Some(version))
-            || !valid_evidence_identifier(schedule["source_event_id"].as_str())
-            || !valid_evidence_identifier(Some(source_epoch))
-            || !valid_evidence_identifier(Some(source_record_id))
-            || source_cursor == 0
-            || effective_from_ms == 0
-            || source_timestamp == 0
-            || !valid_counterfactual_exit_fee_rate(taker_rate)
-            || !valid_counterfactual_exit_fee_rate(maker_rate)
-            || (!schedule["effective_to_utc_ms"].is_null()
-                && schedule["effective_to_utc_ms"].as_u64().is_none())
-        {
-            return None;
-        }
-        let effective_to_ms = schedule["effective_to_utc_ms"].as_u64();
-        if effective_to_ms.is_some_and(|to| to <= effective_from_ms)
-            || !identities.insert((id.to_owned(), version.to_owned()))
-        {
-            return None;
-        }
-        schedules.push(DurableReplayFeeSchedule {
-            id: id.to_owned(),
-            version: version.to_owned(),
-            effective_from_ms,
-            effective_to_ms,
-            maker_rate,
-            taker_rate,
-            source_event_id: source_event_id.to_owned(),
-            source_epoch: source_epoch.to_owned(),
-            source_cursor,
-            source_record_id: source_record_id.to_owned(),
-            source_timestamp_ms: source_timestamp,
-        });
-    }
-    if schedules.is_empty()
-        || schedules
-            .iter()
-            .any(|schedule| schedule.source_epoch.is_empty())
-    {
-        return None;
-    }
-    let exit_ref = &attribution["exit_fee_schedule_ref"];
-    let exit_timestamp = exit_ref["timestamp_ms"].as_u64()?;
-    let covering_exit = schedules
-        .iter()
-        .filter(|schedule| schedule.covers(exit_timestamp))
-        .collect::<Vec<_>>();
-    let exit_id = exit_ref["fee_schedule_id"].as_str()?;
-    let exit_version = exit_ref["fee_schedule_version"].as_str()?;
-    if covering_exit.len() != 1
-        || covering_exit[0].id != exit_id
-        || covering_exit[0].version != exit_version
-        || exit_ref["exit_order_class"].as_str() != Some("taker")
-        || exit_ref["applied_rate"].as_f64() != Some(covering_exit[0].taker_rate)
-        || exit_ref["fee_currency"].as_str() != Some(quote_currency)
-        || !exit_ref["fee_currency_conversion"].is_null()
-    {
-        return None;
-    }
-    Some(schedules)
-}
-
-fn validate_durable_replay_fills(
-    context: &Value,
-    quote_currency: &str,
-    schedules: &[DurableReplayFeeSchedule],
-) -> Option<()> {
-    let exit_timestamp = context["exit_timestamp_ms"].as_u64()?;
-    let entry_fills = context["entry_context"]["entry_fill_links"].as_array()?;
-    let exit_fills = context["exit_fill_evidence"]["fills"].as_array()?;
-    if entry_fills.is_empty() || exit_fills.is_empty() {
-        return None;
-    }
-    for (fills, exit) in [(entry_fills, false), (exit_fills, true)] {
-        for fill in fills {
-            let id = fill["paper_exchange_fee_schedule_id"].as_str()?;
-            let version = fill["paper_exchange_fee_schedule_version"].as_str()?;
-            let schedule = schedules
-                .iter()
-                .find(|schedule| schedule.id == id && schedule.version == version)?;
-            let event = &fill["paper_exchange_fee_schedule_evidence"];
-            let fee = fill["fee_amount"].as_f64()?;
-            let paper_fee = fill["paper_exchange_fee_amount"].as_f64()?;
-            let currency = fill["fee_currency"].as_str()?;
-            let class = fill["paper_exchange_fee_order_class"].as_str()?;
-            let rate = match class {
-                "maker" => fill["paper_exchange_fee_schedule_evidence"]["maker_rate"].as_f64()?,
-                "taker" => fill["paper_exchange_fee_schedule_evidence"]["taker_rate"].as_f64()?,
-                _ => return None,
-            };
-            let expected_rate = match class {
-                "maker" => schedule.maker_rate,
-                "taker" => schedule.taker_rate,
-                _ => return None,
-            };
-            let timestamp = if exit {
-                fill["timestamp_ms"].as_u64().unwrap_or(exit_timestamp)
-            } else {
-                fill["timestamp_ms"].as_u64()?
-            };
-            if fill["fee_known"].as_bool() != Some(true)
-                || event["fee_schedule_id"].as_str() != Some(id)
-                || event["fee_schedule_version"].as_str() != Some(version)
-                || event["source_epoch"].as_str() != Some(schedule.source_epoch.as_str())
-                || event["source_cursor"].as_u64() != Some(schedule.source_cursor)
-                || event["source_record_id"].as_str() != Some(schedule.source_record_id.as_str())
-                || fill["paper_exchange_fee_currency"].as_str() != Some(quote_currency)
-                || currency != quote_currency
-                || !fee.is_finite()
-                || !paper_fee.is_finite() || paper_fee >= 0.0
-                || (fee.abs() - paper_fee.abs()).abs()
-                    > 1e-9 * fee.abs().max(paper_fee.abs()).max(1.0)
-                || !valid_counterfactual_exit_fee_rate(rate)
-                || rate != expected_rate
-                || schedule.source_timestamp_ms > timestamp
-                || (!exit && !schedule.covers(timestamp))
-                || (exit && (id != context["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["fee_schedule_id"].as_str()?
-                    || version != context["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["fee_schedule_version"].as_str()?))
-            {
-                return None;
-            }
-        }
-    }
-    Some(())
 }
 
 fn maximum_hold_days_spec(strategy_name: &str) -> Option<(f64, f64, f64, f64)> {
@@ -4687,7 +4545,6 @@ fn passes_downside_gate(
         && worst_difference >= MIN_VALIDATION_WORST_DIFFERENCE_PERCENT
 }
 
-#[cfg(test)]
 fn candidate_values(min: f64, max: f64, step: f64) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || !step.is_finite() || step <= 0.0 || max < min {
         return Vec::new();
@@ -5331,538 +5188,6 @@ pub(crate) mod tests {
         observations
     }
 
-    fn durable_what_if_fixture() -> (Value, Value, Vec<Value>, ProfitProtectionParameters) {
-        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
-        let exit_timestamp = observation["exit_timestamp_ms"].as_u64().unwrap();
-        let entry_timestamp = exit_timestamp - 2;
-        observation["trade_id"] = serde_json::json!("fixture-trade-v1");
-        observation["entry_context"]["timestamp_ms"] = serde_json::json!(entry_timestamp);
-        observation["entry_context"]["entry_fill_links"][0]["timestamp_ms"] =
-            serde_json::json!(entry_timestamp);
-        observation["entry_context"]["strategy_decision"]["strategy_parameters"] =
-            observation["strategy_decision"]["strategy_parameters"].clone();
-        observation["strategy"] = serde_json::json!("rsi2-oversold-rebound");
-        observation["entry_context"]["strategy_decision"]["strategy_parameters"]["maximum_hold_days"] =
-            serde_json::json!(5.0);
-        observation["horizon_ms"] = serde_json::json!(30_000);
-        observation["observed_at_ms"] = serde_json::json!(exit_timestamp + 30_000);
-        observation["pre_exit_price_path"][0]["bid"] = serde_json::json!(99.0);
-        observation["pre_exit_price_path"][0]["ask"] = serde_json::json!(99.02);
-        for (index, quote) in observation["price_path"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .enumerate()
-        {
-            quote["timestamp"] = serde_json::json!(exit_timestamp + index as u64 * 1_000);
-        }
-        observation["exit_parameter_provenance"] = serde_json::json!({
-            "schema_version":1,
-            "profile_id":"synthetic-profile-v1",
-            "profile_version":1,
-            "exit_policy_profile_id":"synthetic-exit-policy-v1",
-            "exit_policy_profile_version":1,
-            "exit_policy_as_of_ms":exit_timestamp-10,
-            "maximum_holding_duration":{
-                "source":"strategy_profile","selected_days":5.0,
-                "selected_ms":432000000,"effective_ms":432000000
-            },
-            "strategy_parameter_specification":{
-                "schema_version":1,
-                "maximum_hold_days":{
-                    "key":"maximum_hold_days","default":5.0,"min":1.0,
-                    "max":15.0,"step":1.0,"unit":"days"
-                }
-            }
-        });
-        observation["pre_exit_price_path_evidence"]["threshold_crossings"] =
-            serde_json::Value::Array(Vec::new());
-        add_synthetic_fee_schedule_attribution(&mut observation);
-        let pre = observation["pre_exit_price_path"].as_array().unwrap()[0].clone();
-        let pre_bid = pre["bid"].as_f64().unwrap();
-        let entry_price = observation["entry_context"]["average_price"]
-            .as_f64()
-            .unwrap();
-        let quantity = observation["entry_context"]["quantity"].as_f64().unwrap();
-        let entry_fees = observation["entry_context"]["fees"].as_f64().unwrap();
-        let observed_net_return =
-            ((pre_bid - entry_price) * quantity - entry_fees - pre_bid * quantity * 0.001)
-                / (entry_price * quantity)
-                * 100.0;
-        observation["pre_exit_price_path_evidence"]["threshold_crossings"] = serde_json::json!([{
-            "schema_version":1,
-            "threshold_type":"stop_loss",
-            "threshold_source":"entry_profile",
-            "threshold_percent":-0.5,
-            "observed_net_return_percent":observed_net_return,
-            "threshold_comparator":"less_than_or_equal",
-            "timestamp_ms":pre["timestamp"],
-            "position_path_epoch":pre["epoch"],
-            "quote_side":"bid",
-            "close_mark":pre["bid"],
-            "quote_source_system":pre["quote_source_system"],
-            "quote_source_epoch":pre["quote_source_epoch"],
-            "quote_source_cursor":pre["quote_source_cursor"],
-            "quote_source_record_id":pre["quote_source_record_id"],
-            "crossing_evidence_status":"observed_but_fee_schedule_unverified"
-        }]);
-        let sample_rows = observation["pre_exit_price_path"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(observation["price_path"].as_array().unwrap())
-            .cloned()
-            .collect::<Vec<_>>();
-        let path_epoch = sample_rows[0]["epoch"].as_str().unwrap();
-        let metadata = serde_json::json!({
-            "trade_id":"fixture-trade-v1","history_complete":true,"complete":true,
-            "segment_count":1,"path_epoch":path_epoch,"sample_count":sample_rows.len()
-        });
-        let candidate = ProfitProtectionParameters {
-            stop_loss_percent: 0.6,
-            take_profit_percent: 0.9,
-            activation_percent: 0.15,
-            giveback_percent: 0.10,
-            minimum_lock_percent: 0.05,
-            trailing_activation_percent: None,
-            trailing_distance_percent: None,
-            breakeven_activation_percent: None,
-        };
-        let mut context = observation;
-        context["durable_context_schema_version"] = serde_json::Value::from(1);
-        context
-            .as_object_mut()
-            .unwrap()
-            .remove("pre_exit_price_path");
-        context.as_object_mut().unwrap().remove("price_path");
-        context["counterfactual_exit_fee_attribution"]
-            .as_object_mut()
-            .unwrap()
-            .remove("quote_observations");
-        (context, metadata, sample_rows, candidate)
-    }
-
-    fn run_durable_what_if(
-        context: &Value,
-        metadata: &Value,
-        samples: &[Value],
-        candidate: ProfitProtectionParameters,
-    ) -> Option<Value> {
-        let mut replay =
-            DurableTradeWhatIfReplay::new(context, metadata, "fixture-candidate", "v1", candidate)?;
-        for sample in samples {
-            if !replay.push_sample(sample) {
-                return None;
-            }
-        }
-        replay.finish()
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn durable_what_if_replay_is_deterministic_and_fails_closed_on_missing_lineage() {
-        let (context, metadata, samples, candidate) = durable_what_if_fixture();
-        let first = run_durable_what_if(&context, &metadata, &samples, candidate).unwrap();
-        let second = run_durable_what_if(&context, &metadata, &samples, candidate).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first["status"], "complete");
-        assert_eq!(first["learning_eligible"], false);
-        assert_eq!(first["durable_path_sample_count"], samples.len());
-        assert_eq!(
-            first["source_threshold_crossings"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(first["candidate_exit"]["quote_source_record_id"].is_string());
-        assert!(
-            run_durable_what_if(
-                &context,
-                &metadata,
-                &samples[..samples.len() - 1],
-                candidate,
-            )
-            .is_none()
-        );
-        let mut missing_interval = samples.clone();
-        missing_interval.remove(1);
-        assert!(run_durable_what_if(&context, &metadata, &missing_interval, candidate).is_none());
-
-        let mut incomplete = metadata.clone();
-        incomplete["history_complete"] = Value::Bool(false);
-        assert!(
-            DurableTradeWhatIfReplay::new(
-                &context,
-                &incomplete,
-                "fixture-candidate",
-                "v1",
-                candidate,
-            )
-            .is_none()
-        );
-        let mut missing_fee = context.clone();
-        missing_fee["counterfactual_exit_fee_attribution"]["fee_schedules"] =
-            Value::Array(Vec::new());
-        assert!(run_durable_what_if(&missing_fee, &metadata, &samples, candidate).is_none());
-        let mut positive_paper_fee = context.clone();
-        positive_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
-            serde_json::json!(0.01);
-        assert!(run_durable_what_if(&positive_paper_fee, &metadata, &samples, candidate).is_none());
-        let mut mismatched_paper_fee = context.clone();
-        mismatched_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
-            serde_json::json!(-0.02);
-        assert!(
-            run_durable_what_if(&mismatched_paper_fee, &metadata, &samples, candidate).is_none()
-        );
-        let mut missing_fx = context.clone();
-        missing_fx["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["fee_currency"] =
-            serde_json::json!("BTC");
-        assert!(run_durable_what_if(&missing_fx, &metadata, &samples, candidate).is_none());
-        let mut missing_profile = context.clone();
-        missing_profile["exit_parameter_provenance"]
-            .as_object_mut()
-            .unwrap()
-            .remove("profile_version");
-        assert!(run_durable_what_if(&missing_profile, &metadata, &samples, candidate).is_none());
-        let mut bad_threshold = context.clone();
-        bad_threshold["pre_exit_price_path_evidence"]["threshold_crossings"][0]["quote_source_record_id"] =
-            serde_json::json!("wrong-source-row");
-        assert!(run_durable_what_if(&bad_threshold, &metadata, &samples, candidate).is_none());
-        let mut wrong_crossing_side = context.clone();
-        wrong_crossing_side["pre_exit_price_path_evidence"]["threshold_crossings"][0]["quote_side"] =
-            serde_json::json!("ask");
-        assert!(
-            run_durable_what_if(&wrong_crossing_side, &metadata, &samples, candidate).is_none()
-        );
-        let mut false_crossing = context.clone();
-        false_crossing["pre_exit_price_path_evidence"]["threshold_crossings"][0]["observed_net_return_percent"] =
-            serde_json::json!(-0.1);
-        assert!(run_durable_what_if(&false_crossing, &metadata, &samples, candidate).is_none());
-        let mut crossing_after_close = context.clone();
-        crossing_after_close["pre_exit_price_path_evidence"]["threshold_crossings"][0]["timestamp_ms"] =
-            serde_json::json!(context["exit_timestamp_ms"].as_u64().unwrap() + 1);
-        assert!(
-            run_durable_what_if(&crossing_after_close, &metadata, &samples, candidate).is_none()
-        );
-        let mut crossing_source_system_mismatch = context.clone();
-        crossing_source_system_mismatch["pre_exit_price_path_evidence"]["threshold_crossings"][0]
-            ["quote_source_system"] = serde_json::json!("different-source");
-        assert!(
-            run_durable_what_if(
-                &crossing_source_system_mismatch,
-                &metadata,
-                &samples,
-                candidate,
-            )
-            .is_none()
-        );
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn durable_what_if_gap_boundary_is_one_second_pre_exit_and_120_seconds_post_exit() {
-        let (base_context, base_metadata, fixture_samples, candidate) = durable_what_if_fixture();
-        let entry_timestamp_ms = base_context["entry_context"]["timestamp_ms"]
-            .as_u64()
-            .unwrap();
-        let exit_timestamp_ms = entry_timestamp_ms + 2_000;
-        let horizon_ms = 30 * 60_000_u64;
-        let prepare = |timestamps: &[u64]| {
-            let mut context = base_context.clone();
-            context["exit_timestamp_ms"] = serde_json::json!(exit_timestamp_ms);
-            context["horizon_ms"] = serde_json::json!(horizon_ms);
-            context["observed_at_ms"] = serde_json::json!(exit_timestamp_ms + horizon_ms);
-            context["pre_exit_price_path_evidence"]["threshold_crossings"] =
-                Value::Array(Vec::new());
-            context["exit_fill_evidence"]["fills"][0]["timestamp_ms"] =
-                serde_json::json!(exit_timestamp_ms);
-            context["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["timestamp_ms"] =
-                serde_json::json!(exit_timestamp_ms);
-            let mut metadata = base_metadata.clone();
-            metadata["sample_count"] = serde_json::json!(timestamps.len());
-            let replay = DurableTradeWhatIfReplay::new(
-                &context,
-                &metadata,
-                "fixture-candidate",
-                "v1",
-                candidate,
-            )
-            .expect("boundary fixture retains valid replay lineage");
-            let samples = timestamps
-                .iter()
-                .enumerate()
-                .map(|(index, timestamp)| {
-                    let mut sample = fixture_samples[0].clone();
-                    let sequence = index as u64 + 1;
-                    sample["timestamp"] = serde_json::json!(timestamp);
-                    sample["sequence"] = serde_json::json!(sequence);
-                    sample["source_updated_at_ms"] = serde_json::json!(timestamp.saturating_sub(1));
-                    sample["quote_source_cursor"] = serde_json::json!(sequence);
-                    sample["quote_source_record_id"] =
-                        serde_json::json!(format!("fixture-boundary-row-{sequence}"));
-                    sample
-                })
-                .collect::<Vec<_>>();
-            (replay, samples)
-        };
-
-        let (mut pre_exit_at_limit, pre_exit_at_limit_samples) = prepare(&[
-            entry_timestamp_ms,
-            entry_timestamp_ms + 1_000,
-            exit_timestamp_ms,
-        ]);
-        for sample in &pre_exit_at_limit_samples {
-            assert!(
-                pre_exit_at_limit.push_sample(sample),
-                "sample sequence {} at {}: exact exit-boundary quote remains under the pre-exit one-second limit",
-                sample["sequence"],
-                sample["timestamp"]
-            );
-        }
-
-        let (mut exit_boundary_over_limit, exit_boundary_samples) = prepare(&[
-            entry_timestamp_ms,
-            entry_timestamp_ms + 999,
-            exit_timestamp_ms,
-        ]);
-        assert!(exit_boundary_over_limit.push_sample(&exit_boundary_samples[0]));
-        assert!(exit_boundary_over_limit.push_sample(&exit_boundary_samples[1]));
-        assert!(
-            !exit_boundary_over_limit.push_sample(&exit_boundary_samples[2]),
-            "the exact exit timestamp does not switch to the coarser post-exit allowance"
-        );
-
-        let (mut pre_exit_over_limit, pre_exit_over_limit_samples) =
-            prepare(&[entry_timestamp_ms, entry_timestamp_ms + 1_001]);
-        assert!(pre_exit_over_limit.push_sample(&pre_exit_over_limit_samples[0]));
-        assert!(
-            !pre_exit_over_limit.push_sample(&pre_exit_over_limit_samples[1]),
-            "pre-exit gaps above one second remain unavailable"
-        );
-
-        let (mut post_exit_at_limit, post_exit_at_limit_samples) = prepare(&[
-            entry_timestamp_ms,
-            entry_timestamp_ms + 1_000,
-            exit_timestamp_ms,
-            exit_timestamp_ms + MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS,
-        ]);
-        for sample in &post_exit_at_limit_samples {
-            assert!(
-                post_exit_at_limit.push_sample(sample),
-                "sample sequence {} at {}: the declared 120-second post-exit gap is accepted",
-                sample["sequence"],
-                sample["timestamp"]
-            );
-        }
-
-        let (mut post_exit_over_limit, post_exit_over_limit_samples) = prepare(&[
-            entry_timestamp_ms,
-            entry_timestamp_ms + 1_000,
-            exit_timestamp_ms,
-            exit_timestamp_ms + MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS + 1,
-        ]);
-        for sample in &post_exit_over_limit_samples[..3] {
-            assert!(
-                post_exit_over_limit.push_sample(sample),
-                "sample sequence {} at {}: pre-exit and boundary rows remain valid",
-                sample["sequence"],
-                sample["timestamp"]
-            );
-        }
-        assert!(
-            !post_exit_over_limit.push_sample(&post_exit_over_limit_samples[3]),
-            "post-exit gaps above the durable 120-second contract remain unavailable"
-        );
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn durable_what_if_maximum_hold_uses_captured_bounds_and_preserves_baseline() {
-        let (context, metadata, samples, candidate) = durable_what_if_fixture();
-        let baseline_duration_ms = 5 * 86_400_000_u64;
-        for side in ["buy", "sell"] {
-            let mut side_context = context.clone();
-            side_context["side"] = serde_json::json!(side);
-            if side == "buy" {
-                let pre_exit_quote = &samples[0];
-                let crossing =
-                    &mut side_context["pre_exit_price_path_evidence"]["threshold_crossings"][0];
-                crossing["threshold_type"] = serde_json::json!("take_profit");
-                crossing["threshold_percent"] = serde_json::json!(0.5);
-                crossing["observed_net_return_percent"] = serde_json::json!(0.87098);
-                crossing["threshold_comparator"] = serde_json::json!("greater_than_or_equal");
-                crossing["quote_side"] = serde_json::json!("ask");
-                crossing["close_mark"] = pre_exit_quote["ask"].clone();
-            }
-            let mut replay = DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
-                &side_context,
-                &metadata,
-                "fixture-candidate",
-                "v1",
-                candidate,
-                Some(7.0),
-            )
-            .unwrap();
-            for sample in &samples {
-                assert!(replay.push_sample(sample));
-            }
-            let result = replay.finish().unwrap();
-            assert_eq!(result["learning_eligible"], false);
-            let expected_price = if side == "sell" { 99.0 } else { 100.12 };
-            let expected_reason = if side == "sell" {
-                "stop_loss"
-            } else {
-                "profit_protection"
-            };
-            let actual_price = result["candidate_exit"]["price"].as_f64().unwrap();
-            assert!((actual_price - expected_price).abs() <= 1e-12);
-            assert_eq!(result["candidate_exit"]["reason"], expected_reason);
-            let direction = if side == "sell" { 1.0 } else { -1.0 };
-            let expected_net =
-                ((actual_price - 100.0) * direction - 0.01 - actual_price * 0.001) / 100.0 * 100.0;
-            assert!(
-                (result["candidate_replay_net_return_percent"]
-                    .as_f64()
-                    .unwrap()
-                    - expected_net)
-                    .abs()
-                    < 1e-12,
-                "replay includes linked entry fee and sourced counterfactual exit fee"
-            );
-            assert_eq!(
-                result["baseline_policy"]["maximum_holding_duration_days"],
-                5.0
-            );
-            assert_eq!(
-                result["baseline_policy"]["maximum_holding_duration_ms"],
-                baseline_duration_ms
-            );
-            assert_eq!(
-                result["candidate_policy"]["maximum_holding_duration_days"],
-                7.0
-            );
-            assert_eq!(
-                result["candidate_policy"]["maximum_holding_duration_ms"],
-                7 * 86_400_000_u64
-            );
-            assert_eq!(result["candidate_policy"]["duration_unit"], "days");
-        }
-
-        let mut unchanged_baseline = context.clone();
-        unchanged_baseline["exit_parameter_provenance"]
-            .as_object_mut()
-            .unwrap()
-            .remove("strategy_parameter_specification");
-        let result =
-            run_durable_what_if(&unchanged_baseline, &metadata, &samples, candidate).unwrap();
-        assert_eq!(
-            result["baseline_policy"]["maximum_holding_duration_ms"],
-            baseline_duration_ms
-        );
-        assert_eq!(
-            result["candidate_policy"]["maximum_holding_duration_ms"],
-            baseline_duration_ms
-        );
-
-        let mut effective_policy = context.clone();
-        effective_policy["exit_parameter_provenance"]["maximum_holding_duration"]["effective_ms"] =
-            serde_json::json!(3 * 86_400_000_u64);
-        let result =
-            run_durable_what_if(&effective_policy, &metadata, &samples, candidate).unwrap();
-        assert_eq!(
-            result["baseline_policy"]["maximum_holding_duration_ms"],
-            3 * 86_400_000_u64
-        );
-        assert_eq!(
-            result["baseline_policy"]["maximum_holding_duration_days"],
-            3.0
-        );
-
-        for invalid_days in [Some(16.0), Some(1.5)] {
-            assert!(
-                DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
-                    &context,
-                    &metadata,
-                    "fixture-candidate",
-                    "v1",
-                    candidate,
-                    invalid_days,
-                )
-                .is_none()
-            );
-        }
-        let mut missing_spec = context.clone();
-        missing_spec["exit_parameter_provenance"]
-            .as_object_mut()
-            .unwrap()
-            .remove("strategy_parameter_specification");
-        assert!(
-            DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
-                &missing_spec,
-                &metadata,
-                "fixture-candidate",
-                "v1",
-                candidate,
-                Some(7.0),
-            )
-            .is_none()
-        );
-        let mut invalid_spec = context.clone();
-        invalid_spec["exit_parameter_provenance"]["strategy_parameter_specification"]["maximum_hold_days"]
-            ["step"] = serde_json::json!(0.0);
-        assert!(
-            DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
-                &invalid_spec,
-                &metadata,
-                "fixture-candidate",
-                "v1",
-                candidate,
-                Some(7.0),
-            )
-            .is_none()
-        );
-        let mut invalid_range = context.clone();
-        invalid_range["exit_parameter_provenance"]["strategy_parameter_specification"]["maximum_hold_days"]
-            ["max"] = serde_json::json!(14.5);
-        assert!(
-            DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
-                &invalid_range,
-                &metadata,
-                "fixture-candidate",
-                "v1",
-                candidate,
-                Some(7.0),
-            )
-            .is_none()
-        );
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn durable_what_if_streams_paths_longer_than_the_memory_window() {
-        let (context, mut metadata, mut samples, candidate) = durable_what_if_fixture();
-        let exit_timestamp = context["exit_timestamp_ms"].as_u64().unwrap();
-        let observed_at = exit_timestamp + 4_998_000;
-        let mut quote = samples.last().unwrap().clone();
-        for sequence in (samples.len() as u64 + 1)..=5_000 {
-            let timestamp = exit_timestamp + (sequence - 2) * 1_000;
-            quote["timestamp"] = serde_json::json!(timestamp);
-            quote["sequence"] = serde_json::json!(sequence);
-            quote["source_updated_at_ms"] = serde_json::json!(timestamp - 1);
-            quote["quote_source_cursor"] = serde_json::json!(sequence);
-            quote["quote_source_record_id"] = serde_json::json!(format!("fixture-long-{sequence}"));
-            samples.push(quote.clone());
-        }
-        let mut long_context = context.clone();
-        long_context["horizon_ms"] = serde_json::json!(4_998_000);
-        long_context["observed_at_ms"] = serde_json::json!(observed_at);
-        metadata["sample_count"] = serde_json::json!(samples.len());
-        let result = run_durable_what_if(&long_context, &metadata, &samples, candidate).unwrap();
-        assert_eq!(result["durable_path_sample_count"], 5_000);
-        assert_eq!(result["learning_eligible"], false);
-    }
-
     #[cfg(test)]
     #[test]
     fn versioned_fee_schedule_produces_gross_and_net_executable_excursions() {
@@ -5911,15 +5236,6 @@ pub(crate) mod tests {
         wrong_source["counterfactual_exit_fee_attribution"]["fee_schedules"][0]["source_system"] =
             serde_json::json!("paper_exchange_simulator");
         assert!(parse_observation(&wrong_source, "BTC-USDT", "live-momentum", u64::MAX).is_none());
-        assert!(
-            durable_replay_fee_schedules(
-                &wrong_source["counterfactual_exit_fee_attribution"],
-                "BTC-USDT",
-                "USDT"
-            )
-            .is_none()
-        );
-
         let excursion_quote = sample
             .path
             .iter()
@@ -5968,7 +5284,7 @@ pub(crate) mod tests {
 
     #[cfg(test)]
     #[test]
-    fn raw_fee_source_coverage_accepts_signed_fees_and_compacted_paths() {
+    fn raw_and_compact_path_fee_evidence_is_not_used_by_candle_learning() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
         add_synthetic_fee_schedule_attribution(&mut observation);
         observation["entry_context"]["entry_fill_links"][0]["fee_amount"] =
@@ -5986,7 +5302,7 @@ pub(crate) mod tests {
         assert_eq!(
             raw.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
                 .sample_count,
-            1
+            0
         );
         assert_eq!(
             raw.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
@@ -6022,7 +5338,7 @@ pub(crate) mod tests {
         assert_eq!(
             compact.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
                 .sample_count,
-            1
+            0
         );
         assert_eq!(
             compact.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
@@ -6032,7 +5348,7 @@ pub(crate) mod tests {
 
     #[cfg(test)]
     #[test]
-    fn producer_fee_attribution_shape_counts_compacted_raw_source_coverage() {
+    fn legacy_fee_attribution_does_not_supply_candle_replay_coverage() {
         let schedule = serde_json::json!({
             "source_schema_version":"paper_exchange_financial_evidence:v1",
             "source_event_id":"paper-fee-schedule:fixture-fee-schedule:v1:BTC-USDT",
@@ -6132,7 +5448,7 @@ pub(crate) mod tests {
         assert_eq!(
             assessment.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
                 .sample_count,
-            1
+            0
         );
         assert_eq!(
             assessment.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
@@ -6270,82 +5586,39 @@ pub(crate) mod tests {
 
     #[cfg(test)]
     #[test]
-    fn missing_mismatched_expired_or_unconverted_fees_keep_gross_only_and_block_replay() {
-        let mut base = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
-        let exit_timestamp = base["exit_timestamp_ms"].as_u64().unwrap();
-        base["pre_exit_price_path"] = serde_json::json!([
-            {"timestamp":exit_timestamp - 10_000,"bid":100.10,"ask":100.12},
-            {"timestamp":exit_timestamp - 5_000,"bid":100.60,"ask":100.62}
+    fn legacy_quote_and_fee_paths_are_not_used_for_candle_counterfactuals() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        observation["pre_exit_price_path"] = serde_json::json!([
+            {"timestamp":1,"bid":100.1,"ask":100.2}
         ]);
-        add_synthetic_fee_schedule_attribution(&mut base);
-
-        let mut absent = base.clone();
-        absent
-            .as_object_mut()
-            .unwrap()
-            .remove("counterfactual_exit_fee_attribution");
-        assert_eq!(absent["counterfactual_exit_fee_rate"], 0.001);
-
-        let mut mismatched = base.clone();
-        mismatched["counterfactual_exit_fee_attribution"]["quote_observations"][0]["fee_schedule_version"] =
-            serde_json::json!("v2");
-
-        let mut expired = base.clone();
-        expired["counterfactual_exit_fee_attribution"]["fee_schedules"][0]["effective_to_utc_ms"] =
-            serde_json::json!(exit_timestamp);
-
-        let mut currency_unconverted = base.clone();
-        for quote in
-            currency_unconverted["counterfactual_exit_fee_attribution"]["quote_observations"]
-                .as_array_mut()
-                .unwrap()
-        {
-            quote["fee_currency"] = serde_json::json!("BNB");
-        }
-        let absent_assessment_input = absent.clone();
-
-        for invalid in [absent, mismatched, expired, currency_unconverted] {
-            assert!(
-                parse_observation(&invalid, "BTC-USDT", "live-momentum", u64::MAX).is_none(),
-                "unsupported fee attribution cannot enter net replay: {invalid}"
-            );
-            let gross_path = invalid["pre_exit_price_path"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(parse_quote)
-                .collect::<Option<Vec<_>>>()
-                .unwrap();
-            let (mfe, mae) = gross_executable_excursion_extrema(100.0, 1.0, 1.0, &gross_path)
-                .expect("gross excursion remains available independently");
-            assert!((mfe - 0.60).abs() < 1e-9);
-            assert!((mae - 0.10).abs() < 1e-9);
-        }
-        let gross_only_assessment = unavailable_exit_policy_assessment(
-            std::iter::once(&absent_assessment_input),
+        observation["counterfactual_exit_fee_attribution"] = serde_json::json!({
+            "schema_version":1,
+            "quote_observations":[[1,"legacy","v1","taker",0.001,"USDT"]]
+        });
+        let assessment = unavailable_exit_policy_assessment(
+            std::iter::once(&observation),
             "BTC-USDT",
             "live-momentum",
             u64::MAX,
         );
         assert!(
-            (gross_only_assessment.metrics.values["gross_executable_mfe_percent"] - 0.60).abs()
-                < 1e-9
+            !assessment
+                .metrics
+                .values
+                .contains_key("gross_executable_mfe_percent")
         );
         assert!(
-            (gross_only_assessment.metrics.values["gross_executable_mae_percent"] - 0.10).abs()
-                < 1e-9
-        );
-        assert!(
-            !gross_only_assessment
+            !assessment
                 .metrics
                 .values
                 .contains_key("net_executable_mfe_percent")
         );
-        assert_eq!(
-            gross_only_assessment.metrics.coverage
-                ["counterfactual_exit_fee_schedule_source_coverage_percent"]
-                .sample_count,
-            0
+        assert_eq!(assessment.sample_count, 0);
+        assert!(
+            assessment
+                .metrics
+                .promotion_blockers
+                .contains(&"insufficient_complete_candle_observations".to_owned())
         );
     }
 
@@ -7634,7 +6907,7 @@ pub(crate) mod tests {
 
     #[cfg(test)]
     #[test]
-    fn chronological_replay_requires_adequate_post_exit_path_coverage() {
+    fn legacy_path_coverage_cannot_supply_candle_replay_coverage() {
         let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
         for value in &mut observations {
             value["price_path"] =
@@ -7671,7 +6944,7 @@ pub(crate) mod tests {
             assessment
                 .metrics
                 .promotion_blockers
-                .contains(&"insufficient_complete_executable_path_observations".to_owned())
+                .contains(&"insufficient_complete_candle_observations".to_owned())
         );
     }
 
@@ -7745,5 +7018,192 @@ pub(crate) mod tests {
             "profile-v1",
             7
         ));
+    }
+
+    #[test]
+    fn candle_replay_refuses_ambiguous_same_bar_stop_and_target() {
+        let sample = CandleReplayObservation {
+            event_id: "ambiguous".into(),
+            observed_at_ms: 120_000,
+            exit_timestamp_ms: 60_000,
+            entry_timestamp_ms: 0,
+            entry_price: 100.0,
+            direction: 1.0,
+            entry_fee_percent: 0.01,
+            taker_fee_rate: 0.001,
+            candles: vec![crate::market_history::Candle {
+                timestamp_ms: 60_000,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+            }],
+            baseline: ProfitProtectionParameters {
+                stop_loss_percent: 0.5,
+                take_profit_percent: 0.8,
+                activation_percent: 5.0,
+                giveback_percent: 0.1,
+                minimum_lock_percent: 0.05,
+                trailing_activation_percent: None,
+                trailing_distance_percent: None,
+                breakeven_activation_percent: None,
+            },
+            stop_loss_percent: 0.5,
+            take_profit_percent: 0.8,
+            profile_id: Some("profile".into()),
+            profile_version: Some(1),
+            maximum_holding_duration_days: None,
+        };
+        assert!(candle_replay_return(&sample, sample.baseline, None).is_none());
+    }
+
+    #[test]
+    fn candle_replay_refuses_same_bar_activation_and_giveback_ordering() {
+        let parameters = ProfitProtectionParameters {
+            stop_loss_percent: 0.5,
+            take_profit_percent: 5.0,
+            activation_percent: 0.5,
+            giveback_percent: 0.3,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        let sample = CandleReplayObservation {
+            event_id: "ambiguous-protection".into(),
+            observed_at_ms: 120_000,
+            exit_timestamp_ms: 60_000,
+            entry_timestamp_ms: 0,
+            entry_price: 100.0,
+            direction: 1.0,
+            entry_fee_percent: 0.01,
+            taker_fee_rate: 0.001,
+            candles: vec![crate::market_history::Candle {
+                timestamp_ms: 60_000,
+                open: 100.0,
+                high: 101.0,
+                low: 100.3,
+                close: 100.6,
+            }],
+            baseline: parameters,
+            stop_loss_percent: parameters.stop_loss_percent,
+            take_profit_percent: parameters.take_profit_percent,
+            profile_id: Some("profile".into()),
+            profile_version: Some(1),
+            maximum_holding_duration_days: None,
+        };
+        assert!(candle_replay_return(&sample, parameters, None).is_none());
+    }
+
+    #[test]
+    fn candle_replay_marks_adverse_stop_gaps_at_the_observed_open() {
+        let baseline = ProfitProtectionParameters {
+            stop_loss_percent: 0.5,
+            take_profit_percent: 3.0,
+            activation_percent: 5.0,
+            giveback_percent: 0.2,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        let sample = CandleReplayObservation {
+            event_id: "gap-stop".into(),
+            observed_at_ms: 120_000,
+            exit_timestamp_ms: 60_000,
+            entry_timestamp_ms: 0,
+            entry_price: 100.0,
+            direction: 1.0,
+            entry_fee_percent: 0.01,
+            taker_fee_rate: 0.001,
+            candles: vec![crate::market_history::Candle {
+                timestamp_ms: 60_000,
+                open: 98.0,
+                high: 99.0,
+                low: 97.0,
+                close: 98.5,
+            }],
+            baseline,
+            stop_loss_percent: baseline.stop_loss_percent,
+            take_profit_percent: baseline.take_profit_percent,
+            profile_id: Some("profile".into()),
+            profile_version: Some(1),
+            maximum_holding_duration_days: None,
+        };
+        let result = candle_replay_return(&sample, baseline, None).unwrap();
+        let observed_open = candle_net_percent(&sample, 98.0).unwrap();
+        let skipped_stop_threshold = candle_net_percent(
+            &sample,
+            candle_price_for_net_target(&sample, -baseline.stop_loss_percent).unwrap(),
+        )
+        .unwrap();
+        assert!((result - observed_open).abs() < 1e-9);
+        assert!(result < skipped_stop_threshold);
+    }
+
+    #[test]
+    fn candle_optimizer_finds_a_mark_based_candidate_without_promoting_it_as_executable() {
+        let baseline = ProfitProtectionParameters {
+            stop_loss_percent: 0.5,
+            take_profit_percent: 0.8,
+            activation_percent: 0.15,
+            giveback_percent: 0.10,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        let samples = (0..40)
+            .map(|index| {
+                CandleReplayObservation {
+                    event_id: format!("candle-{index}"),
+                    observed_at_ms: 60_000 * (index + 2),
+                    exit_timestamp_ms: 60_000 * (index + 2),
+                    entry_timestamp_ms: 60_000 * index,
+                    entry_price: 100.0,
+                    direction: 1.0,
+                    entry_fee_percent: 0.01,
+                    taker_fee_rate: 0.001,
+                    // The baseline stop is reached in the first candle. A
+                    // wider stop survives to a later recovery candle; no
+                    // same-bar trigger ordering is required.
+                    candles: vec![
+                        crate::market_history::Candle {
+                            timestamp_ms: 60_000 * (index + 1),
+                            open: 100.0,
+                            high: 100.1,
+                            low: 99.4,
+                            close: 99.8,
+                        },
+                        crate::market_history::Candle {
+                            timestamp_ms: 60_000 * (index + 2),
+                            open: 99.8,
+                            high: 100.3,
+                            low: 99.8,
+                            close: 100.2,
+                        },
+                    ],
+                    baseline,
+                    stop_loss_percent: baseline.stop_loss_percent,
+                    take_profit_percent: baseline.take_profit_percent,
+                    profile_id: Some("profile".into()),
+                    profile_version: Some(1),
+                    maximum_holding_duration_days: None,
+                }
+            })
+            .collect();
+        let evidence = select_candle_exit_policy_from_samples(samples, "live-momentum")
+            .expect("complete deterministic candle evidence produces a candidate assessment");
+        assert!(
+            evidence.parameters != baseline || evidence.maximum_holding_duration_ms.is_some(),
+            "candidate selection changes an exit parameter or holding horizon"
+        );
+        assert!(!evidence.metrics.promotion_eligible);
+        assert!(
+            evidence
+                .metrics
+                .promotion_blockers
+                .contains(&"candle_mark_replay_is_not_executable_evidence".to_owned())
+        );
     }
 }

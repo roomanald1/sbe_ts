@@ -1139,6 +1139,7 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
         FeedbackEvent::TradeOutcome { .. } => (Vec::new(), BTreeMap::new()),
         FeedbackEvent::MissedOpportunityCandidate { .. } => (Vec::new(), BTreeMap::new()),
     };
+    let assignment_receipt = path_free_assignment_receipt(event);
     LearningOutcome {
         observed_at_ms: event_observed_at(event),
         source_event_id: Some(event_parts(event).0.to_owned()),
@@ -1244,7 +1245,99 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
                 .and_then(|lineage| lineage.executable_arm_evidence.clone()),
             FeedbackEvent::MissedOpportunityCandidate { .. } => None,
         },
+        assignment_receipt,
     }
+}
+
+/// Persist exact Scout arm identity and closed-trade reconciliation without
+/// retaining any quote path. This receipt is deliberately insufficient for
+/// executable-price certification; that remains a separate candle-backed gate.
+fn path_free_assignment_receipt(event: &FeedbackEvent) -> Option<crate::PathFreeAssignmentReceipt> {
+    let FeedbackEvent::TradeOutcome {
+        event_id,
+        observed_at_ms,
+        trade_id,
+        opportunity_id,
+        profile_id,
+        profile_version,
+        symbol,
+        net_return_percent,
+        realized_pnl_usd,
+        replay_context: Some(context),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let lineage = context.lineage.as_ref()?;
+    let evidence = lineage.executable_arm_evidence.as_ref()?;
+    let assignment = evidence
+        .actual_fill_disposition
+        .evidence
+        .as_ref()?
+        .get("scout_execution_assignment")?;
+    let reconciliation = lineage.independent_reconciliation.as_ref();
+    let reconciliation_status = reconciliation
+        .map(|receipt| {
+            serde_json::to_value(receipt.status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "invalid".to_owned())
+        })
+        .unwrap_or_else(|| "unavailable".to_owned());
+    Some(crate::PathFreeAssignmentReceipt {
+        schema_version: 1,
+        outcome_event_id: event_id.clone(),
+        observed_at_ms: *observed_at_ms,
+        strategy_source_event_id: lineage.source_event_id.clone(),
+        source_insight_event_id: assignment
+            .get("source_insight_event_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        request_id: assignment
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        opportunity_id: opportunity_id
+            .clone()
+            .or_else(|| lineage.opportunity_id.clone()),
+        trade_id: trade_id.clone().or_else(|| lineage.trade_id.clone()),
+        symbol: symbol.clone(),
+        profile_id: Some(profile_id.clone()),
+        profile_version: profile_version.or(lineage.profile_version),
+        comparison_id: assignment
+            .get("comparison_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        opportunity_cluster_id: assignment
+            .get("opportunity_cluster_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        paired_action_sha256: assignment
+            .get("paired_action_sha256")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        arm_id: assignment
+            .get("arm_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        arm_role: assignment
+            .get("arm_role")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        assignment: assignment.clone(),
+        reconciliation_status,
+        reconciliation_source: reconciliation.map(|receipt| receipt.source.clone()),
+        evidence_epoch_id: reconciliation.map(|receipt| receipt.financial_evidence_epoch.clone()),
+        fees_complete: lineage.fees_complete,
+        execution_costs_complete: context.execution_costs_complete,
+        source_lineage_complete: evidence.is_source_lineage_complete(),
+        synthetic: evidence.synthetic,
+        net_return_percent: net_return_percent
+            .is_finite()
+            .then_some(*net_return_percent),
+        realized_pnl_usd: realized_pnl_usd.is_finite().then_some(*realized_pnl_usd),
+    })
 }
 
 fn trade_learning_context_scope(
@@ -3270,10 +3363,15 @@ pub(crate) mod tests {
             "schema_version":1,"symbol":"BTC-USDT","opportunity_cluster_id":"cluster-1","comparison_id":"comparison-1",
             "arm_id":"arm-1","arm_role":"candidate","signal_timestamp_ms":1,"decision_timestamp_ms":2,"evaluated_timestamp_ms":3,"disposition":"complete",
             "certification_eligible":true,"synthetic":true,"entry_quote":null,"exit_quote":null,
-            "quote_path_evidence":{},
+            "quote_path_evidence":{"symbol":"BTC-USDT","path":[{"timestamp_ms":1,"bid":9.99,"ask":10.01}]},
             "depth_evidence":{"status":"missing"},
             "modeled_fill_eligibility":{"status":"missing"},
-            "actual_fill_disposition":{"status":"missing"},
+            "actual_fill_disposition":{"status":"available","evidence":{"scout_execution_assignment":{
+                "request_id":"request:arm-1","source_insight_event_id":"insights-event:arm-1",
+                "profile_id":"profile","profile_version":4,"comparison_id":"comparison-1",
+                "opportunity_cluster_id":"cluster-1","paired_action_sha256":"sha256:action-1",
+                "arm_id":"arm-1","arm_role":"candidate","action":{"kind":"structural","action_sha256":"sha256:action-1"}
+            }}},
             "fee_evidence":{"status":"missing"},"slippage_evidence":{"status":"missing"},
             "fx_evidence":{"status":"missing"},"exit_trigger_execution":{"status":"missing"},
             "exit_cost_evidence":{"status":"missing"},"blockers":["synthetic_test_evidence"]
@@ -3319,11 +3417,31 @@ pub(crate) mod tests {
             .as_ref()
             .and_then(|lineage| lineage.executable_arm_evidence.as_ref())
             .unwrap();
-        assert_eq!(recovered_evidence, &evidence);
         assert_eq!(
-            recovered_outcome.executable_arm_evidence.as_ref(),
-            Some(&evidence)
+            recovered_evidence.quote_path_evidence,
+            serde_json::Value::Null
         );
+        assert_eq!(
+            recovered_outcome
+                .executable_arm_evidence
+                .as_ref()
+                .unwrap()
+                .quote_path_evidence,
+            serde_json::Value::Null
+        );
+        let receipt = recovered_outcome.assignment_receipt.as_ref().unwrap();
+        assert_eq!(receipt.request_id.as_deref(), Some("request:arm-1"));
+        assert_eq!(
+            receipt.source_insight_event_id.as_deref(),
+            Some("insights-event:arm-1")
+        );
+        assert_eq!(
+            receipt.paired_action_sha256.as_deref(),
+            Some("sha256:action-1")
+        );
+        assert_eq!(receipt.arm_role.as_deref(), Some("candidate"));
+        assert!(receipt.synthetic);
+        assert_eq!(receipt.net_return_percent, Some(0.1));
         assert_eq!(recovered_evidence.comparison_id, "comparison-1");
         assert_eq!(recovered_evidence.arm_id, "arm-1");
         assert!(recovered_evidence.synthetic);
@@ -5662,6 +5780,7 @@ pub(crate) mod tests {
             structure_attribution: None,
             executable_arm_evidence: None,
             lineage: None,
+            assignment_receipt: None,
         };
         let variant = RegisteredProfile {
             profile: StrategyProfile {
@@ -5841,6 +5960,7 @@ pub(crate) mod tests {
                 structure_attribution: None,
                 executable_arm_evidence: None,
                 lineage: None,
+                assignment_receipt: None,
             };
         let profile = |parameters: BTreeMap<String, f64>, outcomes| RegisteredProfile {
             profile: StrategyProfile {
@@ -5959,6 +6079,7 @@ pub(crate) mod tests {
                 structure_attribution: None,
                 executable_arm_evidence: None,
                 lineage: None,
+                assignment_receipt: None,
             })
             .collect();
         let registered = RegisteredProfile {

@@ -14,7 +14,6 @@ import {
   type ExcursionSource,
   type ExcursionView,
   type AutoTraderExcursionsState,
-  type WhatIfParameterName,
 } from '../models/AutoTraderExcursionsModel';
 import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
 import { ClosedExcursionPath } from './OrdersPositionsWidget';
@@ -22,24 +21,12 @@ import { TradeCandleInspector } from './TradeCandleInspector';
 
 const outcomes = new AutoTraderOutcomesModel();
 const tabs: { id: ExcursionView; label: string }[] = [
-  { id: 'what-if', label: 'What-if' },
   { id: 'overview', label: 'Overview' },
   { id: 'continuation', label: 'Continuation' },
   { id: 'transitions', label: 'Transitions' },
   { id: 'sensitivity', label: 'Sensitivity' },
   { id: 'replay', label: 'Trade replay' },
 ];
-const whatIfParameters: { key: WhatIfParameterName; label: string }[] = [
-  { key: 'stop_loss_percent', label: 'Stop loss (%)' },
-  { key: 'take_profit_percent', label: 'Take profit (%)' },
-  { key: 'activation_percent', label: 'Profit activation (%)' },
-  { key: 'giveback_percent', label: 'Giveback (%)' },
-  { key: 'minimum_lock_percent', label: 'Minimum lock (%)' },
-  { key: 'trailing_activation_percent', label: 'Trailing activation (%)' },
-  { key: 'trailing_distance_percent', label: 'Trailing distance (%)' },
-  { key: 'breakeven_activation_percent', label: 'Breakeven activation (%)' },
-];
-
 export function AutoTraderExcursionsWidget() {
   const model = useMemo(() => new AutoTraderExcursionsModel(outcomes), []);
   const state = useBehaviorSnapshot(model.state$);
@@ -180,229 +167,12 @@ export function AutoTraderExcursionsPanel({
               detail: 'Excluded from path metrics',
               tone: 'warning',
             },
-            {
-              label: 'What-if replay',
-              value:
-                state.whatIfReplay.status === 'complete'
-                  ? 'Complete'
-                  : state.whatIfReplay.status === 'loading'
-                    ? 'Running'
-                    : state.whatIfReplay.status === 'not_computed'
-                      ? 'Not computed'
-                      : state.whatIfReplay.status === 'unavailable'
-                        ? 'Unavailable'
-                        : 'Research only',
-              detail:
-                state.whatIfReplay.status === 'complete'
-                  ? 'Historical, learning-ineligible'
-                  : 'Historical replay · research only',
-            },
           ]}
         />
         {panelStatus && (
           <p className="muted" role="status">
             {panelStatus}
           </p>
-        )}
-        {state.view === 'what-if' && (
-          <section
-            className="operator-panel"
-            aria-label="Historical What-if replay controls"
-          >
-            <strong>Alternative exit policy · research only</strong>
-            <p className="muted">
-              Draft values affect this historical replay only. They never write
-              trading settings or Learning evidence; every result is
-              learning-ineligible.
-            </p>
-            <label>
-              Trade
-              <select
-                aria-label="Trade for What-if replay"
-                value={state.selectedTradeId ?? ''}
-                onChange={(event) =>
-                  model.selectTrade(event.target.value || undefined)
-                }
-              >
-                <option value="">Select a trade</option>
-                {state.trades.map((row) => (
-                  <option key={row.id} value={row.id}>
-                    {row.trade.symbol ?? row.id} ·{' '}
-                    {row.stableTradeId ?? 'stable identity unavailable'}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <p className="muted">
-              Candidate policy: {state.whatIfDraft.candidatePolicyId} ·{' '}
-              {state.whatIfDraft.candidatePolicyVersion}
-              {selected?.trade.exitParameterProvenance?.profile_id
-                ? ` · captured policy ${selected.trade.exitParameterProvenance.profile_id} v${selected.trade.exitParameterProvenance.profile_version ?? 'unavailable'}`
-                : ' · captured policy provenance unavailable'}
-            </p>
-            <div className="operator-key-value-list">
-              {whatIfParameters.map(({ key, label }) => (
-                <div key={key}>
-                  <dt>{label}</dt>
-                  <dd>
-                    <input
-                      aria-label={label}
-                      type="number"
-                      step="any"
-                      value={state.whatIfDraft.parameters[key] ?? ''}
-                      onChange={(event) => {
-                        const value = event.currentTarget.value;
-                        model.setWhatIfParameter(
-                          key,
-                          value === '' ? null : Number(value),
-                        );
-                      }}
-                    />
-                  </dd>
-                </div>
-              ))}
-            </div>
-            <label>
-              Maximum hold candidate (days)
-              <input
-                aria-label="Maximum hold candidate in days"
-                type="number"
-                min={state.whatIfDraft.maximumHoldSpec?.minimum}
-                max={state.whatIfDraft.maximumHoldSpec?.maximum}
-                step={state.whatIfDraft.maximumHoldSpec?.step ?? 'any'}
-                disabled={!state.whatIfDraft.maximumHoldSpec}
-                value={state.whatIfDraft.maximumHoldDays ?? ''}
-                onChange={(event) => {
-                  const value = event.currentTarget.value;
-                  model.setWhatIfMaximumHoldDays(
-                    value === '' ? null : Number(value),
-                  );
-                }}
-              />
-            </label>
-            <p className="muted" role="note">
-              {state.whatIfDraft.maximumHoldReason}
-              {' · Captured baseline: '}
-              {selected?.trade.exitParameterProvenance?.maximum_holding_duration
-                ?.selected_days ?? 'Unavailable'}{' '}
-              days. Candidate duration remains a draft replay input.
-            </p>
-            {model.whatIfReadinessReason() && (
-              <p className="muted" role="status">
-                {model.whatIfReadinessReason()}
-              </p>
-            )}
-            <div className="execution-quality-toolbar">
-              {state.whatIfReplay.status === 'loading' ? (
-                <button type="button" onClick={() => model.cancelWhatIf()}>
-                  Cancel replay
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={!model.canRunWhatIf()}
-                  onClick={() => void model.runWhatIf()}
-                >
-                  Run historical What-if
-                </button>
-              )}
-              <span>Research only · Learning ineligible</span>
-            </div>
-            {state.whatIfReplay.status === 'loading' && (
-              <p role="status">Replaying durable historical evidence…</p>
-            )}
-            {state.whatIfReplay.status === 'cancelled' && (
-              <p role="status">{state.whatIfReplay.reason}</p>
-            )}
-            {state.whatIfReplay.status === 'error' && (
-              <p role="alert">{state.whatIfReplay.error}</p>
-            )}
-            {state.whatIfReplay.status === 'unavailable' && (
-              <p role="status">
-                Replay unavailable: {state.whatIfReplay.reason}
-              </p>
-            )}
-            {state.whatIfReplay.status === 'not_computed' && (
-              <p role="status">
-                Replay not computed: {state.whatIfReplay.reason} ·{' '}
-                {state.whatIfReplay.processedSampleCount ?? 'Unavailable'} of{' '}
-                {state.whatIfReplay.totalSampleCount ?? 'Unavailable'} samples
-                processed · cursor{' '}
-                {state.whatIfReplay.afterCursor ?? 'Unavailable'}
-              </p>
-            )}
-            {state.whatIfReplay.result && (
-              <div aria-label="Historical replay result">
-                <h4>Historical replay result · learning-ineligible</h4>
-                <dl
-                  className="operator-metrics"
-                  aria-label="What-if comparison"
-                >
-                  <div className="operator-metric">
-                    <dt className="operator-metric__label">Baseline net</dt>
-                    <dd className="operator-metric__value">
-                      {format(
-                        state.whatIfReplay.result.baselineNetReturnPercent,
-                        '%',
-                      )}
-                    </dd>
-                  </div>
-                  <div className="operator-metric">
-                    <dt className="operator-metric__label">Candidate net</dt>
-                    <dd className="operator-metric__value">
-                      {format(
-                        state.whatIfReplay.result.candidateNetReturnPercent,
-                        '%',
-                      )}
-                    </dd>
-                  </div>
-                  <div className="operator-metric">
-                    <dt className="operator-metric__label">
-                      Candidate − baseline
-                    </dt>
-                    <dd className="operator-metric__value">
-                      {format(
-                        state.whatIfReplay.result.deltaNetReturnPercent,
-                        '%',
-                      )}
-                    </dd>
-                  </div>
-                </dl>
-                <p>
-                  Candidate exit:{' '}
-                  {state.whatIfReplay.result.candidateExit.reason}
-                  {' · '}
-                  {new Date(
-                    state.whatIfReplay.result.candidateExit.timestampMs,
-                  ).toLocaleString()}
-                  {' · '}
-                  {quote(state.whatIfReplay.result.candidateExit.price)}
-                </p>
-                <p className="muted">
-                  {state.whatIfReplay.result.durablePathSampleCount} durable
-                  samples ·{' '}
-                  {state.whatIfReplay.result.feeScheduleVersions.length} fee
-                  schedule records · {state.whatIfReplay.result.scope} ·
-                  learning eligible: no
-                </p>
-                <p>
-                  Baseline maximum hold:{' '}
-                  {state.whatIfReplay.result
-                    .baselineMaximumHoldingDurationDays !== undefined
-                    ? `${state.whatIfReplay.result.baselineMaximumHoldingDurationDays} days`
-                    : state.whatIfReplay.result
-                          .baselineMaximumHoldingDurationMs === undefined
-                      ? 'Unavailable'
-                      : `${(state.whatIfReplay.result.baselineMaximumHoldingDurationMs / 86_400_000).toFixed(3)} days`}
-                  {' · Candidate maximum hold: '}
-                  {state.whatIfReplay.result
-                    .candidateMaximumHoldingDurationDays === undefined
-                    ? 'Unavailable'
-                    : `${state.whatIfReplay.result.candidateMaximumHoldingDurationDays} days`}
-                </p>
-              </div>
-            )}
-          </section>
         )}
         {state.view === 'overview' && (
           <>
@@ -959,40 +729,6 @@ export function AutoTraderExcursionsPanel({
                   <p role="status">
                     Lifetime MFE/MAE evidence is unavailable; sampled path
                     values are not substituted.
-                  </p>
-                )}
-                {selectedPath.replayEligibility ? (
-                  <p
-                    role="status"
-                    data-replay-eligibility={
-                      selectedPath.replayEligibility.status
-                    }
-                  >
-                    Replay eligibility:{' '}
-                    {selectedPath.replayEligibility.status === 'eligible'
-                      ? 'eligible for finer-resolution replay'
-                      : selectedPath.replayEligibility.status ===
-                          'ineligible_coarse_sampling'
-                        ? 'ineligible: coarse samples are lifetime context, not finer-resolution policy replay'
-                        : selectedPath.replayEligibility.status === 'incomplete'
-                          ? 'incomplete: policy replay is unavailable'
-                          : 'unavailable: policy replay eligibility is not established'}
-                    {' · maximum gap '}
-                    {selectedPath.replayEligibility.maximumObservedGapMs ===
-                    undefined
-                      ? 'Unavailable'
-                      : `${selectedPath.replayEligibility.maximumObservedGapMs.toLocaleString()} ms`}
-                    {'; required ≤ '}
-                    {selectedPath.replayEligibility.requiredMaximumGapMs.toLocaleString()}
-                    {' ms'}
-                    {selectedPath.replayEligibility.reason
-                      ? ` · ${selectedPath.replayEligibility.reason}`
-                      : ''}
-                  </p>
-                ) : (
-                  <p role="status">
-                    Replay eligibility unavailable; do not infer
-                    finer-resolution policy replay from lifetime coverage.
                   </p>
                 )}
                 {selectedPath.horizonCoverage?.length ? (

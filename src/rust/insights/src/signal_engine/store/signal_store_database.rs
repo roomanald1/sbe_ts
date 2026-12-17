@@ -91,6 +91,7 @@ impl SignalStore {
              CREATE INDEX IF NOT EXISTS structure_closed_candle_tail_order
                ON structure_closed_candle_tail(symbol, closed_bar_epoch, closed_bar_cursor);",
         )?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS scout_compact_checkpoints (decision_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL); CREATE TRIGGER IF NOT EXISTS scout_compact_cleanup AFTER DELETE ON scout_path_registrations BEGIN DELETE FROM scout_compact_checkpoints WHERE decision_id=OLD.decision_id; END;")?;
         // Active path accumulators live only in this process's SignalEngine.
         // After reopening the durable store they cannot be resumed as a
         // continuous capture, so preserve their identity and samples while

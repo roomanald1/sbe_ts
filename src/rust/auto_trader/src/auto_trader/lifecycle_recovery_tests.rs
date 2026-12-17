@@ -2393,61 +2393,34 @@ async fn learning_json_request(
 }
 
 #[tokio::test]
-async fn fee_complete_learning_optimizer_snapshot_changes_autotrader_decision_parameters() {
+async fn quote_path_only_learning_snapshot_cannot_change_autotrader_decision_parameters() {
     let snapshot_json = learning::test_support::fee_complete_exit_policy_decision_snapshot().await;
     let snapshot: strategy::LearnedProfileSnapshot = serde_json::from_value(snapshot_json.clone())
         .expect("Learning returns the production snapshot DTO");
-    let policy = snapshot
-        .exit_protection_policies
+    let baseline_profile = snapshot
+        .profiles
         .iter()
-        .find(|policy| {
-            policy.symbol == "BTC-USDT"
-                && policy.strategy == "live-momentum"
-                && policy.profile_id.as_deref() == Some("synthetic-profile-v1")
-        })
-        .cloned()
-        .unwrap_or_else(|| {
-            panic!("fee-complete evidence has no published policy; snapshot={snapshot_json}")
-        });
-    assert_eq!(policy.sample_count, 40);
-    assert!(policy.stop_loss_percent.is_some() || policy.take_profit_percent.is_some());
-    assert!(
-        valid_exit_protection_policy(&policy, current_time_ms()),
-        "Learning-generated policy must satisfy the unchanged AutoTrader validation gates: {policy:?}"
-    );
+        .find(|profile| profile.profile_id == "synthetic-profile-v1")
+        .expect("baseline profile remains present without a promoted policy")
+        .clone();
+    assert!(snapshot.exit_protection_policies.is_empty(), "{snapshot_json}");
+    assert!(snapshot.exit_policy_assessments.iter().any(|assessment| {
+        assessment.profile_id.as_deref() == Some("synthetic-profile-v1")
+            && assessment.status == "insufficient_evidence"
+            && !assessment.metrics.promotion_eligible
+    }));
 
     let state = benchmark_precomputed_ingress_state("learning-excursion-policy-handoff");
     let api = AutoTraderSocketApi::for_test_state(state.clone());
     api.apply_learning_snapshot(snapshot).await;
     let settings = state.settings.lock().await.clone();
-    let stored = settings
-        .learned_exit_protection_policies
-        .get(&exit_protection_policy_key(
-            "BTC-USDT",
-            "live-momentum",
-            "synthetic-profile-v1",
-            1,
-        ))
-        .expect("AutoTrader's production snapshot consumer stores the validated policy");
-    assert_eq!(stored.sample_count, 40);
-    assert_eq!(stored.stop_loss_percent, policy.stop_loss_percent);
-    assert_eq!(stored.take_profit_percent, policy.take_profit_percent);
+    assert!(settings.learned_exit_protection_policies.is_empty());
     persist_settings_snapshot(&state.settings_path, &settings)
-        .expect("validated Learning policy is persisted with AutoTrader settings");
+        .expect("Learning's unavailable candle evidence is persisted with AutoTrader settings");
     let restored = read_settings_database(&state.settings_path)
         .expect("AutoTrader policy database can be reopened")
         .expect("persisted settings exist");
-    let restored_policy = restored
-        .learned_exit_protection_policies
-        .get(&exit_protection_policy_key(
-            "BTC-USDT",
-            "live-momentum",
-            "synthetic-profile-v1",
-            1,
-        ))
-        .expect("recovered settings preserve the optimizer output");
-    assert_eq!(restored_policy.sample_count, 40);
-    assert_eq!(restored_policy.stop_loss_percent, policy.stop_loss_percent);
+    assert!(restored.learned_exit_protection_policies.is_empty());
     let _ = std::fs::remove_file(&state.settings_path);
     let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-shm"));
@@ -2458,59 +2431,16 @@ async fn fee_complete_learning_optimizer_snapshot_changes_autotrader_decision_pa
         .strategy_decision
         .as_ref()
         .expect("decision metadata is present");
-    assert_eq!(decision["exit_policy_profile_id"], "synthetic-profile-v1");
-    assert_eq!(decision["exit_policy_profile_version"], 1);
     let parameters = signal_strategy_parameters(&signal);
-    if let Some(stop) = policy.stop_loss_percent {
-        assert_eq!(parameters["stop_loss_percent"], stop);
-    }
-    if let Some(target) = policy.take_profit_percent {
-        assert_eq!(parameters["take_profit_percent"], target);
-    }
-
-    let negative_json =
-        learning::test_support::fee_complete_negative_exit_policy_decision_snapshot().await;
-    let negative: strategy::LearnedProfileSnapshot =
-        serde_json::from_value(negative_json).expect("negative Learning snapshot is typed");
-    assert!(negative.exit_protection_policies.is_empty());
-    assert!(negative.exit_policy_assessments.iter().any(|assessment| {
-        assessment.profile_id.as_deref() == Some("synthetic-profile-v1")
-            && assessment.status == "candidate_rejected"
-            && !assessment.metrics.promotion_eligible
-    }));
-    let negative_profile = negative
-        .profiles
-        .iter()
-        .find(|profile| profile.profile_id == "synthetic-profile-v1")
-        .expect("the baseline profile remains in the Learning snapshot")
-        .clone();
-    let negative_state = benchmark_precomputed_ingress_state("learning-excursion-negative-handoff");
-    let negative_api = AutoTraderSocketApi::for_test_state(negative_state.clone());
-    negative_api.apply_learning_snapshot(negative).await;
-    let negative_settings = negative_state.settings.lock().await.clone();
-    assert!(
-        negative_settings
-            .learned_exit_protection_policies
-            .is_empty()
-    );
-    let mut negative_signal = profile_exit_signal("BTC-USDT", "live-momentum", current_time_ms());
-    inject_learned_parameters(&negative_settings, &mut negative_signal);
-    let rejected_parameters = signal_strategy_parameters(&negative_signal);
     assert_eq!(
-        rejected_parameters["stop_loss_percent"],
-        negative_profile.parameters["stop_loss_percent"]
+        parameters["stop_loss_percent"],
+        baseline_profile.parameters["stop_loss_percent"]
     );
     assert_eq!(
-        rejected_parameters["take_profit_percent"],
-        negative_profile.parameters["take_profit_percent"]
+        parameters["take_profit_percent"],
+        baseline_profile.parameters["take_profit_percent"]
     );
-    assert!(
-        negative_signal
-            .strategy_decision
-            .as_ref()
-            .is_none_or(|decision| decision.get("exit_policy_profile_id").is_none()),
-        "negative holdout evidence must not change a subsequent AutoTrader decision"
-    );
+    assert!(decision.get("exit_policy_profile_id").is_none());
 }
 
 #[tokio::test]
@@ -13526,6 +13456,7 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
             "strategy":strategy_name,
             "reason":"take-profit",
             "side":"sell",
+            "direction":1.0,
             "exit_timestamp_ms":exit_timestamp_ms,
             "observed_at_ms":observed_at_ms,
             "horizon_ms":horizon_ms,
@@ -13657,69 +13588,25 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
                 && assessment["profile_id"] == profile_id
                 && assessment["profile_version"] == 1
         })
-        .expect("Learning reports the exact profile's replay eligibility");
+        .expect("Learning reports the exact profile's candle eligibility");
     let path_responses = path_responder
         .responses
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    for response in &path_responses {
-        for row in response["samples"].as_array().unwrap() {
-            assert_eq!(
-                row["sample"]["fee_schedule_reference"]["schedule_event"]["fee_schedule_id"],
-                "fixture-fee-schedule",
-                "the durable path page preserves exact quote fee schedule identity"
-            );
-        }
-    }
-    assert!(
-        path_responses.len() >= 6,
-        "capture and evaluation refetch pages"
-    );
-    assert_eq!(
-        path_responses[0], path_responses[4],
-        "pre-exit refetch is stable"
-    );
-    assert_eq!(
-        path_responses[1], path_responses[5],
-        "post-exit refetch is stable"
-    );
+    assert!(path_responses.is_empty(), "Learning must not fetch quote paths");
     assert_eq!(accepted, 2, "both raw observations were durably accepted");
     assert_eq!(
-        assessment["sample_count"], 1,
-        "the interrupted path is excluded; assessment={assessment}"
+        assessment["sample_count"], 0,
+        "quote-path-only observations cannot enter the candle optimizer; assessment={assessment}"
     );
     assert_eq!(assessment["status"], "insufficient_evidence");
-    assert_eq!(
-        assessment["metrics"]["coverage"]["executable_path_source_coverage_percent"]["sample_count"],
-        1
-    );
-    assert_eq!(
-        assessment["metrics"]["values"]["executable_path_source_coverage_percent"],
-        50.0
-    );
-    assert_eq!(
-        assessment["metrics"]["coverage"]["counterfactual_exit_fee_schedule_source_coverage_percent"]
-            ["sample_count"],
-        2,
-        "both source-complete schedule attestations are counted even though one observation has interrupted path continuity"
-    );
-    assert_eq!(
-        assessment["metrics"]["coverage"]["net_executable_mfe_percent"]["sample_count"], 1,
-        "one continuous cost-complete path remains visible while aggregate policy metrics are withheld"
-    );
-    assert!(
-        !assessment["metrics"]["values"]
-            .get("net_executable_mfe_percent")
-            .is_some(),
-        "a single deterministic observation must not be presented as a policy metric"
-    );
     assert!(
         assessment["metrics"]["promotion_blockers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|blocker| blocker == "insufficient_complete_executable_path_observations")
+            .any(|blocker| blocker == "insufficient_complete_candle_observations")
     );
     assert!(
         snapshot["exit_protection_policies"]
@@ -13732,26 +13619,7 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
         .requests
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(
-        requests.len() >= 6,
-        "capture and evaluation refetch durable pages"
-    );
-    for path in requests.iter() {
-        assert!(path.starts_with("/positions/auto-trader/trade-price-path?"));
-        assert!(
-            path.contains("trade_id=fixture-trade-1") || path.contains("trade_id=fixture-trade-2")
-        );
-    }
-    assert!(
-        requests
-            .iter()
-            .any(|path| path.contains("event_id=exit-timing%3Afixture-trade-1"))
-    );
-    assert!(
-        requests
-            .iter()
-            .any(|path| path.contains("event_id=exit-timing%3Afixture-trade-2"))
-    );
+    assert!(requests.is_empty(), "Learning must operate without AutoTrader path access");
 
     let _ = std::fs::remove_file(&snapshot_path);
     let _ = std::fs::remove_file(snapshot_path.with_extension("sqlite-wal"));

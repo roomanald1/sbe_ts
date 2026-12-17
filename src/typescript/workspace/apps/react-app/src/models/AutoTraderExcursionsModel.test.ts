@@ -6,10 +6,7 @@ import {
   AutoTraderExcursionsModel,
   EXCURSION_EVIDENCE_NOTICE,
   excursionPanelStatus,
-  WHAT_IF_CANDIDATE_POLICY_ID,
-  WHAT_IF_CANDIDATE_POLICY_VERSION,
   parseTradePricePathPage,
-  type TradePricePathPage,
 } from './AutoTraderExcursionsModel';
 import type { AutoTraderOutcome } from './AutoTraderOutcomesModel';
 
@@ -33,10 +30,6 @@ test('discloses surfaced records are non-empirical and bars performance or promo
 });
 
 test('each research panel reports its own evidence limits without synthetic results', () => {
-  assert.match(
-    excursionPanelStatus('what-if', 24, 0, 0),
-    /research-only historical replay/i,
-  );
   assert.match(
     excursionPanelStatus('continuation', 24, 0, 0),
     /no post-exit observation/,
@@ -111,7 +104,6 @@ test('projects source-backed complete paths and leaves incomplete metrics unavai
     model.state$.value.trades.find((t) => t.id === 'partial')?.grossMfePercent,
     undefined,
   );
-  assert.equal(model.state$.value.whatIfAvailable, true);
   model.stop();
   assert.deepEqual(f.counts(), [1, 1]);
 });
@@ -162,12 +154,7 @@ test('marks retained path snapshots stale after age or refresh failure and clear
     },
   });
   const f = fixture([open]);
-  const model = new AutoTraderExcursionsModel(
-    f.source,
-    undefined,
-    undefined,
-    () => nowMs,
-  );
+  const model = new AutoTraderExcursionsModel(f.source, undefined, () => nowMs);
   model.start();
 
   assert.equal(
@@ -329,7 +316,7 @@ test('parses canonical chronological path samples and keeps incomplete history i
   );
 });
 
-test('keeps lifetime excursion completeness separate from coarse-sampled replay eligibility', () => {
+test('keeps lifetime excursion completeness separate from horizon coverage', () => {
   const payload = {
     schema_version: 1,
     trade_id: 'lifetime-trade',
@@ -369,13 +356,6 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
         { threshold_type: 'stop_loss', timestamp_ms: 1_000 },
       ],
     },
-    replay_eligibility: {
-      status: 'ineligible_coarse_sampling',
-      required_maximum_gap_ms: 1_000,
-      maximum_observed_gap_ms: 60_000,
-      reason:
-        'Coarse lifetime tail is not eligible for finer-resolution replay.',
-    },
     horizon_coverage: [
       {
         horizon: 'fine_0_30m',
@@ -413,8 +393,6 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
     ),
     [1_000, 2_000],
   );
-  assert.equal(page.replayEligibility?.status, 'ineligible_coarse_sampling');
-  assert.equal(page.replayEligibility?.maximumObservedGapMs, 60_000);
   assert.equal(page.capturePolicy?.fineIntervalMs, 1_000);
   assert.equal(page.capturePolicy?.coarseIntervalMs, 60_000);
   assert.deepEqual(
@@ -434,19 +412,6 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
     page.horizonCoverage?.[1]?.offsetEndMs,
     15 * 24 * 60 * 60 * 1_000,
   );
-  const replayUnavailable = parseTradePricePathPage(
-    {
-      ...payload,
-      replay_eligibility: {
-        status: 'unavailable',
-        required_maximum_gap_ms: 1_000,
-        maximum_observed_gap_ms: 60_000,
-        reason: 'entry_timestamp_unavailable',
-      },
-    },
-    'lifetime-trade',
-  );
-  assert.equal(replayUnavailable?.replayEligibility?.status, 'unavailable');
   const unknownEntry = parseTradePricePathPage(
     {
       ...payload,
@@ -463,12 +428,6 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
         complete: false,
         threshold_crossings: [],
         missing_reasons: ['lifetime_event_summary_unavailable'],
-      },
-      replay_eligibility: {
-        status: 'unavailable',
-        required_maximum_gap_ms: 1_000,
-        maximum_observed_gap_ms: null,
-        reason: 'no_durable_path',
       },
       horizon_coverage: [
         {
@@ -487,11 +446,6 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
     'lifetime-trade',
   );
   assert.equal(unknownEntry?.lifetimeExcursionEvidence?.complete, false);
-  assert.equal(unknownEntry?.replayEligibility?.status, 'unavailable');
-  assert.equal(
-    unknownEntry?.replayEligibility?.maximumObservedGapMs,
-    undefined,
-  );
   assert.equal(unknownEntry?.horizonCoverage?.[0]?.offsetStartMs, undefined);
   assert.deepEqual(unknownEntry?.horizonCoverage?.[0]?.missingReasons, [
     'entry_timestamp_unavailable',
@@ -724,415 +678,4 @@ test('repeated activation is idempotent and source updates reproject', () => {
   model.stop();
   model.stop();
   assert.deepEqual(f.counts(), [1, 1]);
-});
-
-function whatIfTrade(
-  id = 'what-if-trade',
-  withLineage = true,
-  withHoldSpec = true,
-): AutoTraderOutcome {
-  return row(id, {
-    exitParameterProvenance: withLineage
-      ? {
-          profile_id: 'captured-profile-7',
-          profile_version: 3,
-          stop_loss: { selected_percent: 0.5 },
-          take_profit: { selected_percent: 1.25 },
-          profit_protection: {
-            activation_percent: 0.4,
-            giveback_percent: 0.2,
-            minimum_lock_percent: 0.05,
-          },
-          trailing_protection: {
-            activation_percent: 0.6,
-            distance_percent: 0.15,
-          },
-          breakeven_protection: { activation_percent: 0.3 },
-          maximum_holding_duration: { selected_days: 3 },
-          ...(withHoldSpec
-            ? {
-                strategy_parameter_specification: {
-                  schema_version: 1,
-                  maximum_hold_days: {
-                    key: 'maximum_hold_days',
-                    min: 1,
-                    max: 30,
-                    default: 10,
-                    step: 0.5,
-                    unit: 'days',
-                  },
-                },
-              }
-            : {}),
-        }
-      : undefined,
-  });
-}
-
-function whatIfCompletePayload(tradeId: string) {
-  return {
-    schema_version: 1,
-    status: 'complete',
-    scope: 'research_only_historical_what_if',
-    duration_unit: 'days',
-    learning_eligible: false,
-    trade_id: tradeId,
-    durable_path_sample_count: 42,
-    baseline_replay_net_return_percent: 0.12,
-    candidate_replay_net_return_percent: 0.2,
-    candidate_minus_baseline_net_return_percent: 0.08,
-    candidate_exit: {
-      timestamp_ms: 10_000,
-      price: 102.5,
-      reason: 'take_profit',
-      quote_source_system: 'paper_exchange.market_data_cache',
-      quote_source_epoch: 'pex-epoch-5',
-      quote_source_cursor: 77,
-      quote_source_record_id: 'quote-77',
-    },
-    baseline_policy: {
-      maximum_holding_duration_days: 3,
-      maximum_holding_duration_ms: 259_200_000,
-    },
-    candidate_policy: {
-      maximum_holding_duration_days: 3,
-      maximum_holding_duration_ms: 259_200_000,
-    },
-    fee_schedule_versions: [{ fee_schedule_id: 'pex-taker-v2' }],
-  };
-}
-
-function seedReplayEligiblePath(
-  model: AutoTraderExcursionsModel,
-  tradeId: string,
-) {
-  const selected = model.state$.value.trades.find(
-    (item) => item.id === tradeId,
-  );
-  assert.ok(selected?.stableTradeId);
-  model.state$.next({
-    ...model.state$.value,
-    pathTradeId: tradeId,
-    pathPage: {
-      tradeId: selected.stableTradeId,
-      coverageStatus: 'complete',
-      historyComplete: true,
-      totalSampleCount: 2,
-      samples: [],
-      segments: [],
-      missingReasons: [],
-      hasMore: false,
-      capturePolicy: {
-        fineIntervalMs: 1_000,
-        fineWindowMs: 1_800_000,
-        coarseIntervalMs: 60_000,
-        coarseAfterMs: 1_800_000,
-        eventDrivenExtrema: true,
-        eventDrivenThresholdCrossings: true,
-      },
-      lifetimeExcursionEvidence: {
-        grossMfePercent: 0.42,
-        grossMaePercent: -0.18,
-        eventSampleCount: 2,
-        eventMaximumGapMs: 1_000,
-        complete: true,
-        thresholdCrossings: [],
-        missingReasons: [],
-      },
-      replayEligibility: {
-        status: 'eligible',
-        requiredMaximumGapMs: 1_000,
-        maximumObservedGapMs: 1_000,
-      },
-    } satisfies TradePricePathPage,
-  });
-}
-
-test('runs a research-only What-if request from captured policy inputs and parses complete evidence', async () => {
-  const f = fixture([whatIfTrade()]);
-  let requestedPath = '';
-  let requestBody: Record<string, unknown> | undefined;
-  const model = new AutoTraderExcursionsModel(
-    f.source,
-    undefined,
-    async (path, body) => {
-      requestedPath = path;
-      requestBody = body as Record<string, unknown>;
-      return new Response(
-        JSON.stringify(whatIfCompletePayload('what-if-trade')),
-      );
-    },
-  );
-  model.start();
-  model.selectTrade('what-if-trade');
-  assert.equal(
-    model.canRunWhatIf(),
-    false,
-    'replay eligibility has not loaded',
-  );
-  seedReplayEligiblePath(model, 'what-if-trade');
-  assert.equal(model.canRunWhatIf(), true);
-  assert.deepEqual(model.state$.value.whatIfDraft.parameters, {
-    stop_loss_percent: 0.5,
-    take_profit_percent: 1.25,
-    activation_percent: 0.4,
-    giveback_percent: 0.2,
-    minimum_lock_percent: 0.05,
-    trailing_activation_percent: 0.6,
-    trailing_distance_percent: 0.15,
-    breakeven_activation_percent: 0.3,
-  });
-  assert.equal(model.state$.value.whatIfDraft.maximumHoldDays, 3);
-  assert.deepEqual(model.state$.value.whatIfDraft.maximumHoldSpec, {
-    minimum: 1,
-    maximum: 30,
-    default: 10,
-    step: 0.5,
-    unit: 'days',
-  });
-  await model.runWhatIf();
-  assert.equal(
-    requestedPath,
-    '/positions/auto-trader/trade-price-path/what-if',
-  );
-  assert.equal(requestBody?.trade_id, 'what-if-trade');
-  assert.equal(requestBody?.candidate_policy_id, WHAT_IF_CANDIDATE_POLICY_ID);
-  assert.equal(
-    requestBody?.candidate_policy_version,
-    WHAT_IF_CANDIDATE_POLICY_VERSION,
-  );
-  assert.equal(
-    (requestBody?.candidate_parameters as Record<string, unknown>)
-      .stop_loss_percent,
-    0.5,
-  );
-  assert.equal(requestBody?.candidate_maximum_holding_duration_days, 3);
-  assert.equal(model.state$.value.whatIfReplay.status, 'complete');
-  assert.equal(
-    model.state$.value.whatIfReplay.result?.deltaNetReturnPercent,
-    0.08,
-  );
-  assert.equal(model.state$.value.whatIfReplay.result?.learningEligible, false);
-  assert.equal(
-    model.state$.value.whatIfReplay.result?.baselineMaximumHoldingDurationDays,
-    3,
-  );
-  assert.equal(
-    model.state$.value.whatIfReplay.result?.baselineMaximumHoldingDurationMs,
-    259_200_000,
-  );
-  assert.equal(
-    model.state$.value.whatIfReplay.result?.candidateMaximumHoldingDurationDays,
-    3,
-  );
-  assert.equal(
-    f.state$.value.rows[0]?.exitParameterProvenance?.stop_loss
-      ?.selected_percent,
-    0.5,
-    'draft replay must not modify captured source settings',
-  );
-  model.stop();
-});
-
-test('blocks What-if replay when stable identity or captured policy lineage is missing', async () => {
-  let requests = 0;
-  const f = fixture([whatIfTrade('missing-lineage', false)]);
-  const model = new AutoTraderExcursionsModel(f.source, undefined, async () => {
-    requests++;
-    return new Response('{}');
-  });
-  model.start();
-  model.selectTrade('missing-lineage');
-  assert.equal(model.canRunWhatIf(), false);
-  assert.match(model.whatIfReadinessReason() ?? '', /Captured policy lineage/);
-  await model.runWhatIf();
-  assert.equal(requests, 0);
-  assert.equal(model.state$.value.whatIfReplay.status, 'unavailable');
-  model.stop();
-});
-
-test('blocks What-if replay for lifetime-complete trades with a coarse sampled tail', async () => {
-  let requests = 0;
-  const f = fixture([whatIfTrade()]);
-  const model = new AutoTraderExcursionsModel(f.source, undefined, async () => {
-    requests++;
-    return new Response('{}');
-  });
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  const state = model.state$.value;
-  assert.ok(state.pathPage);
-  model.state$.next({
-    ...state,
-    pathPage: {
-      ...state.pathPage,
-      historyComplete: true,
-      replayEligibility: {
-        status: 'ineligible_coarse_sampling',
-        requiredMaximumGapMs: 1_000,
-        maximumObservedGapMs: 60_000,
-        reason:
-          'Coarse lifetime tail is not eligible for finer-resolution replay.',
-      },
-    },
-  });
-  assert.equal(model.canRunWhatIf(), false);
-  assert.match(model.whatIfReadinessReason() ?? '', /Coarse lifetime tail/);
-  await model.runWhatIf();
-  assert.equal(requests, 0);
-  assert.equal(model.state$.value.whatIfReplay.status, 'unavailable');
-  model.stop();
-});
-
-test('fails closed when source eligibility contradicts the observed path gap', async () => {
-  let requests = 0;
-  const f = fixture([whatIfTrade()]);
-  const model = new AutoTraderExcursionsModel(f.source, undefined, async () => {
-    requests++;
-    return new Response('{}');
-  });
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  const state = model.state$.value;
-  assert.ok(state.pathPage);
-  model.state$.next({
-    ...state,
-    pathPage: {
-      ...state.pathPage,
-      replayEligibility: {
-        status: 'eligible',
-        requiredMaximumGapMs: 1_000,
-        maximumObservedGapMs: 60_000,
-      },
-    },
-  });
-  assert.equal(model.canRunWhatIf(), false);
-  assert.match(
-    model.whatIfReadinessReason() ?? '',
-    /conflicts with the observed maximum gap/,
-  );
-  await model.runWhatIf();
-  assert.equal(requests, 0);
-  model.stop();
-});
-
-test('keeps maximum-hold candidate blank and disabled when captured schema bounds are missing', () => {
-  const f = fixture([whatIfTrade('no-hold-spec', true, false)]);
-  const model = new AutoTraderExcursionsModel(f.source);
-  model.start();
-  model.selectTrade('no-hold-spec');
-  assert.equal(model.state$.value.whatIfDraft.maximumHoldDays, null);
-  assert.equal(model.state$.value.whatIfDraft.maximumHoldSpec, undefined);
-  assert.match(
-    model.state$.value.whatIfDraft.maximumHoldReason,
-    /captured schema-1 maximum_hold_days bounds are unavailable/i,
-  );
-  model.stop();
-});
-
-test('rejects candidate maximum hold values outside the captured step grid', async () => {
-  let requests = 0;
-  const f = fixture([whatIfTrade()]);
-  const model = new AutoTraderExcursionsModel(f.source, undefined, async () => {
-    requests++;
-    return new Response(JSON.stringify(whatIfCompletePayload('what-if-trade')));
-  });
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  model.setWhatIfMaximumHoldDays(3.25);
-  assert.equal(model.canRunWhatIf(), false);
-  assert.match(model.whatIfReadinessReason() ?? '', /bounds and step/);
-  await model.runWhatIf();
-  assert.equal(requests, 0);
-  assert.equal(model.state$.value.whatIfReplay.status, 'unavailable');
-  model.stop();
-});
-
-test('preserves backend unavailability when durable lineage cannot be replayed', async () => {
-  const f = fixture([whatIfTrade()]);
-  const model = new AutoTraderExcursionsModel(
-    f.source,
-    undefined,
-    async () =>
-      new Response(
-        JSON.stringify({
-          schema_version: 1,
-          status: 'unavailable',
-          trade_id: 'what-if-trade',
-          reason: 'replay_input_lineage_incomplete_or_invalid',
-        }),
-      ),
-  );
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  await model.runWhatIf();
-  assert.equal(model.state$.value.whatIfReplay.status, 'unavailable');
-  assert.equal(
-    model.state$.value.whatIfReplay.reason,
-    'replay_input_lineage_incomplete_or_invalid',
-  );
-  model.stop();
-});
-
-test('surfaces bounded not_computed replay progress without treating it as a result', async () => {
-  const f = fixture([whatIfTrade()]);
-  const model = new AutoTraderExcursionsModel(
-    f.source,
-    undefined,
-    async () =>
-      new Response(
-        JSON.stringify({
-          schema_version: 1,
-          status: 'not_computed',
-          learning_eligible: false,
-          trade_id: 'what-if-trade',
-          reason: 'replay_time_budget_exceeded',
-          processed_sample_count: 500,
-          total_sample_count: 800,
-          after_timestamp_ms: 1234,
-          after_cursor: 501,
-        }),
-      ),
-  );
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  await model.runWhatIf();
-  assert.equal(model.state$.value.whatIfReplay.status, 'not_computed');
-  assert.equal(model.state$.value.whatIfReplay.processedSampleCount, 500);
-  assert.equal(model.state$.value.whatIfReplay.totalSampleCount, 800);
-  assert.equal(model.state$.value.whatIfReplay.afterCursor, 501);
-  assert.equal(model.state$.value.whatIfReplay.result, undefined);
-  model.stop();
-});
-
-test('cancellation prevents a late What-if response from replacing current state', async () => {
-  const f = fixture([whatIfTrade()]);
-  let resolveResponse: ((response: Response) => void) | undefined;
-  const model = new AutoTraderExcursionsModel(
-    f.source,
-    undefined,
-    () =>
-      new Promise((resolve) => {
-        resolveResponse = resolve;
-      }),
-  );
-  model.start();
-  model.selectTrade('what-if-trade');
-  seedReplayEligiblePath(model, 'what-if-trade');
-  const request = model.runWhatIf();
-  assert.equal(model.state$.value.whatIfReplay.status, 'loading');
-  model.cancelWhatIf();
-  assert.equal(model.state$.value.whatIfReplay.status, 'cancelled');
-  resolveResponse?.(
-    new Response(JSON.stringify(whatIfCompletePayload('what-if-trade'))),
-  );
-  await request;
-  assert.equal(model.state$.value.whatIfReplay.status, 'cancelled');
-  assert.equal(model.state$.value.whatIfReplay.result, undefined);
-  model.stop();
 });

@@ -3370,7 +3370,7 @@ impl ScoutCoordinator {
         &self,
         request_id: &str,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
-        let outcomes = self
+        let mut outcomes = self
             .fetch_complete_replay_outcomes(&format!("{request_id}:outcomes"))
             .await?;
         if !(200..300).contains(&outcomes.status) {
@@ -3380,6 +3380,7 @@ impl ScoutCoordinator {
                 body: outcomes.body,
             });
         }
+        attach_candle_evidence_to_scout_outcomes(&mut outcomes.body).await;
         let searches = self
             .route_worker_command(ScoutCoordinatorRouteCommand {
                 request_id: format!("{request_id}:searches"),
@@ -3407,7 +3408,6 @@ impl ScoutCoordinator {
         );
         replay["scoutPortfolioSourceInstances"] = source_instances;
         let (
-            exact_profile_source_coverage,
             active_profiles,
             actual_trade_lineage,
             abstention_decision_evidence,
@@ -3415,12 +3415,6 @@ impl ScoutCoordinator {
         ) = {
             let state = self.state.state.lock().await;
             (
-                crate::walk_forward_coverage::derive_walk_forward_source_coverage(
-                    &state,
-                    &replay,
-                    &outcomes.body,
-                    &searches.body,
-                ),
                 state.active_profiles.values().cloned().collect::<Vec<_>>(),
                 persisted_actual_trade_lineage(&state),
                 crate::execution::retained_scout_abstention_evidence(&state),
@@ -3433,11 +3427,18 @@ impl ScoutCoordinator {
             &actual_trade_lineage,
             crate::now_ms(),
         );
-        let paired_observations = replay["pairedObservations"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        append_closed_trade_assignment_census(&mut replay, &paired_observations);
+        attach_actual_trade_candle_excursions(&mut replay).await;
+        let exact_profile_source_coverage = {
+            let state = self.state.state.lock().await;
+            crate::walk_forward_coverage::derive_walk_forward_source_coverage(
+                &state,
+                &replay,
+                &outcomes.body,
+                &searches.body,
+            )
+        };
+        strip_historical_paths_from_learning_replay(&mut replay);
+        append_closed_trade_assignment_census(&mut replay, &actual_trade_lineage);
         crate::scout_replay::attach_scout_abstention_decisions(
             &mut replay,
             &abstention_decision_evidence,
@@ -4327,17 +4328,19 @@ fn persisted_actual_trade_lineage(
             registered.outcomes.iter().filter_map(|outcome| {
                 let lineage = outcome.lineage.as_ref()?;
                 let profile_version = lineage.profile_version.filter(|version| *version > 0)?;
-                (lineage.executable_arm_evidence.is_some() && outcome.realized_pnl_usd.is_some())
-                    .then(|| PersistedActualTradeLineage {
-                        profile_id: registered.profile.profile_id.clone(),
-                        // The closed trade's immutable lineage is authoritative.
-                        // A reconstructed/legacy registered profile can have no
-                        // version even when the actual entry receipt does.
-                        profile_version,
-                        symbol: registered.profile.symbol.clone(),
-                        strategy: registered.profile.strategy.clone(),
-                        outcome: outcome.clone(),
-                    })
+                ((outcome.assignment_receipt.is_some()
+                    || lineage.executable_arm_evidence.is_some())
+                    && outcome.realized_pnl_usd.is_some())
+                .then(|| PersistedActualTradeLineage {
+                    profile_id: registered.profile.profile_id.clone(),
+                    // The closed trade's immutable lineage is authoritative.
+                    // A reconstructed/legacy registered profile can have no
+                    // version even when the actual entry receipt does.
+                    profile_version,
+                    symbol: registered.profile.symbol.clone(),
+                    strategy: registered.profile.strategy.clone(),
+                    outcome: outcome.clone(),
+                })
             })
         })
         .collect()
@@ -4620,7 +4623,7 @@ fn append_actual_scout_arm_pairs(
 /// outcomes remain explicitly return-null in this census.
 fn append_closed_trade_assignment_census(
     replay: &mut serde_json::Value,
-    pairs: &[serde_json::Value],
+    actual_trades: &[PersistedActualTradeLineage],
 ) {
     if !replay["structureActionAssignmentCensus"]["records"].is_array() {
         replay["structureActionAssignmentCensus"] = serde_json::json!({
@@ -4632,88 +4635,118 @@ fn append_closed_trade_assignment_census(
         .as_array_mut()
         .expect("assignment census records initialized");
     let mut identity_incomplete = false;
-    for pair in pairs {
-        for arm_name in ["baseline", "candidate"] {
-            let leg = &pair[arm_name];
-            let evidence_value = &leg["cost_breakdown"]["executable_arm_evidence"];
-            let Ok(evidence) = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
-                evidence_value.clone(),
-            ) else {
-                continue;
-            };
-            let Some(assignment) = evidence
-                .actual_fill_disposition
-                .evidence
-                .as_ref()
-                .and_then(|value| value.get("scout_execution_assignment"))
-            else {
-                continue;
-            };
-            let Some(request_id) = assignment["request_id"].as_str() else {
-                continue;
-            };
-            let event_id = leg["outcome_event_id"].as_str().unwrap_or_default();
-            let evidence_bytes = serde_json::to_vec(&evidence_value).unwrap_or_default();
-            let evidence_hash = format!(
-                "sha256:{:x}",
-                <sha2::Sha256 as sha2::Digest>::digest(&evidence_bytes)
-            );
-            let already_present = records.iter().any(|record| {
-                record["request_id"] == request_id
-                    && record["event_id"] == event_id
-                    && record["evidence_sha256"] == evidence_hash
-            });
-            if already_present {
-                continue;
-            }
-            let identity_matches = assignment["source_insight_event_id"]
-                .as_str()
+    let mut malformed = 0_u64;
+    for row in actual_trades {
+        let Some(receipt) = row.outcome.assignment_receipt.as_ref() else {
+            malformed = malformed.saturating_add(1);
+            continue;
+        };
+        let assignment = &receipt.assignment;
+        let identity_matches = receipt.schema_version == 1
+            && receipt
+                .request_id
+                .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
-                && assignment["comparison_id"] == evidence.comparison_id
-                && assignment["opportunity_cluster_id"] == evidence.opportunity_cluster_id
-                && assignment["paired_action_sha256"] == pair["paired_action_sha256"]
-                && assignment["arm_id"] == evidence.arm_id
-                && assignment["arm_role"] == evidence.arm_role
-                && assignment["profile_id"] == leg["profile_id"]
-                && assignment["profile_version"] == leg["profile_version"]
-                && evidence.symbol == leg["symbol"].as_str().unwrap_or_default();
-            let certifiable = !evidence.synthetic
-                && evidence.is_certification_eligible()
-                && leg["actualTradeEvidenceDisposition"] == "complete";
-            records.push(serde_json::json!({
-                "event_kind":"closed_trade_outcome",
-                "event_id":event_id,
-                "observed_at_ms":evidence.evaluated_timestamp_ms,
-                "request_id":request_id,
-                "source_strategy_event_id":leg["strategy_source_event_id"],
-                "source_insight_event_id":assignment["source_insight_event_id"],
-                "opportunity_id":leg["opportunity_id"],
-                "trade_id":leg["trade_id"],
-                "symbol":evidence.symbol,
-                "profile_id":leg["profile_id"],
-                "profile_version":leg["profile_version"],
-                "comparison_id":evidence.comparison_id,
-                "opportunity_cluster_id":evidence.opportunity_cluster_id,
-                "paired_action_sha256":assignment["paired_action_sha256"],
-                "arm_id":evidence.arm_id,
-                "arm_role":evidence.arm_role,
-                "disposition":evidence.actual_fill_disposition.evidence.as_ref()
-                    .and_then(|value|value.get("disposition")),
-                "identity_status":if identity_matches { "exact" } else { "mismatched_or_incomplete" },
-                "source_lineage_complete":evidence.is_source_lineage_complete(),
-                "synthetic":evidence.synthetic,
-                "certification_eligible":certifiable,
-                "net_return_percent":certifiable.then(||leg["actual_net_return_percent"].clone()),
-                "realized_pnl_usd":certifiable.then(||leg["actual_realized_pnl_usd"].clone()),
-                "assignment":assignment,
-                "evidence_sha256":evidence_hash,
-            }));
-            if !identity_matches {
-                identity_incomplete = true;
-            }
+            && receipt
+                .source_insight_event_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            && receipt.comparison_id.as_deref() == assignment["comparison_id"].as_str()
+            && receipt.opportunity_cluster_id.as_deref()
+                == assignment["opportunity_cluster_id"].as_str()
+            && receipt.paired_action_sha256.as_deref()
+                == assignment["paired_action_sha256"].as_str()
+            && receipt.arm_id.as_deref() == assignment["arm_id"].as_str()
+            && receipt.arm_role.as_deref() == assignment["arm_role"].as_str()
+            && receipt.profile_id.as_deref() == assignment["profile_id"].as_str()
+            && receipt.profile_version == assignment["profile_version"].as_u64()
+            && receipt.symbol == row.symbol
+            && receipt
+                .strategy_source_event_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            && match (
+                receipt.arm_role.as_deref(),
+                assignment["action"]["kind"].as_str(),
+            ) {
+                (Some("baseline"), Some("baseline")) => true,
+                (Some("candidate"), Some("structural" | "unsupported")) => {
+                    receipt.paired_action_sha256.as_deref()
+                        == assignment["action"]["action_sha256"].as_str()
+                }
+                _ => false,
+            };
+        let reconciled = receipt.reconciliation_status == "reconciled"
+            && receipt
+                .reconciliation_source
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            && receipt
+                .evidence_epoch_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            && receipt.fees_complete
+            && receipt.execution_costs_complete;
+        let certifiable = !receipt.synthetic
+            && identity_matches
+            && reconciled
+            && receipt.net_return_percent.is_some()
+            && receipt.realized_pnl_usd.is_some();
+        let evidence_bytes = serde_json::to_vec(receipt).unwrap_or_default();
+        use sha2::Digest;
+        let receipt_hash = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as Digest>::digest(&evidence_bytes)
+        );
+        let key = format!(
+            "{}|{}",
+            receipt.request_id.as_deref().unwrap_or_default(),
+            receipt.outcome_event_id
+        );
+        if records
+            .iter()
+            .any(|record| record["receipt_key"] == key && record["receipt_sha256"] == receipt_hash)
+        {
+            continue;
+        }
+        records.push(serde_json::json!({
+            "event_kind":"closed_trade_outcome",
+            "event_id":receipt.outcome_event_id,
+            "observed_at_ms":receipt.observed_at_ms,
+            "request_id":receipt.request_id,
+            "source_strategy_event_id":receipt.strategy_source_event_id,
+            "source_insight_event_id":receipt.source_insight_event_id,
+            "opportunity_id":receipt.opportunity_id,
+            "trade_id":receipt.trade_id,
+            "symbol":receipt.symbol,
+            "profile_id":receipt.profile_id,
+            "profile_version":receipt.profile_version,
+            "comparison_id":receipt.comparison_id,
+            "opportunity_cluster_id":receipt.opportunity_cluster_id,
+            "paired_action_sha256":receipt.paired_action_sha256,
+            "arm_id":receipt.arm_id,
+            "arm_role":receipt.arm_role,
+            "reconciliation_status":receipt.reconciliation_status,
+            "identity_status":if identity_matches { "exact" } else { "mismatched_or_incomplete" },
+            "source_lineage_complete":receipt.source_lineage_complete,
+            "synthetic":receipt.synthetic,
+            "certification_eligible":certifiable,
+            "net_return_percent":if certifiable { receipt.net_return_percent } else { None },
+            "realized_pnl_usd":if certifiable { receipt.realized_pnl_usd } else { None },
+            "assignment":assignment,
+            "receipt_key":key,
+            "receipt_sha256":receipt_hash,
+        }));
+        if !identity_matches {
+            identity_incomplete = true;
         }
     }
     let record_count = records.len();
+    if malformed > 0 {
+        replay["structureActionAssignmentCensus"]["malformed_evidence_count"] =
+            serde_json::json!(malformed);
+        identity_incomplete = true;
+    }
     if identity_incomplete {
         replay["structureActionAssignmentCensus"]["census_complete"] = serde_json::json!(false);
         replay["structureActionAssignmentCensus"]["status"] = serde_json::json!("partial");
@@ -4914,6 +4947,258 @@ fn reconciled_actual_trade_is_source_complete(
     })
 }
 
+async fn attach_actual_trade_candle_excursions(replay: &mut serde_json::Value) {
+    let Some(pairs) = replay["pairedObservations"].as_array_mut() else {
+        return;
+    };
+    for pair in pairs {
+        let symbol = pair["symbol"].as_str().unwrap_or_default().to_owned();
+        let direction = match pair["direction"].as_str() {
+            Some("long") => 1.0,
+            Some("short") => -1.0,
+            _ => continue,
+        };
+        for arm in ["baseline", "candidate"] {
+            let leg = &mut pair[arm];
+            let execution = &leg["cost_breakdown"]["executable_arm_evidence"];
+            let entry = &execution["entry_quote"];
+            let exit = &execution["exit_quote"];
+            let (Some(start_ms), Some(end_ms)) = (
+                entry["timestamp_ms"].as_u64(),
+                exit["timestamp_ms"].as_u64(),
+            ) else {
+                continue;
+            };
+            let entry_price = if direction > 0.0 {
+                entry["ask"].as_f64()
+            } else {
+                entry["bid"].as_f64()
+            };
+            let Some(entry_price) = entry_price else {
+                continue;
+            };
+            if symbol.is_empty() || start_ms >= end_ms {
+                continue;
+            }
+            let Ok(series) = crate::market_history::candles(&symbol, start_ms, end_ms).await else {
+                continue;
+            };
+            let evidence = crate::market_history::summarize(&series, entry_price, direction);
+            if let (Some(mfe), Some(mae)) = (
+                evidence["gross_mfe_percent"].as_f64(),
+                evidence["gross_mae_percent"].as_f64(),
+            ) {
+                leg["actualMfeMaeEvidence"] = serde_json::json!({
+                    "source":"okx_historical_candles",
+                    "gross_mfe_percent":mfe,
+                    "gross_mae_percent":mae,
+                    "uncertainty":evidence["uncertainty"],
+                    "coverage_complete":series.coverage_complete,
+                    "candle_count":series.candles.len(),
+                });
+            }
+            leg["cost_breakdown"]["candle_history_evidence"] = evidence;
+            let quote_currency = leg["cost_breakdown"]["feeCurrency"]
+                .as_str()
+                .unwrap_or_default();
+            if quote_currency == "USD" {
+                leg["cost_breakdown"]["quote_currency_fx_candle_evidence"] =
+                    serde_json::json!({"status":"not_required","currency":"USD"});
+            } else if !quote_currency.is_empty() {
+                if let Ok(fx_series) = crate::market_history::candles(
+                    &format!("{quote_currency}-USD"),
+                    start_ms,
+                    end_ms,
+                )
+                .await
+                {
+                    leg["cost_breakdown"]["quote_currency_fx_candle_evidence"] =
+                        crate::market_history::summarize(&fx_series, 1.0, 1.0);
+                }
+            }
+            leg["cost_breakdown"]["costModel"] =
+                serde_json::json!("paper_exchange_spot_taker_candle_mark_v1");
+        }
+    }
+}
+
+async fn attach_candle_evidence_to_scout_outcomes(outcomes: &mut serde_json::Value) {
+    let Some(rows) = outcomes["outcomes"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(symbol) = row["symbol"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let direction = match row["direction"].as_str() {
+            Some("long") => 1.0,
+            Some("short") => -1.0,
+            _ => match row["direction"].as_f64() {
+                Some(value) if value.is_finite() && value != 0.0 => value.signum(),
+                _ => continue,
+            },
+        };
+        let cost = &mut row["cost_breakdown"];
+        let mut modeled_net_return = None;
+        let execution = cost["executable_arm_evidence"].clone();
+        let entry = execution["entry_quote"].clone();
+        let exit = execution["exit_quote"].clone();
+        let (Some(start_ms), Some(end_ms)) = (
+            entry["timestamp_ms"].as_u64(),
+            exit["timestamp_ms"].as_u64(),
+        ) else {
+            continue;
+        };
+        let entry_price = if direction > 0.0 {
+            entry["ask"].as_f64()
+        } else {
+            entry["bid"].as_f64()
+        };
+        let Some(entry_price) = entry_price else {
+            continue;
+        };
+        if start_ms >= end_ms {
+            continue;
+        }
+        let Ok(series) = crate::market_history::candles(&symbol, start_ms, end_ms).await else {
+            continue;
+        };
+        cost["candle_history_evidence"] =
+            crate::market_history::summarize(&series, entry_price, direction);
+        cost["_transient_entry_timestamp_ms"] = serde_json::json!(start_ms);
+        cost["_transient_exit_timestamp_ms"] = serde_json::json!(end_ms);
+        cost["_transient_entry_price"] = serde_json::json!(entry_price);
+        cost["_transient_exit_price"] = serde_json::json!(if direction > 0.0 {
+            exit["bid"].as_f64()
+        } else {
+            exit["ask"].as_f64()
+        });
+        cost["_transient_entry_quote_source_id"] = entry["source_record_id"].clone();
+        cost["_transient_exit_quote_source_id"] = exit["source_record_id"].clone();
+        cost["_transient_market_candles"] = serde_json::Value::Array(
+            series
+                .candles
+                .iter()
+                .map(|candle| {
+                    serde_json::json!({
+                        "timestamp_ms":candle.timestamp_ms,
+                        "close":candle.close,
+                    })
+                })
+                .collect(),
+        );
+        cost["_transient_market_interval_ms"] = serde_json::json!(series.interval_ms);
+        let quote_currency = cost["feeCurrency"].as_str().unwrap_or_default();
+        let fx_rates = if quote_currency == "USD" {
+            cost["quote_currency_fx_candle_evidence"] =
+                serde_json::json!({"status":"not_required","currency":"USD"});
+            Some((1.0, 1.0))
+        } else if !quote_currency.is_empty() {
+            match crate::market_history::candles(&format!("{quote_currency}-USD"), start_ms, end_ms)
+                .await
+            {
+                Ok(fx_series) => {
+                    cost["quote_currency_fx_candle_evidence"] =
+                        crate::market_history::summarize(&fx_series, 1.0, 1.0);
+                    let fx_close_at = |at_ms: u64| {
+                        fx_series
+                            .candles
+                            .iter()
+                            .filter(|candle| {
+                                candle
+                                    .timestamp_ms
+                                    .checked_add(fx_series.interval_ms)
+                                    .is_some_and(|close_at| close_at <= at_ms)
+                            })
+                            .max_by_key(|candle| candle.timestamp_ms)
+                            .map(|candle| candle.close)
+                    };
+                    let entry_fx = fx_close_at(start_ms);
+                    let exit_fx = fx_close_at(end_ms);
+                    cost["_transient_entry_fx"] = serde_json::json!(entry_fx);
+                    cost["_transient_exit_fx"] = serde_json::json!(exit_fx);
+                    cost["_transient_fx_candles"] = serde_json::Value::Array(
+                        fx_series
+                            .candles
+                            .iter()
+                            .map(|candle| {
+                                serde_json::json!({
+                                    "timestamp_ms":candle.timestamp_ms,
+                                    "close":candle.close,
+                                })
+                            })
+                            .collect(),
+                    );
+                    cost["_transient_fx_interval_ms"] = serde_json::json!(fx_series.interval_ms);
+                    entry_fx.zip(exit_fx)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let (Some((entry_fx, exit_fx)), Some(exit_price)) =
+            (fx_rates, cost["_transient_exit_price"].as_f64())
+        {
+            let entry_notional = entry_price * entry_fx;
+            let exit_notional = exit_price * exit_fx;
+            let gross = (exit_notional / entry_notional - 1.0) * direction * 100.0;
+            let entry_fee = cost["entryFeeScheduleEvidence"]["schedule"]["taker_rate"]
+                .as_f64()
+                .map(|rate| rate * 100.0);
+            let exit_fee = cost["exitFeeScheduleEvidence"]["schedule"]["taker_rate"]
+                .as_f64()
+                .map(|rate| rate * exit_notional / entry_notional * 100.0);
+            if let (Some(entry_fee), Some(exit_fee)) = (entry_fee, exit_fee) {
+                let net = gross - entry_fee - exit_fee;
+                if gross.is_finite() && net.is_finite() {
+                    cost["grossReturnPercent"] = serde_json::json!(gross);
+                    cost["entryFeePercent"] = serde_json::json!(entry_fee);
+                    cost["exitFeePercent"] = serde_json::json!(exit_fee);
+                    cost["modeledNetReturnPercent"] = serde_json::json!(net);
+                    modeled_net_return = Some(net);
+                }
+            }
+        }
+        cost["costModel"] = serde_json::json!("paper_exchange_spot_taker_candle_mark_v1");
+        if let Some(net) = modeled_net_return {
+            row["net_return_percent"] = serde_json::json!(net);
+        }
+    }
+}
+
+fn strip_historical_paths_from_learning_replay(value: &mut serde_json::Value) {
+    const PATH_FIELDS: &[&str] = &[
+        "price_path",
+        "pre_exit_price_path",
+        "price_path_evidence",
+        "pre_exit_price_path_evidence",
+        "sourceQuotePathEvidence",
+        "scoutPathEvidence",
+        "quote_path_evidence",
+        "quotePathEvidence",
+        "quoteCurrencyFxEvidence",
+        "fx_path",
+    ];
+    match value {
+        serde_json::Value::Object(object) => {
+            for field in PATH_FIELDS {
+                object.remove(*field);
+            }
+            object.retain(|key, _| !key.starts_with("_transient_"));
+            for nested in object.values_mut() {
+                strip_historical_paths_from_learning_replay(nested);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for nested in items {
+                strip_historical_paths_from_learning_replay(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn join_actual_trade_lineage_to_scout_replay(
     replay: &mut serde_json::Value,
     actual_trades: &[PersistedActualTradeLineage],
@@ -5044,35 +5329,6 @@ fn join_actual_trade_lineage_to_scout_replay(
             leg["cost_breakdown"]["actualIndependentReconciliation"] =
                 serde_json::to_value(&lineage.independent_reconciliation)
                     .unwrap_or(serde_json::Value::Null);
-            let quote_path = &evidence.quote_path_evidence;
-            let mut excursion = serde_json::Map::new();
-            for (target, source) in [
-                (
-                    "maximum_favorable_excursion_percent",
-                    "maximum_favorable_excursion_percent",
-                ),
-                (
-                    "maximum_adverse_excursion_percent",
-                    "maximum_adverse_excursion_percent",
-                ),
-                (
-                    "maximum_favorable_excursion_at_ms",
-                    "maximum_favorable_excursion_at_ms",
-                ),
-                (
-                    "maximum_adverse_excursion_at_ms",
-                    "maximum_adverse_excursion_at_ms",
-                ),
-            ] {
-                if quote_path.get(source).is_some_and(|value| {
-                    value.as_f64().is_some_and(f64::is_finite) || value.as_u64().is_some()
-                }) {
-                    excursion.insert(target.to_owned(), quote_path[source].clone());
-                }
-            }
-            if !excursion.is_empty() {
-                leg["actualMfeMaeEvidence"] = serde_json::Value::Object(excursion);
-            }
             leg_joined.insert(leg_name.to_owned(), true);
         }
         let both_actual =
@@ -6374,6 +6630,116 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use strategy::StrategyProfile;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn closed_trade_assignment_census_uses_durable_path_free_receipts_and_fails_closed() {
+        let receipt = |event_id: &str, request_id: Option<&str>| {
+            let assignment = serde_json::json!({
+                "request_id":request_id,
+                "source_insight_event_id":"insights-event:exact",
+                "profile_id":"profile:exact","profile_version":7,
+                "comparison_id":"comparison:exact","opportunity_cluster_id":"cluster:exact",
+                "paired_action_sha256":"sha256:action-exact","arm_id":"arm:candidate",
+                "arm_role":"candidate","action":{"kind":"structural","action_sha256":"sha256:action-exact"}
+            });
+            crate::PathFreeAssignmentReceipt {
+                schema_version: 1,
+                outcome_event_id: event_id.into(),
+                observed_at_ms: 500,
+                strategy_source_event_id: Some("strategy-event:exact".into()),
+                source_insight_event_id: Some("insights-event:exact".into()),
+                request_id: request_id.map(str::to_owned),
+                opportunity_id: Some("opportunity:exact".into()),
+                trade_id: Some("trade:exact".into()),
+                symbol: "BTC-USDT".into(),
+                profile_id: Some("profile:exact".into()),
+                profile_version: Some(7),
+                comparison_id: Some("comparison:exact".into()),
+                opportunity_cluster_id: Some("cluster:exact".into()),
+                paired_action_sha256: Some("sha256:action-exact".into()),
+                arm_id: Some("arm:candidate".into()),
+                arm_role: Some("candidate".into()),
+                assignment,
+                reconciliation_status: "reconciled".into(),
+                reconciliation_source: Some("paper_exchange_execution_ledger".into()),
+                evidence_epoch_id: Some("epoch:exact".into()),
+                fees_complete: true,
+                execution_costs_complete: true,
+                source_lineage_complete: false,
+                synthetic: true,
+                net_return_percent: Some(0.42),
+                realized_pnl_usd: Some(1.25),
+            }
+        };
+        let outcome = |receipt| crate::LearningOutcome {
+            observed_at_ms: 500,
+            source_event_id: Some("trade-event".into()),
+            source_insight_event_id: None,
+            source_profile_id: None,
+            source_profile_version: None,
+            net_return_percent: 0.42,
+            evidence_group_id: None,
+            independence_block_id: None,
+            candidate_family_id: None,
+            candidate_family_size: None,
+            learning_context: None,
+            market_regime: None,
+            horizon_seconds: None,
+            source: crate::LearningOutcomeSource::Trade,
+            realized_pnl_usd: Some(1.25),
+            paired_comparison: false,
+            tested_parameter_keys: Vec::new(),
+            baseline_parameters: BTreeMap::new(),
+            lineage: None,
+            structure_attribution: None,
+            executable_arm_evidence: None,
+            assignment_receipt: Some(receipt),
+        };
+        let recovered: crate::LearningOutcome = serde_json::from_value(
+            serde_json::to_value(outcome(receipt("trade-event:exact", Some("request:exact"))))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(recovered.assignment_receipt.is_some());
+        let actual = |outcome| PersistedActualTradeLineage {
+            profile_id: "profile:exact".into(),
+            profile_version: 7,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            outcome,
+        };
+        let mut replay = serde_json::json!({
+            "structureActionAssignmentCensus":{"schema_version":1,"status":"complete",
+                "census_complete":true,"record_count":0,"malformed_evidence_count":0,
+                "truncated":false,"records":[]}
+        });
+        append_closed_trade_assignment_census(
+            &mut replay,
+            &[
+                actual(recovered),
+                actual(outcome(receipt("trade-event:incomplete", None))),
+            ],
+        );
+        let census = &replay["structureActionAssignmentCensus"];
+        assert_eq!(census["record_count"], 2);
+        assert_eq!(census["census_complete"], false);
+        let records = census["records"].as_array().unwrap();
+        assert!(records.iter().any(|record| {
+            record["event_id"] == "trade-event:exact"
+                && record["identity_status"] == "exact"
+                && record["source_lineage_complete"] == false
+                && record["synthetic"] == true
+                && record["certification_eligible"] == false
+                && record["net_return_percent"].is_null()
+                && record["realized_pnl_usd"].is_null()
+        }));
+        assert!(records.iter().any(|record| {
+            record["event_id"] == "trade-event:incomplete"
+                && record["identity_status"] == "mismatched_or_incomplete"
+                && record["certification_eligible"] == false
+                && record["net_return_percent"].is_null()
+        }));
+    }
 
     #[test]
     fn automatic_paired_replay_triggers_only_for_new_accepted_scout_outcomes() {
@@ -8292,6 +8658,7 @@ mod tests {
                     structure_attribution: None,
                     executable_arm_evidence: None,
                     lineage: Some(lineage),
+                    assignment_receipt: None,
                 }],
             },
         );
@@ -9287,6 +9654,7 @@ mod tests {
                         structure_attribution: None,
                         executable_arm_evidence: None,
                         lineage: None,
+                        assignment_receipt: None,
                     })
                     .collect(),
             },

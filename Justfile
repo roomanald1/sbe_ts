@@ -129,3 +129,11 @@ agent-efficiency hours="4":
 # Unified SBE diagnostics
 diagnose *args:
     python3 -u scripts/diagnostics/diagnose.py {{args}}
+
+# Read-only status of Codex agents, Beads and repository activity.
+agent-status filter="":
+    bash scripts/agent-status.sh "{{filter}}"
+
+# Continuously monitor agent progress (refresh every 30 seconds).
+agent-watch filter="":
+    watch -n 30 -c 'just agent-status "{{filter}}"'

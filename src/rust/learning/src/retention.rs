@@ -313,6 +313,7 @@ mod tests {
                     structure_attribution: None,
                     executable_arm_evidence: None,
                     lineage: None,
+                    assignment_receipt: None,
                 })
                 .collect(),
         };
@@ -562,6 +563,7 @@ mod tests {
             structure_attribution: None,
             executable_arm_evidence: None,
             lineage: None,
+            assignment_receipt: None,
         }
     }
 }

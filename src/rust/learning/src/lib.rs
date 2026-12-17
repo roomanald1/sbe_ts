@@ -28,8 +28,9 @@ use tokio::sync::Mutex;
 mod context;
 mod execution;
 mod exit_policy;
-mod exit_timing_path;
+mod exit_timing;
 mod feedback;
+mod market_history;
 mod profiles;
 mod retention;
 mod scout_coordinator;
@@ -41,7 +42,7 @@ mod thresholds;
 pub(crate) mod walk_forward_coverage;
 mod walk_forward_statistics;
 
-pub use exit_policy::{DurableTradeWhatIfReplay, ProfitProtectionParameters};
+pub use exit_policy::ProfitProtectionParameters;
 
 use context::*;
 use execution::*;
@@ -116,14 +117,79 @@ struct LearningOutcome {
     baseline_parameters: BTreeMap<String, f64>,
     /// Authoritative execution lineage for real exploratory trade outcomes.
     /// Legacy rows remain readable with no lineage.
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_path_free_lineage")]
     lineage: Option<strategy::TradeOutcomeLineage>,
     #[serde(default)]
     structure_attribution: Option<strategy::StructureAttribution>,
     /// Generic source-backed Scout arm evidence is retained even when an arm
     /// was an explicit abstention and therefore has no trade lineage.
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_path_free_arm_evidence")]
     executable_arm_evidence: Option<strategy::ExecutableAlternativeEvidence>,
+    /// Durable path-free assignment and reconciliation receipt. Unlike the
+    /// executable-price evidence above, this survives restart without quotes.
+    #[serde(default)]
+    assignment_receipt: Option<PathFreeAssignmentReceipt>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PathFreeAssignmentReceipt {
+    schema_version: u16,
+    outcome_event_id: String,
+    observed_at_ms: u64,
+    strategy_source_event_id: Option<String>,
+    source_insight_event_id: Option<String>,
+    request_id: Option<String>,
+    opportunity_id: Option<String>,
+    trade_id: Option<String>,
+    symbol: String,
+    profile_id: Option<String>,
+    profile_version: Option<u64>,
+    comparison_id: Option<String>,
+    opportunity_cluster_id: Option<String>,
+    paired_action_sha256: Option<String>,
+    arm_id: Option<String>,
+    arm_role: Option<String>,
+    assignment: serde_json::Value,
+    reconciliation_status: String,
+    reconciliation_source: Option<String>,
+    evidence_epoch_id: Option<String>,
+    fees_complete: bool,
+    execution_costs_complete: bool,
+    source_lineage_complete: bool,
+    synthetic: bool,
+    net_return_percent: Option<f64>,
+    realized_pnl_usd: Option<f64>,
+}
+
+fn serialize_path_free_lineage<S>(
+    lineage: &Option<strategy::TradeOutcomeLineage>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut lineage = lineage.clone();
+    if let Some(evidence) = lineage
+        .as_mut()
+        .and_then(|lineage| lineage.executable_arm_evidence.as_mut())
+    {
+        evidence.quote_path_evidence = serde_json::Value::Null;
+    }
+    lineage.serialize(serializer)
+}
+
+fn serialize_path_free_arm_evidence<S>(
+    evidence: &Option<strategy::ExecutableAlternativeEvidence>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut evidence = evidence.clone();
+    if let Some(evidence) = evidence.as_mut() {
+        evidence.quote_path_evidence = serde_json::Value::Null;
+    }
+    evidence.serialize(serializer)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -2491,7 +2557,7 @@ async fn accept_exit_timing_observation(
             "exit-timing source observation exceeds the 16 KiB limit".into(),
         ));
     }
-    exit_timing_path::capture_reference(&mut observation).await?;
+    exit_timing::capture_candle_evidence(&mut observation).await?;
     if serde_json::to_vec(&observation).map_or(true, |encoded| encoded.len() > 16 * 1024 * 1024) {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -4861,6 +4927,7 @@ mod tests {
                 structure_attribution: None,
                 executable_arm_evidence: None,
                 lineage: None,
+                assignment_receipt: None,
             });
 
         let delta_connection = open_state_db(&delta_path).unwrap();

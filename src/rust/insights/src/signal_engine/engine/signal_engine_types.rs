@@ -140,7 +140,7 @@ struct BookInputProvenance {
 const BOOK_HISTORY_SAMPLE_INTERVAL_MS: u64 = 100;
 const BOOK_HISTORY_SAMPLE_LIMIT: usize = 601;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct PendingOutcome {
     symbol: String,
     timestamp: u64,
@@ -182,7 +182,7 @@ struct PendingOutcome {
     strategy_exit_requested: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ScoutPathAccumulator {
     sample_count: u64,
     first_source_timestamp: Option<u64>,
@@ -200,7 +200,9 @@ struct ScoutPathAccumulator {
     last_sequence: u64,
     latest_freshness_ms: Option<u64>,
     truncated: bool,
-    retained_samples: VecDeque<ScoutPathSample>,
+    learning: ScoutLearningAccumulator,
+    #[serde(skip)]
+    checkpoint_at_ms: u64,
     latest_sample: Option<ScoutPathSample>,
 }
 #[derive(Clone, Copy)]

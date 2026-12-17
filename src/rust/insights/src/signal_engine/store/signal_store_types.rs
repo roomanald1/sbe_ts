@@ -473,6 +473,7 @@ enum WriteOperation {
         entry_quote_timestamp: Option<u64>,
     },
     ScoutPathSamples(Vec<ScoutPathSample>),
+    ScoutCheckpoints(Vec<(String, u64, String)>),
     ScoutPathFailure(Vec<String>),
     ScoutPathComplete(String),
     AuditMaintenance,
