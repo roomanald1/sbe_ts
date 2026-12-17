@@ -14,6 +14,7 @@ import { projectLearningEvidenceWidget } from '../models/LearningEvidenceWidgetM
 let viteServer: ViteDevServer;
 let LearningEvidenceView: typeof import('./LearningEvidenceWidget').LearningEvidenceView;
 let TradeCandleInspector: typeof import('./TradeCandleInspector').TradeCandleInspector;
+let tradeOutcomeCandleInterval: typeof import('./TradeCandleInspector').tradeOutcomeCandleInterval;
 
 before(async () => {
   viteServer = await createServer({
@@ -31,6 +32,8 @@ before(async () => {
   );
   TradeCandleInspector =
     candleInspector.TradeCandleInspector as typeof TradeCandleInspector;
+  tradeOutcomeCandleInterval =
+    candleInspector.tradeOutcomeCandleInterval as typeof tradeOutcomeCandleInterval;
 });
 
 after(async () => {
@@ -163,6 +166,73 @@ describe('LearningEvidenceView', () => {
     assert.match(markup, /cycle-1:decision-1/);
     assert.match(markup, /decision-1/);
     assert.doesNotMatch(markup, /<svg/);
+  });
+
+  it('renders combined excursion view with exchange candles and separate authoritative trade markers', () => {
+    const markup = renderToStaticMarkup(
+      createElement(TradeCandleInspector, {
+        initialView: 'combined',
+        sourceLabel: 'Trade excursion',
+        outcome: {
+          rowId: 'trade-row-1',
+          tradeId: 'trade-1',
+          symbol: 'BTC-USDT',
+          openedAt: 1_000,
+          closedAt: 2_000,
+          observationEndAt: 3_000,
+          entryPrice: 100,
+          exitPrice: 100.4,
+          originalMfeAtMs: 1_500,
+          originalMfePrice: 101,
+          originalMfePercent: 1,
+          originalMaeAtMs: 1_700,
+          originalMaePrice: 99,
+          originalMaePercent: -1,
+          extendedMfeAtMs: 2_500,
+          extendedMfePrice: 101.2,
+          extendedMfePercent: 1.2,
+          extendedMaePercent: -0.8,
+          evidenceStatusLabel: 'interrupted · process_restart_interrupted',
+        },
+      }),
+    );
+    assert.match(markup, /Trade \+ observation/);
+    assert.match(
+      markup,
+      /Combined entry-to-exit and extended-observation timeline/,
+    );
+    assert.match(markup, /Exchange OHLCV is market context only/);
+    assert.match(markup, /Observation evidence: interrupted/);
+    assert.match(markup, /candlestick chart/);
+    assert.match(markup, /Original MFE/);
+    assert.match(markup, /1\.000%/);
+    assert.match(markup, /Extended MAE/);
+    assert.doesNotMatch(markup, /continuousPricePath|quote path samples/);
+  });
+
+  it('shows authoritative excursion metrics without inventing extrema coordinates when timestamps are unavailable', () => {
+    const markup = renderToStaticMarkup(
+      createElement(TradeCandleInspector, {
+        initialView: 'combined',
+        outcome: {
+          rowId: 'open-trade-1',
+          tradeId: 'trade-1',
+          symbol: 'BTC-USDT',
+          openedAt: 1_000,
+          entryPrice: 100,
+          originalMfePercent: 1.25,
+          originalMaePercent: -0.45,
+        },
+      }),
+    );
+    assert.match(markup, /1\.250% · exact timestamp unavailable/);
+    assert.match(markup, /-0\.450% · exact timestamp unavailable/);
+    assert.doesNotMatch(markup, /data-inspection-event="originalMfe"/);
+  });
+
+  it('selects a candle interval that covers the trade lifetime within the exchange page limit', () => {
+    assert.equal(tradeOutcomeCandleInterval(20 * 86_400_000), '1h');
+    assert.equal(tradeOutcomeCandleInterval(366 * 86_400_000), '1d');
   });
 
   it('offers sample-time candles for timestamped Learning cohorts without changing aggregate claims', () => {

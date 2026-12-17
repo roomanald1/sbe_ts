@@ -222,119 +222,54 @@ fn record_executable_price_path_observation(
     quote_source_epoch: Option<&str>,
     quote_source_cursor: Option<u64>,
     quote_source_record_id: Option<&str>,
-    fee_schedule_reference: Option<serde_json::Value>,
+    _fee_schedule_reference: Option<serde_json::Value>,
 ) -> PricePathObservationUpdate {
-    let should_sample = trade_price_path_sample_due(
-        position.price_path.last().map(|sample| sample.timestamp),
-        position.entry_timestamp_ms,
-        observed_at_ms,
-    );
-    let quote_identity = quote_source_event_identity(
+    // Maintain only the operational running MFE/MAE extrema. Never retain
+    // market observations, sample sequences or replay evidence in AutoTrader.
+    let Some(value) = (source_fresh == Some(true))
+        .then(|| gross_executable_return_percent(
+            position.quantity,
+            position.average_entry_price,
+            bid,
+            ask,
+        ))
+        .flatten()
+    else {
+        let changed = position.price_path_event_metrics_complete;
+        position.price_path_event_metrics_complete = false;
+        return PricePathObservationUpdate {
+            changed,
+            new_source_event: false,
+        };
+    };
+    let freshness_complete = source_fresh == Some(true)
+        && freshness_contract_version == Some(1)
+        && source_updated_at_ms.is_some_and(|updated_at| {
+            updated_at <= observed_at_ms
+                && freshness_max_age_ms.is_some_and(|max_age| {
+                    observed_at_ms.saturating_sub(updated_at) <= max_age
+                })
+        });
+    let identity = quote_source_event_identity(
         quote_source_system,
         quote_source_epoch,
         quote_source_cursor,
         quote_source_record_id,
     );
-    let quote_epoch_changed = quote_identity.is_some_and(|(system, epoch, _, _)| {
-        position
-            .price_path_last_event_quote_source_system
-            .as_deref()
-            .is_some_and(|previous| previous != system)
-            || position
-                .price_path_last_event_quote_source_epoch
-                .as_deref()
-                .is_some_and(|previous| previous != epoch)
-    });
-    if quote_epoch_changed {
-        position.price_path_event_metrics_complete = false;
-    }
-    let return_percent = (source_fresh == Some(true))
-        .then(|| {
-            gross_executable_return_percent(
-                position.quantity,
-                position.average_entry_price,
-                bid,
-                ask,
-            )
-        })
-        .flatten();
+    let prior_mfe = position.price_path_gross_mfe_percent;
+    let prior_mae = position.price_path_gross_mae_percent;
+    let was_complete = position.price_path_event_metrics_complete;
     let new_source_event = record_event_driven_gross_excursion(
         position,
         observed_at_ms,
-        return_percent,
-        quote_identity,
-        source_fresh == Some(true),
+        Some(value),
+        identity,
+        freshness_complete,
     );
-    let quote_identity_missing = quote_identity.is_none();
-    // Repeated polls of the same authoritative record are not new path points.
-    // Missing identity is retained as explicitly incomplete evidence.
-    let record_sample = should_sample && (new_source_event || quote_identity_missing);
-    let mut changed = record_sample || new_source_event;
-    if record_sample {
-        if position.price_path_epoch.is_none() {
-            position.price_path_epoch = position.trade_id.as_ref().map(|trade_id| {
-                format!(
-                    "auto-trader-position-path:v1:{}:{trade_id}",
-                    position.entry_timestamp_ms
-                )
-            });
-        }
-        let sequence = position
-            .price_path_total_samples
-            .max(position.price_path.len() as u64)
-            .saturating_add(1);
-        position.price_path.push(TradePriceSample {
-            timestamp: observed_at_ms,
-            bid,
-            ask,
-            sequence,
-            epoch: position.price_path_epoch.clone(),
-            source_updated_at_ms,
-            freshness_contract_version,
-            freshness_max_age_ms,
-            source_fresh,
-            quote_source_system: quote_source_system.map(str::to_owned),
-            quote_source_epoch: quote_source_epoch.map(str::to_owned),
-            quote_source_cursor,
-            quote_source_record_id: quote_source_record_id.map(str::to_owned),
-            fee_schedule_reference: None,
-            quote_currency_fx: None,
-            signed_quantity: Some(position.quantity),
-            average_entry_price: Some(position.average_entry_price),
-            remaining_entry_fees: Some(position.entry_fees),
-            realized_pnl_before_close: Some(position.realized_pnl),
-            initial_entry_notional: Some(position.initial_entry_notional),
-        });
-        position.price_path_total_samples = sequence;
-        if position.price_path.len() > 4_096 {
-            position
-                .price_path
-                .drain(..position.price_path.len() - 4_096);
-            position.price_path_memory_window_truncated = true;
-        }
-    }
-    if let (Some(identity), Some(fee_schedule_reference)) = (quote_identity, fee_schedule_reference)
-    {
-        if let Some(sample) = position.price_path.iter_mut().rev().find(|sample| {
-            sample.quote_source_system.as_deref() == Some(identity.0)
-                && sample.quote_source_epoch.as_deref() == Some(identity.1)
-                && sample.quote_source_cursor == Some(identity.2)
-                && sample.quote_source_record_id.as_deref() == Some(identity.3)
-        }) {
-            match sample.fee_schedule_reference.as_ref() {
-                None => {
-                    sample.fee_schedule_reference = Some(fee_schedule_reference);
-                    changed = true;
-                }
-                Some(existing) if existing != &fee_schedule_reference => {
-                    sample.fee_schedule_reference = None;
-                    position.price_path_event_metrics_complete = false;
-                    changed = true;
-                }
-                Some(_) => {}
-            }
-        }
-    }
+    let changed = prior_mfe != position.price_path_gross_mfe_percent
+        || prior_mae != position.price_path_gross_mae_percent
+        || was_complete != position.price_path_event_metrics_complete
+        || new_source_event;
     PricePathObservationUpdate {
         changed,
         new_source_event,

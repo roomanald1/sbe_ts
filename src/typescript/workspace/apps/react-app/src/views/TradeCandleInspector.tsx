@@ -2,13 +2,14 @@ import { useMemo, useState } from 'react';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import {
   CANDLE_INTERVAL_MILLISECONDS,
+  CANDLE_HISTORY_PAGE_LIMIT,
   CANDLE_SUPPORTED_INSTRUMENTS,
   type CandleInterval,
   type CandlestickWidgetConfig,
 } from '../models/CandlestickChartModel';
 import { CandlestickChartWidget as Chart } from './CandlestickChartWidget';
 
-type CandleView = 'decision' | 'outcome';
+type CandleView = 'decision' | 'outcome' | 'combined';
 export type CandleInspectionSource = {
   rowId: string;
   decisionId?: string | null;
@@ -17,6 +18,22 @@ export type CandleInspectionSource = {
   decisionAt?: number | null;
   openedAt?: number | null;
   closedAt?: number | null;
+  observationEndAt?: number | null;
+  entryPrice?: number | null;
+  exitPrice?: number | null;
+  originalMfeAtMs?: number | null;
+  originalMaeAtMs?: number | null;
+  extendedMfeAtMs?: number | null;
+  extendedMaeAtMs?: number | null;
+  originalMfePrice?: number | null;
+  originalMaePrice?: number | null;
+  originalMfePercent?: number | null;
+  originalMaePercent?: number | null;
+  extendedMfePrice?: number | null;
+  extendedMaePrice?: number | null;
+  extendedMfePercent?: number | null;
+  extendedMaePercent?: number | null;
+  evidenceStatusLabel?: string | null;
 };
 
 const HISTORY_LIMIT_MS = 366 * 86_400_000;
@@ -29,11 +46,16 @@ function instrumentFor(symbol: string): string | undefined {
   );
 }
 
-function outcomeInterval(durationMs: number): CandleInterval {
+export function tradeOutcomeCandleInterval(durationMs: number): CandleInterval {
   const options: CandleInterval[] = ['1m', '5m', '15m', '1h', '4h', '1d'];
   return (
     options.find(
-      (interval) => CANDLE_INTERVAL_MILLISECONDS[interval] * 500 >= durationMs,
+      // FeedHandlers accepts up to 1,000 exchange candles per page. Keep the default
+      // resolution within one page where possible; longer ranges use the
+      // candlestick model's existing older-candle pagination.
+      (interval) =>
+        CANDLE_INTERVAL_MILLISECONDS[interval] * CANDLE_HISTORY_PAGE_LIMIT >=
+        durationMs,
     ) ?? '1d'
   );
 }
@@ -47,31 +69,43 @@ export function TradeCandleInspector({
   sourceLabel = 'Trade',
   timestampLabel = 'Decision timestamp',
   timeViewLabel = 'Decision-time',
+  initialView = 'decision',
 }: {
   outcome: CandleInspectionSource;
   sourceLabel?: string;
   timestampLabel?: string;
   timeViewLabel?: string;
+  initialView?: CandleView;
 }) {
   const decisionAvailable = validTime(outcome.decisionAt);
   const openedAvailable = validTime(outcome.openedAt);
-  const [view, setView] = useState<CandleView>('decision');
+  const [view, setView] = useState<CandleView>(initialView);
   const nowMs = useMemo(() => Date.now(), []);
   const instrument = instrumentFor(outcome.symbol);
   const endMs =
     view === 'decision'
       ? (outcome.decisionAt ?? nowMs)
-      : validTime(outcome.closedAt)
-        ? outcome.closedAt
-        : nowMs;
+      : view === 'combined'
+        ? validTime(outcome.observationEndAt)
+          ? outcome.observationEndAt
+          : validTime(outcome.closedAt)
+            ? outcome.closedAt
+            : nowMs
+        : validTime(outcome.closedAt)
+          ? outcome.closedAt
+          : nowMs;
   const requestedStartMs =
-    view === 'decision' ? endMs - 6 * 60 * 60_000 : (outcome.openedAt ?? endMs);
+    view === 'decision'
+      ? endMs - 6 * 60 * 60_000
+      : view === 'combined'
+        ? (outcome.openedAt ?? endMs)
+        : (outcome.openedAt ?? endMs);
   const rangeStartMs = Math.max(requestedStartMs, endMs - HISTORY_LIMIT_MS);
   const rangeWasClamped = rangeStartMs > requestedStartMs;
   const interval =
     view === 'decision'
       ? '5m'
-      : outcomeInterval(Math.max(0, endMs - rangeStartMs));
+      : tradeOutcomeCandleInterval(Math.max(0, endMs - rangeStartMs));
   const config: CandlestickWidgetConfig = {
     exchange: 'binance',
     instrument,
@@ -112,6 +146,62 @@ export function TradeCandleInspector({
           },
         ]
       : []),
+    ...(view === 'combined' &&
+    validTime(outcome.openedAt) &&
+    typeof outcome.entryPrice === 'number'
+      ? [
+          {
+            id: 'entry-price',
+            label: 'Entry price',
+            timestampMs: outcome.openedAt,
+            sourceId: outcome.tradeId ?? outcome.rowId,
+            price: outcome.entryPrice,
+            color: 'var(--ink)',
+          },
+        ]
+      : []),
+    ...(view === 'combined' &&
+    validTime(outcome.closedAt) &&
+    typeof outcome.exitPrice === 'number'
+      ? [
+          {
+            id: 'exit-price',
+            label: 'Exit price',
+            timestampMs: outcome.closedAt,
+            sourceId: outcome.tradeId ?? outcome.rowId,
+            price: outcome.exitPrice,
+            color: 'var(--amber)',
+          },
+        ]
+      : []),
+    ...(
+      ['originalMfe', 'originalMae', 'extendedMfe', 'extendedMae'] as const
+    ).flatMap((kind) => {
+      const timestampMs = outcome[`${kind}AtMs`];
+      const price = outcome[`${kind}Price`];
+      if (view !== 'combined' || !validTime(timestampMs)) return [];
+      return [
+        {
+          id: kind,
+          label: (
+            {
+              originalMfe: 'MFE',
+              originalMae: 'MAE',
+              extendedMfe: 'Extended MFE',
+              extendedMae: 'Extended MAE',
+            } as const
+          )[kind],
+          timestampMs,
+          sourceId: outcome.tradeId ?? outcome.rowId,
+          ...(typeof price === 'number' && Number.isFinite(price)
+            ? { price }
+            : {}),
+          color: kind.toLowerCase().includes('mfe')
+            ? 'var(--green)'
+            : 'var(--coral)',
+        },
+      ];
+    }),
   ];
   const widget = {
     id: widgetId,
@@ -140,6 +230,14 @@ export function TradeCandleInspector({
             onClick={() => setView('decision')}
           >
             {timeViewLabel}
+          </button>
+          <button
+            type="button"
+            aria-pressed={view === 'combined'}
+            disabled={!openedAvailable}
+            onClick={() => setView('combined')}
+          >
+            Trade + observation
           </button>
           <button
             type="button"
@@ -189,6 +287,49 @@ export function TradeCandleInspector({
           </dd>
         </div>
       </dl>
+      {view === 'combined' && (
+        <dl
+          className="trade-candle-inspector-excursions"
+          aria-label="Authoritative excursion evidence"
+        >
+          {(
+            [
+              [
+                'Original MFE',
+                outcome.originalMfePercent,
+                outcome.originalMfeAtMs,
+              ],
+              [
+                'Original MAE',
+                outcome.originalMaePercent,
+                outcome.originalMaeAtMs,
+              ],
+              [
+                'Extended MFE',
+                outcome.extendedMfePercent,
+                outcome.extendedMfeAtMs,
+              ],
+              [
+                'Extended MAE',
+                outcome.extendedMaePercent,
+                outcome.extendedMaeAtMs,
+              ],
+            ] as const
+          ).map(([label, percent, atMs]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>
+                {typeof percent === 'number' && Number.isFinite(percent)
+                  ? `${percent.toFixed(3)}%`
+                  : 'Unavailable'}
+                {validTime(atMs)
+                  ? ` · ${new Date(atMs).toISOString()}`
+                  : ' · exact timestamp unavailable'}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
       {!openedAvailable && (
         <p role="status">
           Outcome view unavailable: this source record has no authoritative
@@ -214,7 +355,9 @@ export function TradeCandleInspector({
           <p role="note">
             {view === 'decision'
               ? `${timeViewLabel} view excludes every candle whose close is after the recorded ${timestampLabel.toLowerCase()}; no later market data is shown.`
-              : 'Outcome view spans the recorded trade lifecycle. Candles are market context only, not fills or executable price evidence.'}{' '}
+              : view === 'combined'
+                ? `Combined entry-to-exit and extended-observation timeline. Exchange OHLCV is market context only; entry, exit and excursion markers are authoritative executable evidence.${outcome.evidenceStatusLabel ? ` Observation evidence: ${outcome.evidenceStatusLabel}.` : ''}`
+                : 'Outcome view spans the recorded trade lifecycle. Candles are market context only, not fills or executable price evidence.'}{' '}
             History coverage is partial because the API does not attest
             completeness.
             {rangeWasClamped

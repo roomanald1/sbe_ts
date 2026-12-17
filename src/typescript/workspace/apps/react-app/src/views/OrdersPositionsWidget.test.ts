@@ -15,7 +15,7 @@ import {
 
 let viteServer: ViteDevServer;
 let Panel: typeof import('./OrdersPositionsWidget').OrdersPositionsPanel;
-let ClosedExcursionPath: typeof import('./OrdersPositionsWidget').ClosedExcursionPath;
+let ClosedTradeStructureEvidence: typeof import('./OrdersPositionsWidget').ClosedTradeStructureEvidence;
 
 before(async () => {
   viteServer = await createServer({
@@ -27,8 +27,8 @@ before(async () => {
     '/src/views/OrdersPositionsWidget.tsx',
   );
   Panel = module.OrdersPositionsPanel as typeof Panel;
-  ClosedExcursionPath =
-    module.ClosedExcursionPath as typeof ClosedExcursionPath;
+  ClosedTradeStructureEvidence =
+    module.ClosedTradeStructureEvidence as typeof ClosedTradeStructureEvidence;
 });
 after(async () => {
   await viteServer?.close();
@@ -114,17 +114,8 @@ function render(
 describe('OrdersPositionsPanel compact operator redesign', () => {
   it('labels persisted structure markers with decision-time lifecycle and hindsight provenance', () => {
     const html = renderToStaticMarkup(
-      createElement(ClosedExcursionPath, {
-        path: {
-          entryPrice: 100,
-          entryTimestampMs: 1_000,
-          direction: 1,
-          quotes: [
-            { timestamp: 1_000, bid: 100, ask: 100.1 },
-            { timestamp: 2_000, bid: 101, ask: 101.1 },
-          ],
-        },
-        structureOverlay: {
+      createElement(ClosedTradeStructureEvidence, {
+        overlay: {
           status: 'known',
           lifecycle: 'confirmed',
           hindsight: 'not_provided',
@@ -175,17 +166,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
 
   it('renders source-measured harmonic metrics as decision-time provenance, not chart geometry', () => {
     const html = renderToStaticMarkup(
-      createElement(ClosedExcursionPath, {
-        path: {
-          entryPrice: 100,
-          entryTimestampMs: 1_000,
-          direction: 1,
-          quotes: [
-            { timestamp: 1_000, bid: 100, ask: 100.1 },
-            { timestamp: 2_000, bid: 101, ask: 101.1 },
-          ],
-        },
-        structureOverlay: {
+      createElement(ClosedTradeStructureEvidence, {
+        overlay: {
           status: 'known',
           lifecycle: 'confirmed',
           hindsight: 'not_provided',
@@ -217,19 +199,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
 
   it('renders missing structure provenance as unavailable without drawing geometry', () => {
     const html = renderToStaticMarkup(
-      createElement(ClosedExcursionPath, {
-        path: {
-          entryPrice: 100,
-          entryTimestampMs: 1_000,
-          exitTimestampMs: 2_000,
-          exitPrice: 101,
-          direction: 1,
-          quotes: [
-            { timestamp: 1_000, bid: 100, ask: 100.1 },
-            { timestamp: 2_000, bid: 101, ask: 101.1 },
-          ],
-        },
-        structureOverlay: {
+      createElement(ClosedTradeStructureEvidence, {
+        overlay: {
           status: 'unknown',
           lifecycle: 'unknown',
           hindsight: 'not_provided',
@@ -251,14 +222,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
 
   it('labels a post-decision invalidation separately from the decision-time state', () => {
     const html = renderToStaticMarkup(
-      createElement(ClosedExcursionPath, {
-        path: {
-          entryPrice: 100,
-          entryTimestampMs: 1_000,
-          direction: 1,
-          quotes: [{ timestamp: 1_000, bid: 100, ask: 100.1 }],
-        },
-        structureOverlay: {
+      createElement(ClosedTradeStructureEvidence, {
+        overlay: {
           status: 'known',
           lifecycle: 'confirmed',
           subsequentLifecycle: { state: 'invalidated', atMs: 1_500 },
@@ -1441,21 +1406,6 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
           status: 'acknowledged',
           eventId: 'exit-timing:trade-1',
         },
-        continuousPricePath: {
-          entryPrice: 100,
-          entryTimestampMs: 1_000,
-          exitPrice: 100.2,
-          exitTimestampMs: 1_500,
-          direction: 1,
-          originalMfeAtMs: 1_200,
-          originalMaeAtMs: 1_100,
-          extendedMfeAtMs: 1_800,
-          extendedMaeAtMs: 1_900,
-          quotes: [
-            { timestamp: 1_200, bid: 100.65, ask: 100.66 },
-            { timestamp: 1_900, bid: 99.82, ask: 99.83 },
-          ],
-        },
       }),
       fillDetails: [],
     };
@@ -1486,7 +1436,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /avoided loss 0\.12%/);
     assert.match(
       html,
-      /role="img" aria-label="Gross executable return percentage over time from entry to latest observation"/,
+      /Combined entry-to-exit and extended-observation timeline/,
     );
     assert.match(html, /Ext\. MFE/);
     assert.match(html, /Ext\. MAE/);

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Read-only, evidence-based agent progress report."""
+
+import argparse
+import datetime as dt
+import json
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(*args):
+    try:
+        return subprocess.run(
+            args, cwd=ROOT, capture_output=True,
+            text=True, timeout=12, check=False
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def heading(name):
+    print(f"\n{name}\n" + "-" * 62)
+
+
+def git_summary():
+    heading("GIT IMPLEMENTATION")
+    output = run("git", "diff", "--shortstat")
+    print(output or "No unstaged changes")
+    print("Staged:", run("git", "diff", "--cached", "--shortstat") or "none")
+
+    files = run("git", "status", "--short").splitlines()
+    print(f"Changed/untracked paths: {len(files)}")
+
+    for label, directory in [
+        ("AutoTrader", "src/rust/auto_trader/"),
+        ("Insights", "src/rust/insights/"),
+        ("React", "src/typescript/workspace/apps/react-app/"),
+        ("Other", None),
+    ]:
+        count = sum(
+            directory in line if directory
+            else not any(x in line for x in (
+                "src/rust/auto_trader/",
+                "src/rust/insights/",
+                "src/typescript/workspace/apps/react-app/",
+            ))
+            for line in files
+        )
+        if count:
+            print(f"  {label:<14} {count} files")
+
+    print("Latest commit:", run("git", "log", "-1", "--format=%h %s"))
+
+
+def bead_summary(issue):
+    heading(f"BEADS — {issue}")
+    result = run("bd", "show", issue)
+
+    if not result:
+        print("Bead unavailable")
+        return
+
+    lines = result.splitlines()
+    for line in lines[:4]:
+        print(line[:150])
+
+    for label in ("DEPENDS ON", "BLOCKS"):
+        try:
+            index = next(
+                i for i, line in enumerate(lines)
+                if line.strip() == label
+            )
+            print(f"\n{label}")
+            for line in lines[index + 1:index + 7]:
+                if line.strip().isupper():
+                    break
+                if line.strip():
+                    print(" ", line.strip()[:130])
+        except StopIteration:
+            pass
+
+    heading("RECENT BEADS EVIDENCE")
+    comments = result.split("COMMENTS", 1)
+    if len(comments) == 2:
+        entries = re.split(
+            r"(?m)^\s{2,}20\d{2}-\d\d-\d\d \d\d:\d\d ",
+            comments[1]
+        )
+        latest = entries[-3:]
+        for entry in latest:
+            cleaned = " ".join(entry.split())
+            if cleaned:
+                print(" -", cleaned[:1200])
+    else:
+        print("No comments found")
+
+    heading("ACCEPTANCE CRITERIA")
+    match = re.search(
+        r"ACCEPTANCE CRITERIA(.*?)(?:OUT OF SCOPE|VALIDATION|NOTES|COMMENTS)",
+        result, re.S
+    )
+    if not match:
+        print("No acceptance criteria parsed")
+        return
+
+    for line in match.group(1).splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("•", "-", "[", "✓")):
+            print("  UNVERIFIED", stripped[:130])
+
+
+def recent_tests():
+    heading("RECENT TEST EVIDENCE")
+
+    candidates = [
+        Path.home() / ".cache/sbe-diagnostics",
+        ROOT / "reports",
+    ]
+    found = []
+    for directory in candidates:
+        if not directory.is_dir():
+            continue
+        try:
+            for path in directory.iterdir():
+                if path.is_file() and (
+                    path.name.startswith("test_failures-")
+                    or path.name.startswith("bounded-")
+                ):
+                    found.append(path)
+        except OSError:
+            pass
+
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    if not found:
+        print("No local bounded test logs found")
+        return
+
+    for path in found[:5]:
+        timestamp = dt.datetime.fromtimestamp(
+            path.stat().st_mtime
+        ).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"  {timestamp}  {path.name}")
+
+        if path.suffix == ".json":
+            try:
+                obj = json.loads(path.read_text()[:200000])
+                if isinstance(obj, dict):
+                    for key in ("summary", "failures", "failed", "passed"):
+                        if key in obj:
+                            print(
+                                f"    {key}: "
+                                f"{str(obj[key])[:250]}"
+                            )
+            except (OSError, ValueError):
+                pass
+        elif path.suffix == ".log":
+            try:
+                with path.open(errors="replace") as file:
+                    tail = file.readlines()[-100:]
+                matches = [
+                    line.strip() for line in tail
+                    if re.search(
+                        r"test result:|FAILED|error: could not compile",
+                        line, re.I
+                    )
+                ]
+                if matches:
+                    for line in matches[-5:]:
+                        print("   ", line[:180])
+                else:
+                    print("    Result: UNKNOWN (no recognised test summary)")
+            except OSError:
+                pass
+
+
+def agent_activity():
+    heading("AGENT ACTIVITY")
+    output = run("pgrep", "-x", "codex")
+    processes = [line for line in output.splitlines() if line.strip()]
+    print(f"Codex process matches: {len(processes)}")
+
+    sessions_dir = Path.home() / ".codex/sessions"
+    if not sessions_dir.exists():
+        print("No local session directory")
+        return
+
+    # Bounded to the most recent date directories.
+    today = dt.date.today()
+    paths = []
+    for offset in range(3):
+        date = today - dt.timedelta(days=offset)
+        directory = (
+            sessions_dir / str(date.year)
+            / f"{date.month:02d}" / f"{date.day:02d}"
+        )
+        if directory.exists():
+            paths.extend(directory.glob("rollout-*.jsonl"))
+
+    paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    for path in paths[:4]:
+        age = (dt.datetime.now().timestamp() -
+               path.stat().st_mtime) / 60
+        print(f"  Session: {path.name}")
+        print(f"  Last file update: {age:.1f} minutes ago")
+        print("  Activity: UNKNOWN (mtime is not a heartbeat)")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--task", default="sbe_ts-tcc0.8.2"
+    )
+    args = parser.parse_args()
+
+    print(
+        "AGENT PROGRESS — "
+        + dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+    print("=" * 62)
+
+    git_summary()
+    bead_summary(args.task)
+    recent_tests()
+    agent_activity()
+
+
+if __name__ == "__main__":
+    main()

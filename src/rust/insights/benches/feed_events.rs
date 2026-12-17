@@ -39,7 +39,7 @@ fn seeded_feed_event_state() -> FeedEventState {
         );
         engine.on_price(timestamp, price, 0.01);
         if index % 2 == 0 {
-            engine.on_trade(timestamp, price, 0.25, index % 4 == 0);
+            engine.on_trade(timestamp, price, 0.25, index % 4 == 0, None);
         }
     }
     for index in 0..ACTIVE_SCOUTS {
@@ -87,7 +87,7 @@ fn run_trades(state: &mut FeedEventState, iterations: usize) {
         black_box(
             state
                 .engine
-                .on_trade(state.timestamp, state.price, 0.25, index % 2 == 0),
+                .on_trade(state.timestamp, state.price, 0.25, index % 2 == 0, None),
         );
     }
 }

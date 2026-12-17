@@ -44,7 +44,6 @@ include!("auto_trader/exit_protection_policy.rs");
 include!("auto_trader/profile_settings_adapter.rs");
 include!("auto_trader/api_types.rs");
 include!("auto_trader/dated_carry.rs");
-include!("auto_trader/dated_carry_path.rs");
 include!("auto_trader/state.rs");
 include!("auto_trader/feedback/legacy_learning_compat.rs");
 include!("auto_trader/cycle_types.rs");
@@ -141,11 +140,6 @@ mod strategy_cleanup_integration_tests {
             activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
             activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
             activity_snapshot_last_error: Arc::new(Mutex::new(None)),
-            price_path_sampler_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
-            price_path_sampler_last_success_at_ms: Arc::new(AtomicU64::new(0)),
-            price_path_sampler_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
-            price_path_sampler_failure_count: Arc::new(AtomicU64::new(0)),
-            price_path_sampler_last_error: Arc::new(Mutex::new(None)),
             settings_persist_notify: Arc::new(Notify::new()),
             settings_persist_write_lock: Arc::new(Mutex::new(())),
             entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
@@ -154,6 +148,7 @@ mod strategy_cleanup_integration_tests {
             learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
                 None,
             )),
+            running_excursion_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
             settings_persist_revision: Arc::new(AtomicU64::new(0)),
             settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
             settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
@@ -161,7 +156,6 @@ mod strategy_cleanup_integration_tests {
             durable_entry_reservation_batch: Arc::new(Mutex::new(Vec::new())),
             durable_entry_reservation_batch_scheduled: Arc::new(AtomicBool::new(false)),
             durable_feedback_event_ids: Arc::new(Mutex::new(BTreeSet::new())),
-            price_path_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
             state_updates,
             live_profile_updates: tokio::sync::broadcast::channel(1).0,
             settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),

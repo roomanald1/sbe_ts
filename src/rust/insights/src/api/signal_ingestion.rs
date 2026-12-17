@@ -775,7 +775,9 @@ async fn register_scout(
                 }
             }
             Ok(None) => {},
-            Err(_) => engine.mark_scout_path_capture_failed(&decision_id),
+            Err(_) => {
+                engine.mark_scout_path_capture_failed(&decision_id);
+            },
         }
     }
     let path_epoch = restored_samples

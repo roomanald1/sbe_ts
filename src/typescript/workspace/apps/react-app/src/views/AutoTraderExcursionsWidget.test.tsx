@@ -24,65 +24,60 @@ before(async () => {
   );
   ExcursionsPanel = module.AutoTraderExcursionsPanel as typeof ExcursionsPanel;
 });
-
 after(async () => {
   await viteServer?.close();
 });
 
-function trade(
-  id: string,
-  extra: Partial<AutoTraderOutcome> = {},
-): AutoTraderOutcome {
-  return {
-    rowId: id,
-    tradeId: id,
-    symbol: id === 'trade-btc' ? 'BTC-USDT' : 'ETH-USDT',
-    strategy: 'momentum',
-    source: 'strict',
-    status: 'Closed',
-    closedAt: Date.now(),
-    executablePricePathEvidence: {
-      complete: true,
-      grossExecutableMfePercent: 0.42,
-      grossExecutableMaePercent: -0.18,
-    },
-    ...extra,
-  } as AutoTraderOutcome;
+function fixture(row: AutoTraderOutcome) {
+  const state$ = new BehaviorSubject({
+    loading: false,
+    rows: [row],
+    closedLedgerRows: [] as AutoTraderOutcome[],
+  });
+  const outcomes = {
+    state$,
+    start() {},
+    stop() {},
+  } as unknown as AutoTraderOutcomesModel;
+  const model = new AutoTraderExcursionsModel(outcomes);
+  model.start();
+  return model;
 }
 
-describe('Excursions tables', () => {
-  it('renders signal-managed open-position exit semantics without implying active barriers', () => {
-    const open = trade('trade-btc', {
+describe('Excursions actual-trade analytics', () => {
+  it('retains signal-managed exit semantics and renders exchange candles with actual excursion evidence', () => {
+    const row = {
+      rowId: 'trade-btc',
+      tradeId: 'trade-btc',
+      symbol: 'BTC-USDT',
       strategy: 'risk-adjusted-monthly-momentum',
+      source: 'strict',
       status: 'Open',
-      closedAt: undefined,
+      openedAt: 1_000,
+      entryPrice: 100,
+      side: 'buy',
+      quantity: 1,
+      signedQuantity: 1,
+      pnl: 0,
+      entryFees: 0,
+      estimatedExitFeeRate: 0,
+      estimatedExitSlippageBps: 0,
       exitControlMode: 'signal_managed',
       fallbackStopLossPercent: 0.5,
       fallbackTakeProfitPercent: 0.75,
-      selectedStopLossPercent: undefined,
-      selectedTakeProfitPercent: undefined,
-    });
-    const outcomesState$ = new BehaviorSubject({
-      loading: false,
-      rows: [open],
-      closedLedgerRows: [] as AutoTraderOutcome[],
-    });
-    const outcomes = {
-      state$: outcomesState$,
-      start() {},
-      stop() {},
-    } as unknown as AutoTraderOutcomesModel;
-    const model = new AutoTraderExcursionsModel(outcomes);
-    model.start();
+      grossMfePercent: 0.42,
+      grossMaePercent: -0.18,
+      lifetimeExcursionEvidence: {
+        complete: false,
+        eventMetricsComplete: false,
+      },
+    } as unknown as AutoTraderOutcome;
+    const model = fixture(row);
     model.selectTrade('trade-btc');
-    model.setView('replay');
+    model.stop();
     const markup = renderToStaticMarkup(
-      createElement(ExcursionsPanel, {
-        model,
-        state: model.state$.value,
-      }),
+      createElement(ExcursionsPanel, { model, state: model.state$.value }),
     );
-
     assert.match(
       markup,
       /Active stop loss: None · signal-managed; no hard barrier/,
@@ -91,233 +86,60 @@ describe('Excursions tables', () => {
       markup,
       /active take profit: None · signal-managed; no hard barrier/,
     );
-    assert.match(markup, /exit reason: Pending · position open/);
-    assert.match(
+    assert.match(markup, /Gross MFE/);
+    assert.match(markup, /0\.420%/);
+    assert.match(markup, /0\.420%/);
+    assert.match(markup, /exact timestamp unavailable/);
+    assert.match(markup, /candlestick chart/);
+    assert.doesNotMatch(
       markup,
-      /Signal-managed exit · no hard barrier · position open/,
+      /durable quote path|trade replay|path samples/i,
     );
-    assert.doesNotMatch(markup, /Active stop loss: 0\.500%/);
-    assert.doesNotMatch(markup, /active take profit: 0\.750%/);
     model.stop();
   });
 
-  it('shows durable open-path acquisition while retaining incomplete replay status', () => {
-    const open = trade('trade-btc', {
-      status: 'Open',
-      openedAt: Date.now() - 90 * 60 * 1_000,
-      closedAt: undefined,
+  it('preserves actual threshold-event evidence and cohort filtering without path acquisition UI', () => {
+    const row = {
+      rowId: 'trade-eth',
+      tradeId: 'trade-eth',
+      symbol: 'ETH-USDT',
+      strategy: 'momentum',
+      source: 'scout',
+      scout: true,
+      status: 'Closed',
+      openedAt: 1_000,
+      closedAt: Date.now(),
+      entryPrice: 10,
+      exitExecutionPrice: 10.1,
+      side: 'buy',
+      quantity: 1,
+      signedQuantity: 1,
+      pnl: 0.1,
+      entryFees: 0,
+      estimatedExitFeeRate: 0,
+      estimatedExitSlippageBps: 0,
+      grossMfePercent: 1,
+      grossMaePercent: -0.3,
+      lifetimeExcursionEvidence: { complete: true, eventMetricsComplete: true },
       executablePricePathEvidence: {
-        complete: false,
-        totalSampleCount: 4_285,
-        missingCoverage: ['durable_path_incomplete'],
-      },
-      openPathAcquisitionProgress: {
-        coverageStatus: 'incomplete',
-        historyComplete: false,
-        totalSampleCount: 4_285,
-        acquisitionClassification: 'ongoing_live_acquisition',
-        storageIdentityStatus: 'exact_entry_decision_alias',
-        storageTradeId: 'decision-btc-open',
-        durableReadAtMs: Date.now() - 60_000,
-        lifetimeEventSampleCount: 0,
-        lifetimeEventComplete: false,
-        replayEligibilityStatus: 'incomplete',
-        replayEligibilityReason: 'durable_path_incomplete',
-      },
-    });
-    const outcomesState$ = new BehaviorSubject({
-      loading: false,
-      error: 'AutoTrader positions or closed trade audit are unavailable.',
-      rows: [open],
-      closedLedgerRows: [] as AutoTraderOutcome[],
-    });
-    const outcomes = {
-      state$: outcomesState$,
-      start() {},
-      stop() {},
-    } as unknown as AutoTraderOutcomesModel;
-    const model = new AutoTraderExcursionsModel(outcomes);
-    model.start();
-    const markup = renderToStaticMarkup(
-      createElement(ExcursionsPanel, {
-        model,
-        state: model.state$.value,
-      }),
-    );
-
-    assert.match(markup, /Ongoing acquisition · incomplete/);
-    assert.match(
-      markup,
-      /4,285 durable samples · exact_entry_decision_alias · replay incomplete/,
-    );
-    assert.match(markup, /durable_path_incomplete/);
-    assert.match(markup, /aria-label="Acquisition snapshot stale"/);
-    assert.match(
-      markup,
-      /Stale acquisition snapshot · last durable read 1m ago · refresh failed: AutoTrader positions or closed trade audit are unavailable\./,
-    );
-    assert.equal(model.state$.value.eligiblePathCount, 0);
-    assert.equal(model.state$.value.incompletePathCount, 1);
-    model.stop();
-  });
-
-  it('renders populated overview and continuation rows through shared CompactTable', () => {
-    const state$ = new BehaviorSubject({
-      loading: false,
-      rows: [
-        trade('trade-btc', {
-          netPnlUsd: 0.12,
-          postExitObservedAt: Date.now(),
-          postExitHorizonMs: 60_000,
-          postExitBestReturnPercent: 0.3,
-          postExitWorstReturnPercent: -0.1,
-          postExitMissedReturnPercent: 0.18,
-        }),
-        trade('trade-eth', {
-          netPnlUsd: -0.07,
-          executablePricePathEvidence: {
-            complete: false,
-            missingCoverage: ['one-second sampling gap'],
-          },
-        }),
-      ],
-      closedLedgerRows: [] as AutoTraderOutcome[],
-    });
-    const outcomes = {
-      state$,
-      start() {},
-      stop() {},
-    } as unknown as AutoTraderOutcomesModel;
-    const model = new AutoTraderExcursionsModel(
-      outcomes,
-      async () =>
-        ({
-          ok: true,
-          json: async () => ({}),
-        }) as Response,
-    );
-    model.start();
-    model.selectTrade('trade-btc');
-
-    const overview = renderToStaticMarkup(
-      createElement(ExcursionsPanel, {
-        model,
-        state: model.state$.value,
-      }),
-    );
-    assert.match(overview, /aria-label="Excursion trade overview"/);
-    assert.match(overview, /operator-compact-table-scroll/);
-    assert.match(
-      overview,
-      /<button[^>]*aria-label="Inspect BTC-USDT exit evidence"[^>]*aria-pressed="true"/,
-    );
-    assert.match(overview, /BTC-USDT/);
-    assert.match(overview, /ETH-USDT/);
-    assert.match(overview, /one-second sampling gap/);
-
-    model.setView('continuation');
-    const continuation = renderToStaticMarkup(
-      createElement(ExcursionsPanel, {
-        model,
-        state: model.state$.value,
-      }),
-    );
-    assert.match(
-      continuation,
-      /aria-label="Post-exit continuation observations"/,
-    );
-    assert.match(continuation, /60000\.000 ms/);
-    assert.match(continuation, /0\.300%/);
-    assert.match(continuation, /-0\.100%/);
-
-    model.stop();
-  });
-
-  it('renders the shared continuous entry-to-exit-and-beyond chart with extrema and live progress', () => {
-    const pathTrade = trade('trade-btc', {
-      continuousPricePath: {
-        side: 'sell',
-        entryPrice: 100,
-        entryTimestampMs: 1_000,
-        exitPrice: 100.2,
-        exitTimestampMs: 2_000,
-        direction: 1,
-        originalMfeAtMs: 1_500,
-        originalMaeAtMs: 1_250,
-        extendedMfeAtMs: 3_000,
-        extendedMaeAtMs: 4_000,
-        quotes: [
-          { timestamp: 1_000, bid: 100, ask: 100.02 },
-          { timestamp: 1_250, bid: 99.9, ask: 99.92 },
-          { timestamp: 1_500, bid: 100.1, ask: 100.12 },
-          { timestamp: 2_000, bid: 100.2, ask: 100.22 },
-          { timestamp: 3_000, bid: 100.4, ask: 100.42 },
-          { timestamp: 4_000, bid: 99.8, ask: 99.82 },
+        thresholdCrossings: [
+          { thresholdType: 'take_profit', timestampMs: 1_500 },
         ],
       },
-      extendedObservation: {
-        status: 'collecting',
-        elapsedMs: 2_000,
-        targetHorizonMs: 60_000,
-        progressPercent: 3.3,
-        complete: false,
-        missingReasons: [],
-      },
-      extendedExcursionEvidence: {
-        potential_missed_profit_percent: 0.4,
-        additional_adverse_movement_percent: 0.2,
-        avoided_loss_percent: 0.1,
-      },
-    });
-    const state$ = new BehaviorSubject({
-      loading: false,
-      rows: [pathTrade],
-      closedLedgerRows: [] as AutoTraderOutcome[],
-    });
-    const model = new AutoTraderExcursionsModel(
-      {
-        state$,
-        start() {},
-        stop() {},
-      } as unknown as AutoTraderOutcomesModel,
-      async () => new Response('{}'),
-    );
-    model.start();
-    model.selectTrade('trade-btc');
-    model.state$.next({
-      ...model.state$.value,
-      pathTradeId: 'trade-btc',
-      pathPage: {
-        tradeId: 'trade-btc',
-        coverageStatus: 'collecting',
-        historyComplete: false,
-        totalSampleCount: 6,
-        samples: [],
-        segments: [],
-        missingReasons: [],
-        hasMore: false,
-      },
-    });
-    model.setView('replay');
+    } as unknown as AutoTraderOutcome;
+    const model = fixture(row);
+    model.selectTrade('trade-eth');
+    model.stop();
     const markup = renderToStaticMarkup(
       createElement(ExcursionsPanel, { model, state: model.state$.value }),
     );
-    assert.match(markup, /Continuous entry-through-extended path/);
-    assert.match(markup, /Curve values show gross executable return/);
-    for (const marker of [
-      'Entry',
-      'Exit',
-      'MFE',
-      'MAE',
-      'Ext. MFE',
-      'Ext. MAE',
-    ])
-      assert.match(markup, new RegExp(marker.replace('.', '\\.')));
-    assert.match(markup, /elapsed 0\.0 min \/ target 1\.0 min/);
-    assert.match(markup, /progress 3\.3%/);
-    assert.match(markup, /potential missed profit: 0\.400%/);
-    assert.match(markup, /additional adverse movement: 0\.200%/);
-    assert.match(markup, /avoided loss: 0\.100%/);
+    assert.match(markup, /Threshold crossings/);
+    assert.match(markup, /take_profit/);
+    assert.match(markup, /Exchange OHLCV is market context only/);
+    assert.doesNotMatch(
+      markup,
+      /acquisition progress|retained samples|Inspect durable path/i,
+    );
     model.stop();
   });
 });

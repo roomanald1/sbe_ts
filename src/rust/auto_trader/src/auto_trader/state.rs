@@ -23,15 +23,11 @@ struct AutoTraderState {
     activity_snapshot_last_failure_at_ms: Arc<AtomicU64>,
     activity_snapshot_failure_count: Arc<AtomicU64>,
     activity_snapshot_last_error: Arc<Mutex<Option<String>>>,
-    price_path_sampler_last_attempt_at_ms: Arc<AtomicU64>,
-    price_path_sampler_last_success_at_ms: Arc<AtomicU64>,
-    price_path_sampler_last_failure_at_ms: Arc<AtomicU64>,
-    price_path_sampler_failure_count: Arc<AtomicU64>,
-    price_path_sampler_last_error: Arc<Mutex<Option<String>>>,
     settings_persist_notify: Arc<Notify>,
     settings_persist_write_lock: Arc<Mutex<()>>,
     entry_diagnostic_history_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
     learning_feedback_stats_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    running_excursion_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Mutation generation acknowledged by a serialized SQLite snapshot.
     settings_persist_revision: Arc<AtomicU64>,
     settings_persist_durable_revision: Arc<AtomicU64>,
@@ -42,7 +38,6 @@ struct AutoTraderState {
     /// IDs whose current outbox payloads have been durably committed before
     /// attempting delivery during this process lifetime.
     durable_feedback_event_ids: Arc<Mutex<BTreeSet<String>>>,
-    price_path_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
     state_updates: broadcast::Sender<()>,
     live_profile_updates: broadcast::Sender<()>,
     settings_persist_timings_ms: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
@@ -71,6 +66,7 @@ struct AutoTraderState {
     settings_path: PathBuf,
     dated_carry: Arc<Mutex<DatedCarryBook>>,
     dated_carry_work_lock: Arc<Mutex<()>>,
+    // Database path for persisted dated-carry operational state; not a market path.
     dated_carry_path: PathBuf,
 }
 

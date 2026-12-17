@@ -40,6 +40,8 @@ type CandlestickWidgetProps = {
     label: string;
     timestampMs: number;
     sourceId: string;
+    price?: number;
+    color?: string;
   }>;
   analyses: CandlestickAnalysis[];
   onWidgetConfigChange: (
@@ -263,7 +265,37 @@ export function CandlestickChartWidget({
   const state = useBehaviorSnapshot(model.state$);
   const candles = state.candles;
   const historyFetchedAtMs = state.historyFetchedAtMs;
-  const viewport = state.viewport;
+  const inspectionPrices = inspection
+    ? inspectionMarkers
+        .map((marker) => marker.price)
+        .filter(
+          (price): price is number =>
+            typeof price === 'number' && Number.isFinite(price),
+        )
+    : [];
+  const inspectionPricePadding = inspectionPrices.length
+    ? Math.max(
+        (Math.max(...inspectionPrices) - Math.min(...inspectionPrices)) * 0.08,
+        Math.abs(inspectionPrices[0]) * 0.001,
+      )
+    : 0;
+  const viewport = state.viewport
+    ? {
+        ...state.viewport,
+        minPrice: inspectionPrices.length
+          ? Math.min(
+              state.viewport.minPrice,
+              Math.min(...inspectionPrices) - inspectionPricePadding,
+            )
+          : state.viewport.minPrice,
+        maxPrice: inspectionPrices.length
+          ? Math.max(
+              state.viewport.maxPrice,
+              Math.max(...inspectionPrices) + inspectionPricePadding,
+            )
+          : state.viewport.maxPrice,
+      }
+    : undefined;
   const width = state.chartSize.width;
   const height = state.chartSize.height;
   const svgRef = useRef<SVGSVGElement>(null);
@@ -943,16 +975,27 @@ export function CandlestickChartWidget({
                         data-inspection-event={marker.id}
                         pointerEvents="none"
                       >
-                        <title>{`${marker.label} · ${new Date(marker.timestampMs).toISOString()} · source ${marker.sourceId}`}</title>
+                        <title>{`${marker.label} · ${new Date(marker.timestampMs).toISOString()}${marker.price === undefined ? '' : ` · ${marker.price}`} · source ${marker.sourceId}`}</title>
                         <line
                           x1={x}
                           x2={x}
                           y1={PLOT.top}
                           y2={PLOT.top + scales.plot.height}
-                          stroke="var(--ink)"
+                          stroke={marker.color ?? 'var(--ink)'}
                           strokeDasharray="4 3"
                           strokeWidth="1"
                         />
+                        {typeof marker.price === 'number' &&
+                          Number.isFinite(marker.price) && (
+                            <circle
+                              cx={x}
+                              cy={scales.y(marker.price)}
+                              r="4"
+                              fill={marker.color ?? 'var(--amber)'}
+                              stroke="var(--surface)"
+                              strokeWidth="1.5"
+                            />
+                          )}
                         <text
                           x={x + 3}
                           y={PLOT.top + 11 + index * 12}

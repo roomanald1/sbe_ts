@@ -445,7 +445,6 @@ fn attach_maker_fill_lifecycle_identity(
         return;
     }
     position.lifecycle_identity = Some(identity.clone());
-    align_unstarted_price_path_with_lifecycle_identity(position, &identity.trade_id);
 }
 
 fn maker_fill_strategy_decision(order: &TraderOrder) -> Option<serde_json::Value> {

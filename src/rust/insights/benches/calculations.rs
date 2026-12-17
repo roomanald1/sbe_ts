@@ -28,7 +28,7 @@ fn seeded_engine() -> SignalEngine {
             &bid_levels,
             &ask_levels,
         );
-        engine.on_trade(timestamp, price, 0.25, index % 2 == 0);
+        engine.on_trade(timestamp, price, 0.25, index % 2 == 0, None);
     }
     engine
 }

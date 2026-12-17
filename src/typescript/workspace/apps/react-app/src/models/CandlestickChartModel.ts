@@ -58,6 +58,7 @@ export const CANDLE_SUPPORTED_INSTRUMENTS = [
   'AVAX-USDT',
   'DOT-USDT',
 ] as const;
+export const CANDLE_HISTORY_PAGE_LIMIT = 1000;
 export const CANDLE_RANGE_PRESETS = [
   { value: '30m', label: 'Last 30 minutes' },
   { value: '1h', label: 'Last hour' },
@@ -91,6 +92,10 @@ export const CANDLE_INTERVAL_MILLISECONDS: Record<CandleInterval, number> = {
   '1w': 604_800_000,
   '1M': 2_592_000_000,
 };
+// FeedHandlers historical requests permit up to 1,000 records (Binance's
+// exchange endpoint limit). Keep this separate from local retention so cursors always
+// advance by a page the API can actually return.
+const HISTORICAL_PAGE_LIMIT = CANDLE_HISTORY_PAGE_LIMIT;
 const HISTORICAL_LIMIT = 500;
 const MAX_HISTORY_RANGE_MS = 366 * 86_400_000;
 
@@ -98,6 +103,24 @@ export type Candle = Omit<HistoricalCandle, 'base_volume'> & {
   base_volume: number | null;
   live?: boolean;
 };
+
+function mergeUniqueCandles(
+  existing: Candle[],
+  older: HistoricalCandle[],
+): Candle[] {
+  const byOpenTime = new Map<number, Candle>();
+  for (const candle of existing) byOpenTime.set(candle.open_time_ms, candle);
+  for (const candle of older) {
+    if (!byOpenTime.has(candle.open_time_ms))
+      byOpenTime.set(candle.open_time_ms, {
+        ...candle,
+        base_volume: candle.base_volume,
+      });
+  }
+  return [...byOpenTime.values()].sort(
+    (left, right) => left.open_time_ms - right.open_time_ms,
+  );
+}
 export type CandlestickWidgetConfig = {
   exchange?: string;
   instrument?: string;
@@ -434,7 +457,11 @@ function rangeStartForPreset(
   }
 }
 
-function makeViewport(candles: Candle[]): CandleViewport | undefined {
+function makeViewport(
+  candles: Candle[],
+  requestedStartTimeMs?: number,
+  requestedEndTimeMs?: number,
+): CandleViewport | undefined {
   if (candles.length === 0) return undefined;
   const prices = candles.flatMap((candle) => [candle.high, candle.low]);
   const low = Math.min(...prices);
@@ -445,8 +472,14 @@ function makeViewport(candles: Candle[]): CandleViewport | undefined {
       ? Math.max(1, candles[1].open_time_ms - candles[0].open_time_ms)
       : 60_000;
   return {
-    startTimeMs: candles[0].open_time_ms - interval,
-    endTimeMs: candles.at(-1)!.close_time_ms + interval,
+    startTimeMs: Math.min(
+      candles[0].open_time_ms - interval,
+      requestedStartTimeMs ?? Number.POSITIVE_INFINITY,
+    ),
+    endTimeMs: Math.max(
+      candles.at(-1)!.close_time_ms + interval,
+      requestedEndTimeMs ?? Number.NEGATIVE_INFINITY,
+    ),
     minPrice: low - padding,
     maxPrice: high + padding,
   };
@@ -686,8 +719,12 @@ export class CandlestickChartModel {
     const endTimeMs = first.open_time_ms;
     const startTimeMs = Math.max(
       dateBoundary(current.rangeStartMs, current.interval),
-      previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_LIMIT),
+      previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_PAGE_LIMIT),
     );
+    if (startTimeMs >= endTimeMs) {
+      this.patch({ canLoadOlder: false });
+      return;
+    }
     this.patch({ loading: true, error: undefined });
     try {
       const rangeEndMs =
@@ -707,7 +744,7 @@ export class CandlestickChartModel {
         startTimeMs,
         endTimeMs: rangeEndMs,
         olderThanOpenTimeMs: first.open_time_ms,
-        limit: HISTORICAL_LIMIT,
+        limit: HISTORICAL_PAGE_LIMIT,
       });
       const older = (
         response.candles[
@@ -718,15 +755,26 @@ export class CandlestickChartModel {
           this.maxCandleCloseTimeMs === undefined ||
           item.close_time_ms <= this.maxCandleCloseTimeMs,
       );
-      const candles = [
-        ...older.map((item) => ({ ...item, base_volume: item.base_volume })),
-        ...current.candles,
-      ];
+      const candles = mergeUniqueCandles(current.candles, older);
+      const madeProgress =
+        candles.length > current.candles.length &&
+        candles[0]?.open_time_ms < first.open_time_ms;
       this.patch({
         candles,
-        viewport: makeViewport(candles),
+        viewport: makeViewport(
+          candles,
+          dateBoundary(current.rangeStartMs, current.interval),
+          nextIntervalOpen(
+            dateBoundary(current.rangeEndMs, current.interval),
+            current.interval,
+          ),
+        ),
         loading: false,
-        canLoadOlder: response.older_cursor_open_time_ms !== null,
+        canLoadOlder:
+          madeProgress &&
+          response.older_cursor_open_time_ms !== null &&
+          response.older_cursor_open_time_ms < first.open_time_ms &&
+          response.older_cursor_open_time_ms > startTimeMs,
         historySource: response.source,
         historyFetchedAtMs: response.fetched_at_ms,
       });
@@ -1099,31 +1147,53 @@ export class CandlestickChartModel {
             );
       const startTimeMs = Math.max(
         dateBoundary(current.rangeStartMs, current.interval),
-        previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_LIMIT),
+        previousIntervalOpen(
+          endTimeMs,
+          current.interval,
+          HISTORICAL_PAGE_LIMIT,
+        ),
       );
+      // A short trade may open and close inside the same candle bucket. The
+      // backend requires a strict range before its exclusive cursor.
+      const progressingStartTimeMs =
+        startTimeMs < endTimeMs
+          ? startTimeMs
+          : previousIntervalOpen(endTimeMs, current.interval, 1);
       const response = await this.load({
         exchange: 'binance',
         symbol,
         interval: current.interval,
-        startTimeMs,
+        startTimeMs: progressingStartTimeMs,
         endTimeMs,
         olderThanOpenTimeMs: endTimeMs,
-        limit: HISTORICAL_LIMIT,
+        limit: HISTORICAL_PAGE_LIMIT,
       });
       if (generation !== this.generation) return;
-      const historical = (response.candles[symbol] ?? [])
-        .filter(
+      const historical = mergeUniqueCandles(
+        [],
+        (response.candles[symbol] ?? []).filter(
           (item) =>
             this.maxCandleCloseTimeMs === undefined ||
             item.close_time_ms <= this.maxCandleCloseTimeMs,
-        )
-        .map((item) => ({ ...item, base_volume: item.base_volume }));
+        ),
+      );
       const candles = this.mergeLiveCandle(historical);
       this.patch({
         candles,
-        viewport: makeViewport(candles),
+        viewport: makeViewport(
+          candles,
+          dateBoundary(current.rangeStartMs, current.interval),
+          nextIntervalOpen(
+            dateBoundary(current.rangeEndMs, current.interval),
+            current.interval,
+          ),
+        ),
         loading: false,
-        canLoadOlder: response.older_cursor_open_time_ms !== null,
+        canLoadOlder:
+          response.older_cursor_open_time_ms !== null &&
+          response.older_cursor_open_time_ms < endTimeMs &&
+          response.older_cursor_open_time_ms >
+            dateBoundary(current.rangeStartMs, current.interval),
         historySource: response.source,
         historyFetchedAtMs: response.fetched_at_ms,
       });

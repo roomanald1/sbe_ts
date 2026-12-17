@@ -548,48 +548,6 @@ fn attach_live_extended_observations(
             continue;
         };
         let metrics = &observation["extended_excursion"];
-        let pre_exit_path = observation["pre_exit_price_path"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let post_exit_path = observation["price_path"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        // The activity response exposes at most MAX_PATH_POINTS observations.
-        // Keep the canonical stored samples borrowed while merging; cloning the
-        // full paths here made every five-second refresh copy the entire history
-        // just to serialize a bounded projection.
-        let mut path = pre_exit_path
-            .iter()
-            .chain(post_exit_path)
-            .collect::<Vec<_>>();
-        path.sort_by_key(|sample| sample["timestamp"].as_u64().unwrap_or_default());
-        path.dedup_by(|left, right| left["timestamp"] == right["timestamp"]);
-        let required_timestamps = [
-            observation["exit_timestamp_ms"].as_u64(),
-            row["lifetimeExcursionEvidence"]["gross_mfe_at_ms"].as_u64(),
-            row["lifetimeExcursionEvidence"]["gross_mae_at_ms"].as_u64(),
-            metrics["gross_mfe_at_ms"].as_u64(),
-            metrics["gross_mae_at_ms"].as_u64(),
-            metrics["net_mfe_at_ms"].as_u64(),
-            metrics["net_mae_at_ms"].as_u64(),
-        ];
-        const MAX_PATH_POINTS: usize = 240;
-        let stride = path.len().div_ceil(MAX_PATH_POINTS).max(1);
-        let sampled = path
-            .iter()
-            .enumerate()
-            .filter(|(index, sample)| {
-                index % stride == 0
-                    || *index + 1 == path.len()
-                    || required_timestamps
-                        .iter()
-                        .flatten()
-                        .any(|timestamp| sample["timestamp"].as_u64() == Some(*timestamp))
-            })
-            .map(|(_, sample)| (*sample).clone())
-            .collect::<Vec<_>>();
         let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64();
         let status = observation["collection_status"]
             .as_str()
@@ -607,20 +565,10 @@ fn attach_live_extended_observations(
         row["extendedGrossMfePercent"] = metrics["gross_mfe_percent"].clone();
         row["extendedGrossMaePercent"] = metrics["gross_mae_percent"].clone();
         row["extendedExcursionEvidence"] = metrics.clone();
-        row["continuousPricePath"] = serde_json::json!({
-            "side":observation["side"],
-            "entryPrice":observation["entry_context"]["average_price"],
-            "entryTimestampMs":observation["entry_context"]["timestamp_ms"],
-            "exitPrice":observation["exit_price"],
-            "exitTimestampMs":exit_timestamp_ms,
-            "direction":observation["direction"],
-            "quotes":sampled,
-            "originalMfeAtMs":row["lifetimeExcursionEvidence"]["gross_mfe_at_ms"],
-            "originalMaeAtMs":row["lifetimeExcursionEvidence"]["gross_mae_at_ms"],
-            "extendedMfeAtMs":metrics["net_mfe_at_ms"],
-            "extendedMaeAtMs":metrics["net_mae_at_ms"],
-            "resolution":"sampled_executable_side"
-        });
+        row["exitTimestampMs"] = serde_json::json!(exit_timestamp_ms);
+        row["extendedObservedAtMs"] = observation["observed_at_ms"].clone();
+        row["extendedMfeAtMs"] = metrics["gross_mfe_at_ms"].clone();
+        row["extendedMaeAtMs"] = metrics["gross_mae_at_ms"].clone();
         row["extendedObservation"] = serde_json::json!({
             "status":status,
             "sampleCount":metrics["sample_count"],
@@ -882,7 +830,7 @@ mod closed_ledger_rows_tests {
     }
 
     #[test]
-    fn live_extended_excursion_updates_do_not_mutate_original_closed_excursions() {
+    fn live_extended_excursion_updates_preserve_metrics_without_returning_historical_paths() {
         let mut rows = vec![serde_json::json!({
             "status":"Closed",
             "grossMfePercent":0.65,
@@ -905,6 +853,8 @@ mod closed_ledger_rows_tests {
                 "direction":1.0,
                 "entry_context":{"average_price":100.0,"timestamp_ms":1000},
                 "extended_excursion":{
+                    "gross_mfe_percent":1.1,"gross_mae_percent":-0.2,
+                    "gross_mfe_at_ms":2100,"gross_mae_at_ms":2200,
                     "net_mfe_percent":0.92,"net_mae_percent":-0.18,
                     "net_mfe_at_ms":1800,"net_mae_at_ms":1900,
                     "potential_missed_profit_percent":0.71,"avoided_loss_percent":0.12,
@@ -925,23 +875,21 @@ mod closed_ledger_rows_tests {
         attach_live_extended_observations(&mut rows, &observations);
         assert_eq!(rows[0]["grossMfePercent"], 0.65);
         assert_eq!(rows[0]["grossMaePercent"], -0.12);
-        let quotes = rows[0]["continuousPricePath"]["quotes"].as_array().unwrap();
-        assert!(quotes.iter().any(|quote| quote["timestamp"] == 1201));
-        assert!(quotes.iter().any(|quote| quote["timestamp"] == 1203));
-        assert_eq!(
-            quotes.iter().find(|quote| quote["timestamp"] == 1201).unwrap()["bid"],
-            102.01
-        );
-        assert_eq!(rows[0]["continuousPricePath"]["originalMfeAtMs"], 1201);
-        assert_eq!(rows[0]["continuousPricePath"]["originalMaeAtMs"], 1203);
+        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["gross_mfe_at_ms"], 1201);
+        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["gross_mae_at_ms"], 1203);
+        assert!(rows[0].get("continuousPricePath").is_none());
+        assert!(rows[0].get("price_path").is_none());
+        assert!(rows[0].get("pre_exit_price_path").is_none());
         assert_eq!(rows[0]["extendedMfePercent"], 0.92);
+        assert_eq!(rows[0]["extendedGrossMfePercent"], 1.1);
+        assert_eq!(rows[0]["extendedMfeAtMs"], 2100);
+        assert_eq!(rows[0]["extendedMaeAtMs"], 2200);
         assert_eq!(rows[0]["extendedMaePercent"], -0.18);
         assert_eq!(rows[0]["extendedObservation"]["status"], "collecting");
         assert_eq!(rows[0]["extendedObservation"]["progressPercent"], 20.0);
         assert_eq!(rows[0]["learningIngestion"]["status"], "acknowledged");
-        assert!(quotes.len() <= 240);
-        assert_eq!(rows[0]["continuousPricePath"]["originalMfeAtMs"], 1201);
-        assert_eq!(rows[0]["continuousPricePath"]["extendedMfeAtMs"], 1800);
+        assert_eq!(rows[0]["extendedMfeAtMs"], 2100);
+        assert_eq!(rows[0]["extendedMaeAtMs"], 2200);
     }
 
     #[test]
@@ -1712,6 +1660,18 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         .into(),
                         carry_details: None,
                         price_path_evidence: None,
+                        running_excursion_evidence: Some(serde_json::json!({
+                            "gross_mfe_percent": position.price_path_gross_mfe_percent,
+                            "gross_mae_percent": position.price_path_gross_mae_percent,
+                            "gross_mfe_at_ms": position.price_path_gross_mfe_at_ms,
+                            "gross_mae_at_ms": position.price_path_gross_mae_at_ms,
+                            "event_sample_count": position.price_path_event_sample_count,
+                            "complete": position.price_path_event_metrics_complete
+                                && !position.price_path_restart_interrupted,
+                            "missing_reasons": if position.price_path_event_metrics_complete
+                                && !position.price_path_restart_interrupted { vec![] }
+                                else { vec!["event_source_coverage_incomplete"] },
+                        })),
                     }
                 })
         })

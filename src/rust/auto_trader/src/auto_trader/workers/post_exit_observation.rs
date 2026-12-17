@@ -16,6 +16,186 @@ const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const EXIT_TIMING_PRE_EXIT_PATH_MAX_POINTS: usize = 96;
 const EXIT_TIMING_POST_EXIT_PATH_MAX_POINTS: usize = 32;
 
+fn source_quote_timestamp_ms(
+    observed_at_ms: u64,
+    source_updated_at_ms: Option<u64>,
+) -> Option<u64> {
+    source_updated_at_ms.filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at_ms)
+}
+
+fn quote_currency_fx_reference_from_mark(
+    market: &serde_json::Value,
+    currency: &str,
+    quote_timestamp_ms: u64,
+) -> Option<serde_json::Value> {
+    if currency == "USD" {
+        return Some(serde_json::json!({
+            "schema_version":1,
+            "status":"not_required",
+            "currency":"USD",
+            "timestamp_ms":quote_timestamp_ms,
+            "bid":1.0,
+            "ask":1.0,
+            "source_system":"account_currency_identity",
+            "source_epoch":"USD",
+            "source_cursor":1,
+            "source_record_id":"account-currency:USD"
+        }));
+    }
+    let expected_symbol = format!("{currency}-USD");
+    let freshness = &market["symbol_freshness"];
+    let timestamp = market["updated_at_ms"].as_u64()?;
+    let max_age = freshness["max_age_ms"].as_u64()?;
+    let bid = market["bid"].as_f64()?;
+    let ask = market["ask"].as_f64()?;
+    let source_system = market["source_system"].as_str()?;
+    let source_epoch = market["source_epoch"].as_str()?;
+    let source_cursor = market["source_cursor"].as_u64()?;
+    let source_record_id = market["source_record_id"].as_str()?;
+    if market["symbol"].as_str() != Some(expected_symbol.as_str())
+        || freshness["contract_version"].as_u64() != Some(1)
+        || freshness["scope"].as_str() != Some("symbol")
+        || freshness["state"].as_str() != Some("fresh")
+        || timestamp > quote_timestamp_ms
+        || quote_timestamp_ms.saturating_sub(timestamp) > max_age
+        || !bid.is_finite()
+        || bid <= 0.0
+        || !ask.is_finite()
+        || ask < bid
+        || source_system.trim().is_empty()
+        || source_epoch.trim().is_empty()
+        || source_cursor == 0
+        || source_record_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "schema_version":1,
+        "status":"source_backed",
+        "currency":currency,
+        "symbol":expected_symbol,
+        "timestamp_ms":timestamp,
+        "bid":bid,
+        "ask":ask,
+        "source_updated_at_ms":timestamp,
+        "freshness_max_age_ms":max_age,
+        "source_fresh":true,
+        "source_system":source_system,
+        "source_epoch":source_epoch,
+        "source_cursor":source_cursor,
+        "source_record_id":source_record_id
+    }))
+}
+
+fn fee_schedule_reference_from_snapshot(
+    snapshot: &serde_json::Value,
+    symbol: &str,
+    quote_timestamp_ms: u64,
+    order_class: &str,
+) -> Option<serde_json::Value> {
+    if !matches!(order_class, "maker" | "taker")
+        || snapshot["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
+        || snapshot["captured_at_utc_ms"].as_u64() != Some(quote_timestamp_ms)
+    {
+        return None;
+    }
+    let schedules = snapshot["schedules"].as_array()?;
+    if schedules.len() != 1 {
+        return None;
+    }
+    let schedule = &schedules[0];
+    let fee_schedule_id = schedule["fee_schedule_id"].as_str()?;
+    let fee_schedule_version = schedule["fee_schedule_version"].as_str()?;
+    let effective_from = schedule["effective_from_utc_ms"].as_u64()?;
+    let effective_to = match schedule.get("effective_to_utc_ms") {
+        Some(value) if value.is_null() => None,
+        Some(value) => Some(value.as_u64()?),
+        None => return None,
+    };
+    let source_epoch = schedule["source_epoch"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())?;
+    let source_cursor = schedule["source_cursor"].as_u64().filter(|cursor| *cursor > 0)?;
+    let source_record_id = schedule["source_record_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())?;
+    let source_timestamp = schedule["source_timestamp_utc_ms"].as_u64()?;
+    let maker_rate = schedule["maker_rate"].as_f64()?;
+    let taker_rate = schedule["taker_rate"].as_f64()?;
+    let applied_rate = match order_class {
+        "maker" => maker_rate,
+        "taker" => taker_rate,
+        _ => return None,
+    };
+    let quote_currency = symbol.rsplit_once('-')?.1;
+    let expected_source_record_id =
+        format!("configured-fee-schedule:{fee_schedule_id}:{fee_schedule_version}:{symbol}");
+    if schedule["status"].as_str() != Some("matched")
+        || schedule["symbol"].as_str() != Some(symbol)
+        || fee_schedule_id.trim().is_empty()
+        || fee_schedule_version.trim().is_empty()
+        || effective_from == 0
+        || effective_from > quote_timestamp_ms
+        || effective_to.is_some_and(|end| quote_timestamp_ms >= end || end <= effective_from)
+        || source_timestamp == 0
+        || source_timestamp > quote_timestamp_ms
+        || !maker_rate.is_finite()
+        || !taker_rate.is_finite()
+        || maker_rate < 0.0
+        || taker_rate < 0.0
+        || source_record_id != expected_source_record_id
+        || snapshot["ledger_epoch"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let event_id = format!("paper-fee-schedule:{fee_schedule_id}:{fee_schedule_version}:{symbol}");
+    Some(serde_json::json!({
+        "status":"matched",
+        "quote_timestamp_ms":quote_timestamp_ms,
+        "symbol":symbol,
+        "fee_schedule_id":fee_schedule_id,
+        "fee_schedule_version":fee_schedule_version,
+        "exit_order_class":order_class,
+        "applied_rate":applied_rate,
+        "fee_currency":quote_currency,
+        "fee_currency_conversion":serde_json::Value::Null,
+        "schedule_event":{
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":event_id,
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":source_epoch,
+            "source_cursor":source_cursor,
+            "source_record_id":source_record_id,
+            "source_timestamp_utc_ms":source_timestamp,
+            "fee_schedule_id":fee_schedule_id,
+            "fee_schedule_version":fee_schedule_version,
+            "symbol":symbol,
+            "effective_from_utc_ms":effective_from,
+            "effective_to_utc_ms":effective_to,
+            "maker_rate":maker_rate,
+            "taker_rate":taker_rate
+        },
+        "lookup_snapshot":{
+            "ledger_epoch":snapshot["ledger_epoch"],
+            "observed_max_cursor":snapshot["observed_max_cursor"]
+        }
+    }))
+}
+
+async fn resolve_counterfactual_fee_schedule_reference(
+    symbol: &str,
+    quote_timestamp_ms: u64,
+    order_class: &str,
+) -> Option<serde_json::Value> {
+    let snapshot = crate::service_rpc::execution_get(&format!(
+        "/internal/financial/fee-schedules?symbols={symbol}&at_utc_ms={quote_timestamp_ms}"
+    ))
+    .await
+    .ok()?;
+    fee_schedule_reference_from_snapshot(&snapshot, symbol, quote_timestamp_ms, order_class)
+}
+
 fn extended_excursion_metrics(
     observation: &serde_json::Value,
     path: &[serde_json::Value],

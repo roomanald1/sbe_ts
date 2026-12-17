@@ -137,3 +137,15 @@ agent-status filter="":
 # Continuously monitor agent progress (refresh every 30 seconds).
 agent-watch filter="":
     watch -n 30 -c 'just agent-status "{{filter}}"'
+
+# Read-only evidence-based progress dashboard
+agent-progress *ARGS:
+    python3 -u scripts/agent-progress.py {{ARGS}}
+
+# Read-only summary with inferred and confirmed progress bars.
+agent-dashboard *ARGS:
+    python3 -u scripts/agent-dashboard.py {{ARGS}}
+
+# Interactive, read-only agent monitor.
+agent-ui *ARGS:
+    .agent-ui-venv/bin/python scripts/agent-ui.py {{ARGS}}

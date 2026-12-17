@@ -1168,7 +1168,8 @@ async fn evaluate_position_exit(
         (Some(1), _, _, _) => Some(false),
         _ => None,
     };
-    let path_quote_timestamp_ms = price_path_quote_timestamp_ms(observed_at, source_updated_at_ms);
+    let path_quote_timestamp_ms = source_updated_at_ms
+        .filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at);
     {
         let mut settings = state.settings.lock().await;
         if let Some(current) = settings
@@ -1212,7 +1213,7 @@ async fn evaluate_position_exit(
                 current.price_path_last_event_timestamp_ms;
             position.price_path_event_maximum_gap_ms = current.price_path_event_maximum_gap_ms;
             if path_update.changed {
-                request_price_path_persist_if_due(state)?;
+                request_running_excursion_persist_if_due(state)?;
             }
         }
     }

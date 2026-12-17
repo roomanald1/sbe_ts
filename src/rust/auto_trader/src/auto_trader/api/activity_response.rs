@@ -56,11 +56,6 @@ struct ActivitySnapshotMetadata {
     snapshot_last_failure_at_ms: u64,
     snapshot_failure_count: u64,
     snapshot_last_error: Option<String>,
-    price_path_sampler_last_attempt_at_ms: u64,
-    price_path_sampler_last_success_at_ms: u64,
-    price_path_sampler_last_failure_at_ms: u64,
-    price_path_sampler_failure_count: u64,
-    price_path_sampler_last_error: Option<String>,
 }
 
 fn cached_activity_response_body(
@@ -187,11 +182,6 @@ async fn get_activity(State(state): State<AutoTraderState>) -> axum::response::R
                 "snapshot_last_failure_at_ms": state.activity_snapshot_last_failure_at_ms.load(Ordering::Acquire),
                 "snapshot_failure_count": state.activity_snapshot_failure_count.load(Ordering::Relaxed),
                 "snapshot_last_error": error,
-                "price_path_sampler_last_attempt_at_ms": state.price_path_sampler_last_attempt_at_ms.load(Ordering::Acquire),
-                "price_path_sampler_last_success_at_ms": state.price_path_sampler_last_success_at_ms.load(Ordering::Acquire),
-                "price_path_sampler_last_failure_at_ms": state.price_path_sampler_last_failure_at_ms.load(Ordering::Acquire),
-                "price_path_sampler_failure_count": state.price_path_sampler_failure_count.load(Ordering::Relaxed),
-                "price_path_sampler_last_error": state.price_path_sampler_last_error.lock().await.clone(),
             }))
             .unwrap_or_default(),
         ));
@@ -222,19 +212,6 @@ async fn get_activity(State(state): State<AutoTraderState>) -> axum::response::R
             .activity_snapshot_failure_count
             .load(Ordering::Relaxed),
         snapshot_last_error: last_error,
-        price_path_sampler_last_attempt_at_ms: state
-            .price_path_sampler_last_attempt_at_ms
-            .load(Ordering::Acquire),
-        price_path_sampler_last_success_at_ms: state
-            .price_path_sampler_last_success_at_ms
-            .load(Ordering::Acquire),
-        price_path_sampler_last_failure_at_ms: state
-            .price_path_sampler_last_failure_at_ms
-            .load(Ordering::Acquire),
-        price_path_sampler_failure_count: state
-            .price_path_sampler_failure_count
-            .load(Ordering::Relaxed),
-        price_path_sampler_last_error: state.price_path_sampler_last_error.lock().await.clone(),
     };
     let body = match cached_activity_response_body(cached, metadata) {
         Ok(body) => body,
@@ -622,6 +599,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                     "missing_coverage": ["dated_carry_lifetime_path_source_coverage_unavailable"],
                     "replay_eligibility": {"status": "unavailable"}
                 })),
+                running_excursion_evidence: None,
             }),
     );
     apply_protection_order_failure_reasons(state, &mut orders, &open_position_symbols).await;
@@ -828,11 +806,6 @@ mod activity_barrier_contract_tests {
                 snapshot_last_failure_at_ms: 0,
                 snapshot_failure_count: 0,
                 snapshot_last_error: None,
-                price_path_sampler_last_attempt_at_ms: 19_999,
-                price_path_sampler_last_success_at_ms: 19_998,
-                price_path_sampler_last_failure_at_ms: 0,
-                price_path_sampler_failure_count: 0,
-                price_path_sampler_last_error: None,
             },
         )
         .unwrap();
@@ -845,7 +818,6 @@ mod activity_barrier_contract_tests {
         assert_eq!(response["snapshot_state"], "fresh");
         assert_eq!(response["snapshot_generated_at_ms"], 20_000);
         assert_eq!(response["snapshot_age_ms"], 5);
-        assert_eq!(response["price_path_sampler_last_success_at_ms"], 19_998);
     }
 
     #[test]
@@ -858,11 +830,6 @@ mod activity_barrier_contract_tests {
             snapshot_last_failure_at_ms: 0,
             snapshot_failure_count: 0,
             snapshot_last_error: None,
-            price_path_sampler_last_attempt_at_ms: 20_000,
-            price_path_sampler_last_success_at_ms: 20_000,
-            price_path_sampler_last_failure_at_ms: 0,
-            price_path_sampler_failure_count: 0,
-            price_path_sampler_last_error: None,
         };
         assert!(cached_activity_response_body(
             axum::body::Bytes::from_static(b"[]"),
@@ -963,7 +930,25 @@ mod activity_barrier_contract_tests {
             exit_control_mode: "protective_stop_and_target".into(),
             carry_details: None,
             price_path_evidence: None,
+            running_excursion_evidence: Some(serde_json::json!({
+                "gross_mfe_percent": 0.5,
+                "gross_mae_percent": -0.2,
+                "gross_mfe_at_ms": 1000,
+                "gross_mae_at_ms": 1100,
+                "complete": true
+            })),
         }
+    }
+
+    #[test]
+    fn active_position_serializes_path_free_authoritative_excursion_summary() {
+        let payload = serde_json::to_value(position()).expect("position serializes");
+        assert_eq!(payload["running_excursion_evidence"]["gross_mfe_percent"], 0.5);
+        assert_eq!(payload["running_excursion_evidence"]["gross_mae_percent"], -0.2);
+        assert_eq!(payload["running_excursion_evidence"]["gross_mfe_at_ms"], 1000);
+        assert_eq!(payload["running_excursion_evidence"]["gross_mae_at_ms"], 1100);
+        assert_eq!(payload["running_excursion_evidence"]["complete"], true);
+        assert!(payload.get("quote_path").is_none());
     }
 
     #[test]

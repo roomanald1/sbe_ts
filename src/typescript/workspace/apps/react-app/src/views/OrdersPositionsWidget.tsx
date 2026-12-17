@@ -1,18 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Area,
-  Brush,
-  CartesianGrid,
-  Line,
-  LineChart,
-  ReferenceLine,
-  ReferenceDot,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import {
   CompactTable,
   ExpandableDetails,
   OperatorMetricStrip,
@@ -42,11 +29,7 @@ import {
   type OpenPositionPnlMarker,
   type PositionStructureOverlay,
 } from '../models/OrdersPositionsWidgetModel';
-import type {
-  AutoTraderOutcome,
-  ContinuousExcursionPath,
-} from '../models/AutoTraderOutcomesModel';
-import { autoTraderRpc } from '../auto_trader_rsocket';
+import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
 import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
 import { TradeCandleInspector } from './TradeCandleInspector';
 
@@ -66,27 +49,6 @@ function provenanceTimestamp(timestamp?: number): string {
   const date = new Date(timestamp);
   return Number.isNaN(date.valueOf()) ? 'unavailable' : date.toISOString();
 }
-type TradePricePathGraphResponse = {
-  trade_id?: string;
-  storage_trade_id?: string;
-  storage_identity_status?: string;
-  coverage_status?: string;
-  history_complete?: boolean;
-  total_sample_count?: number;
-  graph_sample_count?: number;
-  graph_sampled?: boolean;
-  missing_reasons?: string[];
-  lifetime_excursion_evidence?: {
-    complete?: boolean;
-    gross_mfe_at_ms?: number;
-    gross_mae_at_ms?: number;
-  };
-  samples?: Array<{
-    timestamp_ms?: number;
-    path_epoch?: string;
-    sample?: { bid?: number; ask?: number };
-  }>;
-};
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -100,10 +62,7 @@ function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 function tradeDirectionOf(
-  position: Pick<
-    AutoTraderOutcome,
-    'direction' | 'side' | 'continuousPricePath'
-  >,
+  position: Pick<AutoTraderOutcome, 'direction' | 'side'>,
 ): 'Long' | 'Short' | null {
   const direction = position.direction.toLowerCase();
   if (['bullish', 'long', 'buy'].includes(direction)) return 'Long';
@@ -111,13 +70,6 @@ function tradeDirectionOf(
   const positionSide = position.side.toLowerCase();
   if (['buy', 'long', 'bullish'].includes(positionSide)) return 'Long';
   if (['sell', 'short', 'bearish'].includes(positionSide)) return 'Short';
-  if (finite(position.continuousPricePath?.direction)) {
-    if (position.continuousPricePath.direction > 0) return 'Long';
-    if (position.continuousPricePath.direction < 0) return 'Short';
-  }
-  const side = position.continuousPricePath?.side?.toLowerCase();
-  if (side && ['buy', 'long', 'bullish'].includes(side)) return 'Long';
-  if (side && ['sell', 'short', 'bearish'].includes(side)) return 'Short';
   return null;
 }
 function number(value: unknown, digits = 3): string {
@@ -431,177 +383,6 @@ function netBar(position: AutoTraderOutcome, stale = false) {
   );
 }
 
-type OpenExcursionPathState = {
-  loading: boolean;
-  path?: ContinuousExcursionPath;
-  coverageSummary?: string;
-  missingReasons: string[];
-  error?: string;
-};
-
-function OpenPositionExcursionPath({
-  position,
-  tradeId,
-}: {
-  position: AutoTraderOutcome;
-  tradeId?: string;
-}) {
-  const [state, setState] = useState<OpenExcursionPathState>({
-    loading: true,
-    missingReasons: [],
-  });
-  const { entryPrice, openedAt, side } = position;
-  const tradeDirection = tradeDirectionOf(position);
-
-  useEffect(() => {
-    let disposed = false;
-    let inFlight = false;
-    const load = async () => {
-      if (inFlight || disposed) return;
-      inFlight = true;
-      setState((current) => ({ ...current, loading: true, error: undefined }));
-      try {
-        if (!tradeId) throw new Error('No stable trade identity is available.');
-        const query = new URLSearchParams({
-          trade_id: tradeId,
-          graph_limit: '240',
-        });
-        const response = await autoTraderRpc(
-          'GET',
-          `/positions/auto-trader/trade-price-path?${query.toString()}`,
-          undefined,
-          20_000,
-        );
-        if (!response.ok) {
-          throw new Error(`Durable path request returned ${response.status}.`);
-        }
-        const page = (await response.json()) as TradePricePathGraphResponse;
-        if (page.trade_id !== tradeId) {
-          throw new Error('Durable path identity did not match this position.');
-        }
-        if (page.graph_sampled !== true) {
-          throw new Error(
-            'Rebuild AutoTrader to enable bounded full-history graph samples.',
-          );
-        }
-        if (
-          !['canonical', 'exact_entry_decision_alias'].includes(
-            page.storage_identity_status ?? '',
-          )
-        ) {
-          throw new Error('Durable path identity is unavailable.');
-        }
-        const quotes = (page.samples ?? []).flatMap((item) => {
-          if (
-            !finite(item.timestamp_ms) ||
-            !finite(item.sample?.bid) ||
-            !finite(item.sample?.ask)
-          ) {
-            return [];
-          }
-          return [
-            {
-              timestamp: item.timestamp_ms,
-              bid: item.sample.bid,
-              ask: item.sample.ask,
-              pathEpoch: item.path_epoch,
-            },
-          ];
-        });
-        if (!quotes.length)
-          throw new Error('No durable quote samples are available.');
-        if (!tradeDirection)
-          throw new Error(
-            'Trade direction is unavailable for executable-side pricing.',
-          );
-        const eventEvidence = page.lifetime_excursion_evidence;
-        const path: ContinuousExcursionPath = {
-          side,
-          entryPrice,
-          entryTimestampMs: openedAt,
-          direction: tradeDirection === 'Long' ? 1 : -1,
-          originalMfeAtMs: eventEvidence?.gross_mfe_at_ms,
-          originalMaeAtMs: eventEvidence?.gross_mae_at_ms,
-          quotes,
-        };
-        const coverageSummary = [
-          page.history_complete === true
-            ? 'Complete durable history'
-            : 'Partial durable history',
-          `${quotes.length.toLocaleString()} of ${(page.total_sample_count ?? quotes.length).toLocaleString()} samples plotted`,
-          `MFE/MAE event evidence ${eventEvidence?.complete === true ? 'complete' : 'partial or unavailable'}`,
-        ].join(' · ');
-        if (!disposed) {
-          setState({
-            loading: false,
-            path,
-            coverageSummary,
-            missingReasons: page.missing_reasons ?? [],
-          });
-        }
-      } catch (error) {
-        if (!disposed) {
-          setState((current) => ({
-            ...current,
-            loading: false,
-            error: error instanceof Error ? error.message : String(error),
-          }));
-        }
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    void load();
-    const refreshTimer = setInterval(() => void load(), 30_000);
-    return () => {
-      disposed = true;
-      clearInterval(refreshTimer);
-    };
-  }, [tradeDirection, entryPrice, openedAt, side, tradeId]);
-
-  if (!state.path) {
-    return (
-      <p className="open-position-path-status" role="status">
-        {state.loading
-          ? 'Loading durable open-position path…'
-          : (state.error ?? 'Open-position path unavailable.')}
-      </p>
-    );
-  }
-
-  return (
-    <div className="open-position-path-graph">
-      <ExcursionPathChart
-        mode="open"
-        path={state.path}
-        coverageSummary={state.coverageSummary}
-        structureOverlay={projectPositionStructureOverlay(position)}
-      />
-      {state.loading && (
-        <small className="open-position-path-refreshing">Updating path…</small>
-      )}
-      {state.error && (
-        <small className="open-position-path-refreshing">
-          Path refresh failed: {state.error}
-        </small>
-      )}
-      {state.missingReasons.length > 0 && (
-        <details className="open-position-path-coverage">
-          <summary>
-            Coverage details · {state.missingReasons.length} reasons
-          </summary>
-          <ul>
-            {state.missingReasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-        </details>
-      )}
-    </div>
-  );
-}
-
 function OpenRowDetails({
   position,
   state,
@@ -623,9 +404,6 @@ function OpenRowDetails({
   const protection = position.currentPmBarrier;
   const operational = position.operationalPosition;
   const signalManagedExits = usesSignalManagedExits(position);
-  const tradeId =
-    position.tradeId ??
-    (typeof lifecycle?.trade_id === 'string' ? lifecycle.trade_id : undefined);
   const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
   return (
     <div className="position-details-control">
@@ -719,15 +497,42 @@ function OpenRowDetails({
         {dialogOpen && (
           <>
             <div className="position-excursion-path-cell position-details-path">
-              <dt>Entry through current · MFE / MAE</dt>
+              <dt>
+                Entry through current · exchange candles and excursion markers
+              </dt>
               <dd>
-                <OpenPositionExcursionPath
-                  position={position}
-                  tradeId={tradeId}
+                <TradeCandleInspector
+                  initialView="combined"
+                  outcome={{
+                    rowId: position.rowId,
+                    tradeId: position.tradeId,
+                    symbol: position.symbol,
+                    openedAt: position.openedAt,
+                    entryPrice: position.entryPrice,
+                    originalMfeAtMs:
+                      position.lifetimeExcursionEvidence?.grossMfeAtMs,
+                    originalMaeAtMs:
+                      position.lifetimeExcursionEvidence?.grossMaeAtMs,
+                    originalMfePercent: position.grossMfePercent,
+                    originalMaePercent: position.grossMaePercent,
+                    originalMfePrice:
+                      position.grossMfePercent == null
+                        ? undefined
+                        : position.entryPrice *
+                          (1 +
+                            (position.grossMfePercent / 100) *
+                              (tradeDirectionOf(position) === 'Long' ? 1 : -1)),
+                    originalMaePrice:
+                      position.grossMaePercent == null
+                        ? undefined
+                        : position.entryPrice *
+                          (1 +
+                            (position.grossMaePercent / 100) *
+                              (tradeDirectionOf(position) === 'Long' ? 1 : -1)),
+                  }}
                 />
               </dd>
             </div>
-            <TradeCandleInspector outcome={position} />
           </>
         )}
         <details className="position-more-details">
@@ -1271,8 +1076,12 @@ function ClosedRowDetails({
   const lifecycle = identity(position.ledgerTrade?.lifecycle);
   const risk = position.initialRiskEvidence;
   const extended = position.extendedObservation;
-  const extendedPath = position.continuousPricePath;
   const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
+  const direction = tradeDirection === 'Long' ? 1 : -1;
+  const excursionPrice = (percent: number | null | undefined) =>
+    finite(percent) && finite(position.entryPrice)
+      ? position.entryPrice * (1 + (percent / 100) * direction)
+      : undefined;
   const identifiers = [
     { label: 'Trade ID', value: position.tradeId ?? lifecycle?.trade_id },
     { label: 'Decision ID', value: position.decisionId },
@@ -1356,17 +1165,51 @@ function ClosedRowDetails({
             <dd>{stamp(position.closedAt)}</dd>
           </div>
         </dl>
-        {extendedPath && (
+        {position.closedAt && (
           <div className="position-excursion-path-cell position-details-path">
             <dt>Entry through exit and extended path</dt>
             <dd>
-              <ClosedExcursionPath
-                path={position.continuousPricePath}
-                structureOverlay={projectPositionStructureOverlay(position)}
+              <TradeCandleInspector
+                initialView="combined"
+                sourceLabel="Trade excursion"
+                outcome={{
+                  rowId: position.rowId,
+                  tradeId: position.tradeId,
+                  symbol: position.symbol,
+                  openedAt: position.openedAt,
+                  closedAt: position.closedAt,
+                  observationEndAt: position.extendedObservedAtMs,
+                  entryPrice: position.entryPrice,
+                  exitPrice: position.exitExecutionPrice,
+                  originalMfeAtMs:
+                    position.lifetimeExcursionEvidence?.grossMfeAtMs,
+                  originalMaeAtMs:
+                    position.lifetimeExcursionEvidence?.grossMaeAtMs,
+                  extendedMfeAtMs: position.extendedMfeAtMs,
+                  extendedMaeAtMs: position.extendedMaeAtMs,
+                  originalMfePercent: position.grossMfePercent,
+                  originalMaePercent: position.grossMaePercent,
+                  extendedMfePercent: position.extendedGrossMfePercent,
+                  extendedMaePercent: position.extendedGrossMaePercent,
+                  originalMfePrice: excursionPrice(position.grossMfePercent),
+                  originalMaePrice: excursionPrice(position.grossMaePercent),
+                  extendedMfePrice: excursionPrice(
+                    position.extendedGrossMfePercent,
+                  ),
+                  extendedMaePrice: excursionPrice(
+                    position.extendedGrossMaePercent,
+                  ),
+                  evidenceStatusLabel: position.extendedObservation
+                    ? `${position.extendedObservation.status}${position.extendedObservation.missingReasons.length ? ` · ${position.extendedObservation.missingReasons.join(', ')}` : ''}`
+                    : 'unavailable',
+                }}
               />
             </dd>
           </div>
         )}
+        <ClosedTradeStructureEvidence
+          overlay={projectPositionStructureOverlay(position)}
+        />
         {dialogOpen && <TradeCandleInspector outcome={position} />}
         <details className="position-more-details">
           <summary>More closed trade details</summary>
@@ -1591,364 +1434,69 @@ function ClosedRowDetails({
   );
 }
 
-export function ClosedExcursionPath({
-  path,
-  structureOverlay,
+export function ClosedTradeStructureEvidence({
+  overlay,
 }: {
-  path?: ContinuousExcursionPath;
-  structureOverlay?: PositionStructureOverlay;
+  overlay?: PositionStructureOverlay;
 }) {
+  if (!overlay) return null;
+  const pivotCount = overlay.points.filter((point) =>
+    /^pivot \d+$/.test(point.role),
+  ).length;
   return (
-    <ExcursionPathChart
-      mode="closed"
-      path={path}
-      structureOverlay={structureOverlay}
-    />
-  );
-}
-
-function ExcursionPathChart({
-  path,
-  mode,
-  coverageSummary,
-  structureOverlay,
-}: {
-  path?: ContinuousExcursionPath;
-  mode: 'closed' | 'open';
-  coverageSummary?: string;
-  structureOverlay?: PositionStructureOverlay;
-}) {
-  const [chartResetKey, setChartResetKey] = useState(0);
-  if (!path || !finite(path.entryPrice) || path.entryPrice <= 0) return null;
-  // `side` is the closing order side in the activity contract: selling closes
-  // a long and buying closes a short. Prefer the persisted exposure direction.
-  const direction = path.direction ?? (path.side === 'sell' ? 1 : -1);
-  const observations = path.quotes.flatMap((quote) => {
-    if (!finite(quote.timestamp)) return [];
-    const price = direction > 0 ? quote.bid : quote.ask;
-    if (!finite(price) || price <= 0) return [];
-    const gross = (price / path.entryPrice! - 1) * direction * 100;
-    return [
-      { timestamp: quote.timestamp, value: gross, pathEpoch: quote.pathEpoch },
-    ];
-  });
-  if (finite(path.entryTimestampMs)) {
-    observations.push({
-      timestamp: path.entryTimestampMs,
-      value: 0,
-      pathEpoch: observations[0]?.pathEpoch,
-    });
-  }
-  if (
-    finite(path.exitTimestampMs) &&
-    finite(path.exitPrice) &&
-    path.exitPrice > 0
-  ) {
-    observations.push({
-      timestamp: path.exitTimestampMs,
-      value: (path.exitPrice / path.entryPrice - 1) * direction * 100,
-      pathEpoch: observations.at(-1)?.pathEpoch,
-    });
-  }
-  observations.sort((left, right) => left.timestamp - right.timestamp);
-  if (observations.length < 2)
-    return <span>{unavailable} · no path samples</span>;
-  const quotes: Array<{ timestamp: number; value: number | null }> = [];
-  observations.forEach((observation, index) => {
-    const previous = observations[index - 1];
-    if (
-      previous?.pathEpoch &&
-      observation.pathEpoch &&
-      previous.pathEpoch !== observation.pathEpoch
-    ) {
-      quotes.push({
-        timestamp: (previous.timestamp + observation.timestamp) / 2,
-        value: null,
-      });
-    }
-    quotes.push({ timestamp: observation.timestamp, value: observation.value });
-  });
-  const structurePoints = (structureOverlay?.points ?? []).flatMap((point) =>
-    finite(point.timestamp) && finite(point.price) && point.price > 0
-      ? [
-          {
-            ...point,
-            value: (point.price / path.entryPrice! - 1) * direction * 100,
-          },
-        ]
-      : [],
-  );
-  const structurePivotLine = structurePoints
-    .filter((point) => /^pivot \d+$/.test(point.role))
-    .sort((left, right) => left.timestamp - right.timestamp);
-  const minTime = Math.min(
-    observations[0].timestamp,
-    ...structurePoints.map((point) => point.timestamp),
-  );
-  const maxTime = Math.max(
-    observations.at(-1)!.timestamp,
-    ...structurePoints.map((point) => point.timestamp),
-  );
-  const values = [
-    ...quotes.flatMap((quote) => (quote.value == null ? [] : [quote.value])),
-    ...structurePoints.map((point) => point.value),
-  ];
-  const valueMin = Math.min(...values);
-  const valueMax = Math.max(...values);
-  const valuePadding = Math.max((valueMax - valueMin) * 0.08, 0.1);
-  const valueAt = (timestamp: number) => {
-    const nearest = observations.reduce((best, candidate) =>
-      Math.abs(candidate.timestamp - timestamp) <
-      Math.abs(best.timestamp - timestamp)
-        ? candidate
-        : best,
-    );
-    return nearest.value;
-  };
-  const marks = [
-    ['Entry', path.entryTimestampMs, 'var(--ink)'],
-    ...(mode === 'open'
-      ? [['Current', observations.at(-1)?.timestamp, 'var(--ink)'] as const]
-      : []),
-    ['Exit', path.exitTimestampMs, 'var(--amber)'],
-    ['MFE', path.originalMfeAtMs, 'var(--green)'],
-    ['MAE', path.originalMaeAtMs, 'var(--coral)'],
-    ['Ext. MFE', path.extendedMfeAtMs, 'var(--green)'],
-    ['Ext. MAE', path.extendedMaeAtMs, 'var(--coral)'],
-  ] as const;
-  const eventPoints = marks.flatMap(([label, timestamp, color]) =>
-    finite(timestamp)
-      ? [{ label, timestamp, value: valueAt(timestamp), color }]
-      : [],
-  );
-  const entryTime = finite(path.entryTimestampMs)
-    ? path.entryTimestampMs
-    : minTime;
-  const formatElapsed = (timestamp: number) => {
-    const elapsed = elapsedDuration(timestamp - entryTime);
-    return elapsed === unavailable ? elapsed : `+${elapsed}`;
-  };
-  return (
-    <figure className="closed-excursion-path">
-      <div
-        className="closed-excursion-chart"
-        role="img"
-        aria-label={`Gross executable return percentage over time from entry to ${mode === 'open' ? 'current' : 'latest observation'}`}
-      >
-        <ResponsiveContainer width="100%" height={190}>
-          <LineChart
-            key={chartResetKey}
-            data={quotes}
-            margin={{ top: 10, right: 12, bottom: 4, left: 4 }}
-          >
-            <CartesianGrid
-              vertical={false}
-              stroke="var(--muted)"
-              strokeDasharray="3 4"
-            />
-            <XAxis
-              type="number"
-              dataKey="timestamp"
-              domain={[minTime, maxTime]}
-              tickFormatter={formatElapsed}
-              tick={{ fill: 'var(--ink)', fontSize: 10 }}
-              minTickGap={28}
-              axisLine={{ stroke: 'var(--muted)' }}
-              tickLine={{ stroke: 'var(--muted)' }}
-            />
-            <YAxis
-              type="number"
-              dataKey="value"
-              domain={[valueMin - valuePadding, valueMax + valuePadding]}
-              tickFormatter={(value: number) => `${value.toFixed(2)}%`}
-              tick={{ fill: 'var(--ink)', fontSize: 10 }}
-              width={64}
-              axisLine={false}
-              tickLine={false}
-            />
-            <Tooltip
-              formatter={(value) => [
-                `${Number(value).toFixed(3)}%`,
-                'Gross return',
-              ]}
-              labelFormatter={(timestamp) => formatElapsed(Number(timestamp))}
-              contentStyle={{
-                border: '1px solid var(--muted)',
-                borderRadius: 4,
-                color: 'var(--ink)',
-                background: 'var(--surface)',
-                fontSize: 11,
-              }}
-            />
-            <ReferenceLine y={0} stroke="var(--ink)" strokeDasharray="4 4" />
-            {mode === 'closed' && finite(path.exitTimestampMs) && (
-              <ReferenceLine
-                x={path.exitTimestampMs}
-                stroke="var(--amber)"
-                strokeDasharray="5 4"
-              />
-            )}
-            {eventPoints.map((event) => (
-              <ReferenceDot
-                key={event.label}
-                x={event.timestamp}
-                y={event.value}
-                r={4}
-                fill={event.color}
-                stroke="var(--muted)"
-                strokeWidth={1}
-              />
-            ))}
-            {structurePoints.map((point, index) => (
-              <ReferenceDot
-                key={`structure:${point.role}:${point.timestamp}:${index}`}
-                x={point.timestamp}
-                y={point.value}
-                r={5}
-                fill="var(--ink)"
-                stroke="var(--muted)"
-                strokeWidth={1}
-                label={{
-                  value: point.role,
-                  position: 'top',
-                  fill: 'var(--ink)',
-                  fontSize: 10,
-                }}
-              />
-            ))}
-            {structurePivotLine.length > 1 && (
-              <Line
-                data={structurePivotLine}
-                type="linear"
-                dataKey="value"
-                stroke="var(--coral)"
-                strokeWidth={1.5}
-                strokeDasharray="4 3"
-                dot={{ r: 3, fill: 'var(--coral)' }}
-                activeDot={false}
-                isAnimationActive={false}
-              />
-            )}
-            <Line
-              type="linear"
-              dataKey="value"
-              stroke="var(--ink)"
-              strokeWidth={2.5}
-              dot={false}
-              activeDot={{ r: 4 }}
-              isAnimationActive={false}
-            />
-            <Brush
-              dataKey="timestamp"
-              startIndex={0}
-              endIndex={quotes.length - 1}
-              height={20}
-              travellerWidth={8}
-              ariaLabel="Path graph zoom and pan range"
-              fill="var(--muted)"
-              stroke="var(--ink)"
-              tickFormatter={(timestamp) => formatElapsed(Number(timestamp))}
-            >
-              <Area dataKey="value" stroke="var(--ink)" fill="var(--muted)" />
-            </Brush>
-          </LineChart>
-        </ResponsiveContainer>
-      </div>
-      <div className="closed-excursion-chart-controls">
-        <span>Drag either handle to zoom; drag the selected range to pan.</span>
-        <button
-          type="button"
-          onClick={() => setChartResetKey((key) => key + 1)}
-        >
-          Reset zoom
-        </button>
-      </div>
-      <div className="closed-excursion-markers" aria-label="Path event markers">
-        {eventPoints.map(({ label, color }) => (
-          <span key={label}>
-            <i style={{ backgroundColor: color }} />
-            {label}
-          </span>
-        ))}
-      </div>
-      <figcaption>
-        {mode === 'open' ? (
-          <>
-            Gross executable return from entry to current durable samples.{' '}
-            {coverageSummary ?? 'Open-path coverage unavailable.'}
-          </>
-        ) : (
-          <>
-            Curve values show gross executable return from entry (0% baseline).
-            The dashed line marks exit; dots mark the source timestamps of
-            original and extended extrema. Fee-aware extended MFE/MAE
-            percentages are shown separately in the table.
-          </>
-        )}
-        {structureOverlay && (
-          <>
-            {' '}
-            Structure evidence {structureOverlay.status};{' '}
-            {structureOverlay.direction ?? 'direction unavailable'} /{' '}
-            {structureOverlay.timeframe ?? 'timeframe unavailable'}; geometry{' '}
-            {structureOverlay.geometryStatus} at decision time. This is setup
-            provenance, not a fill. Lifecycle {structureOverlay.lifecycle},
-            hindsight {structureOverlay.hindsight}.
-            {structureOverlay.subsequentLifecycle &&
-              ` Later source lifecycle ${structureOverlay.subsequentLifecycle.state} at ${provenanceTimestamp(structureOverlay.subsequentLifecycle.atMs)}.`}{' '}
-            Policy {structureOverlay.policyReference?.policyId ?? 'unknown'} v
-            {structureOverlay.policyReference?.policyVersion ?? 'unknown'} (
-            {structureOverlay.policyReferenceStatus}). Catalogue{' '}
-            {structureOverlay.attribution?.catalogueId ?? 'unavailable'};
-            detector version{' '}
-            {structureOverlay.attribution?.detectorVersion ?? 'unavailable'};
-            variant {structureOverlay.attribution?.variantId ?? 'unavailable'};
-            opportunity{' '}
-            {structureOverlay.attribution?.opportunityClusterId ??
-              'unavailable'}
-            ; identity schema{' '}
-            {structureOverlay.attribution?.schemaVersion ?? 'unavailable'};
-            parameters SHA-256{' '}
-            {structureOverlay.attribution?.parametersSha256 ?? 'unavailable'}.{' '}
-            Occurred {provenanceTimestamp(structureOverlay.occurrenceTimeMs)};
-            detected {provenanceTimestamp(structureOverlay.detectedAtMs)};
-            confirmed {provenanceTimestamp(structureOverlay.confirmedAtMs)};
-            expiry {provenanceTimestamp(structureOverlay.expiryAtMs)}; decision{' '}
-            {provenanceTimestamp(structureOverlay.decisionAtMs)}; invalidated{' '}
-            {provenanceTimestamp(structureOverlay.invalidatedAtMs)}; expired{' '}
-            {provenanceTimestamp(structureOverlay.expiredAtMs)}.
-            {structureOverlay.status === 'stale' &&
-              ' Evidence was stale at entry; geometry is omitted.'}
-            {structureOverlay.status === 'known' &&
-              ` ${structurePivotLine.length} causal pivot points shown.`}
-            {structureOverlay.harmonicEvidence && (
-              <>
-                {' '}
-                Harmonic measurements (source-confirmed by decision): ratios{' '}
-                {structureOverlay.harmonicEvidence.measuredRatios.length
-                  ? structureOverlay.harmonicEvidence.measuredRatios
-                      .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
-                      .join(', ')
-                  : 'unavailable'}
-                ; residuals{' '}
-                {structureOverlay.harmonicEvidence.ratioResiduals.length
-                  ? structureOverlay.harmonicEvidence.ratioResiduals
-                      .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
-                      .join(', ')
-                  : 'unavailable'}
-                ; candidate completion zone{' '}
-                {structureOverlay.harmonicEvidence.completionZone
-                  ? `${structureOverlay.harmonicEvidence.completionZone.lower}–${structureOverlay.harmonicEvidence.completionZone.upper}${structureOverlay.harmonicEvidence.completionZone.atr ? ` (${structureOverlay.harmonicEvidence.completionZone.atr} ATR)` : ''}`
-                  : 'unavailable'}
-                .
-              </>
-            )}
-            {structureOverlay.status === 'unknown' &&
-              ' Structure attribution is partial or unavailable.'}
-          </>
-        )}
-      </figcaption>
-    </figure>
+    <p className="closed-trade-structure-evidence">
+      Structure evidence {overlay.status};{' '}
+      {overlay.direction ?? 'direction unavailable'} /{' '}
+      {overlay.timeframe ?? 'timeframe unavailable'}; geometry{' '}
+      {overlay.geometryStatus} at decision time. This is setup provenance, not a
+      fill. Lifecycle {overlay.lifecycle}, hindsight {overlay.hindsight}.
+      {overlay.subsequentLifecycle &&
+        ` Later source lifecycle ${overlay.subsequentLifecycle.state} at ${provenanceTimestamp(overlay.subsequentLifecycle.atMs)}.`}{' '}
+      Policy {overlay.policyReference?.policyId ?? 'unknown'} v
+      {overlay.policyReference?.policyVersion ?? 'unknown'} (
+      {overlay.policyReferenceStatus}). Catalogue{' '}
+      {overlay.attribution?.catalogueId ?? 'unavailable'}; detector version{' '}
+      {overlay.attribution?.detectorVersion ?? 'unavailable'}; variant{' '}
+      {overlay.attribution?.variantId ?? 'unavailable'}; opportunity{' '}
+      {overlay.attribution?.opportunityClusterId ?? 'unavailable'}; identity
+      schema {overlay.attribution?.schemaVersion ?? 'unavailable'}; parameters
+      SHA-256 {overlay.attribution?.parametersSha256 ?? 'unavailable'}. Occurred{' '}
+      {provenanceTimestamp(overlay.occurrenceTimeMs)}; detected{' '}
+      {provenanceTimestamp(overlay.detectedAtMs)}; confirmed{' '}
+      {provenanceTimestamp(overlay.confirmedAtMs)}; expiry{' '}
+      {provenanceTimestamp(overlay.expiryAtMs)}; decision{' '}
+      {provenanceTimestamp(overlay.decisionAtMs)}; invalidated{' '}
+      {provenanceTimestamp(overlay.invalidatedAtMs)}; expired{' '}
+      {provenanceTimestamp(overlay.expiredAtMs)}.
+      {overlay.status === 'stale' &&
+        ' Evidence was stale at entry; geometry is omitted.'}
+      {overlay.status === 'known' &&
+        ` ${pivotCount} causal pivot points shown.`}
+      {overlay.harmonicEvidence && (
+        <>
+          {' '}
+          Harmonic measurements (source-confirmed by decision): ratios{' '}
+          {overlay.harmonicEvidence.measuredRatios.length
+            ? overlay.harmonicEvidence.measuredRatios
+                .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
+                .join(', ')
+            : 'unavailable'}
+          ; residuals{' '}
+          {overlay.harmonicEvidence.ratioResiduals.length
+            ? overlay.harmonicEvidence.ratioResiduals
+                .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
+                .join(', ')
+            : 'unavailable'}
+          ; candidate completion zone{' '}
+          {overlay.harmonicEvidence.completionZone
+            ? `${overlay.harmonicEvidence.completionZone.lower}–${overlay.harmonicEvidence.completionZone.upper}${overlay.harmonicEvidence.completionZone.atr ? ` (${overlay.harmonicEvidence.completionZone.atr} ATR)` : ''}`
+            : 'unavailable'}
+          .
+        </>
+      )}
+      {overlay.status === 'unknown' &&
+        ' Structure attribution is partial or unavailable.'}
+    </p>
   );
 }
 

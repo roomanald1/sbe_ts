@@ -193,3 +193,6 @@ print("-" * 62)
 PY
 
 python3 scripts/agent-activity.py
+
+echo
+python3 -u scripts/agent-progress.py --task sbe_ts-tcc0.8.2

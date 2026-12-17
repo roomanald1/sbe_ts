@@ -339,7 +339,6 @@ async fn close_dated_carry(
         }
     };
     let closed_at_ms = carry_now_ms();
-    let close_path_capture_task = start_dated_carry_close_path_capture(position, closed_at_ms);
     let quantity = position.quantity;
     let spot_exit = spot_bid * (1.0 - CARRY_ENTRY_SLIPPAGE);
     let future_exit = future_ask * (1.0 + CARRY_ENTRY_SLIPPAGE);
@@ -354,7 +353,6 @@ async fn close_dated_carry(
     position.net_pnl_usdt = Some(net);
     position.closed_at_ms = Some(closed_at_ms);
     position.status = "closed_manual".into();
-    let closed_position = position.clone();
     let audit = serde_json::json!({
         "decision_id": format!("dated-carry:{}", position.future_symbol),
         "stage": "dated_carry_exit",
@@ -371,16 +369,9 @@ async fn close_dated_carry(
     let updated_book = book.clone();
     drop(book);
     if let Err(error) = save_dated_carry(&state.dated_carry_path, &updated_book).await {
-        close_path_capture_task.abort();
         *state.dated_carry.lock().await = original_book.clone();
         return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
     }
-    persist_dated_carry_close_path_capture(
-        &state,
-        closed_position,
-        closed_at_ms,
-        close_path_capture_task,
-    );
     {
         let mut settings = state.settings.lock().await;
         reconcile_dated_carry_capital(&mut settings, &updated_book)
@@ -429,8 +420,6 @@ async fn receive_dated_carry_signal(
     let original_book = book.clone();
     let mut changed = false;
     let mut audit_payload = None;
-    let mut entry_path_capture_tasks = Vec::new();
-    let mut close_path_capture_tasks = Vec::new();
     match signal {
         DatedCarrySignal::Scan {
             emitted_at_ms,
@@ -463,7 +452,6 @@ async fn receive_dated_carry_signal(
 
                 book.candidates = candidates;
             }
-            reconcile_dated_future_sources(&book);
             changed = true;
         }
         DatedCarrySignal::Entry {
@@ -577,20 +565,6 @@ async fn receive_dated_carry_signal(
                     request_settings_persist(&state)?;
                     drop(settings);
                     let fees = candidate.quantity * (0.001 * spot_entry + 0.0005 * future_entry);
-                    // Start observation-only source capture without holding up
-                    // the accepted entry transition. Late quotes are rejected
-                    // by the entry-boundary sample validator.
-                    let entry_future = latest_dated_future_source(
-                        &candidate.future_symbol,
-                        candidate.expiry_ms,
-                        now_ms,
-                    );
-                    let entry_path_capture_task =
-                        tokio::spawn(capture_dated_carry_entry_path_sources(
-                            candidate.clone(),
-                            now_ms,
-                            entry_future,
-                        ));
                     audit_payload = Some(serde_json::json!({
                         "decision_id": format!("dated-carry:{}", candidate.future_symbol),
                         "stage": "dated_carry_entry",
@@ -633,7 +607,6 @@ async fn receive_dated_carry_signal(
                         candidate.future_ask,
                         emitted_at_ms,
                     );
-                    entry_path_capture_tasks.push((entry_path_capture_task, position.clone()));
                     book.positions.push(position);
                     changed = true;
                 }
@@ -674,8 +647,6 @@ async fn receive_dated_carry_signal(
                     && position.expiry_ms == expiry_ms
                     && !position.status.starts_with("closed")
             }) {
-                let close_path_capture_task =
-                    start_dated_carry_close_path_capture(position, now_ms);
                 let spot_exit = spot_exit_twap * (1.0 - CARRY_ENTRY_SLIPPAGE);
                 let q = position.quantity;
                 let exit_fees = q
@@ -710,7 +681,6 @@ async fn receive_dated_carry_signal(
                     "closed_estimated"
                 }
                 .into();
-                close_path_capture_tasks.push((position.clone(), now_ms, close_path_capture_task));
                 changed = true;
             }
         }
@@ -719,12 +689,6 @@ async fn receive_dated_carry_signal(
         let updated_book = book.clone();
         drop(book);
         if let Err(error) = save_dated_carry(&state.dated_carry_path, &updated_book).await {
-            for (_, _, capture_task) in close_path_capture_tasks {
-                capture_task.abort();
-            }
-            for (capture_task, _) in entry_path_capture_tasks {
-                capture_task.abort();
-            }
             let mut book = state.dated_carry.lock().await;
             *book = original_book.clone();
             drop(book);
@@ -733,25 +697,6 @@ async fn receive_dated_carry_signal(
                 .map_err(|reconcile| (StatusCode::INTERNAL_SERVER_ERROR, reconcile))?;
             request_settings_persist(&state)?;
             return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
-        }
-        for (capture_task, position) in entry_path_capture_tasks {
-            let path = state.dated_carry_path.clone();
-            tokio::spawn(async move {
-                let capture = capture_task
-                    .await
-                    .unwrap_or_else(|_| DatedCarryEntryPathCapture::unavailable(carry_now_ms()));
-                let sample = dated_carry_entry_path_sample(&position, position.entry_ms, capture);
-                if let Err(error) = append_dated_carry_path_sample(&path, &sample) {
-                    crate::service_log!(
-                        "WARN",
-                        "Dated-carry entry path persistence failed for {}: {error}",
-                        sample.future_symbol
-                    );
-                }
-            });
-        }
-        for (position, closed_at_ms, capture_task) in close_path_capture_tasks {
-            persist_dated_carry_close_path_capture(&state, position, closed_at_ms, capture_task);
         }
         {
             let mut settings = state.settings.lock().await;

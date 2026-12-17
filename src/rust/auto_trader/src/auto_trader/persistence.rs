@@ -294,7 +294,8 @@ fn settings_database_path(json_path: &PathBuf) -> PathBuf {
 
 fn ensure_dated_carry_schema(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS dated_carry_settings (
+        "DROP TABLE IF EXISTS dated_carry_price_path_samples;
+         CREATE TABLE IF NOT EXISTS dated_carry_settings (
             id INTEGER PRIMARY KEY CHECK (id = 1), enabled INTEGER NOT NULL,
             max_spot_notional_usdt REAL NOT NULL, checked_at_ms INTEGER NOT NULL,
             last_error TEXT
@@ -316,19 +317,6 @@ fn ensure_dated_carry_schema(connection: &rusqlite::Connection) -> rusqlite::Res
             estimated_exit_fees_usdt REAL, estimated_exit_slippage_usdt REAL,
             marked_net_pnl_usdt REAL, mark_checked_at_ms INTEGER, closed_at_ms INTEGER
          );
-         CREATE TABLE IF NOT EXISTS dated_carry_price_path_samples (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            future_symbol TEXT NOT NULL,
-            entry_ms INTEGER NOT NULL,
-            sampled_at_ms INTEGER NOT NULL,
-            complete INTEGER NOT NULL,
-            spot_return_percent REAL,
-            future_return_percent REAL,
-            sample_json TEXT NOT NULL,
-            UNIQUE(future_symbol, entry_ms, sampled_at_ms)
-         );
-         CREATE INDEX IF NOT EXISTS dated_carry_path_samples_chronological
-            ON dated_carry_price_path_samples(future_symbol, entry_ms, id);
          ",
     )?;
     let has_closed_at: bool = connection.query_row(
@@ -466,250 +454,6 @@ fn persist_dated_carry_book(path: &PathBuf, book: &DatedCarryBook) -> Result<(),
     transaction.commit().map_err(|e| e.to_string())
 }
 
-fn append_dated_carry_path_sample(
-    path: &PathBuf,
-    sample: &DatedCarryPathSample,
-) -> Result<i64, String> {
-    let _sqlite_write_guard = sqlite_write_guard();
-    let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    connection
-        .busy_timeout(Duration::from_secs(5))
-        .map_err(|error| error.to_string())?;
-    ensure_dated_carry_schema(&connection).map_err(|error| error.to_string())?;
-    let serialized = serde_json::to_string(sample).map_err(|error| error.to_string())?;
-    connection
-        .execute(
-            "INSERT INTO dated_carry_price_path_samples(
-                future_symbol,entry_ms,sampled_at_ms,complete,spot_return_percent,
-                future_return_percent,sample_json
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(future_symbol,entry_ms,sampled_at_ms) DO UPDATE SET
-                complete=excluded.complete,
-                spot_return_percent=excluded.spot_return_percent,
-                future_return_percent=excluded.future_return_percent,
-                sample_json=excluded.sample_json",
-            rusqlite::params![
-                sample.future_symbol,
-                sample.entry_ms as i64,
-                sample.sampled_at_ms as i64,
-                sample.complete as i64,
-                sample.spot_return_percent,
-                sample.future_return_percent,
-                serialized,
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-    connection
-        .query_row(
-            "SELECT id FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms=?3",
-            rusqlite::params![
-                sample.future_symbol,
-                sample.entry_ms as i64,
-                sample.sampled_at_ms as i64
-            ],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())
-}
-
-fn read_latest_dated_carry_path_sample(
-    path: &PathBuf,
-    future_symbol: &str,
-    entry_ms: u64,
-) -> Result<Option<DatedCarryPathSample>, String> {
-    let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    ensure_dated_carry_schema(&connection).map_err(|error| error.to_string())?;
-    let serialized: Option<String> = connection
-        .query_row(
-            "SELECT sample_json FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 ORDER BY id DESC LIMIT 1",
-            rusqlite::params![future_symbol, entry_ms as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    serialized
-        .map(|sample| serde_json::from_str(&sample).map_err(|error| error.to_string()))
-        .transpose()
-}
-
-fn read_latest_dated_carry_path_sample_before(
-    path: &PathBuf,
-    future_symbol: &str,
-    entry_ms: u64,
-    as_of_ms: u64,
-) -> Result<Option<DatedCarryPathSample>, String> {
-    let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    ensure_dated_carry_schema(&connection).map_err(|error| error.to_string())?;
-    let serialized: Option<String> = connection
-        .query_row(
-            "SELECT sample_json FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?3
-             ORDER BY sampled_at_ms DESC,id DESC LIMIT 1",
-            rusqlite::params![future_symbol, entry_ms as i64, as_of_ms as i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| error.to_string())?;
-    serialized
-        .map(|sample| serde_json::from_str(&sample).map_err(|error| error.to_string()))
-        .transpose()
-}
-
-fn read_dated_carry_path_page(
-    path: &PathBuf,
-    future_symbol: &str,
-    entry_ms: u64,
-    after: Option<i64>,
-    limit: usize,
-    as_of_ms: u64,
-) -> Result<DatedCarryPathPage, String> {
-    let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
-    ensure_dated_carry_schema(&connection).map_err(|error| error.to_string())?;
-    let closed_at_ms: Option<i64> = connection
-        .query_row(
-            "SELECT MAX(closed_at_ms) FROM dated_carry_positions
-             WHERE future_symbol=?1 AND entry_ms=?2",
-            rusqlite::params![future_symbol, entry_ms as i64],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let observation_end_ms = closed_at_ms
-        .and_then(|timestamp| u64::try_from(timestamp).ok())
-        .unwrap_or(as_of_ms);
-    let (total, complete, spot_mfe, spot_mae, future_mfe, future_mae): (
-        i64,
-        i64,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-    ) = connection
-        .query_row(
-            "SELECT COUNT(*),COALESCE(SUM(complete),0),MAX(spot_return_percent),
-                    MIN(spot_return_percent),MAX(future_return_percent),
-                    MIN(future_return_percent)
-             FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?3",
-            rusqlite::params![future_symbol, entry_ms as i64, observation_end_ms as i64],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                ))
-            },
-        )
-        .map_err(|error| error.to_string())?;
-    let (fast_observed, fast_incomplete, slow_observed, slow_incomplete): (i64, i64, i64, i64) =
-        connection
-            .query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN sampled_at_ms < ?3 THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN sampled_at_ms < ?3 AND complete=0 THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN sampled_at_ms >= ?3 THEN 1 ELSE 0 END),0),
-                    COALESCE(SUM(CASE WHEN sampled_at_ms >= ?3 AND complete=0 THEN 1 ELSE 0 END),0)
-                 FROM dated_carry_price_path_samples
-                 WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?4",
-                rusqlite::params![
-                    future_symbol,
-                    entry_ms as i64,
-                    entry_ms.saturating_add(30 * 60 * 1_000) as i64,
-                    observation_end_ms as i64
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .map_err(|error| error.to_string())?;
-    let fast_phase_end_ms = entry_ms.saturating_add(30 * 60 * 1_000);
-    let fast_duration_ms = observation_end_ms
-        .min(fast_phase_end_ms)
-        .saturating_sub(entry_ms);
-    let fast_expected = if observation_end_ms < entry_ms {
-        0
-    } else if observation_end_ms >= fast_phase_end_ms {
-        fast_duration_ms / 1_000
-    } else {
-        fast_duration_ms / 1_000 + 1
-    };
-    let slow_expected = if observation_end_ms < fast_phase_end_ms {
-        0
-    } else {
-        observation_end_ms.saturating_sub(fast_phase_end_ms) / 60_000 + 1
-    };
-    let fast_gaps = fast_expected.saturating_sub(fast_observed.max(0) as u64);
-    let slow_gaps = slow_expected.saturating_sub(slow_observed.max(0) as u64);
-    let fetch_limit = limit.saturating_add(1);
-    let mut statement = connection
-        .prepare(
-            "SELECT id,sample_json FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?3 AND id>?4
-             ORDER BY id LIMIT ?5",
-        )
-        .map_err(|error| error.to_string())?;
-    let records = statement
-        .query_map(
-            rusqlite::params![
-                future_symbol,
-                entry_ms as i64,
-                observation_end_ms as i64,
-                after.unwrap_or_default(),
-                fetch_limit as i64
-            ],
-            |row| {
-                let cursor = row.get(0)?;
-                let serialized: String = row.get(1)?;
-                Ok((cursor, serialized))
-            },
-        )
-        .map_err(|error| error.to_string())?
-        .map(|record| {
-            let (cursor, serialized) = record.map_err(|error| error.to_string())?;
-            let sample = serde_json::from_str(&serialized).map_err(|error| error.to_string())?;
-            Ok(DatedCarryPathRecord { cursor, sample })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let has_more = records.len() > limit;
-    let mut records = records;
-    if has_more {
-        records.truncate(limit);
-    }
-    let next_cursor = has_more
-        .then(|| records.last().map(|record| record.cursor))
-        .flatten();
-    Ok(DatedCarryPathPage {
-        future_symbol: future_symbol.to_owned(),
-        entry_ms,
-        samples: records,
-        total_sample_count: total.max(0) as u64,
-        complete_sample_count: complete.max(0) as u64,
-        coverage_complete: total > 0 && complete == total && fast_gaps == 0 && slow_gaps == 0,
-        observation_end_ms,
-        fast_phase_expected_samples: fast_expected,
-        fast_phase_observed_samples: fast_observed.max(0) as u64,
-        fast_phase_gap_count: fast_gaps,
-        fast_phase_incomplete_samples: fast_incomplete.max(0) as u64,
-        slow_phase_expected_samples: slow_expected,
-        slow_phase_observed_samples: slow_observed.max(0) as u64,
-        slow_phase_gap_count: slow_gaps,
-        slow_phase_incomplete_samples: slow_incomplete.max(0) as u64,
-        replay_resolution: if total == 0 {
-            "unavailable_no_path_samples".to_owned()
-        } else if complete > 0 && complete == total && fast_gaps == 0 && slow_gaps == 0 {
-            "path_complete_learning_integration_pending".to_owned()
-        } else {
-            "ineligible_path_coverage_gaps".to_owned()
-        },
-        spot_mfe_percent: spot_mfe,
-        spot_mae_percent: spot_mae,
-        future_mfe_percent: future_mfe,
-        future_mae_percent: future_mae,
-        next_cursor,
-    })
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct DurableEntryReservation {
@@ -6207,10 +5951,10 @@ async fn request_entry_diagnostic_history_persist_if_due(
     request_settings_persist(state)
 }
 
-fn request_price_path_persist_if_due(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
+fn request_running_excursion_persist_if_due(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
     let now = Instant::now();
     let mut last_persisted = state
-        .price_path_last_checkpoint_requested_at
+        .running_excursion_last_checkpoint_requested_at
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if last_persisted.is_none_or(|last| now.duration_since(last) >= PRICE_PATH_PERSIST_INTERVAL) {

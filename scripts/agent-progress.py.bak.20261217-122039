@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Read-only, evidence-based agent progress report."""
+
+import argparse
+import datetime as dt
+import json
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def run(*args):
+    try:
+        return subprocess.run(
+            args, cwd=ROOT, capture_output=True,
+            text=True, timeout=12, check=False
+        ).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def heading(name):
+    print(f"\n{name}\n" + "-" * 62)
+
+
+def git_summary():
+    heading("GIT IMPLEMENTATION")
+    output = run("git", "diff", "--shortstat")
+    print(output or "No unstaged changes")
+    print("Staged:", run("git", "diff", "--cached", "--shortstat") or "none")
+
+    files = run("git", "status", "--short").splitlines()
+    print(f"Changed/untracked paths: {len(files)}")
+
+    for label, directory in [
+        ("AutoTrader", "src/rust/auto_trader/"),
+        ("Insights", "src/rust/insights/"),
+        ("React", "src/typescript/workspace/apps/react-app/"),
+        ("Other", None),
+    ]:
+        count = sum(
+            directory in line if directory
+            else not any(x in line for x in (
+                "src/rust/auto_trader/",
+                "src/rust/insights/",
+                "src/typescript/workspace/apps/react-app/",
+            ))
+            for line in files
+        )
+        if count:
+            print(f"  {label:<14} {count} files")
+
+    print("Latest commit:", run("git", "log", "-1", "--format=%h %s"))
+
+
+
+def parse_bead_comments(result):
+    """Extract timestamped comments from bd show output."""
+    if "COMMENTS" not in result:
+        return []
+
+    section = result.split("COMMENTS", 1)[1]
+
+    pattern = re.compile(
+        r"(?m)^\\s*(20\\d{2}-\\d{2}-\\d{2} "
+        r"\\d{2}:\\d{2})\\s+([^\\n]+)"
+    )
+
+    matches = list(pattern.finditer(section))
+    comments = []
+
+    for i, match in enumerate(matches):
+        end = (
+            matches[i + 1].start()
+            if i + 1 < len(matches)
+            else len(section)
+        )
+
+        body = section[match.end():end].strip()
+        comments.append({
+            "time": match.group(1),
+            "author": match.group(2).strip(),
+            "body": " ".join(body.split()),
+        })
+
+    return comments
+
+
+def progress_comments(comments):
+    """Exclude instructions and keep implementation evidence."""
+    excluded = (
+        "USER DECISION",
+        "USER CLARIFICATION",
+        "FINAL USER DECISION",
+        "REQUIREMENTS RECONCILIATION",
+        "BOUNDARY CLARIFICATION",
+        "SIM-05.2 REQUIREMENTS",
+    )
+
+    selected = []
+
+    for comment in comments:
+        body = comment["body"]
+        upper = body.upper()
+
+        if any(upper.startswith(prefix) for prefix in excluded):
+            continue
+
+        if not any(word in upper for word in (
+            "PASS", "FAIL", "TEST", "IMPLEMENT",
+            "REMOV", "FIX", "REGRESSION",
+            "PROGRESS", "BLOCK", "COMPIL",
+            "PERSIST", "REMAIN", "RESUM",
+        )):
+            continue
+
+        selected.append(comment)
+
+    return selected[-3:]
+
+
+def extract_acceptance(result):
+    match = re.search(
+        r"ACCEPTANCE CRITERIA(.*?)(?:OUT OF SCOPE|VALIDATION|NOTES|COMMENTS)",
+        result, re.S
+    )
+    if not match:
+        return []
+
+    criteria = []
+
+    for line in match.group(1).splitlines():
+        line = line.strip()
+
+        if line.startswith(("•", "-")):
+            criteria.append(line.lstrip("•- ").strip())
+
+    return criteria
+
+
+def remaining_work(criteria, comments):
+    heading("REMAINING WORK")
+
+    if not criteria:
+        print("No acceptance criteria available")
+        return
+
+    print("Acceptance gates requiring verification:")
+
+    for i, criterion in enumerate(criteria, 1):
+        print(f"  {i:2}. [ ] {criterion}")
+
+    print()
+    print("Latest reported blockers / outstanding work:")
+
+    evidence = []
+
+    for comment in progress_comments(comments):
+        body = comment["body"]
+
+        for sentence in re.split(r"(?<=[.!?])\\s+", body):
+            if re.search(
+                r"\\b(outstanding|remain|blocked|blocker|"
+                r"under investigation|not complete|"
+                r"failure|failures|mismatch)\\b",
+                sentence, re.I
+            ):
+                evidence.append(
+                    (comment["time"], sentence.strip())
+                )
+
+    # Deduplicate, retaining recent occurrences.
+    seen = set()
+    selected = []
+
+    for timestamp, sentence in reversed(evidence):
+        key = sentence.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append((timestamp, sentence))
+        if len(selected) == 5:
+            break
+
+    if selected:
+        for timestamp, sentence in reversed(selected):
+            print(f"  [{timestamp}] {sentence[:240]}")
+    else:
+        print("  No explicit blockers in recent progress comments.")
+
+    print()
+    print(
+        "Note: unchecked gates are NOT automatically failures. "
+        "Completion requires independent acceptance evidence."
+    )
+
+
+def bead_summary(issue):
+    heading(f"BEADS — {issue}")
+
+    result = run("bd", "show", issue)
+
+    if not result:
+        print("Bead unavailable")
+        return
+
+    lines = result.splitlines()
+
+    for line in lines[:4]:
+        print(line[:150])
+
+    for label in ("BLOCKS",):
+        try:
+            index = next(
+                i for i, line in enumerate(lines)
+                if line.strip() == label
+            )
+        except StopIteration:
+            continue
+
+        print(f"\n{label}")
+
+        for line in lines[index + 1:index + 7]:
+            stripped = line.strip()
+            if stripped.isupper():
+                break
+            if stripped:
+                print(" ", stripped[:130])
+
+    # Dependency blockers are distinct from implementation blockers.
+    dependency_section = re.search(
+        r"DEPENDS ON(.*?)(?:BLOCKS|COMMENTS|$)",
+        result, re.S
+    )
+    if dependency_section:
+        pending = [
+            line.strip()
+            for line in dependency_section.group(1).splitlines()
+            if line.strip().startswith(("→ ◐", "→ ○", "→ ✕"))
+        ]
+        if pending:
+            heading("DEPENDENCY BLOCKERS")
+            for line in pending:
+                print(" ", line)
+
+    comments = parse_bead_comments(result)
+    updates = progress_comments(comments)
+
+    heading("LATEST PROGRESS UPDATES")
+
+    if updates:
+        for comment in updates:
+            print(
+                f"  [{comment['time']}] "
+                f"{comment['author']}"
+            )
+            print("   ", comment["body"][:650])
+            print()
+    else:
+        print("No recent implementation/validation comments.")
+
+    criteria = extract_acceptance(result)
+    remaining_work(criteria, comments)
+    return bool(updates)
+
+def recent_tests():
+    heading("RECENT TEST EVIDENCE")
+
+    candidates = [
+        Path.home() / ".cache/sbe-diagnostics",
+        ROOT / "reports",
+    ]
+
+    found = []
+    for directory in candidates:
+        if not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if path.is_file() and (
+                path.name.startswith("test_failures-")
+                or path.name.startswith("bounded-")
+                or "test" in path.name.lower()
+            ) and path.suffix in (".log", ".json"):
+                found.append(path)
+
+    found.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    if not found:
+        print("No test evidence found")
+        return
+
+    for path in found[:10]:
+        timestamp = dt.datetime.fromtimestamp(
+            path.stat().st_mtime
+        ).strftime("%H:%M:%S")
+
+        print(f"  {timestamp}  {path.name}")
+
+        try:
+            with path.open("rb") as f:
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 65536))
+                content = f.read().decode("utf-8", "replace")
+        except OSError:
+            print("    UNREADABLE")
+            continue
+
+        patterns = (
+            r"test result:",
+            r"tests? passed",
+            r"tests? failed",
+            r"FAILED",
+            r"error\\[E[0-9]+\\]",
+            r"error: could not compile",
+            r"error: test failed",
+            r"TypeScript.*error",
+            r"TS[0-9]{4}",
+            r"passed.*failed",
+        )
+
+        matches = [
+            line.strip()
+            for line in content.splitlines()
+            if any(re.search(pattern, line, re.I)
+                   for pattern in patterns)
+        ]
+
+        if matches:
+            for line in matches[-8:]:
+                print("   ", line[:220])
+        elif path.suffix == ".json":
+            try:
+                obj = json.loads(content)
+                if isinstance(obj, dict):
+                    print("    Keys:", ", ".join(obj.keys()))
+                    failures = obj.get("failures", [])
+                    print("    Failure entries:", len(failures))
+                    for failure in failures[:3]:
+                        print("    ", str(failure)[:220])
+            except ValueError:
+                print("    UNKNOWN (unrecognised JSON)")
+        else:
+            print("    UNKNOWN (no recognised result)")
+
+def agent_activity():
+    heading("AGENT ACTIVITY")
+    output = run("pgrep", "-x", "codex")
+    processes = [line for line in output.splitlines() if line.strip()]
+    print(f"Codex process matches: {len(processes)}")
+
+    sessions_dir = Path.home() / ".codex/sessions"
+    if not sessions_dir.exists():
+        print("No local session directory")
+        return
+
+    # Bounded to the most recent date directories.
+    today = dt.date.today()
+    paths = []
+    for offset in range(3):
+        date = today - dt.timedelta(days=offset)
+        directory = (
+            sessions_dir / str(date.year)
+            / f"{date.month:02d}" / f"{date.day:02d}"
+        )
+        if directory.exists():
+            paths.extend(directory.glob("rollout-*.jsonl"))
+
+    paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    for path in paths[:4]:
+        age = (dt.datetime.now().timestamp() -
+               path.stat().st_mtime) / 60
+        print(f"  Session: {path.name}")
+        print(f"  Last file update: {age:.1f} minutes ago")
+        print("  Activity: UNKNOWN (mtime is not a heartbeat)")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--task", default="sbe_ts-tcc0.8.2"
+    )
+    args = parser.parse_args()
+
+    print(
+        "AGENT PROGRESS — "
+        + dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+    print("=" * 62)
+
+    task_has_updates = bead_summary(args.task)
+
+    if task_has_updates:
+        heading("REPOSITORY-WIDE ACTIVITY (NOT TASK-ATTRIBUTED)")
+        git_summary()
+        recent_tests()
+        agent_activity()
+    else:
+        heading("TASK ACTIVITY")
+        print("No task-specific implementation or validation updates.")
+        print("Repository-wide Git changes and tests are omitted.")
+        print("Inspect the unfinished dependencies above for prerequisite work.")
+
+
+if __name__ == "__main__":
+    main()

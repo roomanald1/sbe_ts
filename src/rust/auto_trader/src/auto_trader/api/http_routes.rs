@@ -1315,17 +1315,13 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
         activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
         activity_snapshot_last_error: Arc::new(Mutex::new(None)),
-        price_path_sampler_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
-        price_path_sampler_last_success_at_ms: Arc::new(AtomicU64::new(0)),
-        price_path_sampler_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
-        price_path_sampler_failure_count: Arc::new(AtomicU64::new(0)),
-        price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
         entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
             None,
         )),
         learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
+        running_excursion_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
@@ -1333,7 +1329,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         durable_entry_reservation_batch: Arc::new(Mutex::new(Vec::new())),
         durable_entry_reservation_batch_scheduled: Arc::new(AtomicBool::new(false)),
         durable_feedback_event_ids: Arc::new(Mutex::new(durable_feedback_event_ids)),
-        price_path_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
         state_updates,
         live_profile_updates,
         settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -1367,7 +1362,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     start_activity_snapshot_worker(&state);
     start_learning_feedback_worker(&state);
     start_post_exit_observation_worker(&state);
-    start_dated_carry_path_worker(&state);
     let carry_sync_book = state.dated_carry.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
@@ -1548,56 +1542,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         }
     });
 
-    let path_sampling_state = state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(PRICE_PATH_SAMPLING_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            path_sampling_state
-                .price_path_sampler_last_attempt_at_ms
-                .store(current_time_ms(), Ordering::Release);
-            // Sampling is read-only and continues for existing positions while
-            // entries are disabled; the 5s reconciliation/order worker keeps
-            // its existing enabled gate.
-            let sampling_result = tokio::time::timeout(
-                Duration::from_secs(8),
-                run_trade_price_path_sampling(&path_sampling_state),
-            )
-            .await;
-            let sampling_error = match sampling_result {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error.1),
-                Err(_) => Some("price-path sampling timed out after 8000 ms".into()),
-            };
-            if let Some(error) = sampling_error {
-                path_sampling_state
-                    .price_path_sampler_last_failure_at_ms
-                    .store(current_time_ms(), Ordering::Release);
-                path_sampling_state
-                    .price_path_sampler_failure_count
-                    .fetch_add(1, Ordering::Relaxed);
-                *path_sampling_state
-                    .price_path_sampler_last_error
-                    .lock()
-                    .await = Some(error.clone());
-                crate::service_log!(
-                    "WARN",
-                    "Auto trader executable path sampling failed: {}",
-                    error
-                );
-            } else {
-                path_sampling_state
-                    .price_path_sampler_last_success_at_ms
-                    .store(current_time_ms(), Ordering::Release);
-                *path_sampling_state
-                    .price_path_sampler_last_error
-                    .lock()
-                    .await = None;
-            }
-        }
-    });
-
     let hedge_worker_state = state.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
@@ -1663,14 +1607,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             axum::routing::put(update_settings),
         )
         .route("/positions/auto-trader/activity", get(get_activity))
-        .route(
-            "/positions/auto-trader/trade-price-path",
-            get(get_trade_price_path),
-        )
-        .route(
-            "/positions/auto-trader/dated-carry/path",
-            get(get_dated_carry_path),
-        )
         .route("/internal/monitoring-metrics", get(get_monitoring_metrics))
         .route(
             "/internal/strategy/open-position-counts",

@@ -186,6 +186,15 @@ type RawOpenPathProgress = {
     complete?: boolean;
   };
 };
+type RawRunningExcursionEvidence = {
+  gross_mfe_percent?: number | null;
+  gross_mae_percent?: number | null;
+  gross_mfe_at_ms?: number | null;
+  gross_mae_at_ms?: number | null;
+  event_sample_count?: number;
+  complete?: boolean;
+  missing_reasons?: string[];
+};
 
 export type ExitParameterProvenance = {
   schema_version?: number;
@@ -557,6 +566,10 @@ export type AutoTraderOutcome = {
   /** Exact decision-stage signal timestamp; never inferred from first fill. */
   decisionAt?: number;
   closedAt?: number;
+  /** Latest observed timestamp of the path-free extended excursion summary. */
+  extendedObservedAtMs?: number;
+  extendedMfeAtMs?: number;
+  extendedMaeAtMs?: number;
   quantity: number;
   remainingQuantity?: number;
   signedQuantity: number;
@@ -1814,6 +1827,7 @@ type OpenStrategyPosition = {
   initial_risk_evidence_status?: string | null;
   carry_details?: DatedCarryPosition;
   price_path_evidence?: RawOpenPathProgress;
+  running_excursion_evidence?: RawRunningExcursionEvidence;
 };
 
 export function projectCurrentEffectiveThresholds(
@@ -1960,6 +1974,7 @@ type OpenPositionLot = {
   carry_details?: DatedCarryPosition;
   operational_position?: OperationalPosition;
   price_path_evidence?: RawOpenPathProgress;
+  running_excursion_evidence?: RawRunningExcursionEvidence;
 };
 type AutoTraderLearningResponse = {
   enabled?: boolean;
@@ -3216,6 +3231,7 @@ export class AutoTraderOutcomesModel {
             initial_risk_evidence_status: position.initial_risk_evidence_status,
             carry_details: position.carry_details,
             price_path_evidence: position.price_path_evidence,
+            running_excursion_evidence: position.running_excursion_evidence,
             operational_position: operationalPositionForTradeFromSnapshots(
               positionsData.trade_positions ?? [],
               positionsData.positions ?? [],
@@ -3389,6 +3405,28 @@ export class AutoTraderOutcomesModel {
               ? 1
               : usdRates[quoteCurrency(symbol)],
           strategy: strategyLabel,
+          grossMfePercent:
+            position.running_excursion_evidence?.gross_mfe_percent ?? null,
+          grossMaePercent:
+            position.running_excursion_evidence?.gross_mae_percent ?? null,
+          lifetimeExcursionEvidence: position.running_excursion_evidence
+            ? {
+                complete: position.running_excursion_evidence.complete,
+                sampleCount: finiteAuditNumber(
+                  position.running_excursion_evidence.event_sample_count,
+                ),
+                grossMfeAtMs: finiteAuditNumber(
+                  position.running_excursion_evidence.gross_mfe_at_ms,
+                ),
+                grossMaeAtMs: finiteAuditNumber(
+                  position.running_excursion_evidence.gross_mae_at_ms,
+                ),
+                eventMetricsComplete:
+                  position.running_excursion_evidence.complete,
+                missingReasons:
+                  position.running_excursion_evidence.missing_reasons,
+              }
+            : undefined,
           exitControlMode: position.exit_control_mode ?? undefined,
           direction: carryDetails
             ? 'Spot long / future short'

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
 import {
   CANDLE_RANGE_PRESETS,
+  CANDLE_HISTORY_PAGE_LIMIT,
   CANDLE_SUPPORTED_INSTRUMENTS,
   CandlestickChartModel,
   projectStructureOccurrences,
@@ -194,6 +195,125 @@ describe('CandlestickChartModel', () => {
       (configs.at(-1) as { instrument: string }).instrument,
       'ETH-USDT',
     );
+    model.stop();
+  });
+
+  it('keeps same-candle historical trade ranges strictly before the exclusive cursor and within the exchange page cap', async () => {
+    const opened = Date.UTC(2026, 11, 15, 14, 10, 30);
+    let requested: Record<string, number> | undefined;
+    const model = new CandlestickChartModel({
+      widgetId: 'short-historical-trade',
+      config: {
+        instrument: 'BNB-USDT',
+        interval: '1m',
+        rangePreset: 'custom',
+        rangeStartMs: opened,
+        rangeEndMs: opened + 15_000,
+      },
+      loadCandles: async (request) => {
+        requested = request as unknown as Record<string, number>;
+        return { ...response, candles: { BNBUSDT: [] } };
+      },
+    });
+    model.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(requested);
+    assert.ok(requested.startTimeMs < requested.olderThanOpenTimeMs);
+    assert.equal(
+      requested.olderThanOpenTimeMs,
+      Math.floor((opened + 15_000) / 60_000) * 60_000 + 60_000,
+      'the exclusive cursor advances past the candle containing the closed-trade boundary',
+    );
+    assert.equal(requested.olderThanOpenTimeMs, requested.endTimeMs);
+    assert.equal(requested.limit, CANDLE_HISTORY_PAGE_LIMIT);
+    model.stop();
+  });
+
+  it('keeps the requested observation horizon in view when exchange candles end before the latest authoritative marker', async () => {
+    const rangeStartMs = candle.open_time_ms;
+    const rangeEndMs = rangeStartMs + 6 * 3_600_000;
+    const model = new CandlestickChartModel({
+      widgetId: 'trade-observation-horizon',
+      config: {
+        instrument: 'BTC-USDT',
+        interval: '1h',
+        rangePreset: 'custom',
+        rangeStartMs,
+        rangeEndMs,
+      },
+      loadCandles: async () => ({
+        ...response,
+        candles: { BTCUSDT: [candle] },
+      }),
+    });
+    model.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    const viewport = model.getSnapshot().viewport;
+    assert.ok(viewport);
+    assert.ok(viewport.startTimeMs <= rangeStartMs);
+    assert.ok(viewport.endTimeMs >= rangeEndMs);
+    assert.ok(
+      rangeStartMs + 4 * 3_600_000 <= viewport.endTimeMs,
+      'authoritative extrema later than the last completed exchange candle remain in the chart timeline',
+    );
+    model.stop();
+  });
+
+  it('sorts and deduplicates overlapping older pages and stops on an empty non-progressing page', async () => {
+    const current = { ...candle };
+    const older = {
+      ...candle,
+      open_time_ms: candle.open_time_ms - 3_600_000,
+      close_time_ms: candle.close_time_ms - 3_600_000,
+      open: 98,
+      high: 109,
+      low: 88,
+      close: 100,
+    };
+    let calls = 0;
+    const model = new CandlestickChartModel({
+      widgetId: 'older-page-progress',
+      config: {
+        instrument: 'BTC-USDT',
+        interval: '1h',
+        rangePreset: 'custom',
+        rangeStartMs: older.open_time_ms - 3 * 3_600_000,
+        rangeEndMs: current.close_time_ms,
+      },
+      loadCandles: async () => {
+        calls += 1;
+        if (calls === 1)
+          return {
+            ...response,
+            older_cursor_open_time_ms: current.open_time_ms,
+            candles: { BTCUSDT: [current] },
+          };
+        if (calls === 2)
+          return {
+            ...response,
+            older_cursor_open_time_ms: older.open_time_ms,
+            candles: { BTCUSDT: [current, older] },
+          };
+        return {
+          ...response,
+          older_cursor_open_time_ms: null,
+          candles: { BTCUSDT: [] },
+        };
+      },
+    });
+    model.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(model.getSnapshot().canLoadOlder, true);
+    await model.loadOlder();
+    assert.deepEqual(
+      model.getSnapshot().candles.map((item) => item.open_time_ms),
+      [older.open_time_ms, current.open_time_ms],
+    );
+    assert.equal(model.getSnapshot().candles.length, 2);
+    assert.equal(model.getSnapshot().canLoadOlder, true);
+    await model.loadOlder();
+    assert.equal(model.getSnapshot().candles.length, 2);
+    assert.equal(model.getSnapshot().canLoadOlder, false);
     model.stop();
   });
 

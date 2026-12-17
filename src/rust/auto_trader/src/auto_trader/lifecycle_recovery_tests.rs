@@ -1669,20 +1669,6 @@ async fn execute_scout_arm_through_real_pm(
             }),
         "an attributed executable arm must retain its exact source mark and paired-arm context; diagnostics={pair_position_diagnostics}"
     );
-    let entry_source_epoch = position
-        .executable_entry_context
-        .as_ref()
-        .and_then(|context| context["decision_mark"]["source_epoch"].as_str())
-        .expect("the entry mark retains its exact Paper Exchange epoch");
-    let path_snapshot = state
-        .paper_exchange_get("/internal/market-quote-path?symbol=BTC-USDT&limit=2")
-        .await
-        .expect("the arm-local Paper Exchange exposes the same executable path source");
-    assert_eq!(
-        path_snapshot["source_epoch"].as_str(),
-        Some(entry_source_epoch),
-        "entry decision mark and sampled path must use this arm's exact Paper Exchange epoch"
-    );
     if let ScoutExecutionArmAction::Structural {
         stop_price,
         target_price,
@@ -1710,9 +1696,6 @@ async fn execute_scout_arm_through_real_pm(
         );
     }
 
-    run_trade_price_path_sampling(state)
-        .await
-        .expect("the active arm captures source-identified executable excursion data");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let account = crate::service_rpc::position_get_at(pm_endpoint, "/positions/account")
@@ -1786,84 +1769,34 @@ async fn execute_scout_arm_through_real_pm(
         ["source_cursor"]
             .as_u64()
             .expect("prior executable quote has a cursor");
-    // Exercise the same production sampler on its normal one-second cadence.
-    // PM's durable market-mark identity is sampled every ten seconds, while
-    // the exact volatile executable quote path retains the one-second source
-    // events needed here without keeping account marks stale during the wait.
-    let sampler_state = (*state).clone();
-    let sampler_failure = Arc::new(StdMutex::new(None::<String>));
-    let sampler_failure_task = Arc::clone(&sampler_failure);
-    let sampler_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = run_trade_price_path_sampling(&sampler_state).await {
-                *sampler_failure_task
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.1);
-                break;
-            }
-        }
-    });
-    // Give the production path sampler one source quote strictly between
-    // entry and stop trigger. Once the stop is crossed, PM can fill on that
-    // same feed event before the periodic sampler polls it.
     *exit_quote
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((100.0, 100.02));
-    // The initial source book was paused to hold the safe entry geometry.
-    // Resume the deterministic 10ms feed for the open-position excursion so
-    // the production one-second sampler can retain a continuous causal path.
+    // Resume the deterministic source feed and confirm PM observes a fresh
+    // executable quote above the protective stop before testing the crossing.
     feed_paused.store(false, Ordering::Release);
-    // Wait for a new pre-trigger source quote while retaining the production
-    // 5s freshness gate; the deterministic feed continues at its 10ms cadence.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
-            let has_pretrigger_quote = quote.as_ref().is_some_and(|quote| {
+            if quote.as_ref().is_some_and(|quote| {
                 quote["source_cursor"]
                     .as_u64()
                     .is_some_and(|cursor| cursor > before_cursor)
                     && quote["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
-            });
-            if has_pretrigger_quote {
-                run_trade_price_path_sampling(state)
-                    .await
-                    .expect("the actual pre-trigger source quote is sampled");
-                let captured = {
-                    let settings = state.settings.lock().await;
-                    let position = &settings.strategy_positions[&assignment.symbol][&position_key];
-                    let actual_entry_timestamp = position
-                        .entry_fill_links
-                        .iter()
-                        .filter_map(|fill| fill.timestamp_ms)
-                        .min()
-                        .unwrap_or(position.entry_timestamp_ms);
-                    position.price_path.iter().any(|sample| {
-                        sample
-                            .source_updated_at_ms
-                            .is_some_and(|timestamp| timestamp >= actual_entry_timestamp)
-                            && sample
-                                .quote_source_cursor
-                                .is_some_and(|cursor| cursor > before_cursor)
-                    })
-                };
-                if captured {
-                    break;
-                }
+            }) {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("a source quote is persisted before the structural stop crosses");
+    .expect("a fresh source quote is observed before the structural stop crosses");
     let first_pretrigger_cursor = latest_fresh_executable_quote_sample(state, "BTC-USDT")
         .await
         .expect("Paper Exchange exposes the first fresh pre-trigger source quote")["source_cursor"]
         .as_u64()
         .expect("first pre-trigger quote has a cursor");
-    let second_sample_wait = tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
             let next_pretrigger_quote = quote.as_ref().is_some_and(|quote| {
@@ -1873,105 +1806,13 @@ async fn execute_scout_arm_through_real_pm(
                     && quote["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
             });
             if next_pretrigger_quote {
-                run_trade_price_path_sampling(state)
-                    .await
-                    .expect("the second pre-trigger source quote is sampled");
-                let captured = {
-                    let settings = state.settings.lock().await;
-                    let position = &settings.strategy_positions[&assignment.symbol][&position_key];
-                    position.price_path.iter().any(|sample| {
-                        sample
-                            .quote_source_cursor
-                            .is_some_and(|cursor| cursor > first_pretrigger_cursor)
-                    })
-                };
-                if captured {
-                    break;
-                }
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await;
-    if let Err(timeout) = second_sample_wait {
-        let latest_quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
-        let (path_state, since_ms) = {
-            let settings = state.settings.lock().await;
-            let position = settings
-                .strategy_positions
-                .get(&assignment.symbol)
-                .and_then(|positions| positions.get(&position_key));
-            (
-                position.map(|position| serde_json::json!({
-                    "entry_timestamp_ms":position.entry_timestamp_ms,
-                    "last_sample_cursor":position.price_path.last().and_then(|sample| sample.quote_source_cursor),
-                    "last_sample_timestamp_ms":position.price_path.last().map(|sample| sample.timestamp),
-                    "path_epoch":position.price_path_epoch,
-                    "event_metrics_complete":position.price_path_event_metrics_complete,
-                    "event_sample_count":position.price_path_event_sample_count,
-                    "last_event_cursor":position.price_path_last_event_quote_source_cursor,
-                    "last_event_timestamp_ms":position.price_path_last_event_timestamp_ms,
-                })),
-                position.and_then(|position| position.price_path.last()
-                    .and_then(|sample| sample.source_updated_at_ms)
-                    .or(Some(position.entry_timestamp_ms))),
-            )
-        };
-        let raw_path = if let Some(since_ms) = since_ms {
-            state
-                .paper_exchange_get(&format!(
-                    "/internal/market-quote-path?symbol={}&since_ms={since_ms}&limit=600",
-                    assignment.symbol
-                ))
-                .await
-                .ok()
-        } else {
-            None
-        };
-        let raw_path_summary = raw_path.map(|path| {
-            let samples = path["samples"].as_array().cloned().unwrap_or_default();
-            serde_json::json!({
-                "status":path["status"], "captured_at_ms":path["captured_at_ms"],
-                "coverage_start_ms":path["coverage_start_ms"], "coverage_end_ms":path["coverage_end_ms"],
-                "truncated":path["truncated"], "sample_count":samples.len(),
-                "first":samples.first(), "last":samples.last(),
-            })
-        });
-        panic!(
-            "a second source-backed quote is persisted inside the structural exit window: {timeout}; latest_quote={latest_quote:?}; path_state={path_state:?}; raw_path={raw_path_summary:?}; first_pretrigger_cursor={first_pretrigger_cursor}"
-        );
-    }
-    let quote_path_diagnostics = {
-        let settings = state.settings.lock().await;
-        settings
-            .strategy_positions
-            .get(&assignment.symbol)
-            .and_then(|positions| positions.get(&position_key))
-            .map(|active_position| {
-                serde_json::json!({
-                    "entry_mark":active_position.executable_entry_context.as_ref()
-                        .and_then(|context|context.get("decision_mark")),
-                    "entry_timestamp_ms":active_position.entry_timestamp_ms,
-                    "finalized":active_position.price_path_finalized,
-                    "path_epoch":active_position.price_path_epoch,
-                    "last_sample_epoch":active_position.price_path.last().and_then(|sample|sample.epoch.clone()),
-                    "event_metrics_complete":active_position.price_path_event_metrics_complete,
-                    "event_sample_count":active_position.price_path_event_sample_count,
-                    "last_event_timestamp_ms":active_position.price_path_last_event_timestamp_ms,
-                    "last_event_quote_source_system":active_position.price_path_last_event_quote_source_system,
-                    "last_event_quote_source_epoch":active_position.price_path_last_event_quote_source_epoch,
-                    "last_event_quote_source_cursor":active_position.price_path_last_event_quote_source_cursor,
-                    "samples":active_position.price_path.iter().map(|sample|serde_json::json!({
-                        "source_updated_at_ms":sample.source_updated_at_ms,
-                        "quote_source_cursor":sample.quote_source_cursor,
-                        "source_fresh":sample.source_fresh,
-                        "bid":sample.bid,
-                        "ask":sample.ask,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .unwrap_or_else(|| serde_json::json!({"position_missing_before_exit":true}))
-    };
+    .await
+    .expect("a second fresh source quote remains above the structural stop");
     *exit_quote
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
@@ -1990,11 +1831,6 @@ async fn execute_scout_arm_through_real_pm(
                         .as_f64()
                         .is_some_and(|bid| bid <= trigger_price)
             });
-            if quote_is_crossing {
-                run_trade_price_path_sampling(state)
-                    .await
-                    .expect("the actual crossing quote is sampled before close reconciliation");
-            }
             let barrier_is_filled = barriers.as_ref().is_some_and(|barriers| {
                 barriers.as_array().is_some_and(|barriers| {
                     barriers
@@ -2022,16 +1858,6 @@ async fn execute_scout_arm_through_real_pm(
     let _ = maybe_exit_auto_position(state).await;
     sync_auto_positions(state).await.expect(
         "AutoTrader reconciles the closed PM/Paper position before emitting Learning feedback",
-    );
-    sampler_task.abort();
-    let _ = sampler_task.await;
-    assert_eq!(
-        sampler_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_deref(),
-        None,
-        "the production-cadence quote-path sampler completes without transport or persistence failures"
     );
     let preoutcome_identity = state
         .settings
@@ -2137,7 +1963,7 @@ async fn execute_scout_arm_through_real_pm(
     assert_eq!(lineage["executable_arm_evidence"]["synthetic"], true);
     assert_eq!(
         lineage["executable_arm_evidence"]["disposition"], "complete",
-        "arm={} evidence={} quote_path={quote_path_diagnostics}",
+        "arm={} evidence={}",
         assignment.arm_id, lineage["executable_arm_evidence"]
     );
     assert_eq!(
@@ -7641,57 +7467,6 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     };
     assert_eq!(account_before_exit["equity_available"], true);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            run_trade_price_path_sampling(&state).await.expect(
-                "the production active-position sampler captures a fresh executable observation",
-            );
-            let has_post_entry_sample = state.settings.lock().await.strategy_positions["BTC-USDT"]
-                ["live-momentum"]
-                .price_path_event_sample_count
-                > 0;
-            if has_post_entry_sample {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the first strictly post-entry executable source quote is sampled");
-    let source_path_diagnostic =
-        crate::service_rpc::execution_get("/internal/market-quote-path?symbol=BTC-USDT&limit=5")
-            .await
-            .ok();
-    let local_path_diagnostic = state
-        .settings
-        .lock()
-        .await
-        .strategy_positions
-        .get("BTC-USDT")
-        .and_then(|positions| positions.get("live-momentum"))
-        .map(|position| {
-            serde_json::json!({
-                "entry_timestamp_ms":position.entry_timestamp_ms,
-                "event_sample_count":position.price_path_event_sample_count,
-                "event_metrics_complete":position.price_path_event_metrics_complete,
-                "samples":position.price_path.iter().map(|sample|serde_json::json!({
-                    "timestamp_ms":sample.timestamp,
-                    "source_updated_at_ms":sample.source_updated_at_ms,
-                    "cursor":sample.quote_source_cursor,
-                    "source_system":sample.quote_source_system,
-                    "source_epoch":sample.quote_source_epoch,
-                    "record_id":sample.quote_source_record_id,
-                    "fresh":sample.source_fresh,
-                })).collect::<Vec<_>>(),
-            })
-        });
-    assert!(
-        state.settings.lock().await.strategy_positions["BTC-USDT"]["live-momentum"]
-            .price_path_event_sample_count
-            > 0,
-        "a newly opened strict position begins accumulating source-identified excursion observations; local={local_path_diagnostic:?}; source={source_path_diagnostic:?}"
-    );
-
     let protected_hold = maybe_exit_auto_position(&state).await.unwrap();
     assert!(
         protected_hold.is_none(),
@@ -8123,7 +7898,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .iter()
             .find(|observation| observation["event_id"] == post_exit_event_id)
             .cloned()
-            .expect("the real protective close persists a post-exit observation tracker")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the real protective close persists a post-exit observation tracker; current={:?}",
+                    settings.post_exit_observations.iter().map(|item| item["event_id"].clone()).collect::<Vec<_>>()
+                )
+            })
     };
     assert_eq!(post_exit_tracker["reason"], "trailing-stop");
     assert_eq!(
@@ -11346,30 +11126,6 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
         }
     };
     assert_eq!(account_before_exit["equity_available"], true);
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            run_trade_price_path_sampling(&state).await.expect(
-                "the production active-position sampler captures a fresh executable observation",
-            );
-            let has_post_entry_sample = state.settings.lock().await.strategy_positions["BTC-USDT"]
-                ["live-momentum"]
-                .price_path_event_sample_count
-                > 0;
-            if has_post_entry_sample {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the first strictly post-entry executable source quote is sampled");
-    assert!(
-        state.settings.lock().await.strategy_positions["BTC-USDT"]["live-momentum"]
-            .price_path_event_sample_count
-            > 0,
-        "a newly opened strict position begins accumulating source-identified excursion observations"
-    );
 
     let protected_hold = maybe_exit_auto_position(&state).await.unwrap();
     assert!(
