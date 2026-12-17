@@ -65,6 +65,7 @@ const allowedRoutes = {
     "/positions/fee-summary",
     "/positions/financial-snapshot",
     "/positions/operational",
+    "/positions/orders",
     "/positions/fee-rates",
     "/positions/usd-rates",
     "/positions/barriers",

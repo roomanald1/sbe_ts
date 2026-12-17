@@ -67,6 +67,64 @@ mod strategy_cleanup_integration_tests {
     use rsocket_rust_transport_websocket::WebsocketServerTransport;
     use std::pin::Pin;
 
+    #[tokio::test]
+    async fn observation_only_learning_snapshot_preserves_active_policies() {
+        let mut settings = Settings::default();
+        settings
+            .learned_strategy_size_multipliers
+            .insert("live-momentum".into(), 0.75);
+        settings
+            .contextual_stop_loss_percents
+            .insert("BTC-USDT|bullish".into(), 0.6);
+        settings.learned_context_thresholds.insert(
+            "BTC-USDT|live-momentum".into(),
+            strategy::ContextThresholds {
+                strength_floor: 0.5,
+                exploration_score_floor: 0.4,
+                learning_samples: 3,
+                positive_rate: Some(0.55),
+                scout_outcome_samples: 2,
+                scout_outcome_positive_rate: Some(0.5),
+                scout_outcome_realized_pnl: 0.0,
+            },
+        );
+        let state = test_state(settings);
+        let before = {
+            let settings = state.settings.lock().await;
+            (
+                settings.learned_strategy_size_multipliers.clone(),
+                settings.contextual_stop_loss_percents.clone(),
+                settings.learned_context_thresholds.clone(),
+                settings.learned_profiles.clone(),
+                settings.learned_exit_protection_policies.clone(),
+                settings.learned_structure_policies.clone(),
+                settings.entry_decision_revision(),
+            )
+        };
+        let snapshot: strategy::LearnedProfileSnapshot =
+            serde_json::from_value(serde_json::json!({
+                "profiles": [],
+                "strategy_size_multipliers": {"live-momentum": 0.0},
+                "contextual_stop_loss_percents": {"BTC-USDT|bullish": 0.1},
+                "context_thresholds": {},
+                "exit_protection_policies": [],
+                "structure_policies": []
+            }))
+            .expect("valid learned feedback snapshot");
+
+        super::apply_learning_snapshot_inner(&state, snapshot, false, true).await;
+
+        let settings = state.settings.lock().await;
+        assert_eq!(settings.learned_strategy_size_multipliers, before.0);
+        assert_eq!(settings.contextual_stop_loss_percents, before.1);
+        assert_eq!(settings.learned_context_thresholds, before.2);
+        assert_eq!(settings.learned_profiles, before.3);
+        assert_eq!(settings.learned_exit_protection_policies, before.4);
+        assert_eq!(settings.learned_structure_policies, before.5);
+        assert_eq!(settings.entry_decision_revision(), before.6);
+        assert_eq!(state.settings_persist_revision.load(Ordering::Relaxed), 0);
+    }
+
     #[derive(Clone)]
     struct DeleteBarrierResponder(Arc<Mutex<Vec<String>>>);
 

@@ -6686,11 +6686,12 @@ mod scout_markout_instance_tests {
         let stored = persisted_scout_path_evidence(Some(&input));
         assert_eq!(stored["maximum_favorable_excursion_percent"], 1.25);
         assert_eq!(stored["maximum_adverse_excursion_percent"], -0.5);
-        assert_eq!(stored["sample_count"], 3);
-        assert_eq!(stored["maximum_gap_ms"], 8000);
+        assert!(stored.get("sample_count").is_none());
+        assert!(stored.get("maximum_gap_ms").is_none());
+        assert!(stored.get("source_timestamps_monotonic").is_none());
         assert!(stored.get("samples").is_none());
         assert!(stored.get("sourceRecordIds").is_none());
-        assert_eq!(stored.as_object().unwrap().len(), 11);
+        assert_eq!(stored.as_object().unwrap().len(), 8);
 
         let mut legacy = serde_json::json!({
             "sourceQuotePath":{"sourceEvents":[{"bid":10.0}]},

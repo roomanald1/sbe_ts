@@ -290,9 +290,6 @@ pub async fn serve_scout_service_routes_for_test(
                                     | "/live-candidates"
                                     | "/live-inputs"
                                     | "/internal/learning-snapshot"
-                                    | "/replay/outcomes"
-                                    | "/replay/searches"
-                                    | "/replay/instances"
                             )
                         ),
                         "Scout service test responder does not expose this route"
@@ -859,9 +856,6 @@ fn router_with_state_and_endpoints(
         .route("/status", get(get_scout_status))
         .route("/outcomes", get(get_scout_outcomes).post(forward_outcome))
         .route("/decision-funnel", get(get_scout_decision_funnel))
-        .route("/replay/outcomes", get(get_scout_replay_outcomes))
-        .route("/replay/searches", get(get_scout_replay_searches))
-        .route("/replay/instances", get(get_scout_replay_instances))
         .route("/samples", post(finalize_sample))
         .route("/scout-outcome", post(receive_scout_outcome))
         .route("/scout-markout", post(receive_scout_markout))
@@ -5661,9 +5655,13 @@ fn persist_scout_state(
         }
         if let Some((collection, key)) = section.split_once('@') {
             let value = scout_state_record(state, collection, key)?;
+            let mut value = value;
+            strip_scout_historical_paths(&mut value);
             changes.insert(format!("{collection}@{key}"), value);
         } else {
-            changes.insert((*section).to_owned(), scout_state_section(state, section)?);
+            let mut value = scout_state_section(state, section)?;
+            strip_scout_historical_paths(&mut value);
+            changes.insert((*section).to_owned(), value);
         }
     }
     if let Some(parent) = path
@@ -5675,61 +5673,29 @@ fn persist_scout_state(
     }
     let mut connection = rusqlite::Connection::open(path)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let has_scout_records: bool =
-        crate::worker_metrics::measure_scout_sql("scout.sql.ed5f9a73f20d5db3bfc9", || {
-            Ok((connection.query_row(
-            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='scout_records'",
-            [], |row| row.get(0),
-        )?, 1))
-        })
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let untracked_legacy_records: i64 = if has_scout_records {
-        crate::worker_metrics::measure_scout_sql("scout.sql.2b0afc44fdef6a62f592", || Ok((
-            connection.query_row(
-                "SELECT COUNT(*) FROM scout_records WHERE collection IN ('outcomes','scout_search_ledger')",
-                [],
-                |row| row.get(0),
-            )?, 1)))
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    } else {
-        0
-    };
+    // Retire the append-only duplicate of Scout records left by older builds.
+    // It contains only historical research/source replay and is not consulted
+    // by live state recovery. Drop its triggers first so normal record writes
+    // cannot continue to duplicate payloads during migration.
     connection.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\
+         DROP TRIGGER IF EXISTS scout_source_history_insert;\
+         DROP TRIGGER IF EXISTS scout_source_history_update;\
+         DROP TRIGGER IF EXISTS scout_source_history_delete;\
+         DROP TRIGGER IF EXISTS scout_source_history_events_no_update;\
+         DROP TRIGGER IF EXISTS scout_source_history_events_no_delete;\
+         DROP TABLE IF EXISTS scout_source_history_events;\
+         DROP TABLE IF EXISTS scout_source_history_metadata;\
          CREATE TABLE IF NOT EXISTS scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
          CREATE INDEX IF NOT EXISTS scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
          CREATE INDEX IF NOT EXISTS scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';\
          CREATE INDEX IF NOT EXISTS scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';\
          CREATE TABLE IF NOT EXISTS scout_configuration (id INTEGER PRIMARY KEY CHECK(id=1), strategies TEXT NOT NULL, max_active_samples INTEGER NOT NULL, max_active_positions INTEGER NOT NULL, max_sample_notional REAL NOT NULL, stop_loss_percent REAL NOT NULL, take_profit_percent REAL NOT NULL);\
-         CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);\
-         CREATE TABLE IF NOT EXISTS scout_source_history_metadata (id INTEGER PRIMARY KEY CHECK(id=1), source_epoch TEXT NOT NULL, initialized_at_ms INTEGER NOT NULL, untracked_legacy_records INTEGER NOT NULL);\
-         CREATE TABLE IF NOT EXISTS scout_source_history_events (source_cursor INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, record_key TEXT NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL);\
-         CREATE INDEX IF NOT EXISTS scout_source_history_events_by_collection ON scout_source_history_events(collection, source_cursor);\
-         CREATE TRIGGER IF NOT EXISTS scout_source_history_insert AFTER INSERT ON scout_records WHEN NEW.collection IN ('outcomes','scout_search_ledger','scout_instances') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'insert',NEW.payload); END;\
-         CREATE TRIGGER IF NOT EXISTS scout_source_history_update AFTER UPDATE ON scout_records WHEN NEW.collection IN ('outcomes','scout_search_ledger','scout_instances') AND OLD.payload IS NOT NEW.payload AND EXISTS(SELECT 1 FROM scout_source_history_events e WHERE e.collection=OLD.collection AND e.record_key=OLD.record_key AND e.operation='insert') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'update',NEW.payload); END;\
-         CREATE TRIGGER IF NOT EXISTS scout_source_history_delete AFTER DELETE ON scout_records WHEN OLD.collection IN ('outcomes','scout_search_ledger','scout_instances') AND EXISTS(SELECT 1 FROM scout_source_history_events e WHERE e.collection=OLD.collection AND e.record_key=OLD.record_key AND e.operation='insert') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(OLD.collection,OLD.record_key,'delete',OLD.payload); END;\
-         CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_update BEFORE UPDATE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;\
-         CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_delete BEFORE DELETE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;",
+         CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);",
     ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let tx = connection
         .transaction()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let source_epoch_seed = format!(
-        "{}:{}:{}:{}",
-        path.display(),
-        scout_now_ms(),
-        std::process::id(),
-        std::thread::current().name().unwrap_or("scout")
-    );
-    let source_epoch = format!(
-        "sha256:{:x}",
-        sha2::Sha256::digest(source_epoch_seed.as_bytes())
-    );
-    tx.execute(
-        "INSERT OR IGNORE INTO scout_source_history_metadata(id,source_epoch,initialized_at_ms,untracked_legacy_records) VALUES(1,?1,?2,?3)",
-        rusqlite::params![source_epoch, scout_now_ms() as i64, untracked_legacy_records],
-    )
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let configuration = scout_state_section(state, "scout_configuration")?;
     sync_configuration(&tx, &configuration)?;
     sync_metadata(&tx, state)?;
@@ -5804,7 +5770,10 @@ fn sync_outbox_delta(
             )
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         for item in &outbox[existing_count..] {
-            let payload = serde_json::to_string(item)
+            let mut value = serde_json::to_value(item)
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            strip_scout_historical_paths(&mut value);
+            let payload = serde_json::to_string(&value)
                 .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
             tx.execute(
                 "INSERT INTO scout_records(collection,record_key,payload) VALUES('outbox',?1,?2)",
@@ -6111,127 +6080,8 @@ fn open_scout_read_connection(path: &std::path::Path) -> anyhow::Result<rusqlite
     Ok(connection)
 }
 
-#[cfg(test)]
-const SCOUT_PATH_REMOVAL_MIGRATION_ID: &str = "2026-12-17-scout-path-free-json-v1";
-#[cfg(test)]
-const SCOUT_PATH_MIGRATION_BATCH_SIZE: i64 = 128;
-#[cfg(test)]
-const SCOUT_PATH_PAYLOAD_MARKERS: &str = "payload LIKE '%sourceQuotePath%' OR payload LIKE '%quoteFxPath%' OR payload LIKE '%source_quote_path%' OR payload LIKE '%quote_fx_path%' OR payload LIKE '%sourceEvents%' OR payload LIKE '%source_events%' OR payload LIKE '%quote_path%' OR payload LIKE '%counterfactual_path%' OR payload LIKE '%counterfactualPath%' OR payload LIKE '%quotePath%' OR payload LIKE '%path_high%' OR payload LIKE '%path_low%' OR payload LIKE '%pathHigh%' OR payload LIKE '%pathLow%' OR payload LIKE '%price_samples%' OR payload LIKE '%priceSamples%' OR payload LIKE '%quote_points%' OR payload LIKE '%quotePoints%' OR payload LIKE '%historical_quotes%' OR payload LIKE '%historicalQuotes%' OR payload LIKE '%scout_path_evidence%'";
-
-#[cfg(test)]
-fn migrate_legacy_scout_path_payloads(path: &std::path::Path) -> anyhow::Result<usize> {
-    let mut connection = rusqlite::Connection::open(path)?;
-    let has_scout_records: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scout_records')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_scout_records {
-        return Ok(0);
-    }
-
-    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS scout_schema_migrations (id TEXT PRIMARY KEY, completed_at_ms INTEGER NOT NULL, changed_records INTEGER NOT NULL);",
-    )?;
-    let applied: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scout_schema_migrations WHERE id=?1)",
-        [SCOUT_PATH_REMOVAL_MIGRATION_ID],
-        |row| row.get(0),
-    )?;
-    if applied {
-        tx.commit()?;
-        return Ok(0);
-    }
-
-    let has_source_history: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scout_source_history_events')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_source_history {
-        // This one-time migration runs before Scout workers serve traffic. Drop
-        // only the append-only guards inside the same transaction, preserve
-        // every cursor and event identity, then restore the guards before commit.
-        tx.execute_batch(
-            "DROP TRIGGER IF EXISTS scout_source_history_events_no_update; DROP TRIGGER IF EXISTS scout_source_history_events_no_delete;",
-        )?;
-    }
-
-    let mut changed_records = migrate_scout_path_payload_table(&tx, "scout_records")?;
-    if has_source_history {
-        changed_records += migrate_scout_path_payload_table(&tx, "scout_source_history_events")?;
-        tx.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_update BEFORE UPDATE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END; CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_delete BEFORE DELETE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;",
-        )?;
-    }
-    tx.execute(
-        "INSERT INTO scout_schema_migrations(id, completed_at_ms, changed_records) VALUES (?1, ?2, ?3)",
-        rusqlite::params![
-            SCOUT_PATH_REMOVAL_MIGRATION_ID,
-            scout_now_ms() as i64,
-            changed_records as i64,
-        ],
-    )?;
-    tx.commit()?;
-    Ok(changed_records)
-}
-
-#[cfg(test)]
-fn migrate_scout_path_payload_table(
-    tx: &rusqlite::Transaction<'_>,
-    table: &str,
-) -> anyhow::Result<usize> {
-    let collection_filter = match table {
-        "scout_records" => {
-            "collection IN ('scout_instances','scout_active_audits','scout_plan_results','scout_observation_results','outcomes','pairs','outbox','scout_pending_samples','scout_sample_at_ms','scout_sample_active_scenarios','scout_plan_profiles','scout_search_ledger')"
-        }
-        "scout_source_history_events" => {
-            "collection IN ('scout_instances','outcomes','scout_search_ledger')"
-        }
-        _ => anyhow::bail!("unsupported Scout path migration table {table}"),
-    };
-    let select_sql = format!(
-        "SELECT rowid,payload FROM {table} WHERE rowid>?1 AND {collection_filter} AND ({SCOUT_PATH_PAYLOAD_MARKERS}) ORDER BY rowid LIMIT ?2"
-    );
-    let update_sql = format!("UPDATE {table} SET payload=?1 WHERE rowid=?2");
-    let mut cursor = 0i64;
-    let mut changed_records = 0usize;
-    loop {
-        let rows = {
-            let mut statement = tx.prepare(&select_sql)?;
-            statement
-                .query_map(
-                    rusqlite::params![cursor, SCOUT_PATH_MIGRATION_BATCH_SIZE],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let Some((last_row_id, _)) = rows.last() else {
-            break;
-        };
-        cursor = *last_row_id;
-        for (row_id, payload) in rows {
-            let mut value: serde_json::Value = serde_json::from_str(&payload).map_err(|error| {
-                anyhow::anyhow!(
-                    "cannot safely sanitize legacy Scout path payload in {table} row {row_id}: {error}"
-                )
-            })?;
-            let original = value.clone();
-            strip_scout_historical_paths(&mut value);
-            if value != original {
-                let payload = serde_json::to_string(&value)?;
-                tx.execute(&update_sql, rusqlite::params![payload, row_id])?;
-                changed_records += 1;
-            }
-        }
-    }
-    Ok(changed_records)
-}
-
 fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
-    // Legacy path deletion is an explicit offline migration; service startup
-    // only loads the path-free operational state and never mutates history.
+    // Startup hydrates only bounded runtime caches and restart-critical state.
     // Decode each persisted record directly into its final collection. Building
     // one giant serde_json::Value tree first duplicated the full database in
     // memory during startup (and again while converting that tree into state).
@@ -6264,9 +6114,8 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     // Seen IDs are an exact SQLite-backed set. Loading up to 100k string keys
     // into runtime state duplicated memory without helping membership checks.
     state.outcomes = load_recent_scout_outcomes(&connection)?;
-    // Full instance history is accessed through SQLite-backed report and
-    // point-lookup helpers. `scout_instances` in PersistedState is a bounded
-    // cache of recently touched decision IDs only.
+    // `scout_instances` in PersistedState is a bounded cache of recently
+    // touched decisions. Older Scout research rows are intentionally retired.
     state.pairs = load_scout_collection(&connection, "pairs", |_, payload| {
         decode_scout_path_free(payload)
     })?;
@@ -6389,133 +6238,68 @@ mod scout_state_startup_tests {
     }
 
     #[test]
-    fn legacy_scout_path_migration_scrubs_json_and_preserves_operational_audit_state() {
+    fn scout_persistence_retires_duplicate_source_history_and_never_recreates_it() {
         let path = std::env::temp_dir().join(format!(
-            "scout-path-migration-{}-{}.sqlite",
+            "scout-source-history-retirement-{}-{}.sqlite",
             std::process::id(),
             scout_now_ms()
         ));
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
-                 CREATE TABLE scout_source_history_events (source_cursor INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, record_key TEXT NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL);\
-                 CREATE TRIGGER scout_source_history_events_no_update BEFORE UPDATE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;\
-                 CREATE TRIGGER scout_source_history_events_no_delete BEFORE DELETE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;",
+                "CREATE TABLE scout_records(collection TEXT NOT NULL,record_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(collection,record_key));\
+                 CREATE TABLE scout_source_history_metadata(id INTEGER PRIMARY KEY,source_epoch TEXT,initialized_at_ms INTEGER,untracked_legacy_records INTEGER);\
+                 CREATE TABLE scout_source_history_events(source_cursor INTEGER PRIMARY KEY,collection TEXT,record_key TEXT,operation TEXT,payload TEXT);\
+                 CREATE TRIGGER scout_source_history_insert AFTER INSERT ON scout_records BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'insert',NEW.payload); END;\
+                 INSERT INTO scout_records VALUES('outcomes','old','{\"quote_path\":[1]}');\
+                 INSERT INTO scout_source_history_events VALUES(99,'outcomes','old','insert','{\"quote_path\":[1]}');",
             )
             .unwrap();
-        let legacy = serde_json::json!({
-            "decision_id":"decision-42",
-            "trade_id":"trade-42",
-            "assignment_id":"assignment-42",
-            "source_cursor":17,
-            "sourceQuotePath":[{"timestamp_ms":1,"bid":99.0}],
-            "execution_evidence":{"source_record_id":"mark-42","entry_price":100.0},
-            "scout_markout_observations":[{
-                "evaluated_timestamp_ms":1234,
-                "mfe_percent":2.5,
-                "mae_percent":-1.25,
-                "path_high":103.0,
-                "quote_path_evidence":{"samples":[{"timestamp_ms":1,"bid":99.0}]},
-                "scout_path_evidence":{
-                    "schema_version":1,
-                    "status":"complete",
-                    "complete":true,
-                    "maximum_favorable_excursion_percent":2.5,
-                    "maximum_adverse_excursion_percent":-1.25,
-                    "samples":[{"timestamp_ms":2,"bid":100.5}],
-                    "source_record_ids":["raw-1"]
-                }
-            }]
-        });
-        connection
-            .execute(
-                "INSERT INTO scout_records(collection,record_key,payload) VALUES('scout_instances','decision-42',?1)",
-                [legacy.to_string()],
-            )
-            .unwrap();
-        for (cursor, operation) in [(41, "insert"), (42, "update")] {
-            connection
-                .execute(
-                    "INSERT INTO scout_source_history_events(source_cursor,collection,record_key,operation,payload) VALUES(?1,'scout_instances','decision-42',?2,?3)",
-                    rusqlite::params![cursor, operation, legacy.to_string()],
-                )
-                .unwrap();
-        }
         drop(connection);
 
-        assert_eq!(migrate_legacy_scout_path_payloads(&path).unwrap(), 3);
-        assert_eq!(migrate_legacy_scout_path_payloads(&path).unwrap(), 0);
+        let mut state = PersistedState::default();
+        state.scout_active_audits.insert(
+            "audit-1".to_owned(),
+            vec![serde_json::json!({"source_record_id":"record-1","mfe_percent":1.2,"quote_path":[1,2]})],
+        );
+        persist_scout_state(&path, &state, &["scout_active_audits"])
+            .expect("persist path-free runtime state");
 
         let connection = rusqlite::Connection::open(&path).unwrap();
-        let migrated: serde_json::Value = serde_json::from_str(
-            &connection
+        let retired_objects: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'scout_source_history%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired_objects, 0, "source-history schema must be deleted");
+        let persisted_audit: String = connection
+            .query_row(
+                "SELECT payload FROM scout_records WHERE collection='scout_active_audits' AND record_key='audit-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(persisted_audit.contains("record-1"));
+        assert!(persisted_audit.contains("1.2"));
+        assert!(!persisted_audit.contains("quote_path"));
+        connection
+            .execute(
+                "INSERT INTO scout_records(collection,record_key,payload) VALUES('outcomes','new','{}')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            connection
                 .query_row(
-                    "SELECT payload FROM scout_records WHERE collection='scout_instances' AND record_key='decision-42'",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'scout_source_history%'",
                     [],
-                    |row| row.get::<_, String>(0),
+                    |row| row.get::<_, i64>(0),
                 )
                 .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(migrated["decision_id"], "decision-42");
-        assert_eq!(migrated["trade_id"], "trade-42");
-        assert_eq!(migrated["assignment_id"], "assignment-42");
-        assert_eq!(migrated["source_cursor"], 17);
-        assert_eq!(
-            migrated["execution_evidence"]["source_record_id"],
-            "mark-42"
-        );
-        let markout = &migrated["scout_markout_observations"][0];
-        assert_eq!(markout["mfe_percent"], 2.5);
-        assert_eq!(markout["mae_percent"], -1.25);
-        assert!(markout.get("path_high").is_none());
-        assert_eq!(markout["quote_path_evidence"]["status"], "unavailable");
-        assert_eq!(
-            markout["scout_path_evidence"]["maximum_favorable_excursion_percent"],
-            2.5
-        );
-        assert_eq!(
-            markout["scout_path_evidence"]["maximum_adverse_excursion_percent"],
-            -1.25
-        );
-        assert!(markout["scout_path_evidence"].get("samples").is_none());
-        assert!(
-            markout["scout_path_evidence"]
-                .get("source_record_ids")
-                .is_none()
-        );
-        assert_eq!(migrated["source_cursor"], 17);
-        assert_eq!(
-            migrated["execution_evidence"]["source_record_id"],
-            "mark-42"
-        );
-
-        let (event_count, cursor_start, cursor_end, has_path_payload): (i64, i64, i64, bool) =
-            connection
-                .query_row(
-                    "SELECT COUNT(*),MIN(source_cursor),MAX(source_cursor),SUM(payload LIKE '%sourceQuotePath%' OR payload LIKE '%\"samples\"%' OR payload LIKE '%\"path_high\"%') > 0 FROM scout_source_history_events",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                )
-                .unwrap();
-        assert_eq!((event_count, cursor_start, cursor_end), (2, 41, 42));
-        assert!(!has_path_payload);
-        assert!(
-            connection
-                .execute(
-                    "UPDATE scout_source_history_events SET payload='{}' WHERE source_cursor=41",
-                    [],
-                )
-                .is_err()
-        );
-        assert!(
-            connection
-                .execute(
-                    "DELETE FROM scout_source_history_events WHERE source_cursor=41",
-                    []
-                )
-                .is_err()
+            0,
+            "subsequent writes must not recreate source-history objects"
         );
         drop(connection);
         for suffix in ["", "-wal", "-shm"] {
@@ -6523,6 +6307,9 @@ mod scout_state_startup_tests {
             let _ = std::fs::remove_file(database_path);
         }
     }
+
+    // The SQLite rebuild migration is covered by the offline Python tests.
+
 }
 
 const MAX_CACHED_SCOUT_OUTCOMES: usize = 4_096;

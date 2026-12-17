@@ -12,7 +12,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::StreamExt;
 use insights::{
-    daily_summary, latency,
+    latency,
     signals::{
         ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution,
         RestorableStructureCheckpoint, SignalEngine, SignalEvaluation, SignalSnapshot, SignalStore,

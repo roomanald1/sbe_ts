@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use crate::signals::SourceRecordIdentity;
 
@@ -213,6 +214,64 @@ pub struct StructureSnapshot {
     pub class_cup: ClassCupAssessment,
     /// Bounded classical swing-pattern hypotheses sourced from confirmed swings.
     pub classical_reversals: Vec<ClassicalReversalAssessment>,
+}
+
+/// Internal history representation. Large detector collections are immutable once recorded,
+/// so adjacent snapshots can share their backing allocations while public snapshots remain
+/// owned and retain the existing API and serialized shape.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SharedStructureSnapshot {
+    status: ModelStatus,
+    swings: Arc<Vec<Swing>>,
+    zones: Arc<Vec<Zone>>,
+    trendlines: Arc<Vec<Trendline>>,
+    channels: Arc<Vec<Channel>>,
+    ranges: Arc<Vec<PriceRange>>,
+    events: Arc<Vec<StructureEvent>>,
+    period_levels: Arc<Vec<PeriodLevels>>,
+    candle_reversals: Vec<CandleReversalAssessment>,
+    continuations: Vec<ContinuationAssessment>,
+    swing_failures: Vec<SwingFailureAssessment>,
+    reversal_123: Reversal123Assessment,
+    reversal_3drive: Reversal3DriveAssessment,
+    reversal_qm: Reversal3DriveAssessment,
+    class_cup: ClassCupAssessment,
+    classical_reversals: Vec<ClassicalReversalAssessment>,
+}
+
+fn share_unchanged<T: Clone + PartialEq>(
+    current: &VecDeque<T>,
+    previous: Option<&Arc<Vec<T>>>,
+) -> Arc<Vec<T>> {
+    if let Some(previous) = previous {
+        if current.len() == previous.len() && current.iter().eq(previous.iter()) {
+            return Arc::clone(previous);
+        }
+    }
+    Arc::new(current.iter().cloned().collect())
+}
+
+impl SharedStructureSnapshot {
+    fn to_public(&self) -> StructureSnapshot {
+        StructureSnapshot {
+            status: self.status.clone(),
+            swings: (*self.swings).clone(),
+            zones: (*self.zones).clone(),
+            trendlines: (*self.trendlines).clone(),
+            channels: (*self.channels).clone(),
+            ranges: (*self.ranges).clone(),
+            events: (*self.events).clone(),
+            period_levels: (*self.period_levels).clone(),
+            candle_reversals: self.candle_reversals.clone(),
+            continuations: self.continuations.clone(),
+            swing_failures: self.swing_failures.clone(),
+            reversal_123: self.reversal_123.clone(),
+            reversal_3drive: self.reversal_3drive.clone(),
+            reversal_qm: self.reversal_qm.clone(),
+            class_cup: self.class_cup.clone(),
+            classical_reversals: self.classical_reversals.clone(),
+        }
+    }
 }
 
 /// Versioned detector output. These are descriptive hypotheses, never trade instructions.
@@ -1107,7 +1166,7 @@ pub struct MarketStructureModel {
     events: VecDeque<StructureEvent>,
     periods: VecDeque<PeriodLevels>,
     /// Exact bounded as-of views avoid exposing later lifecycle counters in replay queries.
-    history: VecDeque<StructureSnapshot>,
+    history: VecDeque<SharedStructureSnapshot>,
     next_id: u64,
     trend: i8,
     pending_sweep: Option<(SwingKind, f64, u64)>,
@@ -1377,7 +1436,7 @@ impl MarketStructureModel {
             let mut empty = self
                 .history
                 .front()
-                .cloned()
+                .map(SharedStructureSnapshot::to_public)
                 .unwrap_or_else(|| self.current_snapshot());
             empty.status.availability = Availability::Restarted;
             empty.status.observed_at_ms = None;
@@ -1456,7 +1515,7 @@ impl MarketStructureModel {
             }
             return empty;
         };
-        let mut snapshot = snapshot.clone();
+        let mut snapshot = snapshot.to_public();
         for zone in &mut snapshot.zones {
             zone.age_ms = known_at_ms.saturating_sub(zone.formation_at_ms);
         }
@@ -3757,7 +3816,25 @@ impl MarketStructureModel {
     }
 
     fn record_snapshot(&mut self) {
-        self.history.push_back(self.current_snapshot());
+        let previous = self.history.back();
+        self.history.push_back(SharedStructureSnapshot {
+            status: self.status.clone(),
+            swings: share_unchanged(&self.swings, previous.map(|item| &item.swings)),
+            zones: share_unchanged(&self.zones, previous.map(|item| &item.zones)),
+            trendlines: share_unchanged(&self.trendlines, previous.map(|item| &item.trendlines)),
+            channels: share_unchanged(&self.channels, previous.map(|item| &item.channels)),
+            ranges: share_unchanged(&self.ranges, previous.map(|item| &item.ranges)),
+            events: share_unchanged(&self.events, previous.map(|item| &item.events)),
+            period_levels: share_unchanged(&self.periods, previous.map(|item| &item.period_levels)),
+            candle_reversals: self.current_reversal_assessments(),
+            continuations: self.current_continuation_assessments(),
+            swing_failures: self.current_swing_failure_assessments(),
+            reversal_123: self.current_reversal_123_assessment(),
+            reversal_3drive: self.current_reversal_3drive_assessment(),
+            reversal_qm: self.current_reversal_qm_assessment(),
+            class_cup: self.current_class_cup_assessment(),
+            classical_reversals: self.current_classical_reversal_assessments(),
+        });
         while self.history.len() > self.config.max_bars {
             self.history.pop_front();
         }
@@ -8622,5 +8699,64 @@ mod tests {
             ReversalResult::Unavailable(Availability::Gap)
         );
         assert_eq!(unavailable.point1, None);
+    }
+
+    #[test]
+    fn history_shares_unchanged_collections_and_checkpoint_replays_exactly() {
+        let mut model = MarketStructureModel::new(Config::default());
+        let mut expected = Vec::new();
+        for index in 0..40_u64 {
+            let phase = (index % 40) as i32 - 20;
+            let open = 100.0 + phase as f64 * 0.025;
+            let close = open + if index % 2 == 0 { 0.025 } else { -0.025 };
+            let high = open.max(close) + 0.025;
+            let low = open.min(close) - 0.025;
+            // The intentional missing interval verifies that gap snapshots retain their own
+            // causal status while unchanged detector collections remain shared.
+            let open_time_ms = index * 60_000 + u64::from(index >= 20) * 60_000;
+            let candle = Candle {
+                open_time_ms,
+                close_time_ms: open_time_ms + 59_999,
+                open,
+                high,
+                low,
+                close,
+                volume: 100.0 + (index % 7) as f64,
+                signed_flow: Some(if index % 2 == 0 { 0.1 } else { -0.1 }),
+                closed: true,
+            };
+            model.update(candle);
+            expected.push((candle.close_time_ms, model.current_snapshot()));
+        }
+        assert_eq!(model.history.len(), expected.len());
+        let mut shared_collection_count = 0;
+        for pair in model.history.as_slices().0.windows(2) {
+            if pair[0].swings == pair[1].swings {
+                assert!(Arc::ptr_eq(&pair[0].swings, &pair[1].swings));
+                shared_collection_count += 1;
+            } else {
+                assert!(!Arc::ptr_eq(&pair[0].swings, &pair[1].swings));
+            }
+            if pair[0].zones == pair[1].zones {
+                assert!(Arc::ptr_eq(&pair[0].zones, &pair[1].zones));
+                shared_collection_count += 1;
+            }
+        }
+        assert!(shared_collection_count > 0);
+        for (at, snapshot) in &expected {
+            let actual = model.snapshot_at(*at);
+            assert_eq!(&actual, snapshot);
+            assert_eq!(
+                bincode::serialize(&actual).unwrap(),
+                bincode::serialize(snapshot).unwrap()
+            );
+        }
+
+        let checkpoint = model.checkpoint_bytes().expect("valid bounded checkpoint");
+        let replayed = MarketStructureModel::from_checkpoint_bytes(&checkpoint)
+            .expect("shared history checkpoint decodes");
+        for (at, snapshot) in expected {
+            assert_eq!(replayed.snapshot_at(at), snapshot);
+        }
     }
 }

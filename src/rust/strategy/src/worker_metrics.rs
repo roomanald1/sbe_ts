@@ -711,14 +711,14 @@ mod tests {
     #[test]
     fn scout_sql_metrics_are_bounded_cumulative_and_use_v10_contract() {
         let id = "scout.sql.287d4865a3bd5e1f11b8";
-        let before = scout_sql_snapshot()["workers"]
+        let before_operations = scout_sql_snapshot()["workers"]
             .as_object()
             .unwrap()
             .values()
             .next()
-            .unwrap()["operations"][id]["calls"]
-            .as_u64()
-            .unwrap();
+            .unwrap()["operations"][id]
+            .clone();
+        let before = before_operations["calls"].as_u64().unwrap();
         let result = measure_scout_sql(id, || Ok(("equivalent-result", 3))).unwrap();
         let snapshot = scout_sql_snapshot();
         assert_eq!(result, "equivalent-result");
@@ -729,7 +729,10 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(worker["operations"][id]["calls"], before + 1);
-        assert_eq!(worker["operations"][id]["rows"], 3);
+        assert_eq!(
+            worker["operations"][id]["rows"].as_u64().unwrap(),
+            before_operations["rows"].as_u64().unwrap() + 3
+        );
         assert!(worker["operations"][id]["elapsed_ns"].as_u64().is_some());
         assert!(worker["operations"][id]["vm_steps"].is_null());
         assert_eq!(snapshot["schema"], "sbe.sql.metrics.v1");

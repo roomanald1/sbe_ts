@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -22,37 +23,45 @@ INSIGHTS = load("retire_insights_paths", "20261217_retire_insights_historical_pa
 
 
 class OfflinePathMigrationTests(unittest.TestCase):
-    def test_scout_scrub_keeps_operational_and_source_identity_and_suppresses_triggers(self) -> None:
-        db = sqlite3.connect(":memory:")
+    def test_scout_rebuild_discards_history_but_preserves_restart_and_learning_state(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        database = Path(directory.name) / "scout.sqlite"
+        db = sqlite3.connect(database)
         db.executescript(
             """
             CREATE TABLE scout_records(collection TEXT,record_key TEXT,payload TEXT);
+            CREATE TABLE scout_configuration(id INTEGER PRIMARY KEY,strategies TEXT,max_active_samples INTEGER,max_active_positions INTEGER,max_sample_notional REAL,stop_loss_percent REAL,take_profit_percent REAL);
+            CREATE TABLE scout_metadata(id INTEGER PRIMARY KEY,variant_rotation_cursor INTEGER,lifecycle_updated_at_ms INTEGER);
+            CREATE TABLE scout_worker_results(assignment_id TEXT PRIMARY KEY,request_hash BLOB,result_json BLOB,completed_at_ms INTEGER);
+            CREATE TABLE scout_learning_candidate_batches(sequence INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT UNIQUE,request_hash BLOB,payload_json BLOB,created_at_ms INTEGER,in_flight INTEGER);
             CREATE TABLE scout_source_history_events(source_cursor INTEGER PRIMARY KEY,source_event_id TEXT,payload TEXT);
-            CREATE TABLE scout_compact_checkpoints(decision_id TEXT PRIMARY KEY,saved_at INTEGER,payload TEXT);
-            INSERT INTO scout_records VALUES('scout_instances','s1','{"assignment_id":"a1","source_cursor":7,"quantity":2,"quote_path":[1]}');
-            INSERT INTO scout_source_history_events VALUES(7,'source-7','{"quote_path":[1],"event":"keep"}');
-            INSERT INTO scout_compact_checkpoints VALUES('s1',1000,'[{"sample_id":"s1","scout_path":{"sample_count":17,"first_source_timestamp":100,"last_source_timestamp":900,"maximum_gap_ms":800,"maximum_favorable_excursion_percent":0.4,"maximum_adverse_excursion_percent":-0.2,"source_timestamps_monotonic":true}}]');
-            CREATE TRIGGER source_history_update AFTER UPDATE ON scout_source_history_events
-            BEGIN INSERT INTO scout_source_history_events VALUES(NEW.source_cursor+100,'synthetic','{}'); END;
+            CREATE TABLE scout_source_history_metadata(id INTEGER PRIMARY KEY,source_epoch TEXT,initialized_at_ms INTEGER,untracked_legacy_records INTEGER);
+            INSERT INTO scout_configuration VALUES(1,'["dated-futures-carry"]',5000,5000,100,0.5,0.8);
+            INSERT INTO scout_metadata VALUES(1,2,12345);
+            INSERT INTO scout_records VALUES('outbox','7','{"assignment_id":"a1","source_cursor":7,"quantity":2,"quote_path":[1]}');
+            INSERT INTO scout_source_history_events VALUES(7,'source-7','{"quote_path":[1],"event":"history"}');
+            INSERT INTO scout_source_history_metadata VALUES(1,'epoch',1,0);
+            INSERT INTO scout_worker_results VALUES('assignment-1',x'0102',x'7b22616e73776572223a312c2271756f74655f70617468223a5b315d7d',10);
+            INSERT INTO scout_learning_candidate_batches VALUES(1,'request-1',x'0304',x'7b2263616e64696461746573223a5b5d7d',11,1);
             """
         )
-        result = SCOUT.migrate(db)
-        self.assertEqual(result["scrubbed_rows"], 3)
-        payload = json.loads(db.execute("SELECT payload FROM scout_records").fetchone()[0])
-        self.assertEqual(payload, {"assignment_id": "a1", "source_cursor": 7, "quantity": 2})
-        rows = db.execute("SELECT source_cursor,source_event_id,payload FROM scout_source_history_events").fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][:2], (7, "source-7"))
-        self.assertEqual(json.loads(rows[0][2]), {"event": "keep"})
-        checkpoint = json.loads(db.execute("SELECT payload FROM scout_compact_checkpoints").fetchone()[0])
-        self.assertEqual(checkpoint[0]["scout_excursion"]["maximum_favorable_excursion_percent"], 0.4)
-        self.assertEqual(checkpoint[0]["scout_excursion"]["maximum_adverse_excursion_percent"], -0.2)
-        self.assertTrue(checkpoint[0]["scout_excursion"]["continuity_uncertain"])
-        self.assertNotIn("scout_path", checkpoint[0])
-        self.assertNotIn("sample_count", json.dumps(checkpoint))
-        self.assertNotIn("source_timestamp", json.dumps(checkpoint))
-        self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='source_history_update'").fetchone())
         db.close()
+        result = SCOUT.rebuild_database(database)
+        self.assertEqual(result["integrity_check"], "ok")
+        db = sqlite3.connect(database)
+        self.assertEqual(db.execute("SELECT strategies FROM scout_configuration").fetchone()[0], '["dated-futures-carry"]')
+        self.assertEqual(db.execute("SELECT variant_rotation_cursor FROM scout_metadata").fetchone()[0], 2)
+        payload = json.loads(db.execute("SELECT payload FROM scout_records WHERE collection='outbox'").fetchone()[0])
+        self.assertEqual(payload, {"assignment_id": "a1", "source_cursor": 7, "quantity": 2})
+        self.assertEqual(db.execute("SELECT assignment_id,request_hash,completed_at_ms FROM scout_worker_results").fetchone(), ("assignment-1", b"\x01\x02", 10))
+        self.assertEqual(db.execute("SELECT request_id,request_hash,payload_json,created_at_ms FROM scout_learning_candidate_batches").fetchone(), ("request-1", b"\x03\x04", b'{"candidates":[]}', 11))
+        objects = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')")}
+        self.assertFalse(any(name.startswith("scout_source_history") or name.startswith("source_history") for name in objects))
+        self.assertFalse(any("quote_path" in row[0] for row in db.execute("SELECT payload FROM scout_records")))
+        self.assertNotIn("scout_source_history_events", objects)
+        self.assertNotIn("scout_source_history_metadata", objects)
+        db.close()
+        directory.cleanup()
 
     def test_insights_removes_only_retired_kind_and_path_objects(self) -> None:
         db = sqlite3.connect(":memory:")

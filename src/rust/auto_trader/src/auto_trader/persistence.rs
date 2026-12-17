@@ -484,6 +484,7 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
     if let Some(mut settings) = read_normalized_settings_snapshot(&connection)? {
         merge_durable_entry_reservations(&connection, &mut settings)?;
         mark_restored_running_excursions_interrupted(&mut settings);
+        validate_persisted_learned_profiles(&mut settings);
         return Ok(Some(settings));
     }
     let has_durable_snapshot: bool = connection.query_row(
@@ -509,6 +510,7 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
             })?;
             merge_durable_entry_reservations(&connection, &mut settings)?;
             mark_restored_running_excursions_interrupted(&mut settings);
+            validate_persisted_learned_profiles(&mut settings);
             return Ok(Some(settings));
         }
     }
@@ -568,6 +570,7 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
             })?;
         merge_durable_entry_reservations(&connection, &mut settings)?;
         mark_restored_running_excursions_interrupted(&mut settings);
+        validate_persisted_learned_profiles(&mut settings);
         return Ok(Some(settings));
     }
     if let Some(payload) = old_payload {
@@ -584,6 +587,7 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
         let mut settings = settings;
         merge_durable_entry_reservations(&connection, &mut settings)?;
         mark_restored_running_excursions_interrupted(&mut settings);
+        validate_persisted_learned_profiles(&mut settings);
         return Ok(Some(settings));
     }
     let has_pending_intents: bool = connection.query_row(
@@ -1631,6 +1635,59 @@ mod sqlite_state_tests {
             )
             .unwrap();
         assert_eq!(layout_version, NORMALIZED_SETTINGS_FORMAT_VERSION);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn learned_profile_snapshot_recovers_from_autotrader_storage_without_learning() {
+        let path = temporary_database_path();
+        let kind = Strategy::from_name("live-momentum").expect("known strategy");
+        let parameters = kind
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let profile = strategy::StrategyProfile {
+            profile_id: strategy::profile_id("BTC-USDT", kind.as_str(), &parameters),
+            version: 7,
+            symbol: "BTC-USDT".into(),
+            strategy: kind.as_str().into(),
+            parameters,
+            learning_samples: 24,
+            positive_samples: 17,
+            realized_pnl: 1.25,
+        };
+        let mut settings = Settings::default();
+        settings
+            .learned_profiles
+            .insert("BTC-USDT:live-momentum".into(), profile.clone());
+        settings.learned_profiles.insert(
+            "ETH-USDT:live-momentum".into(),
+            strategy::StrategyProfile {
+                profile_id: strategy::profile_id("ETH-USDT", kind.as_str(), &profile.parameters),
+                version: 0,
+                symbol: "ETH-USDT".into(),
+                ..profile.clone()
+            },
+        );
+
+        // This is the same persisted Settings source loaded by AutoTrader
+        // startup. No Learning endpoint or client is involved in recovery.
+        persist_settings_snapshot(&path, &settings).unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        let recovered = &restored.learned_profiles["BTC-USDT:live-momentum"];
+        assert_eq!(recovered.profile_id, profile.profile_id);
+        assert_eq!(recovered.version, 7);
+        assert_eq!(recovered.parameters, profile.parameters);
+        assert!(
+            !restored
+                .learned_profiles
+                .contains_key("ETH-USDT:live-momentum"),
+            "startup rejects persisted profiles without a valid nonzero version"
+        );
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));

@@ -34,7 +34,6 @@ const DEFAULT_MAX_SCOUT_BATCH_SIGNALS: usize = 64;
 const SCOUT_UPDATE_QUEUE_CAPACITY: usize = 16_384;
 const DEFAULT_MAX_SCOUT_ASSIGNMENTS: usize = 512;
 const DEFAULT_MAX_SCOUT_BATCH_BYTES: usize = 8 * 1024 * 1024;
-const PROFILE_SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_secs(120);
 const DEFAULT_WORKER_TIMEOUT_MS: usize = 3_000;
 const DEFAULT_OUTCOMES_WORKER_TIMEOUT_MS: usize = 60_000;
 // Replay reads walk durable per-worker SQLite history and can be much slower
@@ -64,6 +63,26 @@ const MAX_CONTEXT_MATCHING_REQUESTS_PER_ROW: usize = 32;
 const MAX_ACTIVE_SCOUT_ACTIVITY_ITEMS: usize = 512;
 const MAX_CANDIDATE_BATCH_RECEIPTS: usize = 4_096;
 const MAX_CANDIDATE_BATCH_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
+
+fn learning_snapshot_publish_due(
+    last_published_hash: Option<u64>,
+    current_hash: u64,
+    delivery_pending: bool,
+) -> bool {
+    delivery_pending || last_published_hash != Some(current_hash)
+}
+
+fn observation_only_scout_profile_snapshot() -> serde_json::Value {
+    serde_json::json!({
+        "profiles": [],
+        "scout_parameter_variants": [],
+        "walk_forward_evidence": {},
+        "context_walk_forward_coverage": {},
+        "structure_policies": [],
+        "structure_policy_assessments": [],
+        "structure_policy_assessments_truncated": false,
+    })
+}
 
 fn ensure_candidate_receipt_source_event_column(
     connection: &rusqlite::Connection,
@@ -1213,24 +1232,20 @@ impl ScoutCoordinator {
         let paired_replay_coordinator = responder.0.clone();
         let snapshot_publisher = responder.0.clone();
         tokio::spawn(async move {
-            let mut retry = tokio::time::interval(PROFILE_SNAPSHOT_PUBLISH_INTERVAL);
-            retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut last_publish_at: Option<tokio::time::Instant> = None;
+            // Publication is driven by durable Learning state changes. The
+            // first pass recovers any notification missed while this service
+            // was offline; subsequent retries happen only after a failed
+            // delivery, never as a periodic profile poll.
+            let mut publish_pending = true;
+            let mut retry_delay = Duration::from_secs(5);
             let mut last_trader_snapshot_hash = None;
-            let mut last_trader_sync_at: Option<tokio::time::Instant> = None;
             loop {
-                tokio::select! {
-                    _ = snapshot_publisher.state.state_updates.notified() => {
-                        // Coalesce bursts of outcomes and profile writes into
-                        // one state push instead of serializing a snapshot per event.
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                    _ = retry.tick() => {}
-                }
-                if last_publish_at
-                    .is_some_and(|last| last.elapsed() < PROFILE_SNAPSHOT_PUBLISH_INTERVAL)
-                {
-                    continue;
+                if !publish_pending {
+                    snapshot_publisher.state.state_updates.notified().await;
+                    // Coalesce bursts of outcomes and profile writes into one
+                    // push while preserving a notification that arrives
+                    // during the coalescing window.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
                 let mut snapshot = crate::profiles::get_decision_snapshot(axum::extract::State(
                     snapshot_publisher.state.clone(),
@@ -1240,14 +1255,17 @@ impl ScoutCoordinator {
                 .snapshot;
                 let scout_snapshot =
                     serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null);
-                for strategy in Strategy::all() {
-                    snapshot_publisher.scout_updates.publish(
-                        strategy,
-                        ScoutDataUpdate::Profiles(strategy_profile_snapshot(
-                            &scout_snapshot,
+                let observation_only = strategy::learning_observation_only_enabled();
+                if !observation_only {
+                    for strategy in Strategy::all() {
+                        snapshot_publisher.scout_updates.publish(
                             strategy,
-                        )),
-                    );
+                            ScoutDataUpdate::Profiles(strategy_profile_snapshot(
+                                &scout_snapshot,
+                                strategy,
+                            )),
+                        );
+                    }
                 }
                 let unfiltered_bytes = serde_json::to_vec(&snapshot).map_or(0, |bytes| bytes.len());
                 let allowed_profile_ids = {
@@ -1266,9 +1284,14 @@ impl ScoutCoordinator {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 std::hash::Hash::hash(&encoded, &mut hasher);
                 let snapshot_hash = std::hash::Hasher::finish(&hasher);
-                let trader_sync_due = last_trader_sync_at
-                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(5 * 60));
-                if last_trader_snapshot_hash != Some(snapshot_hash) || trader_sync_due {
+                let mut delivery_succeeded = true;
+                if !observation_only
+                    && learning_snapshot_publish_due(
+                        last_trader_snapshot_hash,
+                        snapshot_hash,
+                        publish_pending,
+                    )
+                {
                     eprintln!(
                         "Publishing Learning decision snapshot to AutoTrader ({} bytes after symbol filtering, {} before; {})",
                         encoded.len(),
@@ -1283,14 +1306,20 @@ impl ScoutCoordinator {
                     {
                         Ok(()) => {
                             last_trader_snapshot_hash = Some(snapshot_hash);
-                            last_trader_sync_at = Some(tokio::time::Instant::now());
                         }
                         Err(error) => {
-                            eprintln!("Learning snapshot push to AutoTrader failed: {error:#}")
+                            eprintln!("Learning snapshot push to AutoTrader failed: {error:#}");
+                            delivery_succeeded = false;
                         }
                     }
                 }
-                last_publish_at = Some(tokio::time::Instant::now());
+                publish_pending = !delivery_succeeded;
+                if publish_pending {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = retry_delay.saturating_mul(2).min(Duration::from_secs(120));
+                } else {
+                    retry_delay = Duration::from_secs(5);
+                }
             }
         });
         spawn_scout_replay_scheduler(
@@ -2892,6 +2921,9 @@ impl ScoutCoordinator {
     }
 
     async fn profile_snapshot(&self) -> anyhow::Result<serde_json::Value> {
+        if strategy::learning_observation_only_enabled() {
+            return Ok(serde_json::json!({"profiles": []}));
+        }
         let state = self.state.state.lock().await;
         let profiles = state
             .active_profiles
@@ -2907,8 +2939,8 @@ impl ScoutCoordinator {
         symbols: Vec<String>,
         strategies: Vec<String>,
     ) -> anyhow::Result<serde_json::Value> {
-        if !self.enabled {
-            return Ok(serde_json::json!({"profiles": [], "scout_parameter_variants": []}));
+        if !self.enabled || strategy::learning_observation_only_enabled() {
+            return Ok(observation_only_scout_profile_snapshot());
         }
         anyhow::ensure!(
             symbols.len() <= 512 && strategies.len() <= Strategy::all().count(),
@@ -6482,18 +6514,23 @@ impl RSocket for CoordinatorResponder {
                 symbols,
                 strategies,
             } => {
+                let observation_only = strategy::learning_observation_only_enabled();
                 let snapshot = self
                     .0
                     .profile_snapshot_for(symbols, strategies.clone())
                     .await?;
-                for strategy in strategies
-                    .iter()
-                    .filter_map(|name| Strategy::from_name(name))
-                {
-                    self.0.scout_updates.publish(
-                        strategy,
-                        ScoutDataUpdate::Profiles(strategy_profile_snapshot(&snapshot, strategy)),
-                    );
+                if !observation_only {
+                    for strategy in strategies
+                        .iter()
+                        .filter_map(|name| Strategy::from_name(name))
+                    {
+                        self.0.scout_updates.publish(
+                            strategy,
+                            ScoutDataUpdate::Profiles(strategy_profile_snapshot(
+                                &snapshot, strategy,
+                            )),
+                        );
+                    }
                 }
                 ScoutCoordinatorResponse::ProfileSnapshot(snapshot)
             }
@@ -6625,6 +6662,25 @@ impl RSocket for CoordinatorResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observation_only_scout_snapshot_contains_no_execution_policy_feedback() {
+        let snapshot = observation_only_scout_profile_snapshot();
+        for field in [
+            "profiles",
+            "scout_parameter_variants",
+            "walk_forward_evidence",
+            "structure_policies",
+            "structure_policy_assessments",
+        ] {
+            let value = &snapshot[field];
+            assert!(
+                value.as_array().is_some_and(|array| array.is_empty())
+                    || value.as_object().is_some_and(|object| object.is_empty())
+            );
+        }
+        assert_eq!(snapshot["structure_policy_assessments_truncated"], false);
+    }
     use crate::{LearningState, RegisteredProfile, variant_key};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -8059,6 +8115,19 @@ mod tests {
             scoped["structure_policy_assessments"][0]["evidence_run_id"],
             "momentum-run"
         );
+    }
+
+    #[test]
+    fn learning_snapshot_delivery_is_startup_and_change_driven_with_failure_replay() {
+        // A missing prior publication is the startup recovery path, and a
+        // changed durable snapshot is the only normal publication trigger.
+        assert!(learning_snapshot_publish_due(None, 11, false));
+        assert!(learning_snapshot_publish_due(Some(11), 12, false));
+        assert!(!learning_snapshot_publish_due(Some(11), 11, false));
+
+        // If persistence succeeded but delivery failed, retry the latest
+        // persisted snapshot even when its content hash did not change.
+        assert!(learning_snapshot_publish_due(Some(11), 11, true));
     }
 
     #[test]

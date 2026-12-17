@@ -466,6 +466,7 @@ enum WriteOperation {
     ScoutCheckpoints(Vec<(String, u64, String)>),
     ScoutCheckpointDelete(String),
     AuditMaintenance,
+    AuditDailyRetention,
     StrategyRejectionRetention,
     Audit {
         decision_id: String,

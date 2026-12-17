@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -89,70 +91,229 @@ def scrub(value: Any, in_path_evidence: bool = False) -> tuple[Any, bool]:
     return value, False
 
 
-def migrate(connection: sqlite3.Connection) -> dict[str, Any]:
-    connection.execute("BEGIN IMMEDIATE")
+def _create_live_schema(target: sqlite3.Connection) -> None:
+    target.executescript(
+        """
+        PRAGMA journal_mode=DELETE;
+        PRAGMA synchronous=FULL;
+        CREATE TABLE scout_records(collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection,record_key));
+        CREATE INDEX scout_instances_by_timestamp ON scout_records(CAST(json_extract(payload,'$.timestamp') AS INTEGER),record_key) WHERE collection='scout_instances';
+        CREATE INDEX scout_outcomes_by_evaluated_at ON scout_records(CAST(json_extract(payload,'$.evaluated_timestamp_ms') AS INTEGER),record_key) WHERE collection='outcomes';
+        CREATE INDEX scout_search_ledger_by_as_of ON scout_records(CAST(json_extract(payload,'$.as_of_timestamp_ms') AS INTEGER),record_key) WHERE collection='scout_search_ledger';
+        CREATE TABLE scout_configuration(id INTEGER PRIMARY KEY CHECK(id=1), strategies TEXT NOT NULL, max_active_samples INTEGER NOT NULL, max_active_positions INTEGER NOT NULL, max_sample_notional REAL NOT NULL, stop_loss_percent REAL NOT NULL, take_profit_percent REAL NOT NULL);
+        CREATE TABLE scout_metadata(id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE scout_worker_results(assignment_id TEXT PRIMARY KEY, request_hash BLOB NOT NULL, result_json BLOB NOT NULL, completed_at_ms INTEGER NOT NULL);
+        CREATE TABLE scout_learning_candidate_batches(sequence INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE, request_hash BLOB NOT NULL, payload_json BLOB NOT NULL, created_at_ms INTEGER NOT NULL, in_flight INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX scout_learning_candidate_batches_fifo ON scout_learning_candidate_batches(in_flight,sequence);
+        """
+    )
+
+
+def _compact_payload(payload: str) -> str:
+    value, _ = scrub(json.loads(payload))
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def rebuild_database(database: Path) -> dict[str, Any]:
+    """Rebuild a STOPPED Scout DB with bounded/restart-critical rows only.
+
+    No backup is created. The caller must ensure the owning worker is stopped
+    and no other process has the SQLite files open.
+    """
+    database = database.resolve()
+    if database.stem == "risk-adjusted-monthly-momentum":
+        raise RuntimeError("risk-adjusted-monthly-momentum is excluded while its live position remains active")
+    before_files = [Path(str(database) + suffix) for suffix in ("", "-wal", "-shm")]
+    before_allocated = sum(path.stat().st_blocks * 512 for path in before_files if path.exists())
+    before_bytes = sum(path.stat().st_size for path in before_files if path.exists())
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{database.name}.", suffix=".rebuild", dir=database.parent)
+    os.close(fd)
+    temporary = Path(temporary_name)
+    source = sqlite3.connect(database)
+    target = sqlite3.connect(temporary)
     try:
-        objects = connection.execute(
-            "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE type IN ('table','index','trigger')"
-        ).fetchall()
-        tables = {row[1] for row in objects if row[0] == "table"}
-        dropped_triggers: list[str] = []
-        changed_rows = 0
-        for table in ("scout_records", "scout_source_history_events", "scout_compact_checkpoints"):
-            if table not in tables:
+        source.execute("PRAGMA busy_timeout=5000")
+        checkpoint = source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if checkpoint and checkpoint[0] != 0:
+            raise RuntimeError(f"WAL checkpoint busy; refusing rebuild: {checkpoint}")
+        integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise RuntimeError(f"source integrity_check failed: {integrity}")
+        source.execute("BEGIN")
+        config = source.execute("SELECT * FROM scout_configuration ORDER BY id").fetchall()
+        metadata = source.execute("SELECT * FROM scout_metadata ORDER BY id").fetchall()
+        if len(config) != 1 or len(metadata) != 1:
+            raise RuntimeError("required Scout configuration/metadata missing; refusing rebuild")
+
+        _create_live_schema(target)
+        target.executemany("INSERT INTO scout_configuration VALUES(?,?,?,?,?,?,?)", config)
+        target.executemany("INSERT INTO scout_metadata VALUES(?,?,?)", metadata)
+
+        # Durable Learning handoff and idempotent worker receipts are retained
+        # byte-for-byte. In-flight is reset by the deployed startup recovery.
+        for table, columns in (
+            ("scout_worker_results", "assignment_id,request_hash,result_json,completed_at_ms"),
+            ("scout_learning_candidate_batches", "sequence,request_id,request_hash,payload_json,created_at_ms,in_flight"),
+        ):
+            names = {row[1] for row in source.execute(f'PRAGMA table_info("{table}")')}
+            if not names:
                 continue
-            table_triggers = [row for row in objects if row[0] == "trigger" and row[2] == table and row[3]]
-            for _, name, _, _ in table_triggers:
-                connection.execute(f'DROP TRIGGER "{name}"')
-                dropped_triggers.append(name)
-            columns = {row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')}
-            if "payload" not in columns:
-                continue
-            rows = connection.execute(f'SELECT rowid,payload FROM "{table}"').fetchall()
-            for rowid, payload in rows:
-                if not isinstance(payload, str):
-                    continue
-                try:
-                    value = json.loads(payload)
-                except json.JSONDecodeError:
-                    continue
-                cleaned, changed = scrub(value)
-                if changed:
-                    connection.execute(
-                        f'UPDATE "{table}" SET payload=? WHERE rowid=?',
-                        (json.dumps(cleaned, separators=(",", ":")), rowid),
-                    )
-                    changed_rows += 1
-        for _, name, _, definition in objects:
-            if not definition:
-                continue
-            if name.startswith("scout_path_") and objects:
-                connection.execute(f'DROP {"INDEX" if any(row[0] == "index" and row[1] == name for row in objects) else "TABLE"} IF EXISTS "{name}"')
-        for _, name, _, definition in objects:
-            if name in dropped_triggers and definition:
-                connection.execute(definition)
-        connection.commit()
-        return {"scrubbed_rows": changed_rows, "dropped_scout_path_objects": [row[1] for row in objects if row[1].startswith("scout_path_")]}
+            cursor = source.execute(f"SELECT {columns} FROM {table}")
+            insert = f"INSERT INTO {table}({columns}) VALUES({','.join('?' for _ in columns.split(','))})"
+            for row in cursor:
+                row = list(row)
+                if table == "scout_worker_results":
+                    try:
+                        row[2] = _compact_payload(bytes(row[2]).decode()) if isinstance(row[2], bytes) else _compact_payload(row[2])
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        raise RuntimeError("invalid cached result JSON; refusing unsafe rewrite")
+                else:
+                    try:
+                        payload = json.loads(bytes(row[3]).decode() if isinstance(row[3], bytes) else row[3])
+                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise RuntimeError(f"invalid pending Learning batch {row[1]}: {error}")
+                    cleaned, changed = scrub(payload)
+                    if changed:
+                        raise RuntimeError(f"pending Learning batch {row[1]} contains path data; hash-preserving cleanup is unsafe")
+                target.execute(insert, row)
+
+        record_table = source.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scout_records'"
+        ).fetchone()
+        retained = 0
+        if record_table:
+            collections = [
+                "seen", "pairs", "outbox", "scout_sample_at_ms", "scout_sample_active_scenarios",
+                "scout_plan_profiles", "scout_pending_samples", "scout_observation_results",
+            ]
+            for collection in collections:
+                rows = source.execute(
+                    "SELECT record_key,payload FROM scout_records WHERE collection=? ORDER BY record_key",
+                    (collection,),
+                )
+                for key, payload in rows:
+                    target.execute("INSERT INTO scout_records VALUES(?,?,?)", (collection, key, _compact_payload(payload)))
+                    retained += 1
+
+            bounded_queries = (
+                ("outcomes", "CAST(json_extract(payload,'$.evaluated_timestamp_ms') AS INTEGER) DESC,record_key DESC", 4096),
+                ("scout_plan_results", "record_key DESC", 32),
+                ("scout_search_ledger", "record_key DESC", 32),
+            )
+            for collection, ordering, limit in bounded_queries:
+                rows = source.execute(
+                    f"SELECT record_key,payload FROM scout_records WHERE collection=? ORDER BY {ordering} LIMIT ?",
+                    (collection, limit),
+                )
+                for key, payload in rows:
+                    target.execute("INSERT INTO scout_records VALUES(?,?,?)", (collection, key, _compact_payload(payload)))
+                    retained += 1
+
+            # Preserve the same latest audit groups hydrated at startup.
+            rows = source.execute(
+                """SELECT record_key,payload FROM scout_records WHERE collection='scout_active_audits'
+                   ORDER BY (SELECT MAX(CAST(json_extract(audit.value,'$.timestamp') AS INTEGER))
+                             FROM json_each(scout_records.payload) AS audit) DESC,record_key DESC LIMIT 128"""
+            )
+            for key, payload in rows:
+                target.execute("INSERT INTO scout_records VALUES('scout_active_audits',?,?)", (key, _compact_payload(payload)))
+                retained += 1
+
+            # Keep the same bounded recent instance cache used by startup plus
+            # every unresolved thesis record needed by the live evaluator.
+            rows = source.execute(
+                """SELECT record_key,payload FROM (
+                     SELECT record_key,payload FROM scout_records
+                     WHERE collection='scout_instances' AND json_valid(payload)
+                       AND (json_extract(payload,'$.scout_exit_scenario') IS NULL OR json_extract(payload,'$.scout_exit_scenario')='strategy')
+                       AND json_extract(payload,'$.scout_net_return_percent') IS NULL
+                       AND json_extract(payload,'$.scout_thesis_failure_exit_net_return_percent') IS NULL
+                       AND json_extract(payload,'$.scout_thesis_failure_stop_timestamp_ms') IS NULL
+                     UNION
+                     SELECT record_key,payload FROM (
+                       SELECT record_key,payload FROM scout_records WHERE collection='scout_instances'
+                       ORDER BY CAST(json_extract(payload,'$.timestamp') AS INTEGER) DESC,record_key DESC LIMIT 4096
+                     )
+                   ) ORDER BY CAST(json_extract(payload,'$.timestamp') AS INTEGER) DESC,record_key DESC"""
+            )
+            for key, payload in rows:
+                target.execute("INSERT OR REPLACE INTO scout_records VALUES('scout_instances',?,?)", (key, _compact_payload(payload)))
+                retained += 1
+
+        target.commit()
+        target.execute("PRAGMA optimize")
+        target_integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+        if target_integrity != "ok":
+            raise RuntimeError(f"rebuilt integrity_check failed: {target_integrity}")
+        # Verify the destructive target has no path archive objects and every
+        # persisted operational payload is path-free.
+        objects = target.execute("SELECT name FROM sqlite_master WHERE name LIKE 'scout_source_history%' OR name LIKE 'scout_path_%'").fetchall()
+        if objects:
+            raise RuntimeError(f"obsolete objects survived rebuild: {objects}")
+        remaining_path_fields = 0
+        for payload, in target.execute("SELECT payload FROM scout_records"):
+            value = json.loads(payload)
+            def has_path_key(node: Any) -> bool:
+                if isinstance(node, dict):
+                    return any(key in PATH_KEYS or has_path_key(child) for key, child in node.items())
+                if isinstance(node, list):
+                    return any(has_path_key(child) for child in node)
+                return False
+            remaining_path_fields += int(has_path_key(value))
+        if remaining_path_fields:
+            raise RuntimeError(f"{remaining_path_fields} persisted records still contain historical path fields")
+        pending_batches = target.execute("SELECT COUNT(*) FROM scout_learning_candidate_batches").fetchone()[0]
+        worker_receipts = target.execute("SELECT COUNT(*) FROM scout_worker_results").fetchone()[0]
+        target.close()
+        source.commit()
+        source.close()
+        for suffix in ("-wal", "-shm"):
+            Path(f"{database}{suffix}").unlink(missing_ok=True)
+        os.replace(temporary, database)
+        dir_fd = os.open(database.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        after_files = [Path(str(database) + suffix) for suffix in ("", "-wal", "-shm")]
+        after_allocated = sum(path.stat().st_blocks * 512 for path in after_files if path.exists())
+        after_bytes = sum(path.stat().st_size for path in after_files if path.exists())
+        return {
+            "before_bytes": before_bytes,
+            "before_allocated_bytes": before_allocated,
+            "after_bytes": after_bytes,
+            "after_allocated_bytes": after_allocated,
+            "reclaimed_allocated_bytes": max(0, before_allocated - after_allocated),
+            "retained_record_rows": retained,
+            "pending_learning_batches": pending_batches,
+            "worker_result_receipts": worker_receipts,
+            "historical_path_fields": remaining_path_fields,
+            "integrity_check": target_integrity,
+        }
     except Exception:
-        connection.rollback()
+        try:
+            target.close()
+        except Exception:
+            pass
+        try:
+            source.close()
+        except Exception:
+            pass
+        temporary.unlink(missing_ok=True)
         raise
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", required=True, type=Path, help="offline Scout SQLite database copy")
-    parser.add_argument("--apply", action="store_true", help="apply irreversible deletion; default is preview")
+    parser.add_argument("--apply", action="store_true", help="recreate the compact database and irreversibly discard Scout research/source history; requires stopped worker")
     args = parser.parse_args()
     if not args.database.is_file():
         parser.error("database must be an existing offline copy")
     if not args.apply:
         print(f"SIM-05.2 Scout migration not applied; target copy: {args.database}")
         return 0
-    connection = sqlite3.connect(args.database)
-    try:
-        print(json.dumps(migrate(connection), indent=2, sort_keys=True))
-    finally:
-        connection.close()
+    print(json.dumps(rebuild_database(args.database), indent=2, sort_keys=True))
     return 0
 
 

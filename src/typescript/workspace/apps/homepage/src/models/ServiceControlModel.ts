@@ -57,7 +57,6 @@ export const services: Record<Project, string[]> = {
     'position-management',
     'paper-exchange',
     'insights',
-    'insights-maintenance',
     'auto-trader',
     'news-sentiment',
     'learning',

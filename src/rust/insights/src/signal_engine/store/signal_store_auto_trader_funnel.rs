@@ -4150,6 +4150,86 @@ mod auto_trader_funnel_tests {
         remove_database(&path);
     }
 
+    async fn run_daily_audit_retention(path: &PathBuf) {
+        let connection = SignalStore::open_audit_database_at(path).unwrap();
+        let (writer, receiver) = mpsc::channel(2);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        let (ack, response) = oneshot::channel();
+        writer
+            .send(WriteRequest {
+                operation: WriteOperation::AuditDailyRetention,
+                ack,
+            })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+        drop(writer);
+        writer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daily_audit_retention_survives_writer_restart_without_double_counting() {
+        const DAY_MS: i64 = 86_400_000;
+        const RETENTION_DAYS: i64 = 90;
+        let path = unique_path("daily-audit-retention-restart");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let today_start = now.div_euclid(DAY_MS) * DAY_MS;
+        let cutoff = today_start - RETENTION_DAYS * DAY_MS;
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        for (decision_id, timestamp) in [
+            ("old-decision", cutoff - 1),
+            ("current-decision", cutoff + DAY_MS),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload) VALUES (?1, 'decision', ?2, 'BTC-USDT', X'01')",
+                    params![decision_id, timestamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        // First writer run compacts and deletes atomically; the restarted
+        // writer may safely retry without incrementing the summary twice.
+        run_daily_audit_retention(&path).await;
+        run_daily_audit_retention(&path).await;
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row.get(0))
+            .unwrap();
+        let old_detail: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='old-decision'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let current_detail: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='current-decision'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let summary_count: i64 = connection
+            .query_row(
+                "SELECT record_count FROM auto_trader_audit_daily_summary WHERE day_start_ms=?1 AND stage='decision' AND symbol='BTC-USDT'",
+                [(cutoff - 1).div_euclid(DAY_MS) * DAY_MS],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(old_detail, 0);
+        assert_eq!(current_detail, 1);
+        assert_eq!(summary_count, 1);
+        drop(connection);
+        remove_database(&path);
+    }
+
     #[tokio::test]
     async fn concurrent_audit_burst_is_bounded_acknowledged_and_lossless() {
         const EVENTS: usize = 512;

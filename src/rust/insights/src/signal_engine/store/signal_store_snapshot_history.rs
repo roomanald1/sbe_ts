@@ -449,7 +449,6 @@ mod snapshot_history_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("signals.sqlite");
         let connection = SignalStore::open_database_at(&path).unwrap();
-        connection.execute_batch("CREATE TABLE signal_daily_summary(day_start_ms INTEGER NOT NULL, kind INTEGER NOT NULL, first_timestamp INTEGER NOT NULL, last_timestamp INTEGER NOT NULL, training_payload BLOB, PRIMARY KEY(day_start_ms, kind));").unwrap();
         for (symbol, timestamp) in records {
             let compressed = compress_record(&StoredSignalRecord::Snapshot(snapshot(symbol, *timestamp))).unwrap();
             connection.execute("INSERT INTO signal_records(timestamp, kind, payload) VALUES (?1, 0, ?2)", params![*timestamp as i64, compressed]).unwrap();

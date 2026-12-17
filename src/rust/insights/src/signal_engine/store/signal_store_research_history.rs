@@ -269,11 +269,6 @@ mod research_feature_history_tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("research.sqlite");
         let connection = SignalStore::open_database_at(&path).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE signal_daily_summary(day_start_ms INTEGER NOT NULL, kind INTEGER NOT NULL, first_timestamp INTEGER NOT NULL, last_timestamp INTEGER NOT NULL, training_payload BLOB, PRIMARY KEY(day_start_ms, kind));",
-            )
-            .unwrap();
         for (symbol, timestamp) in records {
             let record = StoredSignalRecord::ResearchFeatures(feature(symbol, *timestamp));
             let compressed = compress_record(&record).unwrap();
@@ -379,7 +374,7 @@ mod research_feature_history_tests {
         let connection = SignalStore::open_database_path(&database.path).unwrap();
         connection
             .execute(
-                "INSERT INTO signal_daily_summary(day_start_ms, kind, first_timestamp, last_timestamp, training_payload) VALUES (0, 4, 50, 150, X'0102')",
+                "INSERT INTO signal_daily_summary(day_start_ms, kind, record_count, compressed_payload_bytes, first_timestamp, last_timestamp, training_payload) VALUES (0, 4, 1, 2, 50, 150, X'0102')",
                 [],
             )
             .unwrap();

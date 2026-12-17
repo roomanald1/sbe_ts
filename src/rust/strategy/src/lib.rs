@@ -6,6 +6,39 @@ extern crate self as strategies;
 use std::collections::BTreeMap;
 pub mod core;
 pub use core::*;
+/// Shared fail-closed switch for paper-trial Learning isolation. Set
+/// `LEARNING_OBSERVATION_ONLY=true` in Learning and AutoTrader to keep
+/// analysis running while freezing
+/// learned-policy adoption. An unrecognized configured value is treated as
+/// enabled so a typo cannot silently re-enable feedback.
+pub fn learning_observation_only_enabled() -> bool {
+    learning_observation_only_from_env(std::env::var("LEARNING_OBSERVATION_ONLY").ok().as_deref())
+}
+
+fn learning_observation_only_from_env(value: Option<&str>) -> bool {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None => false,
+        Some("0" | "false" | "no" | "off") => false,
+        Some("1" | "true" | "yes" | "on") => true,
+        Some(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod learning_observation_only_tests {
+    use super::learning_observation_only_from_env;
+
+    #[test]
+    fn observation_only_environment_defaults_off_and_fails_closed() {
+        assert!(!learning_observation_only_from_env(None));
+        assert!(!learning_observation_only_from_env(Some("false")));
+        assert!(!learning_observation_only_from_env(Some("0")));
+        assert!(learning_observation_only_from_env(Some("true")));
+        assert!(learning_observation_only_from_env(Some("1")));
+        assert!(learning_observation_only_from_env(Some(" ")));
+        assert!(learning_observation_only_from_env(Some("invalid")));
+    }
+}
 mod benchmarks;
 #[cfg(test)]
 pub(crate) use benchmarks::benchmark_signal;

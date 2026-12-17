@@ -4,17 +4,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 export REPO_ROOT="$ROOT"
 services=("$@")
-for service in "${services[@]}"; do
-  if [[ "$service" == "insights" ]]; then
-    if [[ ! " ${services[*]} " == *" insights-maintenance "* ]]; then
-      services+=(insights-maintenance)
-    fi
-    break
-  fi
-  if [[ "$service" == "auto-trader" ]]; then
-    break
-  fi
-done
 compose_args=(-p sbe-system -f system/compose.yml)
 start_timeout="${SYSTEM_START_TIMEOUT_SECONDS:-900}"
 if ! [[ "$start_timeout" =~ ^[1-9][0-9]*$ ]]; then

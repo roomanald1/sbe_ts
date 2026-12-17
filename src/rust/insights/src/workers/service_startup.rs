@@ -1,7 +1,6 @@
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let signal_store = SignalStore::from_environment()?;
-    daily_summary::initialize().await?;
     tokio::spawn(poll_external_market_features(signal_store.clone()));
     let (research_record_sender, research_record_receiver) = tokio::sync::mpsc::channel(4_096);
     tokio::spawn(run_research_record_writer(

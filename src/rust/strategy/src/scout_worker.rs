@@ -356,15 +356,6 @@ impl StrategyWorker {
         if command.request_id.trim().is_empty() || !worker_route_allowed(&command.path) {
             bail!("invalid Scout worker lifecycle command");
         }
-        let route_path = command.path.split('?').next().unwrap_or(&command.path);
-        let reserve_assignment_capacity = reserve_assignment_capacity
-            && !matches!(
-                (command.method, route_path),
-                (
-                    ScoutWorkerHttpMethod::Get,
-                    "/replay/outcomes" | "/replay/searches"
-                )
-            );
         let _permit = if reserve_assignment_capacity {
             Some(
                 Arc::clone(&self.in_flight)
@@ -1624,8 +1615,6 @@ fn worker_route_allowed(path: &str) -> bool {
             | "/status"
             | "/outcomes"
             | "/decision-funnel"
-            | "/replay/outcomes"
-            | "/replay/searches"
             | "/samples"
             | "/scout-outcome"
             | "/scout-markout"
@@ -3831,55 +3820,11 @@ mod tests {
     }
 
     #[test]
-    fn replay_outcomes_is_allowed_on_strategy_worker_routes() {
+    fn retired_historical_replay_routes_are_not_exposed() {
         assert!(worker_route_allowed("/decision-funnel"));
-        assert!(worker_route_allowed("/replay/outcomes"));
-        assert!(worker_route_allowed("/replay/searches"));
-    }
-
-    #[tokio::test]
-    async fn replay_history_reads_do_not_fail_when_assignment_lane_is_saturated() {
-        let path = std::env::temp_dir().join(format!(
-            "scout-worker-replay-read-saturated-{}.sqlite",
-            std::process::id()
-        ));
-        let worker = StrategyWorker::open(ScoutWorkerConfig {
-            strategy: Strategy::LiveMomentum,
-            listen_addr: "127.0.0.1:0".into(),
-            state_path: path.clone(),
-            max_in_flight: 1,
-            max_payload_bytes: 1_048_576,
-            max_persisted_results: 100,
-            metrics_listen_addr: "127.0.0.1:0".into(),
-            insights_stream_url: "ws://127.0.0.1:1".into(),
-            insights_rpc_url: "ws://127.0.0.1:2".into(),
-            learning_stream_url: "ws://127.0.0.1:1".into(),
-        })
-        .unwrap();
-        let held_assignment = Arc::clone(&worker.in_flight).acquire_owned().await.unwrap();
-
-        for (path, query) in [
-            ("/replay/outcomes", "?page=0&page_size=25"),
-            ("/replay/searches", ""),
-        ] {
-            let response = worker
-                .route(ScoutWorkerRouteCommand {
-                    request_id: format!("replay-read-saturated-{path}"),
-                    strategy: Strategy::LiveMomentum,
-                    method: ScoutWorkerHttpMethod::Get,
-                    path: format!("{path}{query}"),
-                    payload: serde_json::Value::Null,
-                })
-                .await
-                .unwrap();
-            assert_eq!(response.status, 200, "{path}: {}", response.body);
-        }
-
-        drop(held_assignment);
-        drop(worker);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        assert!(!worker_route_allowed("/replay/outcomes"));
+        assert!(!worker_route_allowed("/replay/searches"));
+        assert!(!worker_route_allowed("/replay/instances"));
     }
 
     #[test]

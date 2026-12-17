@@ -8,6 +8,7 @@ impl SignalStore {
             })
             .unwrap_or(std::env::current_dir()?.join("signals.sqlite"));
         let connection = Self::open_database_at(&path)?;
+        tokio::spawn(crate::signal_archive::run_daily_materialization(path.clone()));
         let (writer, receiver) = mpsc::channel(4096);
         tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
         let audit_path = audit_database_path(&path);
@@ -16,7 +17,42 @@ impl SignalStore {
         let (audit_writer, audit_receiver) = mpsc::channel(4096);
         tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
         let audit_writer = Arc::new(audit_writer);
-        let maintenance_writer = Arc::downgrade(&audit_writer);
+        let daily_retention_writer = Arc::downgrade(&audit_writer);
+        tokio::spawn(async move {
+            loop {
+                let Some(writer) = daily_retention_writer.upgrade() else {
+                    break;
+                };
+                let (ack, result) = oneshot::channel();
+                if writer
+                    .send(WriteRequest {
+                        operation: WriteOperation::AuditDailyRetention,
+                        ack,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if let Err(error) = result.await.unwrap_or_else(|_| {
+                    Err("audit retention writer dropped acknowledgement".to_owned())
+                }) {
+                    eprintln!("Insights audit retention failed: {error}");
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                let day_ms = 86_400_000_i64;
+                let next_midnight = (now.div_euclid(day_ms) + 1) * day_ms;
+                tokio::time::sleep(Duration::from_millis(
+                    next_midnight.saturating_sub(now).max(1) as u64,
+                ))
+                .await;
+            }
+        });
+        let audit_maintenance_writer = Arc::downgrade(&audit_writer);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -24,7 +60,7 @@ impl SignalStore {
             let mut maintenance_ticks = 0_u64;
             loop {
                 interval.tick().await;
-                let Some(maintenance_writer) = maintenance_writer.upgrade() else {
+                let Some(audit_maintenance_writer) = audit_maintenance_writer.upgrade() else {
                     break;
                 };
                 let mut operations = vec![WriteOperation::StrategyRejectionRetention];
@@ -34,7 +70,7 @@ impl SignalStore {
                 maintenance_ticks = maintenance_ticks.wrapping_add(1);
                 for operation in operations {
                     let (ack, result) = oneshot::channel();
-                    if maintenance_writer
+                    if audit_maintenance_writer
                         .send(WriteRequest { operation, ack })
                         .await
                         .is_err()
@@ -91,6 +127,7 @@ impl SignalStore {
              CREATE INDEX IF NOT EXISTS structure_closed_candle_tail_order
                ON structure_closed_candle_tail(symbol, closed_bar_epoch, closed_bar_cursor);",
         )?;
+        crate::signal_archive::initialize_schema(&connection)?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS scout_compact_checkpoints (decision_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL);")?;
         Ok(connection)
     }

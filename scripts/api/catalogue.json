@@ -30,6 +30,7 @@
   "positions": {
     "positions": "/positions",
     "operational": "/positions/operational",
+    "orders": "/positions/orders",
     "account": "/positions/account",
     "realized-pnl": "/positions/realized-pnl",
     "fee-summary": "/positions/fee-summary",

@@ -171,9 +171,6 @@ children+=("$insights_pid")
 wait_for_service "$insights_pid" 3004 "Insights"
 wait_for_service "$sentiment_pid" 3006 "News sentiment"
 
-cargo run --release --manifest-path src/rust/insights/Cargo.toml --bin insights-maintenance &
-insights_maintenance_pid=$!
-children+=("$insights_maintenance_pid")
 
 mkdir -p "$ROOT/src/rust/learning/strategy_state"
 for index in "${!strategies[@]}"; do

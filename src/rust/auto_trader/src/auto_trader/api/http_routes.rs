@@ -30,17 +30,20 @@ fn should_apply_learned_profile_snapshot(
     previous: Option<&strategy::StrategyProfile>,
     incoming: &strategy::StrategyProfile,
 ) -> bool {
+    if incoming.version == 0 || !profile_identity_and_parameters_are_valid(incoming) {
+        return false;
+    }
     previous.is_none_or(|previous| {
-        if incoming.version == previous.version {
-            // Same-version snapshots are immutable, except for repairing a
-            // stored profile whose ID no longer matches its parameters. This
-            // is needed when an upstream projection bug changed values without
-            // changing the version or ID.
-            previous.profile_id == incoming.profile_id
-                && profile_identity_and_parameters_are_valid(incoming)
-                && !profile_identity_and_parameters_are_valid(previous)
+        if incoming.version > previous.version {
+            true
+        } else if incoming.version < previous.version {
+            false
         } else {
-            previous.profile_id != incoming.profile_id || incoming.version > previous.version
+            // A version is immutable and cannot be reused for a different
+            // profile. At the same version only repair a corrupted local
+            // projection when its original identity is unchanged.
+            previous.profile_id == incoming.profile_id
+                && !profile_identity_and_parameters_are_valid(previous)
         }
     })
 }
@@ -71,6 +74,15 @@ fn profile_identity_and_parameters_are_valid(profile: &strategy::StrategyProfile
             == profile.profile_id
 }
 
+fn validate_persisted_learned_profiles(settings: &mut Settings) {
+    settings.learned_profiles.retain(|key, profile| {
+        profile.version > 0
+            && key == &format!("{}:{}", profile.symbol, profile.strategy)
+            && strategy::is_autotrader_symbol_allowed(&profile.symbol)
+            && profile_identity_and_parameters_are_valid(profile)
+    });
+}
+
 fn sync_registered_profile_ids(settings: &mut Settings, incoming: BTreeSet<String>) -> bool {
     if settings.registered_profile_ids == incoming {
         return false;
@@ -83,7 +95,13 @@ async fn apply_learning_snapshot(
     state: &AutoTraderState,
     snapshot: strategy::LearnedProfileSnapshot,
 ) {
-    apply_learning_snapshot_inner(state, snapshot, false).await;
+    apply_learning_snapshot_inner(
+        state,
+        snapshot,
+        false,
+        strategy::learning_observation_only_enabled(),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -108,7 +126,13 @@ pub(crate) async fn apply_test_only_synthetic_walk_forward_snapshot(
     }
     // Exercise the production ingestion and qualification gates in memory;
     // never persist or serialize this synthetic capability path.
-    apply_learning_snapshot_inner(state, snapshot, true).await;
+    apply_learning_snapshot_inner(
+        state,
+        snapshot,
+        true,
+        strategy::learning_observation_only_enabled(),
+    )
+    .await;
     state
         .settings
         .lock()
@@ -121,7 +145,14 @@ async fn apply_learning_snapshot_inner(
     state: &AutoTraderState,
     mut snapshot: strategy::LearnedProfileSnapshot,
     test_only_synthetic_walk_forward: bool,
+    observation_only: bool,
 ) {
+    // Observation-only is an adoption boundary, not an evidence-ingestion
+    // boundary: Learning continues persisting and analyzing snapshots, while
+    // AutoTrader retains its last durable active policy set unchanged.
+    if observation_only {
+        return;
+    }
     const MAX_EXIT_POLICY_ASSESSMENTS: usize = 512;
     let exit_protection_policies =
         apply_exit_protection_policies(snapshot.exit_protection_policies, current_time_ms());
@@ -561,33 +592,65 @@ mod strategy_pause_snapshot_tests {
     }
 
     #[test]
-    fn changed_profile_identity_replaces_stale_high_version_snapshot() {
-        let profile = |profile_id: &str, version| strategy::StrategyProfile {
-            profile_id: profile_id.into(),
-            version,
-            symbol: "LINK-USDT".into(),
-            strategy: "live-order-book".into(),
-            parameters: BTreeMap::new(),
-            learning_samples: 0,
-            positive_samples: 0,
-            realized_pnl: 0.0,
+    fn changed_profile_identity_cannot_bypass_monotonic_version_validation() {
+        let kind = Strategy::from_name("live-order-book").expect("known strategy");
+        let profile = |version, take_profit| {
+            let mut parameters = kind
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            *parameters
+                .get_mut("take_profit_percent")
+                .expect("strategy has take profit") = take_profit;
+            strategy::StrategyProfile {
+                profile_id: strategy::profile_id("LINK-USDT", kind.as_str(), &parameters),
+                version,
+                symbol: "LINK-USDT".into(),
+                strategy: kind.as_str().into(),
+                parameters,
+                learning_samples: 0,
+                positive_samples: 0,
+                realized_pnl: 0.0,
+            }
         };
-        let previous = profile("old-profile", 1_299);
-        assert!(should_apply_learned_profile_snapshot(
+        let previous = profile(1_299, 0.8);
+        let stale_new_identity = profile(1_298, 0.9);
+        assert_ne!(previous.profile_id, stale_new_identity.profile_id);
+        assert!(profile_identity_and_parameters_are_valid(&previous));
+        assert!(profile_identity_and_parameters_are_valid(&stale_new_identity));
+        assert!(!should_apply_learned_profile_snapshot(
             Some(&previous),
-            &profile("new-profile", 0),
+            &stale_new_identity,
         ));
         assert!(!should_apply_learned_profile_snapshot(
             Some(&previous),
-            &profile("old-profile", 1_298),
+            &profile(0, 0.9),
+        ));
+        assert!(!should_apply_learned_profile_snapshot(
+            None,
+            &profile(0, 0.9),
+        ));
+        assert!(!should_apply_learned_profile_snapshot(
+            Some(&previous),
+            &previous,
+        ));
+        let mut malformed = profile(1_300, 0.9);
+        *malformed
+            .parameters
+            .get_mut("take_profit_percent")
+            .expect("strategy has take profit") = 0.911;
+        assert!(!should_apply_learned_profile_snapshot(
+            Some(&previous),
+            &malformed,
         ));
         assert!(should_apply_learned_profile_snapshot(
             Some(&previous),
-            &profile("old-profile", 1_300),
+            &profile(1_300, 0.9),
         ));
         assert!(should_apply_learned_profile_snapshot(
             None,
-            &profile("new-profile", 0),
+            &profile(1, 0.9),
         ));
     }
 

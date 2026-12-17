@@ -22,6 +22,8 @@ const PRICE_WINDOW_MS: u64 = 3_610_000;
 const TRADE_WINDOW_MS: u64 = 300_000;
 const ABSORPTION_WINDOW_MS: u64 = 60_000;
 const STRATEGY_REJECTION_AUDIT_RETENTION_MS: u64 = 60 * 60 * 1_000;
+const AUDIT_DETAIL_RETENTION_DAYS: i64 = 90;
+const UTC_DAY_MS: i64 = 86_400_000;
 const MAX_BOOK_AGE_MS: u64 = 5_000;
 const MAX_PRICE_LOOKBACK_GAP_MS: u64 = 5_000;
 /// Heavy research capture is sampled independently from live signal generation.
@@ -210,6 +212,9 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     WriteOperation::StrategyRejectionRetention
                 )
             });
+            let audit_daily_retention_requested = batch
+                .iter()
+                .any(|request| matches!(&request.operation, WriteOperation::AuditDailyRetention));
             for request in &batch {
                 match &request.operation {
                     WriteOperation::Records(records) => {
@@ -313,7 +318,9 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                             ));
                         }
                     }
-                    WriteOperation::AuditMaintenance | WriteOperation::StrategyRejectionRetention => {}
+                    WriteOperation::AuditMaintenance
+                    | WriteOperation::AuditDailyRetention
+                    | WriteOperation::StrategyRejectionRetention => {}
                     WriteOperation::ScoutCheckpoints(rows) => scout_checkpoints.extend(rows.iter()),
                     WriteOperation::ScoutCheckpointDelete(id) => retired_scout_checkpoints.push(id),
                 }
@@ -528,6 +535,29 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     "DELETE FROM auto_trader_audit
                      WHERE stage = 'strategy_rejection' AND timestamp < ?1",
                     [as_of_ms.saturating_sub(STRATEGY_REJECTION_AUDIT_RETENTION_MS as i64)],
+                )?;
+            }
+            if audit_daily_retention_requested {
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                let today_start = now_ms.div_euclid(UTC_DAY_MS) * UTC_DAY_MS;
+                let detail_cutoff = today_start - AUDIT_DETAIL_RETENTION_DAYS * UTC_DAY_MS;
+                transaction.execute(
+                    r#"INSERT INTO auto_trader_audit_daily_summary (day_start_ms, stage, symbol, record_count)
+                       SELECT (timestamp / ?1) * ?1, stage, COALESCE(symbol, ''), COUNT(*)
+                       FROM auto_trader_audit
+                       WHERE timestamp < ?2
+                       GROUP BY (timestamp / ?1) * ?1, stage, COALESCE(symbol, '')
+                       ON CONFLICT(day_start_ms, stage, symbol) DO UPDATE
+                       SET record_count = record_count + excluded.record_count"#,
+                    params![UTC_DAY_MS, detail_cutoff],
+                )?;
+                transaction.execute(
+                    "DELETE FROM auto_trader_audit WHERE timestamp < ?1",
+                    [detail_cutoff],
                 )?;
             }
             // Scout checkpoints belong to the signal database only. The same

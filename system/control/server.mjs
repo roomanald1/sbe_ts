@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const root = process.env.WORKSPACE_ROOT || '/workspace';
 const homepageDist = resolve(root, 'src/typescript/workspace/apps/homepage/dist');
-const services = ['feed-handlers','binance-feed','position-management','paper-exchange','insights','insights-maintenance','auto-trader','news-sentiment','learning','web'];
+const services = ['feed-handlers','binance-feed','position-management','paper-exchange','insights','auto-trader','news-sentiment','learning','web'];
 const send = (res, code, value, type='application/json') => { res.writeHead(code, {'content-type': `${type}; charset=utf-8`}); res.end(type.startsWith('application/json') ? JSON.stringify(value) : value); };
 const contentType = (file) => ({ '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' }[file.slice(file.lastIndexOf('.'))] || 'application/octet-stream');
 const compose = async (project, file, args) => {
@@ -172,7 +172,7 @@ async function runLivenessChecks() {
     });
     const running = new Set(containers.filter((container) => container.State === 'running').map((container) => container.Service));
     const strategyServices = await getStrategyServices();
-    const required = ['feed-handlers','binance-feed','position-management','paper-exchange','insights','insights-maintenance','auto-trader','news-sentiment','learning','web', ...strategyServices.filter((service) => service.startsWith('strategy-live-'))];
+    const required = ['feed-handlers','binance-feed','position-management','paper-exchange','insights','auto-trader','news-sentiment','learning','web', ...strategyServices.filter((service) => service.startsWith('strategy-live-'))];
     if (process.env.SCOUT_WORKERS_ENABLED === 'true') {
       required.push(...strategyServices.filter((service) => service.startsWith('strategy-scout-')));
     }
@@ -214,14 +214,6 @@ async function runLivenessChecks() {
     const result = await get(3006, '/health');
     if (result?.status !== 'ok') throw new Error('News sentiment service is not healthy');
     return `${result.model} loaded`;
-  });
-  await check('Insights maintenance run', async () => {
-    const raw = await compose('sbe-system', 'system/compose.yml', ['exec', '-T', 'insights-maintenance', 'cat', '/data/maintenance_status.json']);
-    const status = JSON.parse(raw);
-    const heartbeatAgeMs = Date.now() - Number(status.heartbeat_at_ms);
-    if (!Number.isFinite(heartbeatAgeMs) || heartbeatAgeMs < -5000 || heartbeatAgeMs > 90_000) throw new Error('Maintenance heartbeat is stale');
-    if (status.last_run_success !== true) throw new Error(status.last_error || 'No successful maintenance run recorded');
-    return `Last run succeeded · ${status.consecutive_failures} consecutive failures`;
   });
   await check('Monitoring stack and scrape targets', async () => {
     const [prometheus, loki, grafana, targets] = await Promise.all([
