@@ -33,30 +33,6 @@ fn seeded_engine() -> SignalEngine {
     engine
 }
 
-fn pending_scout_engine(tracked_scouts: usize) -> SignalEngine {
-    let mut engine = SignalEngine::default();
-    for index in 0..tracked_scouts {
-        assert!(engine.track_scout(
-            format!("pending-{index}"),
-            "BTC-USDT".to_owned(),
-            "benchmark".to_owned(),
-            0,
-            "bullish".to_owned(),
-            100.0,
-            0.5,
-            1.0,
-            0.5,
-            0.25,
-            0.1,
-            None,
-            None,
-            None,
-            None,
-        ));
-    }
-    engine
-}
-
 fn main() {
     support::measure(
         "live insight snapshot",
@@ -118,17 +94,14 @@ fn main() {
             black_box(engine.book_snapshot("BTC-USDT", black_box(359_000)));
         }
     });
-    for tracked_scouts in [0, 20, 40, 80, 160] {
-        let pending_outcomes = tracked_scouts * 5;
-        support::measure(
-            &format!("price update with {pending_outcomes} pending scout outcomes"),
-            5_000,
-            move || pending_scout_engine(tracked_scouts),
-            |engine, count| {
-                for timestamp in 1..=count as u64 {
-                    black_box(engine.on_price(timestamp, 100.0, 0.1));
-                }
-            },
-        );
-    }
+    support::measure(
+        "price update with seeded signal history",
+        5_000,
+        seeded_engine,
+        |engine, count| {
+            for timestamp in 1..=count as u64 {
+                black_box(engine.on_price(timestamp, 100.0, 0.1));
+            }
+        },
+    );
 }

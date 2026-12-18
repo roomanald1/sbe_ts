@@ -6,7 +6,6 @@ use std::hint::black_box;
 use insights::signals::SignalEngine;
 
 const SEEDED_PRICE_SAMPLES: usize = 12_000;
-const ACTIVE_SCOUTS: usize = 200;
 
 struct FeedEventState {
     engine: SignalEngine,
@@ -41,26 +40,6 @@ fn seeded_feed_event_state() -> FeedEventState {
         if index % 2 == 0 {
             engine.on_trade(timestamp, price, 0.25, index % 4 == 0, None);
         }
-    }
-    for index in 0..ACTIVE_SCOUTS {
-        let timestamp = (SEEDED_PRICE_SAMPLES as u64 * 250).saturating_sub(60_000);
-        assert!(engine.track_scout(
-            format!("active-scout-{index}"),
-            "BTC-USDT".into(),
-            "live-momentum".into(),
-            timestamp,
-            "bullish".into(),
-            100.0,
-            0.5,
-            1.0,
-            0.5,
-            0.25,
-            0.1,
-            None,
-            None,
-            None,
-            None,
-        ));
     }
     FeedEventState {
         engine,
@@ -120,7 +99,7 @@ fn run_snapshots(state: &mut FeedEventState, iterations: usize) {
 
 fn main() {
     support::measure(
-        "SignalEngine::on_price (1,000 pending scout outcomes)",
+        "SignalEngine::on_price (12,000 seeded feed events)",
         10_000,
         seeded_feed_event_state,
         run_prices,
