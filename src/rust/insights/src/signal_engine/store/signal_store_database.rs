@@ -332,6 +332,9 @@ impl SignalStore {
         .map_err(|error| anyhow::anyhow!("signal read task failed: {error}"))?
     }
 
+    const READ_PAGE_ROWS: usize = 256;
+    const READ_PAGE_BYTES: usize = 8 * 1024 * 1024;
+
     fn read_records_sync(
         path: &PathBuf,
         kind: i64,
@@ -340,40 +343,28 @@ impl SignalStore {
         skip_corrupt_rows: bool,
     ) -> Result<Vec<StoredSignalRecord>> {
         let connection = Self::open_database_path(path)?;
-        let mut sql = String::from("SELECT payload FROM signal_records WHERE kind = ?");
-        let mut values = vec![rusqlite::types::Value::Integer(kind)];
-        if let Some(timestamp) = since {
-            sql.push_str(" AND timestamp >= ?");
-            values.push(rusqlite::types::Value::Integer(
-                timestamp.min(i64::MAX as u64) as i64,
-            ));
-        }
-        sql.push_str(" ORDER BY timestamp DESC, id DESC");
-        if let Some(limit) = limit {
-            sql.push_str(" LIMIT ?");
-            values.push(rusqlite::types::Value::Integer(
-                limit.min(i64::MAX as usize) as i64,
-            ));
-        }
-        let compressed_records = {
-            let mut statement = connection.prepare(&sql)?;
-            let rows = statement.query_map(rusqlite::params_from_iter(values.iter()), |row| {
-                row.get::<_, Vec<u8>>(0)
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
         let mut records = Vec::new();
-        for compressed in compressed_records {
-            let mut decoder = MultiGzDecoder::new(compressed.as_slice());
-            let mut payload = Vec::new();
-            let decoded = decoder
-                .read_to_end(&mut payload)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| deserialize_record(kind, &payload));
-            match decoded {
-                Ok(record) => records.push(record),
-                Err(_) if skip_corrupt_rows => continue,
-                Err(error) => return Err(error),
+        let mut cursor = None;
+        let mut scanned = 0usize;
+        loop {
+            let page_limit = limit
+                .map(|total| total.saturating_sub(scanned).min(Self::READ_PAGE_ROWS))
+                .unwrap_or(Self::READ_PAGE_ROWS);
+            if page_limit == 0 {
+                break;
+            }
+            let page = Self::read_compressed_page(&connection, kind, since, cursor, page_limit)?;
+            if page.is_empty() {
+                break;
+            }
+            scanned += page.len();
+            cursor = page.last().map(|(timestamp, id, _)| (*timestamp, *id));
+            for (_, _, compressed) in page {
+                match Self::decode_signal_record(kind, &compressed) {
+                    Ok(record) => records.push(record),
+                    Err(_) if skip_corrupt_rows => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
         drop(connection);
@@ -416,29 +407,24 @@ impl SignalStore {
     ) -> Result<Vec<StoredSignalRecord>> {
         let connection = Self::open_database_path(path)?;
         let mut records = Vec::new();
-        let compressed_records = {
-            let mut statement = connection.prepare(
-                "SELECT payload FROM signal_records WHERE kind = ?1 ORDER BY timestamp DESC, id DESC LIMIT ?2",
-            )?;
-            let rows = statement
-                .query_map(params![kind, limit.min(i64::MAX as usize) as i64], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        // End the SQLite read transaction before decompressing/deserializing.
-        // Large requests (up to 100k research records) otherwise pin a WAL
-        // snapshot for the full CPU-bound decode loop and can stall checkpoints.
-        for compressed in compressed_records {
-            let mut payload = Vec::new();
-            let decoded = MultiGzDecoder::new(compressed.as_slice())
-                .read_to_end(&mut payload)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| deserialize_record(kind, &payload));
-            match decoded {
-                Ok(record) => records.push(record),
-                Err(_) if skip_corrupt_rows => continue,
-                Err(error) => return Err(error),
+        let mut cursor = None;
+        let mut scanned = 0usize;
+        while scanned < limit {
+            let page_limit = (limit - scanned).min(Self::READ_PAGE_ROWS);
+            let page = Self::read_compressed_page(&connection, kind, None, cursor, page_limit)?;
+            if page.is_empty() {
+                break;
+            }
+            scanned += page.len();
+            cursor = page.last().map(|(timestamp, id, _)| (*timestamp, *id));
+            // Drop each page's SQLite statement before CPU-bound decoding. This
+            // bounds compressed payload retention and avoids a long WAL snapshot.
+            for (_, _, compressed) in page {
+                match Self::decode_signal_record(kind, &compressed) {
+                    Ok(record) => records.push(record),
+                    Err(_) if skip_corrupt_rows => continue,
+                    Err(error) => return Err(error),
+                }
             }
         }
         drop(connection);
@@ -446,6 +432,59 @@ impl SignalStore {
         let start = records.len().saturating_sub(limit);
         records.drain(..start);
         Ok(records)
+    }
+
+    fn read_compressed_page(
+        connection: &Connection,
+        kind: i64,
+        since: Option<u64>,
+        cursor: Option<(i64, i64)>,
+        row_limit: usize,
+    ) -> Result<Vec<(i64, i64, Vec<u8>)>> {
+        let mut sql = String::from(
+            "SELECT timestamp, id, payload FROM signal_records WHERE kind = ?",
+        );
+        let mut values = vec![rusqlite::types::Value::Integer(kind)];
+        if let Some(timestamp) = since {
+            sql.push_str(" AND timestamp >= ?");
+            values.push(rusqlite::types::Value::Integer(
+                timestamp.min(i64::MAX as u64) as i64,
+            ));
+        }
+        if let Some((timestamp, id)) = cursor {
+            sql.push_str(" AND (timestamp < ? OR (timestamp = ? AND id < ?))");
+            values.extend([
+                rusqlite::types::Value::Integer(timestamp),
+                rusqlite::types::Value::Integer(timestamp),
+                rusqlite::types::Value::Integer(id),
+            ]);
+        }
+        sql.push_str(" ORDER BY timestamp DESC, id DESC LIMIT ?");
+        values.push(rusqlite::types::Value::Integer(row_limit as i64));
+        let mut statement = connection.prepare(&sql)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut page = Vec::with_capacity(row_limit.min(Self::READ_PAGE_ROWS));
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let timestamp = row.get(0)?;
+            let id = row.get(1)?;
+            let payload: Vec<u8> = row.get(2)?;
+            bytes = bytes.saturating_add(payload.len());
+            page.push((timestamp, id, payload));
+            if page.len() >= Self::READ_PAGE_ROWS || bytes >= Self::READ_PAGE_BYTES {
+                break;
+            }
+        }
+        Ok(page)
+    }
+
+    fn decode_signal_record(kind: i64, compressed: &[u8]) -> Result<StoredSignalRecord> {
+        let mut decoder = MultiGzDecoder::new(compressed);
+        let mut payload = Vec::new();
+        decoder
+            .read_to_end(&mut payload)
+            .map_err(anyhow::Error::from)
+            .and_then(|_| deserialize_record(kind, &payload))
     }
 
     async fn read_calibration_records(&self) -> Result<Arc<Vec<StoredSignalRecord>>> {
@@ -632,6 +671,40 @@ fn ensure_audit_database_column(
 #[cfg(test)]
 mod archive_reader_tests {
     use super::*;
+
+    #[test]
+    fn historical_record_reads_page_compressed_rows_and_preserve_corruption_policy() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-record-pages-{unique}.sqlite"));
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL);",
+            )
+            .unwrap();
+        for timestamp in 0..600i64 {
+            connection
+                .execute(
+                    "INSERT INTO signal_records(timestamp, kind, payload) VALUES (?1, 4, X'01020304')",
+                    [timestamp],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        assert!(SignalStore::read_recent_records_sync(&path, 4, 600, true)
+            .unwrap()
+            .is_empty());
+        assert!(SignalStore::read_records_sync(&path, 4, Some(100), Some(300), true)
+            .unwrap()
+            .is_empty());
+        assert!(SignalStore::read_recent_records_sync(&path, 4, 600, false).is_err());
+        assert!(SignalStore::read_records_sync(&path, 4, None, Some(300), false).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn historical_path_migration_drops_only_path_storage_and_kind_six_records() {
