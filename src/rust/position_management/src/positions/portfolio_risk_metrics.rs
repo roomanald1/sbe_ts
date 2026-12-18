@@ -1,6 +1,32 @@
 const RISK_METRIC_SECONDS_PER_YEAR: f64 = 365.2425 * 24.0 * 60.0 * 60.0;
 const MILLIS_PER_DAY: u64 = 86_400_000;
 
+/// The risk endpoint needs only the scalar series contract. In particular,
+/// do not materialize the much larger position/provenance/evidence payloads
+/// persisted alongside every interval when calculating the same metrics.
+#[derive(Clone, Debug, Deserialize)]
+struct PortfolioRiskIntervalV1 {
+    schema_version: u32,
+    evidence_id: String,
+    portfolio_id: String,
+    execution_mode: String,
+    interval_start_utc_ms: Option<u64>,
+    interval_end_utc_ms: u64,
+    baseline_source: Option<String>,
+    baseline_evidence_id: Option<String>,
+    #[serde(default)]
+    is_baseline: bool,
+    #[serde(default)]
+    opening_cash_total_usd: Option<f64>,
+    #[serde(default)]
+    complete: bool,
+    #[serde(default)]
+    portfolio_return_complete: bool,
+    #[serde(default)]
+    flat_cash_period_return_pct: Option<f64>,
+    portfolio_return_scope: String,
+}
+
 /// Descriptive statistics over one complete, fixed-cadence PM flat-cash series.
 /// This intentionally carries no strategy, exchange, Scout, or independent
 /// execution-reconciliation attribution: the PM interval contract has none.
@@ -136,7 +162,7 @@ fn portfolio_rolling_withheld(
 /// metrics only if every return interval in that suffix is valid and complete.
 /// The values are PM portfolio-only returns, not AutoTrader or Scout metrics.
 fn calculate_pm_portfolio_risk_metrics(
-    intervals: &[PortfolioEvidenceIntervalV1],
+    intervals: &[PortfolioRiskIntervalV1],
     annual_risk_free_rate: f64,
     confidence_level: f64,
     rolling_days: &[u32],
@@ -756,11 +782,33 @@ mod portfolio_risk_metrics_tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn risk_projection_skips_large_nested_evidence_payloads() {
+        let nested_positions = "x".repeat(1_000_000);
+        let payload = format!(
+            "{{\"schema_version\":1,\"evidence_id\":\"e\",\"portfolio_id\":\"p\",\
+             \"execution_mode\":\"paper\",\"interval_start_utc_ms\":1,\
+             \"interval_end_utc_ms\":2,\"baseline_source\":null,\
+             \"baseline_evidence_id\":null,\"is_baseline\":false,\
+             \"opening_cash_total_usd\":1000.0,\"complete\":true,\
+             \"portfolio_return_complete\":true,\
+             \"flat_cash_period_return_pct\":0.1,\
+             \"portfolio_return_scope\":\"pm_internal_flat_cash_only\",\
+             \"positions\":[\"{nested_positions}\"],\
+             \"action_scoped_portfolio_evidence\":{{\"large\":\"{nested_positions}\"}}}}"
+        );
+
+        let interval: PortfolioRiskIntervalV1 = serde_json::from_str(&payload).unwrap();
+        assert_eq!(interval.evidence_id, "e");
+        assert_eq!(interval.flat_cash_period_return_pct, Some(0.1));
+        assert!(std::mem::size_of_val(&interval) < 256);
+    }
+
     fn interval(
         start: Option<u64>,
         end: u64,
         return_pct: Option<f64>,
-    ) -> PortfolioEvidenceIntervalV1 {
+    ) -> PortfolioRiskIntervalV1 {
         serde_json::from_value(json!({
             "schema_version": 1,
             "evidence_id": format!("interval-{start:?}-{end}"),
@@ -802,7 +850,7 @@ mod portfolio_risk_metrics_tests {
         .unwrap()
     }
 
-    fn daily_series(n: usize) -> Vec<PortfolioEvidenceIntervalV1> {
+    fn daily_series(n: usize) -> Vec<PortfolioRiskIntervalV1> {
         anchor_series(
             (0..n)
                 .map(|index| {
@@ -816,9 +864,9 @@ mod portfolio_risk_metrics_tests {
     }
 
     fn anchor_series(
-        mut rows: Vec<PortfolioEvidenceIntervalV1>,
+        mut rows: Vec<PortfolioRiskIntervalV1>,
         at_ms: u64,
-    ) -> Vec<PortfolioEvidenceIntervalV1> {
+    ) -> Vec<PortfolioRiskIntervalV1> {
         let anchor = baseline(at_ms);
         let anchor_id = anchor.evidence_id.clone();
         for row in &mut rows {
@@ -829,7 +877,7 @@ mod portfolio_risk_metrics_tests {
         result
     }
 
-    fn baseline(at_ms: u64) -> PortfolioEvidenceIntervalV1 {
+    fn baseline(at_ms: u64) -> PortfolioRiskIntervalV1 {
         let mut row = interval(Some(at_ms), at_ms, None);
         row.is_baseline = true;
         row.complete = true;
@@ -922,9 +970,6 @@ mod portfolio_risk_metrics_tests {
         );
         recovered[0].baseline_source =
             Some("position_manager_recovered_flat_cash_checkpoint_v1".to_owned());
-        recovered[0].baseline_reason =
-            Some("recovered_after_incomplete_interval_at_source_complete_flat_boundary".to_owned());
-        recovered[0].gap_before_baseline = true;
         let rows = prior.into_iter().chain(recovered).collect::<Vec<_>>();
 
         let result = calculate_pm_portfolio_risk_metrics(&rows, 0.0, 0.95, &[]);

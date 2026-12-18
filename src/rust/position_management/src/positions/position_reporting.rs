@@ -260,7 +260,7 @@ async fn get_portfolio_risk_metrics(
     let annual_risk_free_rate = query.annual_risk_free_rate.unwrap_or(0.0);
     let confidence_level = query.confidence_level.unwrap_or(0.95);
     let path = store.path.clone();
-    let intervals = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PortfolioEvidenceIntervalV1>> {
+    let intervals = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PortfolioRiskIntervalV1>> {
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -279,7 +279,7 @@ async fn get_portfolio_risk_metrics(
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| {
             let payload = row?;
-            Ok(serde_json::from_str::<PortfolioEvidenceIntervalV1>(&payload)?)
+            Ok(serde_json::from_str::<PortfolioRiskIntervalV1>(&payload)?)
         })
         .collect()
     })
