@@ -12,6 +12,7 @@ import { LearningEvidenceWidget } from './LearningEvidenceWidget';
 import { AutoTraderStrategyPerformanceWidget } from './AutoTraderStrategyPerformanceWidget';
 import { AutoTraderExcursionsWidget } from './AutoTraderExcursionsWidget';
 import { AutoTraderExecutionCheck } from './AutoTraderExecutionCheck';
+import { ScoutOutcomesWidget } from './ScoutOutcomesWidget';
 import { NewsTicker } from './NewsTicker';
 import { CandlestickChartWidget } from './CandlestickChartWidget';
 import type { Connection } from '../connection';
@@ -60,6 +61,8 @@ function DashboardWidgetContentComponent(props: Props): ReactNode {
       return <AutoTraderExcursionsWidget />;
     case 'auto-trader-execution-check':
       return <AutoTraderExecutionCheck />;
+    case 'auto-trader-scout-positions':
+      return <ScoutOutcomesWidget />;
     case 'news':
       return <NewsTicker streamKey={widget.id} />;
     default:

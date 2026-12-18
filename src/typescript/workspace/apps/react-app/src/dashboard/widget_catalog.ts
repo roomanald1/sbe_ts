@@ -35,6 +35,24 @@ export const DASHBOARD_WIDGET_TYPES = [
 
 export type DashboardWidgetType = (typeof DASHBOARD_WIDGET_TYPES)[number];
 
+// Keep this list aligned with the concrete cases in DashboardWidgetContent.
+// Legacy widget IDs remain loadable for saved layouts, but are not advertised
+// by the Add Widget menu until they have a real renderer.
+export const RENDERABLE_DASHBOARD_WIDGET_TYPES = [
+  'news',
+  'candlestick-chart',
+  'portfolio-reconciliation',
+  'auto-trader',
+  'auto-trader-diagnostics',
+  'capital-allocation',
+  'orders-positions',
+  'learning-evidence',
+  'auto-trader-strategy-performance',
+  'auto-trader-excursions',
+  'auto-trader-execution-check',
+  'auto-trader-scout-positions',
+] as const satisfies readonly DashboardWidgetType[];
+
 export const DASHBOARD_WIDGET_GROUPS: {
   label: string;
   types: readonly DashboardWidgetType[];
@@ -51,14 +69,27 @@ export const DASHBOARD_WIDGET_GROUPS: {
     label: 'Auto Trader',
     types: [
       'auto-trader',
-      'auto-trader-diagnostics',
       'orders-positions',
       'auto-trader-execution-check',
       'capital-allocation',
-      'auto-trader-strategy-performance',
-      'learning-evidence',
       'auto-trader-excursions',
     ],
+  },
+  {
+    label: 'Strategy',
+    types: ['auto-trader-strategy-performance'],
+  },
+  {
+    label: 'Decision Funnel',
+    types: ['auto-trader-diagnostics'],
+  },
+  {
+    label: 'Learning',
+    types: ['learning-evidence'],
+  },
+  {
+    label: 'Scout',
+    types: ['auto-trader-scout-positions'],
   },
 ];
 

@@ -504,12 +504,18 @@ fn load_auto_trader_funnel_snapshot(database_path: &PathBuf) -> anyhow::Result<s
     for (window_name, duration) in WINDOW_MS {
         let start = now.saturating_sub(duration);
         let raw = connection.prepare(
-            "SELECT event_key,payload_json FROM auto_trader_audit_events WHERE timestamp_ms>=?1 AND timestamp_ms<=?2 AND stage<>?3 ORDER BY timestamp_ms,event_key LIMIT ?4"
-        )?.query_map(rusqlite::params![start, now, QUEUE_WATERMARK_STAGE, (MAX_EVENTS + 1) as i64], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            "SELECT payload_json FROM auto_trader_audit_events
+             WHERE timestamp_ms>=?1 AND timestamp_ms<=?2
+               AND stage IN (
+                   'decision', 'strategy_rejection', 'order_attempt',
+                   'order_rejection', 'entry', 'entry_fill', 'entry_status'
+               )
+             ORDER BY timestamp_ms,event_key LIMIT ?3"
+        )?.query_map(rusqlite::params![start, now, (MAX_EVENTS + 1) as i64], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let capped = raw.len() > MAX_EVENTS;
-        let events = raw.iter().take(MAX_EVENTS).filter_map(|(event_key, payload)| {
-            serde_json::from_str::<serde_json::Value>(payload).ok().map(|event| (event_key.as_str(), event))
+        let events = raw.iter().take(MAX_EVENTS).filter_map(|payload| {
+            serde_json::from_str::<serde_json::Value>(payload).ok()
         }).collect::<Vec<_>>();
         let mut opportunities = BTreeSet::new();
         let mut decisions = BTreeSet::new();
@@ -524,7 +530,7 @@ fn load_auto_trader_funnel_snapshot(database_path: &PathBuf) -> anyhow::Result<s
         let mut missing_order_identity = 0_u64;
         let mut missing_fill_identity = 0_u64;
         let mut missing_rejection_identity = 0_u64;
-        for (_event_key, event) in &events {
+        for event in &events {
             let stage = event["stage"].as_str().unwrap_or("");
             let decision_id = event["canonical_decision_id"].as_str().filter(|id| {
                 event["canonical_decision_identity_version"].as_u64() == Some(1)
