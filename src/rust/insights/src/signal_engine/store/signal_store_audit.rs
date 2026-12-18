@@ -1,3 +1,22 @@
+const MAX_ENTRY_AUDIT_DECISION_IDS: usize = 500;
+const MAX_ENTRY_AUDIT_DECISION_ID_BYTES: usize = 512;
+
+pub(super) fn parse_entry_audit_decision_ids(raw: &str) -> Result<Vec<String>> {
+    let mut decision_ids = Vec::with_capacity(MAX_ENTRY_AUDIT_DECISION_IDS.min(100));
+    for decision_id in raw.split(',').filter(|decision_id| !decision_id.is_empty()) {
+        if decision_id.len() > MAX_ENTRY_AUDIT_DECISION_ID_BYTES {
+            anyhow::bail!(
+                "entry audit decision ID exceeds {MAX_ENTRY_AUDIT_DECISION_ID_BYTES} bytes"
+            );
+        }
+        if decision_ids.len() == MAX_ENTRY_AUDIT_DECISION_IDS {
+            anyhow::bail!("entry audit lookup exceeds {MAX_ENTRY_AUDIT_DECISION_IDS} decision IDs");
+        }
+        decision_ids.push(decision_id.to_owned());
+    }
+    Ok(decision_ids)
+}
+
 fn decode_historical_audit_payloads(
     rows: impl Iterator<Item = rusqlite::Result<Vec<u8>>>,
 ) -> Result<HistoricalAuditReadOutput<Vec<serde_json::Value>>> {
@@ -18,6 +37,31 @@ fn decode_historical_audit_payloads(
         rows: row_count,
         payload_bytes,
     })
+}
+
+#[cfg(test)]
+mod entry_audit_decision_id_tests {
+    use super::*;
+
+    #[test]
+    fn entry_audit_decision_ids_are_bounded_before_owned_allocation() {
+        let accepted = std::iter::repeat_n("decision", MAX_ENTRY_AUDIT_DECISION_IDS)
+            .collect::<Vec<_>>()
+            .join(",");
+        let parsed = parse_entry_audit_decision_ids(&accepted).unwrap();
+        assert_eq!(parsed.len(), MAX_ENTRY_AUDIT_DECISION_IDS);
+
+        let too_many = format!("{accepted},decision");
+        assert!(parse_entry_audit_decision_ids(&too_many).is_err());
+        assert!(
+            parse_entry_audit_decision_ids(&"x".repeat(MAX_ENTRY_AUDIT_DECISION_ID_BYTES + 1))
+                .is_err()
+        );
+        assert_eq!(
+            parse_entry_audit_decision_ids("one,,two,").unwrap(),
+            ["one", "two"]
+        );
+    }
 }
 
 impl SignalStore {
@@ -1028,10 +1072,12 @@ mod decision_audit_window_tests {
         assert!(store.save_auto_trader_audit_batch(invalid).await.is_err());
         let mut invalid_record = events.clone();
         invalid_record.push(serde_json::json!({"stage":"decision"}));
-        assert!(store
-            .save_auto_trader_audit_batch(invalid_record)
-            .await
-            .is_err());
+        assert!(
+            store
+                .save_auto_trader_audit_batch(invalid_record)
+                .await
+                .is_err()
+        );
         store
             .save_auto_trader_audit_batch(events.clone())
             .await
@@ -1040,10 +1086,12 @@ mod decision_audit_window_tests {
         assert_eq!(audit_metrics["audit_write"]["events_enqueued"], 128);
         assert_eq!(audit_metrics["audit_write"]["events_acknowledged"], 128);
         assert_eq!(audit_metrics["audit_write"]["failed_attempts"], 0);
-        assert!(audit_metrics["audit_write"]["ack_latency_total_ns"]
-            .as_u64()
-            .unwrap_or_default()
-            > 0);
+        assert!(
+            audit_metrics["audit_write"]["ack_latency_total_ns"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+        );
 
         let page = store
             .load_auto_trader_audit_page(None, None, 128, Some("decision".to_owned()))

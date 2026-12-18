@@ -137,12 +137,17 @@ impl SignalStore {
                         let store = execution_audit_store.clone();
                         async move {
                             if let Some(decision_ids) = query.decision_ids {
-                                match store
-                                    .load_auto_trader_entry_audits(
-                                        decision_ids.split(',').map(str::to_owned).collect(),
-                                    )
-                                    .await
-                                {
+                                let decision_ids =
+                                    match parse_entry_audit_decision_ids(&decision_ids) {
+                                        Ok(decision_ids) => decision_ids,
+                                        Err(error) => {
+                                            return Err((
+                                                StatusCode::BAD_REQUEST,
+                                                error.to_string(),
+                                            ));
+                                        }
+                                    };
+                                match store.load_auto_trader_entry_audits(decision_ids).await {
                                     Ok(items) => Ok(Json(serde_json::json!({ "items": items }))),
                                     Err(error) => {
                                         Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))

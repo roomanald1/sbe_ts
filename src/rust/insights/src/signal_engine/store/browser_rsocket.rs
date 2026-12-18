@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use super::{
     AutoTraderFunnelDetailQuery, HistoricalAuditReadControl, SignalStore,
-    StrategySnapshotHistoryQuery, signal_ui_snapshot,
+    StrategySnapshotHistoryQuery, parse_entry_audit_decision_ids, signal_ui_snapshot,
 };
 
 #[derive(Deserialize)]
@@ -86,9 +86,18 @@ impl InsightsBrowserResponder {
             }
             ("GET", "/signals/auto-trader-execution-audit") => {
                 if let Some(decision_ids) = query.get("decision_ids") {
+                    let decision_ids = match parse_entry_audit_decision_ids(decision_ids) {
+                        Ok(decision_ids) => decision_ids,
+                        Err(error) => {
+                            return Ok(BrowserResponse {
+                                status: 400,
+                                body: serde_json::json!({"error": error.to_string()}),
+                            });
+                        }
+                    };
                     serde_json::json!({
                         "items": self.store.load_auto_trader_entry_audits(
-                            decision_ids.split(',').map(str::to_owned).collect(),
+                            decision_ids,
                         ).await?
                     })
                 } else {
