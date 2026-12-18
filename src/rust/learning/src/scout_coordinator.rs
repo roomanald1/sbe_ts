@@ -72,16 +72,8 @@ fn learning_snapshot_publish_due(
     delivery_pending || last_published_hash != Some(current_hash)
 }
 
-fn observation_only_scout_profile_snapshot() -> serde_json::Value {
-    serde_json::json!({
-        "profiles": [],
-        "scout_parameter_variants": [],
-        "walk_forward_evidence": {},
-        "context_walk_forward_coverage": {},
-        "structure_policies": [],
-        "structure_policy_assessments": [],
-        "structure_policy_assessments_truncated": false,
-    })
+fn should_publish_scout_profile_snapshot(observation_only: bool, baseline_published: bool) -> bool {
+    !observation_only || !baseline_published
 }
 
 fn ensure_candidate_receipt_source_event_column(
@@ -1239,6 +1231,12 @@ impl ScoutCoordinator {
             let mut publish_pending = true;
             let mut retry_delay = Duration::from_secs(5);
             let mut last_trader_snapshot_hash = None;
+            // Observation-only freezes policy adoption, but Scout workers
+            // still need the last persisted policy snapshot after a restart.
+            // Publish that baseline once to the replayable Scout update hub;
+            // later Learning state changes remain analysis-only until the
+            // mode is disabled.
+            let mut scout_baseline_published = false;
             loop {
                 if !publish_pending {
                     snapshot_publisher.state.state_updates.notified().await;
@@ -1256,7 +1254,8 @@ impl ScoutCoordinator {
                 let scout_snapshot =
                     serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null);
                 let observation_only = strategy::learning_observation_only_enabled();
-                if !observation_only {
+                if should_publish_scout_profile_snapshot(observation_only, scout_baseline_published)
+                {
                     for strategy in Strategy::all() {
                         snapshot_publisher.scout_updates.publish(
                             strategy,
@@ -1266,6 +1265,7 @@ impl ScoutCoordinator {
                             )),
                         );
                     }
+                    scout_baseline_published = true;
                 }
                 let unfiltered_bytes = serde_json::to_vec(&snapshot).map_or(0, |bytes| bytes.len());
                 let allowed_profile_ids = {
@@ -1293,12 +1293,12 @@ impl ScoutCoordinator {
                     )
                 {
                     eprintln!(
-                        "Publishing Learning decision snapshot to AutoTrader ({} bytes after symbol filtering, {} before; {})",
+                        "Notifying AutoTrader of persisted Learning profiles ({} bytes after symbol filtering, {} before; {})",
                         encoded.len(),
                         unfiltered_bytes,
                         snapshot_section_sizes(&snapshot)
                     );
-                    match strategy::request_learning_snapshot_push(
+                    match strategy::notify_learning_profile_updated(
                         &snapshot_publisher.auto_trader_rsocket_url,
                         &snapshot,
                     )
@@ -1308,7 +1308,9 @@ impl ScoutCoordinator {
                             last_trader_snapshot_hash = Some(snapshot_hash);
                         }
                         Err(error) => {
-                            eprintln!("Learning snapshot push to AutoTrader failed: {error:#}");
+                            eprintln!(
+                                "Learning profile notification to AutoTrader failed: {error:#}"
+                            );
                             delivery_succeeded = false;
                         }
                     }
@@ -2918,190 +2920,6 @@ impl ScoutCoordinator {
                 detail: Some(message),
             }),
         }
-    }
-
-    async fn profile_snapshot(&self) -> anyhow::Result<serde_json::Value> {
-        if strategy::learning_observation_only_enabled() {
-            return Ok(serde_json::json!({"profiles": []}));
-        }
-        let state = self.state.state.lock().await;
-        let profiles = state
-            .active_profiles
-            .values()
-            .filter(|profile| strategy::is_autotrader_symbol_allowed(&profile.symbol))
-            .map(serde_json::to_value)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(serde_json::json!({"profiles": profiles}))
-    }
-
-    async fn profile_snapshot_for(
-        &self,
-        symbols: Vec<String>,
-        strategies: Vec<String>,
-    ) -> anyhow::Result<serde_json::Value> {
-        if !self.enabled || strategy::learning_observation_only_enabled() {
-            return Ok(observation_only_scout_profile_snapshot());
-        }
-        anyhow::ensure!(
-            symbols.len() <= 512 && strategies.len() <= Strategy::all().count(),
-            "Learning profile snapshot request exceeds its bounds"
-        );
-        let state = self.state.state.lock().await;
-        let mut profiles = Vec::new();
-        let mut profile_symbols = std::collections::BTreeSet::new();
-        for symbol in symbols
-            .into_iter()
-            .filter(|symbol| strategy::is_autotrader_symbol_allowed(symbol))
-        {
-            profile_symbols.insert(symbol.clone());
-            for strategy_name in &strategies {
-                let Some(strategy) = Strategy::from_name(strategy_name) else {
-                    continue;
-                };
-                let request = serde_json::json!({
-                    "symbol": symbol,
-                    "strategy": strategy.as_str(),
-                    "strategy_candidate": false,
-                });
-                profiles.extend(
-                    selected_profiles(&state, &symbol, &request)?
-                        .into_iter()
-                        .map(serde_json::to_value)
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-            }
-        }
-        let scout_parameter_variants = crate::profiles::scout_parameter_variant_snapshots(&state)
-            .into_iter()
-            .filter(|variant| {
-                profile_symbols.contains(&variant.symbol)
-                    && strategies
-                        .iter()
-                        .any(|strategy| strategy == &variant.strategy)
-            })
-            .collect::<Vec<_>>();
-        let mut walk_forward_evidence =
-            crate::profiles::walk_forward_priority_snapshot(&state, crate::now_ms())
-                .into_iter()
-                .filter(|(key, _)| {
-                    profile_symbols.iter().any(|symbol| {
-                        strategies.iter().any(|strategy| {
-                            key == &format!("{symbol}|{strategy}")
-                                || key.starts_with(&format!("{symbol}|{strategy}|profile:"))
-                        })
-                    })
-                })
-                .collect::<BTreeMap<_, _>>();
-        // Include the requested coverage universe, including profiles that
-        // have never produced a Scout outcome. Those are actionable data gaps
-        // for the workers, not absent keys that look like completed coverage.
-        for symbol in &profile_symbols {
-            for strategy_name in &strategies {
-                if Strategy::from_name(strategy_name)
-                    .is_none_or(|strategy| strategy.is_legacy_composite())
-                {
-                    continue;
-                }
-                if !strategy::is_autotrader_symbol_allowed(symbol) {
-                    continue;
-                }
-                walk_forward_evidence
-                    .entry(format!("{symbol}|{strategy_name}"))
-                    .or_insert_with(|| {
-                        serde_json::json!({
-                            "sampleCount": 0,
-                            "effectiveSampleSize": 0.0,
-                            "lastSampleTimestampMs": 0,
-                            "freshnessStatus": "missing",
-                        })
-                    });
-                for profile in profiles.iter().filter(|profile| {
-                    profile["symbol"].as_str() == Some(symbol.as_str())
-                        && profile["strategy"].as_str() == Some(strategy_name.as_str())
-                }) {
-                    let Some(profile_id) = profile["profile_id"].as_str() else {
-                        continue;
-                    };
-                    walk_forward_evidence
-                        .entry(format!("{symbol}|{strategy_name}|profile:{profile_id}"))
-                        .or_insert_with(|| {
-                            serde_json::json!({
-                                "sampleCount": 0,
-                                "effectiveSampleSize": 0.0,
-                                "lastSampleTimestampMs": 0,
-                                "freshnessStatus": "missing",
-                            })
-                        });
-                }
-            }
-        }
-        let context_learning = serde_json::to_value(&state.context_learning)?;
-        let mut evidence_request_entries = state
-            .evidence_requests
-            .iter()
-            .filter(|(key, _)| {
-                let mut parts = key.split('|');
-                let request_symbol = parts.next();
-                let request_strategy = parts.next();
-                request_symbol.is_some_and(|symbol| profile_symbols.contains(symbol))
-                    && request_strategy.is_some_and(|strategy| {
-                        strategies.iter().any(|requested| requested == strategy)
-                    })
-            })
-            .collect::<Vec<_>>();
-        evidence_request_entries.sort_by(|left, right| left.0.cmp(right.0));
-        let evidence_request_rows = evidence_request_entries
-            .into_iter()
-            .take(MAX_CONTEXT_EVIDENCE_REQUEST_ROWS + 1)
-            .map(|(key, request)| {
-                Ok(serde_json::json!({
-                    "request_key": key,
-                    "request": serde_json::to_value(request)?,
-                }))
-            })
-            .collect::<Result<Vec<_>, serde_json::Error>>()?;
-        let context_walk_forward_coverage = context_walk_forward_coverage(
-            &context_learning,
-            &evidence_request_rows,
-            &walk_forward_evidence,
-            &profile_symbols,
-            &strategies,
-        );
-        drop(state);
-        let decision_snapshot =
-            crate::profiles::get_decision_snapshot(axum::extract::State(self.state.clone()))
-                .await
-                .0
-                .snapshot;
-        let structure_policies = decision_snapshot
-            .structure_policies
-            .into_iter()
-            .filter(|policy| {
-                profile_symbols.contains(&policy.symbol)
-                    && strategies
-                        .iter()
-                        .any(|strategy| strategy == &policy.strategy)
-            })
-            .collect::<Vec<_>>();
-        let structure_policy_assessments = decision_snapshot
-            .structure_policy_assessments
-            .into_iter()
-            .filter(|assessment| {
-                profile_symbols.contains(&assessment.symbol)
-                    && strategies
-                        .iter()
-                        .any(|strategy| strategy == &assessment.strategy)
-            })
-            .collect::<Vec<_>>();
-        Ok(serde_json::json!({
-            "profiles": profiles,
-            "scout_parameter_variants": scout_parameter_variants,
-            "walk_forward_evidence": walk_forward_evidence,
-            "context_walk_forward_coverage": context_walk_forward_coverage,
-            "structure_policies": structure_policies,
-            "structure_policy_assessments": structure_policy_assessments,
-            "structure_policy_assessments_truncated": decision_snapshot.structure_policy_assessments_truncated,
-        }))
     }
 
     async fn dispatch_route(
@@ -6507,33 +6325,6 @@ impl RSocket for CoordinatorResponder {
             ScoutCoordinatorRequest::LearningRoute(command) => {
                 ScoutCoordinatorResponse::LearningRoute(self.0.local_route(command).await?)
             }
-            ScoutCoordinatorRequest::ProfileSnapshot => {
-                ScoutCoordinatorResponse::ProfileSnapshot(self.0.profile_snapshot().await?)
-            }
-            ScoutCoordinatorRequest::ProfileSnapshotFor {
-                symbols,
-                strategies,
-            } => {
-                let observation_only = strategy::learning_observation_only_enabled();
-                let snapshot = self
-                    .0
-                    .profile_snapshot_for(symbols, strategies.clone())
-                    .await?;
-                if !observation_only {
-                    for strategy in strategies
-                        .iter()
-                        .filter_map(|name| Strategy::from_name(name))
-                    {
-                        self.0.scout_updates.publish(
-                            strategy,
-                            ScoutDataUpdate::Profiles(strategy_profile_snapshot(
-                                &snapshot, strategy,
-                            )),
-                        );
-                    }
-                }
-                ScoutCoordinatorResponse::ProfileSnapshot(snapshot)
-            }
             ScoutCoordinatorRequest::AssignmentResult(result) => {
                 let assignment_id = result.assignment_id.clone();
                 self.0
@@ -6664,22 +6455,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn observation_only_scout_snapshot_contains_no_execution_policy_feedback() {
-        let snapshot = observation_only_scout_profile_snapshot();
-        for field in [
-            "profiles",
-            "scout_parameter_variants",
-            "walk_forward_evidence",
-            "structure_policies",
-            "structure_policy_assessments",
-        ] {
-            let value = &snapshot[field];
-            assert!(
-                value.as_array().is_some_and(|array| array.is_empty())
-                    || value.as_object().is_some_and(|object| object.is_empty())
-            );
-        }
-        assert_eq!(snapshot["structure_policy_assessments_truncated"], false);
+    fn observation_only_publishes_the_persisted_scout_baseline_once_then_freezes_it() {
+        assert!(should_publish_scout_profile_snapshot(true, false));
+        assert!(!should_publish_scout_profile_snapshot(true, true));
+        assert!(should_publish_scout_profile_snapshot(false, true));
     }
     use crate::{LearningState, RegisteredProfile, variant_key};
     use std::path::PathBuf;
@@ -9119,44 +8898,6 @@ mod tests {
         assert!(parse_worker_endpoints("not-a-strategy=ws://worker:10200").is_err());
         assert!(parse_worker_endpoints("live-momentum=http://worker:10200").is_err());
         assert!(parse_worker_endpoints("live-momentum=ws://a:1;live-momentum=ws://b:2").is_err());
-    }
-
-    #[tokio::test]
-    async fn symbol_scoped_profile_snapshot_is_learning_owned_and_supplies_default_profiles() {
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: PathBuf::new(),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let coordinator =
-            ScoutCoordinator::new(service, "live-momentum=ws://127.0.0.1:1", Router::new())
-                .unwrap();
-        let snapshot = coordinator
-            .profile_snapshot_for(
-                vec!["DOGE-USDT".into(), "XMSTR-USDT".into()],
-                vec!["live-momentum".into()],
-            )
-            .await
-            .unwrap();
-        let profiles = snapshot["profiles"].as_array().unwrap();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0]["symbol"], "DOGE-USDT");
-        assert_eq!(profiles[0]["strategy"], "live-momentum");
-        assert_eq!(profiles[0]["version"], 0);
-        assert!(profiles[0]["parameters"].is_object());
-        assert!(
-            snapshot["structure_policies"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            snapshot["structure_policy_assessments"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(snapshot["structure_policy_assessments_truncated"], false);
     }
 
     #[test]

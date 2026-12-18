@@ -7,15 +7,13 @@ use std::sync::OnceLock;
 #[derive(Clone)]
 struct ServiceState {
     learning_rsocket_url: String,
-    insights_rsocket_url: String,
     strategy_outcomes_by_profile:
         Arc<std::sync::RwLock<BTreeMap<String, Vec<StrategyOutcomeProfileIndexEntry>>>>,
     portfolio_instances_by_group:
         Arc<std::sync::RwLock<BTreeMap<String, Vec<PortfolioInstanceEvidence>>>>,
     strategy_outcome_profile_index_ready: Arc<std::sync::atomic::AtomicBool>,
     live_scout_maximum_duration_ms: Arc<std::sync::RwLock<BTreeMap<String, u64>>>,
-    live_profile_snapshot_cache:
-        Arc<Mutex<BTreeMap<String, (std::time::Instant, serde_json::Value)>>>,
+    live_profile_snapshot_cache: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
     scout_outcomes_cache: Arc<Mutex<BTreeMap<String, (std::time::Instant, axum::body::Bytes)>>>,
     scout: ScoutState,
 }
@@ -279,18 +277,10 @@ fn estimate_live_scout_maximum_durations(activity: &serde_json::Value) -> BTreeM
 }
 
 fn schedule_scout_outbox_flush(service: &ServiceState) {
-    schedule_scout_outbox_flush_with(
-        service.scout.clone(),
-        service.learning_rsocket_url.clone(),
-        service.insights_rsocket_url.clone(),
-    );
+    schedule_scout_outbox_flush_with(service.scout.clone(), service.learning_rsocket_url.clone());
 }
 
-fn schedule_scout_outbox_flush_with(
-    scout: ScoutState,
-    learning_rsocket_url: String,
-    insights_rsocket_url: String,
-) {
+fn schedule_scout_outbox_flush_with(scout: ScoutState, learning_rsocket_url: String) {
     if scout
         .flush_scheduled
         .compare_exchange(
@@ -304,7 +294,7 @@ fn schedule_scout_outbox_flush_with(
         return;
     }
     tokio::spawn(async move {
-        let result = flush_scout_outbox(&scout, &learning_rsocket_url, &insights_rsocket_url).await;
+        let result = flush_scout_outbox(&scout, &learning_rsocket_url).await;
         scout
             .flush_scheduled
             .store(false, std::sync::atomic::Ordering::Release);
@@ -343,7 +333,7 @@ fn schedule_scout_outbox_flush_with(
         }
         let pending = !scout.data.lock().await.outbox.is_empty();
         if pending {
-            schedule_scout_outbox_flush_with(scout, learning_rsocket_url, insights_rsocket_url);
+            schedule_scout_outbox_flush_with(scout, learning_rsocket_url);
         }
     });
 }
@@ -363,7 +353,6 @@ pub(crate) fn strategy_worker_router_with_endpoints(
     strategy: strategies::Strategy,
     state_path: PathBuf,
     learning_rsocket_url: String,
-    insights_rsocket_url: String,
 ) -> Router {
     let auto_trader_rsocket_url = std::env::var("AUTO_TRADER_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://auto-trader:10006".into());
@@ -371,7 +360,6 @@ pub(crate) fn strategy_worker_router_with_endpoints(
         state_path,
         strategy,
         learning_rsocket_url,
-        insights_rsocket_url,
         auto_trader_rsocket_url,
     )
 }
@@ -518,7 +506,6 @@ pub async fn serve_scout_service_routes_for_test(
             config.state_path,
             strategy,
             config.learning_stream_url,
-            config.insights_rpc_url,
             "ws://127.0.0.1:1".into(),
         ),
         strategy,
@@ -701,6 +688,7 @@ fn import_partition_state(
             "scout_pending_samples",
             "scout_observation_results",
             "scout_active_audits",
+            "scout_learning_profiles",
         ],
     )
     .map_err(|(_, error)| anyhow::anyhow!(error))?;
@@ -736,15 +724,12 @@ fn json_has_strategy(value: &serde_json::Value, strategy: &str) -> bool {
 fn router_with_state(state_path: PathBuf, worker_strategy: strategies::Strategy) -> Router {
     let learning_rsocket_url =
         std::env::var("LEARNING_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10010".into());
-    let insights_rsocket_url =
-        std::env::var("INSIGHTS_RPC_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10007".into());
     let auto_trader_rsocket_url =
         std::env::var("AUTO_TRADER_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
     router_with_state_and_endpoints(
         state_path,
         worker_strategy,
         learning_rsocket_url,
-        insights_rsocket_url,
         auto_trader_rsocket_url,
     )
 }
@@ -753,9 +738,11 @@ fn router_with_state_and_endpoints(
     state_path: PathBuf,
     worker_strategy: strategies::Strategy,
     learning_rsocket_url: String,
-    insights_rsocket_url: String,
     auto_trader_rsocket_url: String,
 ) -> Router {
+    if let Err(error) = retire_scout_source_history(&state_path) {
+        eprintln!("WARN Could not retire obsolete Scout source-history storage: {error}");
+    }
     let mut persisted = load_scout_state(&state_path).unwrap_or_default();
     let recovered_observations = recover_active_scout_observations(&mut persisted, scout_now_ms());
     if !recovered_observations.is_empty() {
@@ -794,6 +781,7 @@ fn router_with_state_and_endpoints(
     }
     let strategy_outcomes_by_profile = Arc::clone(&persisted.strategy_outcomes_by_profile);
     let portfolio_instances_by_group = Arc::clone(&persisted.portfolio_instances_by_group);
+    let persisted_learning_profiles = persisted.scout_learning_profiles.clone();
     let startup_observation_symbols = persisted.scout_market_observations.values()
         .filter(|observer| !observer.observation_complete)
         .filter_map(|observer| observer.registration["symbol"].as_str().map(str::to_owned))
@@ -809,7 +797,6 @@ fn router_with_state_and_endpoints(
     // failure, even if no new Scout observations arrive.
     let retry_scout = scout.clone();
     let retry_learning_rsocket_url = learning_rsocket_url.clone();
-    let retry_insights_rsocket_url = insights_rsocket_url.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -838,7 +825,6 @@ fn router_with_state_and_endpoints(
                 schedule_scout_outbox_flush_with(
                     retry_scout.clone(),
                     retry_learning_rsocket_url.clone(),
-                    retry_insights_rsocket_url.clone(),
                 );
             }
         }
@@ -877,12 +863,11 @@ fn router_with_state_and_endpoints(
     });
     let service = ServiceState {
         learning_rsocket_url,
-        insights_rsocket_url,
         strategy_outcomes_by_profile,
         portfolio_instances_by_group,
         strategy_outcome_profile_index_ready,
         live_scout_maximum_duration_ms,
-        live_profile_snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        live_profile_snapshot_cache: Arc::new(Mutex::new(persisted_learning_profiles)),
         scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
         scout,
     };
@@ -1005,9 +990,7 @@ async fn cache_learning_snapshot(
                 }),
         )
         .collect::<BTreeSet<_>>();
-    let now = std::time::Instant::now();
-    let mut cache = service.live_profile_snapshot_cache.lock().await;
-    cache.clear();
+    let mut scoped_snapshots = BTreeMap::new();
     for symbol in symbols {
         let structure_policy_scope = structure_policy_snapshot_for_symbol(&snapshot, &symbol);
         let scoped = serde_json::json!({
@@ -1018,15 +1001,116 @@ async fn cache_learning_snapshot(
             "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
             "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
         });
-        cache.insert(symbol, (now, scoped));
+        let mut scoped = scoped;
+        strip_scout_historical_paths(&mut scoped);
+        scoped_snapshots.insert(symbol, scoped);
     }
-    while cache.len() > 512 {
-        let Some(key) = cache.keys().next().cloned() else {
+    while scoped_snapshots.len() > 512 {
+        let Some(key) = scoped_snapshots.keys().next().cloned() else {
             break;
         };
-        cache.remove(&key);
+        scoped_snapshots.remove(&key);
     }
+    let encoded_bytes = serde_json::to_vec(&scoped_snapshots)
+        .map(|encoded| encoded.len())
+        .unwrap_or(usize::MAX);
+    if encoded_bytes > 64 * 1024 * 1024 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "persisted Learning profile snapshot exceeds 64 MiB".into(),
+        ));
+    }
+    {
+        let mut state = service.scout.data.lock().await;
+        if let Err(message) = validate_scout_learning_profile_versions(
+            &state.scout_learning_profiles,
+            &scoped_snapshots,
+        ) {
+            return Err((StatusCode::CONFLICT, message));
+        }
+        let previous = std::mem::replace(
+            &mut state.scout_learning_profiles,
+            scoped_snapshots.clone(),
+        );
+        if let Err((status, message)) =
+            persist_scout_state(&service.scout.path, &state, &["scout_learning_profiles"])
+        {
+            state.scout_learning_profiles = previous;
+            return Err((status, message));
+        }
+    }
+    let mut cache = service.live_profile_snapshot_cache.lock().await;
+    *cache = scoped_snapshots;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn validate_scout_learning_profile_versions(
+    previous: &BTreeMap<String, serde_json::Value>,
+    incoming: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    let mut previous_profiles = BTreeMap::new();
+    for snapshot in previous.values() {
+        for profile in snapshot["profiles"].as_array().into_iter().flatten() {
+            let profile: strategies::StrategyProfile = serde_json::from_value(profile.clone())
+                .map_err(|error| format!("stored Scout Learning profile is invalid: {error}"))?;
+            previous_profiles.insert(
+                (profile.symbol.clone(), profile.strategy.clone()),
+                profile,
+            );
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    for (symbol, snapshot) in incoming {
+        if !strategies::is_autotrader_symbol_allowed(symbol) {
+            return Err(format!("Learning profile snapshot contains disallowed symbol {symbol}"));
+        }
+        let profiles = snapshot["profiles"]
+            .as_array()
+            .ok_or_else(|| format!("Learning profile snapshot omitted profiles for {symbol}"))?;
+        for value in profiles {
+            let profile: strategies::StrategyProfile = serde_json::from_value(value.clone())
+                .map_err(|error| format!("Learning profile for {symbol} is invalid: {error}"))?;
+            let Some(kind) = strategies::Strategy::from_name(&profile.strategy) else {
+                return Err(format!("Learning profile has unknown strategy {}", profile.strategy));
+            };
+            if profile.symbol != *symbol
+                || profile.parameters.values().any(|value| !value.is_finite())
+                || strategies::profile_id(&profile.symbol, &profile.strategy, &profile.parameters)
+                    != profile.profile_id
+                || profile.parameters.len() != kind.parameter_specs().len()
+            {
+                return Err(format!("Learning profile identity or parameters are invalid for {symbol}"));
+            }
+            for spec in kind.parameter_specs() {
+                let Some(value) = profile.parameters.get(spec.key.as_str()) else {
+                    return Err(format!("Learning profile is missing parameter {}", spec.key.as_str()));
+                };
+                let steps = (*value - spec.min) / spec.step;
+                if !spec.step.is_finite()
+                    || spec.step <= 0.0
+                    || *value < spec.min
+                    || *value > spec.max
+                    || (steps.round() - steps).abs() > 1e-6
+                {
+                    return Err(format!("Learning profile parameter {} is outside its valid range", spec.key.as_str()));
+                }
+            }
+            let key = (profile.symbol.clone(), profile.strategy.clone());
+            if !seen.insert(key.clone()) {
+                return Err(format!("Learning profile snapshot duplicates {}:{}", key.0, key.1));
+            }
+            if let Some(previous) = previous_profiles.get(&key) {
+                if profile.version < previous.version
+                    || (profile.version == previous.version
+                        && profile.profile_id != previous.profile_id)
+                {
+                    return Err(format!("Learning profile version is stale or reused for {}:{}", key.0, key.1));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn get_scout_status(State(service): State<ServiceState>) -> Json<ScoutStatus> {
@@ -2760,12 +2844,10 @@ mod live_thesis_failure_replay_tests {
 }
 
 async fn cached_learning_profile_snapshot(service: &ServiceState) -> serde_json::Value {
-    let now = std::time::Instant::now();
-    let mut cache = service.live_profile_snapshot_cache.lock().await;
-    cache.retain(|_, (updated_at, _)| {
-        now.duration_since(*updated_at) < std::time::Duration::from_secs(24 * 60 * 60)
-    });
-    merge_cached_learning_profile_snapshots(cache.values().map(|(_, snapshot)| snapshot))
+    // These are the last validated persisted profiles, not a freshness cache.
+    // Learning outages must not silently reset Scout policy after a TTL.
+    let cache = service.live_profile_snapshot_cache.lock().await;
+    merge_cached_learning_profile_snapshots(cache.values())
 }
 
 fn merge_cached_learning_profile_snapshots<'a>(
@@ -2982,57 +3064,11 @@ async fn receive_live_scout_inputs(
                 .map(str::to_owned)
         })
         .collect::<BTreeSet<_>>();
-    let missing = {
-        let mut cache = service.live_profile_snapshot_cache.lock().await;
-        cache.retain(|_, (updated_at, _)| {
-            updated_at.elapsed() < std::time::Duration::from_secs(24 * 60 * 60)
-        });
-        symbols
-            .iter()
-            .filter(|symbol| !cache.contains_key(*symbol))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    if !missing.is_empty() {
-        let response = strategies::request_scout_profile_snapshot_for(
-            &service.learning_rsocket_url,
-            missing.clone(),
-            configuration.strategies.clone(),
-        )
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
-        let profiles = response["profiles"].as_array().cloned().unwrap_or_default();
-        let variants = response["scout_parameter_variants"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let evidence = response["walk_forward_evidence"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let mut cache = service.live_profile_snapshot_cache.lock().await;
-        for symbol in missing {
-            let structure_policy_scope = structure_policy_snapshot_for_symbol(&response, &symbol);
-            let scoped = serde_json::json!({
-                "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
-                "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
-                "walk_forward_evidence": evidence.iter().filter(|(key, _)| key.starts_with(&format!("{symbol}|"))).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>(),
-                "structure_policies": structure_policy_scope["structure_policies"],
-                "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
-                "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
-            });
-            if cache.len() >= 512 && !cache.contains_key(&symbol) {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, (updated_at, _))| *updated_at)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(symbol, (std::time::Instant::now(), scoped));
-        }
-    }
+    // Learning profile state is delivered asynchronously over the Scout
+    // update stream and cached by `cache_learning_snapshot`. A cache miss is
+    // deliberately represented by an empty local snapshot rather than a
+    // synchronous Learning request: Scout evaluation must remain available
+    // while Learning is stopped, restarting, or processing a backlog.
     let snapshot = cached_learning_profile_snapshot(&service).await;
     let structure_policies = snapshot["structure_policies"]
         .as_array()
@@ -4014,63 +4050,9 @@ async fn receive_dated_carry_scout_inputs(
     }
     schedule_scout_outbox_flush(&service);
 
-    let profile_symbols = candidates
-        .iter()
-        .filter(|candidate| candidate.eligible)
-        .filter_map(|candidate| dated_carry_profile_symbol(&candidate.spot_symbol))
-        .collect::<BTreeSet<_>>();
-    let missing = {
-        let mut cache = service.live_profile_snapshot_cache.lock().await;
-        cache.retain(|_, (updated_at, _)| {
-            updated_at.elapsed() < std::time::Duration::from_secs(24 * 60 * 60)
-        });
-        profile_symbols
-            .iter()
-            .filter(|symbol| !cache.contains_key(*symbol))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    if !missing.is_empty() {
-        let response = strategies::request_scout_profile_snapshot_for(
-            &service.learning_rsocket_url,
-            missing.clone(),
-            vec!["dated-futures-carry".into()],
-        )
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-        let profiles = response["profiles"].as_array().cloned().unwrap_or_default();
-        let variants = response["scout_parameter_variants"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let evidence = response["walk_forward_evidence"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        let mut cache = service.live_profile_snapshot_cache.lock().await;
-        for symbol in missing {
-            let structure_policy_scope = structure_policy_snapshot_for_symbol(&response, &symbol);
-            let scoped = serde_json::json!({
-                "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
-                "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
-                "walk_forward_evidence": evidence.iter().filter(|(key, _)| key.starts_with(&format!("{symbol}|"))).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>(),
-                "structure_policies": structure_policy_scope["structure_policies"],
-                "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
-                "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
-            });
-            if cache.len() >= 512 && !cache.contains_key(&symbol) {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, (updated_at, _))| *updated_at)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(symbol, (std::time::Instant::now(), scoped));
-        }
-    }
-
+    // Use only snapshots already delivered through the Learning update
+    // stream. Missing profile data must not turn a live dated-carry request
+    // into a synchronous dependency on Learning.
     let snapshot = cached_learning_profile_snapshot(&service).await;
     let profiles = snapshot
         .get("profiles")
@@ -5854,19 +5836,8 @@ fn persist_scout_state(
     }
     let mut connection = rusqlite::Connection::open(path)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    // Retire the append-only duplicate of Scout records left by older builds.
-    // It contains only historical research/source replay and is not consulted
-    // by live state recovery. Drop its triggers first so normal record writes
-    // cannot continue to duplicate payloads during migration.
     connection.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\
-         DROP TRIGGER IF EXISTS scout_source_history_insert;\
-         DROP TRIGGER IF EXISTS scout_source_history_update;\
-         DROP TRIGGER IF EXISTS scout_source_history_delete;\
-         DROP TRIGGER IF EXISTS scout_source_history_events_no_update;\
-         DROP TRIGGER IF EXISTS scout_source_history_events_no_delete;\
-         DROP TABLE IF EXISTS scout_source_history_events;\
-         DROP TABLE IF EXISTS scout_source_history_metadata;\
          CREATE TABLE IF NOT EXISTS scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
          CREATE INDEX IF NOT EXISTS scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
          CREATE INDEX IF NOT EXISTS scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';\
@@ -5909,6 +5880,38 @@ fn persist_scout_state(
     tx.commit()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(())
+}
+
+/// Removes the append-only duplicate of Scout records from older worker
+/// databases exactly once during worker startup. It contains historical
+/// research/source replay only; current operational records, outbox receipts,
+/// and active Scout state remain in `scout_records`.
+fn retire_scout_source_history(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let connection = rusqlite::Connection::open(path).map_err(|error| error.to_string())?;
+    connection
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\
+             DROP TRIGGER IF EXISTS scout_source_history_insert;\
+             DROP TRIGGER IF EXISTS scout_source_history_update;\
+             DROP TRIGGER IF EXISTS scout_source_history_delete;\
+             DROP TRIGGER IF EXISTS scout_source_history_events_no_update;\
+             DROP TRIGGER IF EXISTS scout_source_history_events_no_delete;\
+             DROP TABLE IF EXISTS scout_source_history_events;\
+             DROP TABLE IF EXISTS scout_source_history_metadata;\
+             CREATE TABLE IF NOT EXISTS scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
+             CREATE INDEX IF NOT EXISTS scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
+             CREATE INDEX IF NOT EXISTS scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';\
+             CREATE INDEX IF NOT EXISTS scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';\
+             CREATE TABLE IF NOT EXISTS scout_configuration (id INTEGER PRIMARY KEY CHECK(id=1), strategies TEXT NOT NULL, max_active_samples INTEGER NOT NULL, max_active_positions INTEGER NOT NULL, max_sample_notional REAL NOT NULL, stop_loss_percent REAL NOT NULL, take_profit_percent REAL NOT NULL);\
+             CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);",
+        )
+        .map_err(|error| error.to_string())
 }
 
 fn sync_outbox_delta(
@@ -6111,6 +6114,7 @@ fn scout_state_section(
         "scout_pending_samples" => serde_json::to_value(&state.scout_pending_samples),
         "scout_observation_results" => serde_json::to_value(&state.scout_observation_results),
         "scout_active_audits" => serde_json::to_value(&state.scout_active_audits),
+        "scout_learning_profiles" => serde_json::to_value(&state.scout_learning_profiles),
         _ if section.starts_with("scout_plan_results@") => {
             let key = section
                 .split_once('@')
@@ -6353,6 +6357,18 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
             decode_scout_path_free(payload)
         })?;
     state.scout_active_audits = load_recent_active_audits(&connection)?;
+    let learning_profiles = load_scout_collection(
+        &connection,
+        "scout_learning_profiles",
+        |_, payload| decode_scout_path_free(payload),
+    )?;
+    if let Err(error) =
+        validate_scout_learning_profile_versions(&BTreeMap::new(), &learning_profiles)
+    {
+        eprintln!("WARN ignoring invalid persisted Scout Learning profiles: {error}");
+    } else {
+        state.scout_learning_profiles = learning_profiles;
+    }
     trim_active_scout_audits(&mut state);
     drop(connection);
     if legacy_outbox_paths_found {
@@ -6389,6 +6405,48 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
 #[cfg(all(test, target_os = "linux"))]
 mod scout_state_startup_tests {
     use super::*;
+
+    #[test]
+    fn persisted_scout_profiles_reject_stale_or_invalid_versions() {
+        let kind = strategies::Strategy::LiveMomentum;
+        let parameters = kind
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key, spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let profile = |version| {
+            serde_json::json!({
+                "symbol":"BTC-USDT",
+                "strategy":kind.as_str(),
+                "version":version,
+                "profile_id":strategies::profile_id("BTC-USDT", kind.as_str(), &parameters),
+                "parameters":parameters,
+                "learning_samples":0,
+                "positive_samples":0,
+                "realized_pnl":0.0
+            })
+        };
+        let prior = BTreeMap::from([(
+            "BTC-USDT".to_owned(),
+            serde_json::json!({"profiles":[profile(4)]}),
+        )]);
+        let fresh = BTreeMap::from([(
+            "BTC-USDT".to_owned(),
+            serde_json::json!({"profiles":[profile(5)]}),
+        )]);
+        let stale = BTreeMap::from([(
+            "BTC-USDT".to_owned(),
+            serde_json::json!({"profiles":[profile(3)]}),
+        )]);
+        assert!(validate_scout_learning_profile_versions(&prior, &fresh).is_ok());
+        assert!(validate_scout_learning_profile_versions(&prior, &stale).is_err());
+
+        let invalid = BTreeMap::from([(
+            "BTC-USDT".to_owned(),
+            serde_json::json!({"profiles":[{"symbol":"BTC-USDT","strategy":"live-momentum","version":6,"profile_id":"wrong","parameters":parameters}]}),
+        )]);
+        assert!(validate_scout_learning_profile_versions(&prior, &invalid).is_err());
+    }
 
     fn thread_read_chars() -> u64 {
         std::fs::read_to_string("/proc/thread-self/io")
@@ -6467,6 +6525,7 @@ mod scout_state_startup_tests {
             "audit-1".to_owned(),
             vec![serde_json::json!({"source_record_id":"record-1","mfe_percent":1.2,"quote_path":[1,2]})],
         );
+        retire_scout_source_history(&path).expect("startup retires legacy source history");
         persist_scout_state(&path, &state, &["scout_active_audits"])
             .expect("persist path-free runtime state");
 
@@ -6928,6 +6987,7 @@ fn load_scout_state_value(path: &std::path::Path) -> anyhow::Result<serde_json::
         "scout_pending_samples",
         "scout_observation_results",
         "scout_active_audits",
+        "scout_learning_profiles",
     ] {
         let mut statement = connection.prepare(
             "SELECT record_key, payload FROM scout_records WHERE collection=?1 ORDER BY record_key",
@@ -7304,57 +7364,6 @@ mod rev_sfp_assignment_delivery_tests {
         }
     }
 
-    #[derive(Clone)]
-    struct LearningSnapshotResponder;
-
-    #[rsocket_rust::async_trait]
-    impl RSocket for LearningSnapshotResponder {
-        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("test Learning endpoint requires request-response")
-        }
-
-        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("test Learning endpoint requires request-response")
-        }
-
-        async fn request_response(
-            &self,
-            request: Payload,
-        ) -> rsocket_rust::Result<Option<Payload>> {
-            let envelope: strategies::ScoutCoordinatorRequest =
-                serde_json::from_slice(request.data().expect("Strategy route sends request data"))
-                    .expect("Strategy sends the typed Learning coordinator envelope");
-            if !matches!(
-                envelope,
-                strategies::ScoutCoordinatorRequest::ProfileSnapshotFor { .. }
-            ) {
-                anyhow::bail!("expected Learning profile-snapshot request")
-            }
-            let response = strategies::ScoutCoordinatorResponse::ProfileSnapshot(json!({
-                "profiles": [],
-                "scout_parameter_variants": [],
-                "walk_forward_evidence": {},
-                "structure_policies": []
-            }));
-            Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response).expect("serialize profile snapshot"))
-                    .build(),
-            ))
-        }
-
-        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn request_channel(
-            &self,
-            requests: Flux<rsocket_rust::Result<Payload>>,
-        ) -> Flux<rsocket_rust::Result<Payload>> {
-            requests
-        }
-    }
-
     fn source_rev_sfp_audit(now_ms: u64) -> serde_json::Value {
         let parameters = BTreeMap::from([("lookback_bars".to_owned(), 20.0)]);
         let parameters_hash = strategies::StructureAttribution::parameters_sha256_for(&parameters);
@@ -7477,7 +7486,7 @@ mod rev_sfp_assignment_delivery_tests {
     }
 
     #[tokio::test]
-    async fn production_scout_plan_delivers_and_persists_exact_rev_sfp_assignment_receipts() {
+    async fn production_scout_plan_delivers_exact_rev_sfp_assignments_without_learning() {
         let _environment_lock = AUTO_TRADER_ENDPOINT_ENV_LOCK
             .lock()
             .expect("AutoTrader endpoint environment lock");
@@ -7505,23 +7514,10 @@ mod rev_sfp_assignment_delivery_tests {
 
         let endpoint = format!("ws://{address}");
         let _endpoint_override = AutoTraderEndpointOverride::set(&endpoint);
-        let learning_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind local Learning route endpoint");
-        let learning_address = learning_listener
-            .local_addr()
-            .expect("local Learning endpoint address");
-        drop(learning_listener);
-        let learning_server = RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(learning_address.to_string()))
-            .acceptor(Box::new(move |_setup, _socket| {
-                Ok(Box::new(LearningSnapshotResponder))
-            }))
-            .serve();
-        let learning_server_task = tokio::spawn(async move { learning_server.await });
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Learning is intentionally unreachable here: the production request
+        // must use only the current stream-delivered snapshot cache.
         let _learning_endpoint_override =
-            LearningEndpointOverride::set(&format!("ws://{learning_address}"));
+            LearningEndpointOverride::set("ws://127.0.0.1:1");
         let state_path = std::env::temp_dir().join(format!(
             "strategy-revsfp-delivery-{}-{}.sqlite",
             std::process::id(),
@@ -7725,7 +7721,6 @@ mod rev_sfp_assignment_delivery_tests {
         }
 
         server_task.abort();
-        learning_server_task.abort();
         let _ = std::fs::remove_file(&state_path);
         let _ = std::fs::remove_file(state_path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(state_path.with_extension("sqlite-shm"));
@@ -7735,7 +7730,6 @@ mod rev_sfp_assignment_delivery_tests {
 async fn flush_scout_outbox(
     scout: &ScoutState,
     learning_rsocket_url: &str,
-    _insights_rsocket_url: &str,
 ) -> Result<(), (StatusCode, String)> {
     let _flush = scout.flush_lock.lock().await;
     prioritize_learning_outbox(scout).await?;

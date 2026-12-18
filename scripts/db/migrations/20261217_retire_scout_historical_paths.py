@@ -185,6 +185,7 @@ def rebuild_database(database: Path) -> dict[str, Any]:
             collections = [
                 "seen", "pairs", "outbox", "scout_sample_at_ms", "scout_sample_active_scenarios",
                 "scout_plan_profiles", "scout_pending_samples", "scout_observation_results",
+                "scout_learning_profiles",
             ]
             for collection in collections:
                 rows = source.execute(

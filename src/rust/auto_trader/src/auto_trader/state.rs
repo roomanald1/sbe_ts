@@ -182,7 +182,11 @@ fn bound_latest_strategy_signals(
 
 const DECISION_AUDIT_QUEUE_CAPACITY: usize = 16_384;
 const EXECUTION_AUDIT_QUEUE_CAPACITY: usize = 4_096;
-const DECISION_AUDIT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
+// The audit path is asynchronous and must absorb short Insights writer stalls.
+// At the observed ~29 decisions/s and roughly 10 KiB per queued decision, the
+// former 8 MiB budget filled in under half a minute. Keep this explicitly
+// bounded while allowing roughly 100 seconds of that measured burst rate.
+const DECISION_AUDIT_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const EXECUTION_AUDIT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const AUDIT_LOSS_HISTORY_CAPACITY: usize = 65_536;
 
@@ -693,6 +697,31 @@ mod audit_queue_tests {
         assert_eq!(queue.enqueue(second), AuditEnqueueResult::Queued);
         assert_eq!(queue.depth(), 2);
         assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn decision_audit_queue_absorbs_measured_backlog_within_its_bounded_byte_budget() {
+        const EVENT_COUNT: usize = 2_000;
+        let queue = AuditQueue::new(
+            DECISION_AUDIT_QUEUE_CAPACITY,
+            DECISION_AUDIT_QUEUE_MAX_BYTES,
+        );
+        for index in 0..EVENT_COUNT {
+            let payload = serde_json::json!({
+                "decision_id": format!("decision:v1:backlog-{index}"),
+                "stage": "decision",
+                "status": "rejected",
+                "symbol": "BTC-USDT",
+                "timestamp": 1_800_000_000_000_u64 + index as u64,
+                "detail": "x".repeat(10_000),
+            });
+            assert_eq!(queue.enqueue(payload), AuditEnqueueResult::Queued);
+        }
+
+        assert_eq!(queue.depth(), EVENT_COUNT);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+        assert!(queue.estimated_bytes() > 8 * 1024 * 1024);
+        assert!(queue.estimated_bytes() <= DECISION_AUDIT_QUEUE_MAX_BYTES);
     }
 
     #[tokio::test]

@@ -3397,7 +3397,7 @@ mod signal_ingestion_tests {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
 
-        // Prime four allowed production symbols with bounded historical paths.
+        // Prime bounded in-memory live signal features for four allowed symbols.
         // Measured events use a controlled clock shared with AutoTrader so
         // source timestamps and decision-time freshness remain reproducible.
         let symbols = ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT"];

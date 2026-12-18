@@ -23,6 +23,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn latest_learning_profile_snapshot_recovers_from_scout_database() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-learning-profile-recovery-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let mut state = PersistedState::default();
+        state.scout_learning_profiles.insert(
+            "BTC-USDT".into(),
+            serde_json::json!({
+                "profiles":[{"profile_id":"profile-7","version":7}],
+                "scout_parameter_variants":[],
+                "walk_forward_evidence":{},
+                "structure_policies":[],
+                "quote_path":[{"timestamp_ms":1,"price":100.0}]
+            }),
+        );
+        persist_scout_state(&path, &state, &["scout_learning_profiles"])
+            .expect("persist current Learning policy snapshot");
+
+        let recovered = load_scout_state(&path).expect("recover policy snapshot after restart");
+        assert_eq!(
+            recovered.scout_learning_profiles["BTC-USDT"]["profiles"][0]["profile_id"],
+            "profile-7"
+        );
+        assert_eq!(
+            recovered.scout_learning_profiles["BTC-USDT"]["profiles"][0]["version"],
+            7
+        );
+        assert!(
+            recovered.scout_learning_profiles["BTC-USDT"]
+                .get("quote_path")
+                .is_none()
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let database_path = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            let _ = std::fs::remove_file(database_path);
+        }
+    }
+
+    #[test]
     fn scout_instance_cache_stays_bounded_without_dropping_database_rows() {
         let path = std::env::temp_dir().join(format!(
             "scout-instance-cache-bound-{}-{}.sqlite",
@@ -412,7 +453,7 @@ mod tests {
         let server = tokio::spawn(async move { server.await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(
-            flush_scout_outbox(&scout, &format!("ws://{address}"), "ws://127.0.0.1:10005",)
+            flush_scout_outbox(&scout, &format!("ws://{address}"))
                 .await
                 .is_err()
         );
@@ -557,7 +598,7 @@ mod tests {
         let server = tokio::spawn(async move { server.await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        flush_scout_outbox(&scout, &format!("ws://{address}"), "ws://127.0.0.1:1")
+        flush_scout_outbox(&scout, &format!("ws://{address}"))
             .await
             .unwrap();
         assert_eq!(delivered.load(Ordering::SeqCst), 1);

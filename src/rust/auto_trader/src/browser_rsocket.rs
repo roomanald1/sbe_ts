@@ -9,7 +9,7 @@ use rsocket_rust::prelude::*;
 use rsocket_rust_transport_websocket::WebsocketServerTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use std::pin::Pin;
+use std::{pin::Pin, time::Duration};
 use tower::ServiceExt;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -47,29 +47,31 @@ impl RSocket for AutoTraderResponder {
         bail!("AutoTrader accepts application calls using request-response only")
     }
 
-    async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
-        bail!("AutoTrader requires request-response so callers receive the result")
+    async fn fire_and_forget(&self, request: Payload) -> anyhow::Result<()> {
+        let bytes = request.data().context("empty AutoTrader notification")?;
+        let notification: strategy::LearningProfileUpdated =
+            serde_json::from_slice(bytes).context("invalid Learning profile notification")?;
+        anyhow::ensure!(
+            notification.is_valid(),
+            "invalid Learning profile identities/versions"
+        );
+        let socket_api = self
+            .1
+            .clone()
+            .context("AutoTrader Learning profile handler is unavailable")?;
+        tokio::spawn(async move {
+            if let Err(error) = refresh_learning_snapshot(socket_api, Some(notification)).await {
+                ::auto_trader::service_log!(
+                    "WARN",
+                    "Asynchronous Learning profile refresh did not complete: {error:#}"
+                );
+            }
+        });
+        Ok(())
     }
 
     async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
         let bytes = request.data().context("empty AutoTrader route request")?;
-        if let Some(snapshot) = strategy::decode_learning_snapshot_payload(bytes)? {
-            let response = match &self.1 {
-                Some(socket_api) => {
-                    socket_api.apply_learning_snapshot(snapshot).await;
-                    strategy::LiveStrategySocketResponse::LearningSnapshotApplied
-                }
-                None => strategy::LiveStrategySocketResponse::Rejected {
-                    status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                    detail: "AutoTrader learning snapshot handler is unavailable".into(),
-                },
-            };
-            return Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response)?)
-                    .build(),
-            ));
-        }
         // Live Strategy reports are the highest-volume request-response path.
         // Decode them directly from the input slice so this path avoids first
         // allocating a generic JSON tree and then deep-cloning it for a second
@@ -167,6 +169,80 @@ impl RSocket for AutoTraderResponder {
     }
 }
 
+/// Cold-path, event-triggered fetch of the latest persisted Learning snapshot.
+/// Startup calls this once to recover notifications missed while AutoTrader was
+/// offline; profile-update RSocket events call it on demand during operation.
+pub(crate) async fn refresh_learning_snapshot(
+    socket_api: ::auto_trader::auto_trader::AutoTraderSocketApi,
+    notification: Option<strategy::LearningProfileUpdated>,
+) -> anyhow::Result<()> {
+    let retry_delays = [
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+    ];
+    let mut last_error = None;
+    let mut attempt = 0usize;
+    loop {
+        if notification.is_none() && attempt >= retry_delays.len() {
+            break;
+        }
+        let delay = retry_delays[attempt.min(retry_delays.len() - 1)];
+        attempt = attempt.saturating_add(1);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let response = ::auto_trader::service_rpc::learning_request(
+            strategy::ScoutWorkerHttpMethod::Get,
+            "/decision-snapshot",
+            None,
+        )
+        .await;
+        match response {
+            Ok(response) if (200..300).contains(&response.status) => {
+                match serde_json::from_value::<strategy::LearnedProfileSnapshot>(response.body) {
+                    Ok(snapshot) => {
+                        if notification.as_ref().is_some_and(|notification| {
+                            !snapshot_satisfies_notification(notification, &snapshot)
+                        }) {
+                            last_error = Some(anyhow::anyhow!(
+                                "persisted Learning snapshot is behind its profile notification"
+                            ));
+                            continue;
+                        }
+                        socket_api.apply_learning_snapshot(snapshot).await;
+                        return Ok(());
+                    }
+                    Err(error) => last_error = Some(anyhow::Error::from(error)),
+                }
+            }
+            Ok(response) => {
+                last_error = Some(anyhow::anyhow!(
+                    "Learning decision snapshot returned HTTP {}",
+                    response.status
+                ));
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!("Learning snapshot refresh was not attempted")))
+}
+
+fn snapshot_satisfies_notification(
+    notification: &strategy::LearningProfileUpdated,
+    snapshot: &strategy::LearnedProfileSnapshot,
+) -> bool {
+    notification.profiles.iter().all(|expected| {
+        snapshot.profiles.iter().any(|profile| {
+            profile.profile_id == expected.profile_id && profile.version >= expected.version
+        })
+    })
+}
+
 async fn dispatch_live_strategy_request(
     socket_api: &Option<::auto_trader::auto_trader::AutoTraderSocketApi>,
     socket_request: strategy::LiveStrategySocketRequest,
@@ -206,16 +282,6 @@ async fn dispatch_live_strategy_request(
             None => Response::Rejected {
                 status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 detail: "AutoTrader worker diagnostic handler is unavailable".into(),
-            },
-        },
-        Request::UpdateLearningSnapshot(snapshot) => match socket_api {
-            Some(socket_api) => {
-                socket_api.apply_learning_snapshot(snapshot).await;
-                Response::LearningSnapshotApplied
-            }
-            None => Response::Rejected {
-                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                detail: "AutoTrader learning snapshot handler is unavailable".into(),
             },
         },
         Request::UpdateProfiles(_) => Response::Rejected {
@@ -318,7 +384,6 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/internal/learning-feedback-queues")
             | (&Method::GET, "/internal/strategy/open-position-counts")
             | (&Method::GET, "/positions/auto-trader/learning-summary")
-            | (&Method::POST, "/internal/learning-snapshot")
     )
 }
 
@@ -610,5 +675,27 @@ mod tests {
         let message: Value = serde_json::from_slice(first.data().unwrap()).unwrap();
         assert_eq!(message["type"], "snapshot");
         assert_eq!(message["state"]["status"]["enabled"], true);
+    }
+
+    #[test]
+    fn async_profile_refresh_rejects_snapshot_older_than_its_notification() {
+        let notification = strategy::LearningProfileUpdated {
+            profiles: vec![strategy::LearningProfileVersion {
+                profile_id: "profile-a".into(),
+                version: 8,
+            }],
+        };
+        let stale: strategy::LearnedProfileSnapshot = serde_json::from_value(serde_json::json!({
+            "profiles": [{"profile_id":"profile-a","version":7,"symbol":"BTC-USDT","strategy":"live-momentum","parameters":{}}],
+            "strategy_size_multipliers": {}
+        }))
+        .unwrap();
+        let current: strategy::LearnedProfileSnapshot = serde_json::from_value(serde_json::json!({
+            "profiles": [{"profile_id":"profile-a","version":8,"symbol":"BTC-USDT","strategy":"live-momentum","parameters":{}}],
+            "strategy_size_multipliers": {}
+        }))
+        .unwrap();
+        assert!(!snapshot_satisfies_notification(&notification, &stale));
+        assert!(snapshot_satisfies_notification(&notification, &current));
     }
 }

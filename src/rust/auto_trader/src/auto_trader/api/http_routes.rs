@@ -1117,7 +1117,7 @@ fn spawn_decision_audit_worker(
     decision_health: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        const MAX_BATCH_EVENTS: usize = 32;
+        const MAX_BATCH_EVENTS: usize = 128;
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         const MAX_BATCH_WAIT: Duration = Duration::from_millis(2);
         const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -4206,7 +4206,7 @@ mod decision_audit_worker_tests {
     #[tokio::test]
     async fn decision_worker_batches_512_queued_events_without_loss_or_duplicate_identity() {
         const EVENT_COUNT: usize = 512;
-        const MAX_EXPECTED_BATCHES: usize = 16;
+        const MAX_EXPECTED_BATCHES: usize = 4;
 
         let _environment = service_endpoint_environment_lock();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4278,7 +4278,7 @@ mod decision_audit_worker_tests {
             assert_eq!(request.path, "/signals/auto-trader-audit/batch");
             let events = request.body.as_ref().unwrap().as_array().unwrap();
             assert!(!events.is_empty());
-            assert!(events.len() <= 32);
+            assert!(events.len() <= 128);
             actual_ids.extend(
                 events
                     .iter()

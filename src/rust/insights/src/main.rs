@@ -32,7 +32,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{Mutex, Semaphore, broadcast, watch},
+    sync::{Mutex, broadcast, watch},
     time::{Duration, Instant},
 };
 
@@ -85,9 +85,9 @@ struct CachedMarket {
 }
 
 struct SignalRuntime {
-    /// Wall-clock epoch when this process began collecting feed events. Scout
-    /// registrations older than this boundary cannot have continuous local
-    /// path coverage, even when they are replayed after restart.
+    /// Wall-clock epoch when this process began collecting feed events. Used
+    /// for process identity and diagnostics; it does not imply durable quote
+    /// path coverage across restarts.
     signal_process_started_at_ms: u64,
     signal_store: Option<SignalStore>,
     structure_identity_checkpoint_loaded: DashMap<String, ()>,
@@ -224,8 +224,6 @@ fn admit_symbol(
     active.insert(symbol.to_owned(), now);
     Ok(stale)
 }
-
-static SCOUT_LEARNING_DELIVERY_LIMIT: OnceLock<Semaphore> = OnceLock::new();
 
 #[derive(Default)]
 struct NewsLearning {

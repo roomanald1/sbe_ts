@@ -2976,6 +2976,7 @@ function DecisionFunnelPanelContent({
                       runtime source has returned no cycle record to measure
                       these stages.
                     </p>
+                    <p className="decision-funnel-caveat">{historyNote}</p>
                     <CompactTable label="AutoTrader stages without a cycle report">
                       <thead>
                         <tr>

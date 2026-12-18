@@ -8,7 +8,6 @@ impl SignalStore {
             })
             .unwrap_or(std::env::current_dir()?.join("signals.sqlite"));
         let connection = Self::open_database_at(&path)?;
-        tokio::spawn(crate::signal_archive::run_daily_materialization(path.clone()));
         let (writer, receiver) = mpsc::channel(4096);
         tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
         let audit_path = audit_database_path(&path);
@@ -103,8 +102,12 @@ impl SignalStore {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let connection = Connection::open(path)?;
+        let mut connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        // Remove the legacy trigger before any startup schema migration or
+        // write. It references the compact checkpoint table that this startup
+        // retires, and used to make later writes fail with `no such table`.
+        connection.execute_batch("DROP TRIGGER IF EXISTS scout_compact_cleanup;")?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL); CREATE INDEX IF NOT EXISTS signal_records_timestamp ON signal_records(timestamp); CREATE INDEX IF NOT EXISTS signal_records_kind_timestamp ON signal_records(kind, timestamp); CREATE TABLE IF NOT EXISTS structure_identity_checkpoint (symbol TEXT PRIMARY KEY, version INTEGER NOT NULL, payload BLOB NOT NULL, updated_at_ms INTEGER NOT NULL);")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS structure_model_checkpoint (
@@ -128,7 +131,9 @@ impl SignalStore {
                ON structure_closed_candle_tail(symbol, closed_bar_epoch, closed_bar_cursor);",
         )?;
         crate::signal_archive::initialize_schema(&connection)?;
+        // Older releases also left the checkpoint table itself behind.
         connection.execute_batch("DROP TABLE IF EXISTS scout_compact_checkpoints;")?;
+        retire_historical_quote_path_storage(&mut connection)?;
         Ok(connection)
     }
 
@@ -371,37 +376,6 @@ impl SignalStore {
                 Err(error) => return Err(error),
             }
         }
-        if (0..=5).contains(&kind) && limit.is_none_or(|limit| records.len() < limit) {
-            let since_day = since.map(|timestamp| (timestamp / 86_400_000) as i64 * 86_400_000);
-            let archive_ids = {
-                let mut statement = connection.prepare(
-                    "SELECT rowid FROM signal_daily_summary WHERE kind = ?1 AND training_payload IS NOT NULL AND (?2 IS NULL OR day_start_ms >= ?2) ORDER BY day_start_ms DESC",
-                )?;
-                let rows =
-                    statement.query_map(params![kind, since_day], |row| row.get::<_, i64>(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for archive_id in archive_ids {
-                if limit.is_some_and(|limit| records.len() >= limit) {
-                    break;
-                }
-                let compressed: Vec<u8> = connection.query_row(
-                    "SELECT training_payload FROM signal_daily_summary WHERE rowid = ?1 AND kind = ?2 AND training_payload IS NOT NULL",
-                    params![archive_id, kind],
-                    |row| row.get(0),
-                )?;
-                let remaining = limit.map_or(usize::MAX, |limit| limit - records.len());
-                let mut archived = match read_archive_tail(&compressed, remaining) {
-                    Ok(archived) => archived,
-                    Err(_) if skip_corrupt_rows => continue,
-                    Err(error) => return Err(error),
-                };
-                if let Some(timestamp) = since {
-                    archived.retain(|record| record_timestamp(record) >= timestamp);
-                }
-                records.append(&mut archived);
-            }
-        }
         drop(connection);
         records.sort_by_key(record_timestamp);
         if let Some(limit) = limit {
@@ -467,32 +441,6 @@ impl SignalStore {
                 Err(error) => return Err(error),
             }
         }
-        if records.len() < limit && (0..=5).contains(&kind) {
-            let archive_ids = {
-                let mut statement = connection.prepare(
-                    "SELECT rowid FROM signal_daily_summary WHERE kind = ?1 AND training_payload IS NOT NULL ORDER BY day_start_ms DESC",
-                )?;
-                let rows = statement.query_map([kind], |row| row.get::<_, i64>(0))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for archive_id in archive_ids {
-                if records.len() >= limit {
-                    break;
-                }
-                let compressed = connection.query_row(
-                    "SELECT training_payload FROM signal_daily_summary WHERE rowid = ?1 AND kind = ?2 AND training_payload IS NOT NULL",
-                    params![archive_id, kind],
-                    |row| row.get::<_, Vec<u8>>(0),
-                )?;
-                let remaining = limit - records.len();
-                let decoded = read_archive_tail(&compressed, remaining);
-                match decoded {
-                    Ok(mut archived) => records.append(&mut archived),
-                    Err(_) if skip_corrupt_rows => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         drop(connection);
         records.sort_by_key(record_timestamp);
         let start = records.len().saturating_sub(limit);
@@ -524,11 +472,9 @@ impl SignalStore {
     }
 }
 
-/// One-time, explicitly invoked offline cleanup for retired historical
-/// quote-path storage. Store startup never executes this migration; callers
-/// and tests must provide an isolated, reviewed database connection.
-#[allow(dead_code)] // Kept as an offline migration; production startup must not invoke it.
-#[cfg(test)]
+/// One-time startup migration for the retired Scout counterfactual path store.
+/// Only kind 6 was path-specific; signal snapshots, outcomes, evaluations,
+/// book snapshots, research features and external-market records are retained.
 fn retire_historical_quote_path_storage(connection: &mut Connection) -> Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS insights_schema_migrations (
@@ -683,38 +629,6 @@ fn ensure_audit_database_column(
     Ok(())
 }
 
-/// Read only the newest `limit` records from a daily archive. Archives are
-/// serialized as a bincode Vec in timestamp order; decoding one record at a
-/// time avoids materializing both the full decompressed archive and its full
-/// decoded Vec when a caller only needs a recent window.
-fn read_archive_tail(compressed: &[u8], limit: usize) -> Result<Vec<StoredSignalRecord>> {
-    use std::collections::VecDeque;
-
-    use bincode::Options;
-
-    let decoder = MultiGzDecoder::new(compressed);
-    let mut records = bincode::Deserializer::with_reader(
-        decoder,
-        bincode::DefaultOptions::new().with_fixint_encoding(),
-    );
-    let count: u64 = serde::Deserialize::deserialize(&mut records)?;
-    let mut tail = VecDeque::with_capacity(limit.min(count as usize));
-    for _ in 0..count {
-        let mut record = StoredSignalRecord::deserialize(&mut records)?;
-        if matches!(&record, StoredSignalRecord::Evaluation(_)) {
-            strip_legacy_evaluation_extrema(&mut record);
-        }
-        if limit == 0 {
-            continue;
-        }
-        if tail.len() == limit {
-            tail.pop_front();
-        }
-        tail.push_back(record);
-    }
-    Ok(tail.into_iter().collect())
-}
-
 #[cfg(test)]
 mod archive_reader_tests {
     use super::*;
@@ -783,46 +697,60 @@ mod archive_reader_tests {
     }
 
     #[test]
+    fn startup_removes_legacy_scout_cleanup_trigger_before_dropping_checkpoint_table() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-scout-cleanup-{unique}.sqlite"));
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL);
+                 CREATE TABLE scout_path_registrations (decision_id TEXT PRIMARY KEY);
+                 CREATE TABLE scout_compact_checkpoints (decision_id TEXT PRIMARY KEY);
+                 CREATE TRIGGER scout_compact_cleanup AFTER DELETE ON scout_path_registrations
+                   BEGIN DELETE FROM scout_compact_checkpoints WHERE decision_id=OLD.decision_id; END;
+                 INSERT INTO scout_path_registrations VALUES ('legacy');
+                 INSERT INTO scout_compact_checkpoints VALUES ('legacy');
+                 INSERT INTO signal_records(timestamp,kind,payload) VALUES (1,0,x'01');",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let connection = SignalStore::open_database_at(&path).unwrap();
+        let trigger_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='scout_compact_cleanup')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let checkpoint_table_exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scout_compact_checkpoints')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!trigger_exists);
+        assert!(!checkpoint_table_exists);
+        // The actual legacy trigger was attached to the table retired by the
+        // path migration, so prove normal post-migration writes still succeed.
+        connection
+            .execute(
+                "INSERT INTO signal_records(timestamp,kind,payload) VALUES (2,0,x'02')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn dashboard_calibration_cache_has_a_small_retention_bound() {
         assert_eq!(super::CALIBRATION_SNAPSHOT_LIMIT, 1_000);
         assert_eq!(super::CALIBRATION_OUTCOME_LIMIT, 5_000);
     }
 
-    #[test]
-    fn archive_reader_keeps_only_the_newest_records() {
-        let records = (0..20)
-            .map(|timestamp| {
-                StoredSignalRecord::ExternalMarket(ExternalMarketFeatures {
-                    underlying: "BTC".to_owned(),
-                    timestamp,
-                    swap_instrument: "BTC-USDT-SWAP".to_owned(),
-                    funding_rate: None,
-                    next_funding_rate: None,
-                    open_interest_contracts: None,
-                    open_interest_currency: None,
-                    open_interest_change_percent: None,
-                    mark_price: None,
-                    index_price: None,
-                    perp_basis_bps: None,
-                    options_atm_iv: None,
-                    options_25d_skew: None,
-                    options_expiry_timestamp: None,
-                })
-            })
-            .collect::<Vec<_>>();
-        let serialized = bincode::serialize(&records).unwrap();
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&serialized).unwrap();
-        let compressed = encoder.finish().unwrap();
-
-        let tail = read_archive_tail(&compressed, 4).unwrap();
-        let timestamps = tail
-            .iter()
-            .map(|record| match record {
-                StoredSignalRecord::ExternalMarket(features) => features.timestamp,
-                _ => unreachable!(),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(timestamps, [16, 17, 18, 19]);
-    }
 }

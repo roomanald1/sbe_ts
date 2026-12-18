@@ -15,6 +15,10 @@ async fn main() -> anyhow::Result<()> {
     let rsocket_router = domain_router.clone();
     let app = http_router();
     tokio::spawn(publish_live_profiles(socket_api.clone()));
+    tokio::spawn(browser_rsocket::refresh_learning_snapshot(
+        socket_api.clone(),
+        None,
+    ));
     let port = std::env::var("AUTO_TRADER_RSOCKET_PORT").unwrap_or_else(|_| "10006".to_owned());
     let address = format!("0.0.0.0:{port}");
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3005)).await?;

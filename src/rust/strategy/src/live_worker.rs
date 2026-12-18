@@ -559,9 +559,6 @@ impl LiveWorker {
             crate::LiveStrategySocketResponse::ProfilesApplied { .. } => {
                 anyhow::bail!("AutoTrader returned a profile acknowledgement for a decision")
             }
-            crate::LiveStrategySocketResponse::LearningSnapshotApplied => {
-                anyhow::bail!("AutoTrader returned a Learning acknowledgement for a decision")
-            }
         }
     }
 
@@ -612,11 +609,6 @@ impl LiveWorker {
             crate::LiveStrategySocketResponse::ProfilesApplied { .. } => {
                 anyhow::bail!(
                     "AutoTrader returned a profile acknowledgement for a worker diagnostic"
-                )
-            }
-            crate::LiveStrategySocketResponse::LearningSnapshotApplied => {
-                anyhow::bail!(
-                    "AutoTrader returned a Learning acknowledgement for a worker diagnostic"
                 )
             }
         }
@@ -2183,13 +2175,6 @@ impl RSocket for Responder {
                                 detail: format!("{error:#}"),
                             }
                         }
-                    }
-                }
-                crate::LiveStrategySocketRequest::UpdateLearningSnapshot(_) => {
-                    crate::LiveStrategySocketResponse::Rejected {
-                        status: 400,
-                        detail: "live workers accept profile-set updates, not Learning snapshots"
-                            .into(),
                     }
                 }
                 crate::LiveStrategySocketRequest::ReportDecision(_) => {

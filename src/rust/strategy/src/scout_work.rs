@@ -312,11 +312,6 @@ pub enum ScoutCoordinatorRequest {
     WorkerRoute(ScoutCoordinatorRouteCommand),
     LearningRoute(ScoutCoordinatorRouteCommand),
     Feedback(crate::FeedbackEvent),
-    ProfileSnapshot,
-    ProfileSnapshotFor {
-        symbols: Vec<String>,
-        strategies: Vec<String>,
-    },
     AssignmentResult(ScoutWorkResult),
     AssignmentFailed {
         assignment_id: String,
@@ -342,7 +337,6 @@ pub enum ScoutCoordinatorResponse {
     WorkerRoute(ScoutCoordinatorRouteResult),
     LearningRoute(ScoutCoordinatorRouteResult),
     Feedback(ScoutFeedbackAcknowledgement),
-    ProfileSnapshot(Value),
     AssignmentAcknowledged { assignment_id: String },
     ReplayAcknowledged { job_id: String },
 }
@@ -403,9 +397,6 @@ pub async fn request_scout_candidate_batch(
             bail!("Learning returned the wrong Scout operation response")
         }
         ScoutCoordinatorResponse::Feedback(_) => {
-            bail!("Learning returned the wrong Scout operation response")
-        }
-        ScoutCoordinatorResponse::ProfileSnapshot(_) => {
             bail!("Learning returned the wrong Scout operation response")
         }
         ScoutCoordinatorResponse::LearningRoute(_) => {
@@ -712,7 +703,7 @@ pub async fn request_live_strategy_socket(
 }
 
 #[cfg(feature = "live_socket_client")]
-pub async fn request_learning_snapshot_push(
+pub async fn notify_learning_profile_updated(
     auto_trader_rsocket_url: &str,
     snapshot: &crate::LearnedProfileSnapshot,
 ) -> anyhow::Result<()> {
@@ -723,44 +714,29 @@ pub async fn request_learning_snapshot_push(
     )
     .await
     .context("AutoTrader RSocket connection timed out")??;
-    let payload_data = crate::encode_learning_snapshot_payload(snapshot)?;
-    eprintln!(
-        "Compressed Learning snapshot RSocket payload to {} bytes",
-        payload_data.len()
+    let notification = crate::LearningProfileUpdated::from_snapshot(snapshot);
+    anyhow::ensure!(
+        notification.is_valid(),
+        "Learning profile notification is invalid"
     );
-    let payload = Payload::builder().set_data(payload_data).build();
-    let response = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        client.request_response(payload),
+    let payload = Payload::builder()
+        .set_data(serde_json::to_vec(&notification)?)
+        .build();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.fire_and_forget(payload),
     )
     .await
     {
-        Ok(Ok(Some(response))) => response,
-        Ok(Ok(None)) => {
-            invalidate_pooled_rsocket_client(auto_trader_rsocket_url, &client);
-            bail!("AutoTrader returned an empty Learning snapshot acknowledgement");
-        }
+        Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => {
             invalidate_pooled_rsocket_client(auto_trader_rsocket_url, &client);
-            return Err(error).context("AutoTrader Learning snapshot push failed");
+            Err(error).context("AutoTrader Learning profile notification failed")
         }
         Err(_) => {
             invalidate_pooled_rsocket_client(auto_trader_rsocket_url, &client);
-            bail!("AutoTrader Learning snapshot push timed out");
+            bail!("AutoTrader Learning profile notification timed out")
         }
-    };
-    match serde_json::from_slice::<crate::LiveStrategySocketResponse>(
-        response
-            .data()
-            .context("AutoTrader Learning snapshot acknowledgement had no data")?,
-    )
-    .context("AutoTrader Learning snapshot acknowledgement was invalid")?
-    {
-        crate::LiveStrategySocketResponse::LearningSnapshotApplied => Ok(()),
-        crate::LiveStrategySocketResponse::Rejected { status, detail } => {
-            anyhow::bail!("AutoTrader rejected Learning snapshot with status {status}: {detail}")
-        }
-        _ => anyhow::bail!("AutoTrader returned the wrong Learning snapshot acknowledgement"),
     }
 }
 
@@ -890,61 +866,6 @@ pub async fn request_scout_feedback(
     .context("Learning coordinator response was not a valid result")?
     {
         ScoutCoordinatorResponse::Feedback(acknowledgement) => Ok(acknowledgement),
-        _ => bail!("Learning returned the wrong Scout operation response"),
-    }
-}
-
-pub async fn request_scout_profile_snapshot(learning_rsocket_url: &str) -> anyhow::Result<Value> {
-    validate_learning_rsocket_url(learning_rsocket_url)?;
-    let response = pooled_request(
-        learning_rsocket_url,
-        Payload::builder()
-            .set_data(serde_json::to_vec(
-                &ScoutCoordinatorRequest::ProfileSnapshot,
-            )?)
-            .build(),
-    )
-    .await
-    .context("Learning Scout profile snapshot request failed")?;
-    match serde_json::from_slice::<ScoutCoordinatorResponse>(
-        response
-            .data()
-            .context("Learning coordinator response had no data")?,
-    )
-    .context("Learning coordinator response was not a valid result")?
-    {
-        ScoutCoordinatorResponse::ProfileSnapshot(snapshot) => Ok(snapshot),
-        _ => bail!("Learning returned the wrong Scout operation response"),
-    }
-}
-
-pub async fn request_scout_profile_snapshot_for(
-    learning_rsocket_url: &str,
-    symbols: Vec<String>,
-    strategies: Vec<String>,
-) -> anyhow::Result<Value> {
-    validate_learning_rsocket_url(learning_rsocket_url)?;
-    let response = pooled_request(
-        learning_rsocket_url,
-        Payload::builder()
-            .set_data(serde_json::to_vec(
-                &ScoutCoordinatorRequest::ProfileSnapshotFor {
-                    symbols,
-                    strategies,
-                },
-            )?)
-            .build(),
-    )
-    .await
-    .context("Learning Scout profile snapshot request failed")?;
-    match serde_json::from_slice::<ScoutCoordinatorResponse>(
-        response
-            .data()
-            .context("Learning coordinator response had no data")?,
-    )
-    .context("Learning coordinator response was not a valid result")?
-    {
-        ScoutCoordinatorResponse::ProfileSnapshot(snapshot) => Ok(snapshot),
         _ => bail!("Learning returned the wrong Scout operation response"),
     }
 }

@@ -80,15 +80,14 @@ pub use input::{
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, LIVE_EVALUATION_CONTRACT_VERSION,
-    LIVE_STRATEGY_EVENT_ID_VERSION, LiveEvaluationError, LiveEvaluationErrorCode,
-    LiveEvaluationInput, LiveEvaluationRequest, LiveEvaluationResponse, LivePositionContext,
-    LiveStrategyDecision, LiveStrategyDecisionReport, LiveStrategyEpisodeResetGeneration,
-    LiveStrategyEventIdentity, LiveStrategyOpenPosition, LiveStrategyProfile,
-    LiveStrategyProfileSet, LiveStrategySocketRequest, LiveStrategySocketResponse,
-    LiveStrategyWorkerDiagnostic, STRATEGY_INSIGHT_UPDATE_VERSION, StrategyInsightUpdate,
-    StrategyStructureEvidence, StrategyStructureObservation, StructureEvidenceStatus,
-    decode_learning_snapshot_payload, encode_learning_snapshot_payload,
-    strategy_structure_evidence,
+    LIVE_STRATEGY_EVENT_ID_VERSION, LearningProfileUpdated, LearningProfileVersion,
+    LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput, LiveEvaluationRequest,
+    LiveEvaluationResponse, LivePositionContext, LiveStrategyDecision, LiveStrategyDecisionReport,
+    LiveStrategyEpisodeResetGeneration, LiveStrategyEventIdentity, LiveStrategyOpenPosition,
+    LiveStrategyProfile, LiveStrategyProfileSet, LiveStrategySocketRequest,
+    LiveStrategySocketResponse, LiveStrategyWorkerDiagnostic, STRATEGY_INSIGHT_UPDATE_VERSION,
+    StrategyInsightUpdate, StrategyStructureEvidence, StrategyStructureObservation,
+    StructureEvidenceStatus, strategy_structure_evidence,
 };
 #[cfg(feature = "test-support")]
 pub use live_worker::serve_live_worker_with_clock_for_test;
@@ -115,14 +114,13 @@ pub use scout_work::{
     canonical_scout_candidate_batch_payload_hash_from_serialized,
     canonical_scout_candidate_batch_payload_hash_hex, hex_scout_candidate_batch_payload_hash,
     reconcile_scout_candidate_batch_receipts, request_learning_route,
-    request_scout_candidate_batch, request_scout_feedback, request_scout_profile_snapshot,
-    request_scout_profile_snapshot_for, request_scout_service_route,
+    request_scout_candidate_batch, request_scout_feedback, request_scout_service_route,
     request_scout_service_route_with_timeouts, request_scout_strategy_replay,
     request_scout_worker_route, request_scout_worker_route_with_timeouts,
     serialize_scout_candidate_batch_durable,
 };
 #[cfg(feature = "live_socket_client")]
-pub use scout_work::{request_learning_snapshot_push, request_live_strategy_socket};
+pub use scout_work::{notify_learning_profile_updated, request_live_strategy_socket};
 #[cfg(feature = "service")]
 pub use scout_worker::{ScoutWorkerConfig, serve_strategy_worker};
 #[cfg(feature = "test-support")]

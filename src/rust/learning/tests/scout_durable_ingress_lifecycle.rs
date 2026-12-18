@@ -484,23 +484,8 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
     // exercises the production route without depending on the deliberately
     // unreachable default endpoint from worker_config().
     let service = launch_learning(&address, &learning_path, &worker_endpoints).await;
-    let profile_snapshot = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        strategy::request_scout_profile_snapshot_for(
-            &learning_url,
-            vec!["BTC-USDT".into()],
-            vec!["live-momentum".into()],
-        ),
-    )
-    .await
-    .expect("local Learning profile snapshot route must respond promptly")
-    .expect("local Learning profile snapshot route must be reachable");
-    assert!(
-        profile_snapshot
-            .get("profiles")
-            .and_then(Value::as_array)
-            .is_some()
-    );
+    // Scout profiles arrive asynchronously through the event stream. There
+    // is intentionally no request-response profile fetch from Learning.
     let mut config = worker_config(strategy_path.clone());
     config.learning_stream_url = learning_url.clone();
     let insight_route_address = unused_local_address();

@@ -50,9 +50,6 @@ pub struct ScoutWorkerConfig {
     pub max_persisted_results: usize,
     pub metrics_listen_addr: String,
     pub insights_stream_url: String,
-    /// Insights request-response endpoint for internal routes. The stream URL
-    /// above is a separate server and cannot serve `/internal/*` queries.
-    pub insights_rpc_url: String,
     pub learning_stream_url: String,
 }
 
@@ -71,8 +68,6 @@ impl ScoutWorkerConfig {
             .unwrap_or_else(|_| "0.0.0.0:10202".into());
         let insights_stream_url = std::env::var("INSIGHTS_STRATEGY_STREAM_URL")
             .unwrap_or_else(|_| "ws://insights:10004".into());
-        let insights_rpc_url = std::env::var("INSIGHTS_RPC_RSOCKET_URL")
-            .unwrap_or_else(|_| "ws://insights:10007".into());
         let learning_stream_url = std::env::var("LEARNING_SCOUT_STREAM_URL")
             .or_else(|_| std::env::var("LEARNING_RSOCKET_URL"))
             .unwrap_or_else(|_| "ws://learning:10010".into());
@@ -92,7 +87,6 @@ impl ScoutWorkerConfig {
             max_persisted_results,
             metrics_listen_addr,
             insights_stream_url,
-            insights_rpc_url,
             learning_stream_url,
         })
     }
@@ -180,7 +174,6 @@ impl StrategyWorker {
                 config.strategy,
                 config.state_path.clone(),
                 config.learning_stream_url.clone(),
-                config.insights_rpc_url.clone(),
             )
             // Insights batches are intentionally allowed up to the worker limit;
             // Axum's default JSON extractor limit is smaller than that setting.
@@ -3303,7 +3296,6 @@ mod tests {
             max_persisted_results: 100,
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
-            insights_rpc_url: "ws://127.0.0.1:2".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         };
         let raw_structure_signal = rev_sfp_source_opportunity_fixture();
@@ -3515,7 +3507,6 @@ mod tests {
                 max_persisted_results: 100,
                 metrics_listen_addr: "127.0.0.1:0".into(),
                 insights_stream_url: "ws://127.0.0.1:1".into(),
-                insights_rpc_url: "ws://127.0.0.1:2".into(),
                 learning_stream_url: "ws://127.0.0.1:1".into(),
             })
             .unwrap(),
@@ -3882,7 +3873,6 @@ mod tests {
             max_persisted_results: 2,
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
-            insights_rpc_url: "ws://127.0.0.1:2".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         }
     }

@@ -286,15 +286,13 @@ impl SignalStore {
     }
 
     fn snapshot_archive_coverage(connection: &Connection, from_ms: u64, through_ms: u64) -> Result<(usize, usize)> {
-        let unscanned = connection.query_row(
-            "SELECT COUNT(*) FROM signal_daily_summary WHERE kind = 0 AND training_payload IS NOT NULL AND first_timestamp <= ?1 AND last_timestamp >= ?2",
-            params![through_ms as i64, from_ms as i64], |row| row.get::<_, i64>(0),
-        )?;
+        // Summary metadata cannot prove that surviving raw rows recreate the
+        // exact archived set, so an overlapping summary is unavailable.
         let unavailable = connection.query_row(
-            "SELECT COUNT(*) FROM signal_daily_summary AS archived WHERE kind = 0 AND training_payload IS NULL AND first_timestamp <= ?1 AND last_timestamp >= ?2 AND NOT EXISTS (SELECT 1 FROM signal_records AS raw WHERE raw.kind = 0 AND raw.timestamp >= archived.first_timestamp AND raw.timestamp <= archived.last_timestamp)",
+            "SELECT COUNT(*) FROM signal_daily_summary WHERE kind = 0 AND first_timestamp <= ?1 AND last_timestamp >= ?2",
             params![through_ms as i64, from_ms as i64], |row| row.get::<_, i64>(0),
         )?;
-        Ok((unscanned.max(0) as usize, unavailable.max(0) as usize))
+        Ok((0, unavailable.max(0) as usize))
     }
 
     fn attach_snapshot_history_book_marks(connection: &Connection, page: &mut StrategySnapshotHistoryPage) -> Result<()> {
@@ -474,6 +472,46 @@ mod snapshot_history_tests {
         let second = SignalStore::strategy_snapshot_history_sync(&database.path, query(first.next_cursor), cursor, 1).unwrap();
         assert_eq!(second.records[0].snapshot.timestamp, 120);
         assert!(second.range_exhausted);
+    }
+
+    #[test]
+    fn summary_only_retention_reports_unavailable_learning_history() {
+        let database = database(&[]);
+        let connection = Connection::open(&database.path).unwrap();
+        connection.execute(
+            "INSERT INTO signal_daily_summary(day_start_ms, kind, record_count, compressed_payload_bytes, first_timestamp, last_timestamp) VALUES (0, 0, 1, 16, 100, 100)",
+            [],
+        ).unwrap();
+        drop(connection);
+
+        let page = SignalStore::strategy_snapshot_history_sync(&database.path, StrategySnapshotHistoryQuery {
+            symbol: "BTC-USDT".into(), from_ms: 0, through_ms: 200, cursor: None, limit: Some(10), newest_first: false,
+        }, None, 10).unwrap();
+
+        assert!(page.records.is_empty());
+        assert_eq!(page.archived_days_unscanned, 0);
+        assert_eq!(page.archived_days_unavailable, 1);
+        assert!(page.range_exhausted);
+        assert!(!page.history_complete);
+    }
+
+    #[test]
+    fn overlapping_summary_stays_incomplete_even_when_some_raw_rows_survive() {
+        let database = database(&[("BTC-USDT", 100)]);
+        let connection = Connection::open(&database.path).unwrap();
+        connection.execute(
+            "INSERT INTO signal_daily_summary(day_start_ms, kind, record_count, compressed_payload_bytes, first_timestamp, last_timestamp) VALUES (0, 0, 2, 32, 50, 150)",
+            [],
+        ).unwrap();
+        drop(connection);
+
+        let page = SignalStore::strategy_snapshot_history_sync(&database.path, StrategySnapshotHistoryQuery {
+            symbol: "BTC-USDT".into(), from_ms: 75, through_ms: 125, cursor: None, limit: Some(10), newest_first: false,
+        }, None, 10).unwrap();
+
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.archived_days_unavailable, 1);
+        assert!(!page.history_complete);
     }
 
     #[test]

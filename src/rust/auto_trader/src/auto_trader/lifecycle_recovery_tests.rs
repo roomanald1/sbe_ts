@@ -2016,25 +2016,13 @@ async fn learning_json_request(
 }
 
 #[tokio::test]
-async fn quote_path_only_learning_snapshot_cannot_change_autotrader_decision_parameters() {
-    let snapshot_json = learning::test_support::fee_complete_exit_policy_decision_snapshot().await;
-    let snapshot: strategy::LearnedProfileSnapshot = serde_json::from_value(snapshot_json.clone())
-        .expect("Learning returns the production snapshot DTO");
-    let baseline_profile = snapshot
-        .profiles
-        .iter()
-        .find(|profile| profile.profile_id == "synthetic-profile-v1")
-        .expect("baseline profile remains present without a promoted policy")
-        .clone();
-    assert!(
-        snapshot.exit_protection_policies.is_empty(),
-        "{snapshot_json}"
-    );
-    assert!(snapshot.exit_policy_assessments.iter().any(|assessment| {
-        assessment.profile_id.as_deref() == Some("synthetic-profile-v1")
-            && assessment.status == "insufficient_evidence"
-            && !assessment.metrics.promotion_eligible
-    }));
+async fn learning_snapshot_without_exit_policy_keeps_autotrader_baseline_after_restart() {
+    let snapshot: strategy::LearnedProfileSnapshot = serde_json::from_value(serde_json::json!({
+        "profiles": [],
+        "strategy_size_multipliers": {}
+    }))
+    .expect("path-free Learning snapshot deserializes through the production DTO");
+    assert!(snapshot.exit_protection_policies.is_empty());
 
     let state = benchmark_precomputed_ingress_state("learning-excursion-policy-handoff");
     let api = AutoTraderSocketApi::for_test_state(state.clone());
@@ -2052,20 +2040,13 @@ async fn quote_path_only_learning_snapshot_cannot_change_autotrader_decision_par
     let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-shm"));
 
     let mut signal = profile_exit_signal("BTC-USDT", "live-momentum", current_time_ms());
+    let baseline_decision = signal.strategy_decision.clone();
     inject_learned_parameters(&restored, &mut signal);
     let decision = signal
         .strategy_decision
         .as_ref()
         .expect("decision metadata is present");
-    let parameters = signal_strategy_parameters(&signal);
-    assert_eq!(
-        parameters["stop_loss_percent"],
-        baseline_profile.parameters["stop_loss_percent"]
-    );
-    assert_eq!(
-        parameters["take_profit_percent"],
-        baseline_profile.parameters["take_profit_percent"]
-    );
+    assert_eq!(signal.strategy_decision, baseline_decision);
     assert!(decision.get("exit_policy_profile_id").is_none());
 }
 

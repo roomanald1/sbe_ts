@@ -416,6 +416,10 @@ struct PersistedState {
     scout_observation_results: BTreeMap<String, ScoutLifecycleObserveResponse>,
     #[serde(default, alias = "shadow_active_audits")]
     scout_active_audits: BTreeMap<String, Vec<serde_json::Value>>,
+    /// Latest symbol-scoped Learning policy snapshot delivered over the
+    /// existing event stream. This is operational restart state, not history.
+    #[serde(default)]
+    scout_learning_profiles: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -22,7 +22,7 @@ fn decode_historical_audit_payloads(
 
 impl SignalStore {
     pub async fn save_auto_trader_audit_batch(&self, events: Vec<serde_json::Value>) -> Result<()> {
-        const MAX_EVENTS: usize = 32;
+        const MAX_EVENTS: usize = 128;
         const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
         if events.is_empty() || events.len() > MAX_EVENTS {
             anyhow::bail!("audit batch must contain 1 to {MAX_EVENTS} events");
@@ -1020,17 +1020,25 @@ mod decision_audit_window_tests {
                 "status": "selected"
             })
         };
-        let events = vec![event("batch-1"), event("batch-2")];
+        let events = (0..128)
+            .map(|index| event(&format!("batch-{index}")))
+            .collect::<Vec<_>>();
         let mut invalid = events.clone();
-        invalid.push(serde_json::json!({"stage":"decision"}));
+        invalid.push(event("batch-over-limit"));
         assert!(store.save_auto_trader_audit_batch(invalid).await.is_err());
+        let mut invalid_record = events.clone();
+        invalid_record.push(serde_json::json!({"stage":"decision"}));
+        assert!(store
+            .save_auto_trader_audit_batch(invalid_record)
+            .await
+            .is_err());
         store
             .save_auto_trader_audit_batch(events.clone())
             .await
             .unwrap();
         let audit_metrics = store.historical_audit_reads.snapshot();
-        assert_eq!(audit_metrics["audit_write"]["events_enqueued"], 2);
-        assert_eq!(audit_metrics["audit_write"]["events_acknowledged"], 2);
+        assert_eq!(audit_metrics["audit_write"]["events_enqueued"], 128);
+        assert_eq!(audit_metrics["audit_write"]["events_acknowledged"], 128);
         assert_eq!(audit_metrics["audit_write"]["failed_attempts"], 0);
         assert!(audit_metrics["audit_write"]["ack_latency_total_ns"]
             .as_u64()
@@ -1038,7 +1046,7 @@ mod decision_audit_window_tests {
             > 0);
 
         let page = store
-            .load_auto_trader_audit_page(None, None, 10, Some("decision".to_owned()))
+            .load_auto_trader_audit_page(None, None, 128, Some("decision".to_owned()))
             .await
             .unwrap();
         assert_eq!(page.items.len(), events.len());
@@ -1047,7 +1055,9 @@ mod decision_audit_window_tests {
                 .iter()
                 .map(|item| item["decision_id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["batch-1", "batch-2"]
+            (0..128)
+                .map(|index| format!("batch-{index}"))
+                .collect::<Vec<_>>()
         );
         let connection = Connection::open(&store.audit_path).unwrap();
         let stored: i64 = connection
@@ -1055,7 +1065,7 @@ mod decision_audit_window_tests {
                 row.get(0)
             })
             .unwrap();
-        assert_eq!(stored, 2);
+        assert_eq!(stored, 128);
         drop(connection);
         let audit_path = store.audit_path.clone();
         drop(store);

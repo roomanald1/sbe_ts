@@ -1,13 +1,17 @@
 # Learning
 
-Learning owns Scout profile selection, parameter variants, outcome attribution, feedback, context thresholds, and durable historical replay. Scout workers subscribe directly to Insights and request symbol-scoped profile snapshots from Learning; Learning no longer forwards live market inputs to those workers. Workers report Scout outcomes and lifecycle results to Learning. AutoTrader independently owns enabled live strategy profiles and final risk/order decisions; live strategy workers subscribe to the same Insights stream and report their profile-versioned decisions to AutoTrader. Trade closes enqueue profile-attributed, non-trading replay jobs; missed live-strategy candidates enqueue bounded missed-opportunity jobs. Learning waits for the configured horizon to mature, then pages Insights' persisted 10-second strategy snapshots and book marks. Only complete snapshot/book coverage produces diagnostic directional mid-markout bands. These are gross markouts, not executable or net P&L, so their net-return and stop-target fields remain empty and they cannot relax entry gates. Generic Insights signals are never used to infer missed opportunities.
+Learning owns profile selection, parameter variants, outcome attribution, feedback, context thresholds and counterfactual policy analysis. It obtains historical OHLC candles from OKX on demand through a bounded process-local cache; it does not require persisted Insights quote paths or historical market snapshots. Candle-derived market excursions are explicitly not executable-price evidence and cannot certify executable returns.
+
+Scout workers subscribe directly to Insights for live market inputs and to Learning's replayable, change-driven update stream for versioned profiles, configuration and feedback. They own their registrations, bounded operational checkpoints, executable-mark excursion summaries and durable Learning outbox. A Scout profile cache miss never triggers a synchronous Learning request; workers continue from the last valid persisted profile while Learning is unavailable. Scout outcomes are delivered asynchronously and idempotently. AutoTrader independently owns enabled live strategy profiles and final risk/order decisions; live strategy workers subscribe to the same Insights stream and report their profile-versioned decisions to AutoTrader.
+
+Learning's durable counterfactual jobs analyze actual trade outcomes and missed live-strategy candidates without changing live execution. Candle coverage gaps, ambiguous candle ordering and unavailable source data remain explicit; OHLC candles are market context, not executable quotes. Generic Insights signals are never used to infer missed opportunities.
 
 ## Listeners
 
 - RSocket request-response listener: `LEARNING_RSOCKET_LISTEN_ADDR`, default `127.0.0.1:10010`.
 - HTTP listener: `LEARNING_LISTEN_ADDR`, default `127.0.0.1:3010`. It exposes health, process CPU/RSS, and operational documentation only. Domain requests use RSocket.
 
-The Learning RSocket endpoint accepts candidate batches, worker-route requests, Scout feedback, and profile-snapshot requests. Symbol-scoped profile snapshots include Learning-owned baselines and active parameter variants for direct Scout subscriptions. Worker-route calls are dispatched to local handlers for profile, outcome, configuration, status, feedback, threshold, and execution-learning operations. `/configuration`, `/status`, and `/outcomes` are aggregated across configured Scout workers, with global pagination for outcomes.
+The Learning RSocket endpoint accepts candidate batches, worker-route requests and Scout feedback. Versioned profile and configuration changes are published on the replayable Scout update stream rather than fetched synchronously by workers. Worker-route calls are dispatched to local handlers for profile, outcome, configuration, status, feedback, threshold and execution-learning operations. `/configuration`, `/status` and `/outcomes` are aggregated across configured Scout workers, with global pagination for outcomes.
 
 ## Configuration
 
@@ -16,9 +20,9 @@ The Learning RSocket endpoint accepts candidate batches, worker-route requests, 
 - `SCOUT_WORKER_ENDPOINTS`: semicolon-separated `strategy=ws://host:port` entries for Scout-role workers (Compose service names `strategy-scout-<strategy>`, port `10200`). Compose uses Docker service DNS by default; set this variable in the Compose environment when Learning must reach workers through localhost or another host address.
 - `SCOUT_COORDINATOR_MAX_BATCH_SIGNALS`: maximum signals in a batch; defaults to `64`.
 - `SCOUT_COORDINATOR_MAX_ASSIGNMENTS`: maximum assignments in a batch; defaults to `512`.
-- `LEARNING_REPLAY_HORIZONS_<STRATEGY>`: four increasing comma-separated millisecond horizons for live-strategy trade replay and missed-candidate markouts; defaults to `300000,1800000,7200000,28800000` (5m, 30m, 2h, 8h). The maximum horizon is 24 hours.
+- `LEARNING_REPLAY_HORIZONS_<STRATEGY>`: four increasing comma-separated millisecond horizons for actual-trade counterfactual evaluation and missed-candidate markouts; defaults to `300000,1800000,7200000,28800000` (5m, 30m, 2h, 8h). The maximum horizon is 24 hours.
 
-Missed-candidate collection accepts at most 10,000 durable events and scans at most 20 pages of 512 history records per candidate. Incomplete history, cadence gaps, corrupt records, missing book marks, or unavailable archived data keep the affected horizon out of the diagnostic bands. The recorded markout is directional mid-price movement from the candidate-time executable side quote; it is not net or realized P&L.
+Missed-candidate collection accepts at most 10,000 durable events. Candle requests and responses are bounded and process-local; no historical candle archive is persisted. Missing or incomplete candle coverage keeps the affected horizon uncertified. The recorded market markout is not net or realized P&L.
 - `SCOUT_COORDINATOR_MAX_BATCH_BYTES`: maximum serialized batch size; defaults to `8388608`.
 - `SCOUT_COORDINATOR_WORKER_TIMEOUT_MS`: request timeout per worker; defaults to `3000`.
 

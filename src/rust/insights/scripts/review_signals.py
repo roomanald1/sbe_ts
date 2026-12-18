@@ -280,8 +280,6 @@ def summarize_database(path):
             )
         ]
         if "signal_daily_summary" in tables:
-            summary_columns = {row[1] for row in db.execute("PRAGMA table_info(signal_daily_summary)")}
-            archive_bytes_sql = "COALESCE(length(training_payload), 0)" if "training_payload" in summary_columns else "0"
             result["daily_summary_rows"] = [
                 {
                     "day_utc": datetime.fromtimestamp(day_ms / 1000, timezone.utc).date().isoformat(),
@@ -290,19 +288,13 @@ def summarize_database(path):
                     "compressed_payload_bytes": payload_bytes,
                     "first_timestamp_utc": timestamp_text(first),
                     "last_timestamp_utc": timestamp_text(last),
-                    "training_archive_bytes": archive_bytes,
                 }
-                for day_ms, kind, count, payload_bytes, first, last, archive_bytes in db.execute(
+                for day_ms, kind, count, payload_bytes, first, last in db.execute(
                     "SELECT day_start_ms, kind, record_count, compressed_payload_bytes, "
-                    f"first_timestamp, last_timestamp, {archive_bytes_sql} "
+                    "first_timestamp, last_timestamp "
                     "FROM signal_daily_summary "
                     "ORDER BY day_start_ms, kind"
                 )
-            ]
-        if "signal_daily_summary_runs" in tables:
-            result["summarized_days"] = [
-                datetime.fromtimestamp(day_ms / 1000, timezone.utc).date().isoformat()
-                for (day_ms,) in db.execute("SELECT day_start_ms FROM signal_daily_summary_runs ORDER BY day_start_ms")
             ]
         if "auto_trader_audit" in tables:
             all_audit_records = [

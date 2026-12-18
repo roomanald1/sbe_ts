@@ -839,7 +839,6 @@ struct MarketInputs {
 struct MarketInput {
     bids: Vec<BookLevel>,
     asks: Vec<BookLevel>,
-    price_samples: Vec<(u64, f64)>,
     latest_ticker: Option<TickerMark>,
 }
 
@@ -876,7 +875,6 @@ async fn get_insights_inputs(
                     .as_ref()
                     .map(|snapshot| snapshot.asks.clone())
                     .unwrap_or_default(),
-                price_samples: Vec::new(),
                 latest_ticker: data
                     .latest_ticker(&symbol)
                     .await
@@ -2240,7 +2238,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insights_inputs_do_not_expose_ticker_history_as_price_samples() {
+    async fn insights_inputs_expose_only_current_ticker_mark_not_history() {
         let data = Arc::new(empty_data());
         let subscription = Arc::new(BookSubscriptionState::new());
         subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
@@ -2260,7 +2258,11 @@ mod tests {
         .unwrap();
         assert!(inputs.markets["BTC-USDT"].bids.is_empty());
         assert!(inputs.markets["BTC-USDT"].asks.is_empty());
-        assert!(inputs.markets["BTC-USDT"].price_samples.is_empty());
+        assert!(
+            serde_json::to_value(&inputs).unwrap()["markets"]["BTC-USDT"]
+                .get("price_samples")
+                .is_none()
+        );
         assert_eq!(
             inputs.markets["BTC-USDT"]
                 .latest_ticker

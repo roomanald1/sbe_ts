@@ -180,15 +180,10 @@ impl SignalStore {
 
     fn archived_research_days(
         connection: &rusqlite::Connection,
-        from_ms: u64,
-        through_ms: u64,
+        _from_ms: u64,
+        _through_ms: u64,
     ) -> Result<usize> {
-        let count = connection.query_row(
-            "SELECT COUNT(*) FROM signal_daily_summary WHERE kind = 4 AND training_payload IS NOT NULL AND first_timestamp <= ?1 AND last_timestamp >= ?2",
-            params![through_ms as i64, from_ms as i64],
-            |row| row.get::<_, i64>(0),
-        )?;
-        Ok(count.max(0) as usize)
+        Ok(0)
     }
 
     fn unavailable_research_days(
@@ -196,8 +191,11 @@ impl SignalStore {
         from_ms: u64,
         through_ms: u64,
     ) -> Result<usize> {
+        // Summary metadata cannot establish that surviving raw rows are the
+        // exact original archived set (they may be partial or later inserts).
+        // Any overlapping summary therefore keeps causal history incomplete.
         let count = connection.query_row(
-            "SELECT COUNT(*) FROM signal_daily_summary AS archived WHERE kind = 4 AND training_payload IS NULL AND first_timestamp <= ?1 AND last_timestamp >= ?2 AND NOT EXISTS (SELECT 1 FROM signal_records AS raw WHERE raw.kind = 4 AND raw.timestamp >= archived.first_timestamp AND raw.timestamp <= archived.last_timestamp)",
+            "SELECT COUNT(*) FROM signal_daily_summary WHERE kind = 4 AND first_timestamp <= ?1 AND last_timestamp >= ?2",
             params![through_ms as i64, from_ms as i64],
             |row| row.get::<_, i64>(0),
         )?;
@@ -374,7 +372,7 @@ mod research_feature_history_tests {
         let connection = SignalStore::open_database_path(&database.path).unwrap();
         connection
             .execute(
-                "INSERT INTO signal_daily_summary(day_start_ms, kind, record_count, compressed_payload_bytes, first_timestamp, last_timestamp, training_payload) VALUES (0, 4, 1, 2, 50, 150, X'0102')",
+                "INSERT INTO signal_daily_summary(day_start_ms, kind, record_count, compressed_payload_bytes, first_timestamp, last_timestamp) VALUES (0, 4, 1, 2, 50, 150)",
                 [],
             )
             .unwrap();
@@ -394,7 +392,8 @@ mod research_feature_history_tests {
         )
         .unwrap();
         assert_eq!(page.records.len(), 1);
-        assert_eq!(page.archived_days_unscanned, 1);
+        assert_eq!(page.archived_days_unscanned, 0);
+        assert_eq!(page.archived_days_unavailable, 1);
         assert!(!page.history_complete);
     }
 }

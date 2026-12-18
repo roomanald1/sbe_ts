@@ -36,9 +36,13 @@ class OfflinePathMigrationTests(unittest.TestCase):
             CREATE TABLE scout_learning_candidate_batches(sequence INTEGER PRIMARY KEY AUTOINCREMENT,request_id TEXT UNIQUE,request_hash BLOB,payload_json BLOB,created_at_ms INTEGER,in_flight INTEGER);
             CREATE TABLE scout_source_history_events(source_cursor INTEGER PRIMARY KEY,source_event_id TEXT,payload TEXT);
             CREATE TABLE scout_source_history_metadata(id INTEGER PRIMARY KEY,source_epoch TEXT,initialized_at_ms INTEGER,untracked_legacy_records INTEGER);
+            CREATE TRIGGER scout_source_history_update AFTER UPDATE ON scout_records BEGIN
+                INSERT INTO scout_source_history_events(source_event_id,payload) VALUES(NEW.record_key,NEW.payload);
+            END;
             INSERT INTO scout_configuration VALUES(1,'["dated-futures-carry"]',5000,5000,100,0.5,0.8);
             INSERT INTO scout_metadata VALUES(1,2,12345);
             INSERT INTO scout_records VALUES('outbox','7','{"assignment_id":"a1","source_cursor":7,"quantity":2,"quote_path":[1]}');
+            INSERT INTO scout_records VALUES('scout_learning_profiles','BTC-USDT','{"profiles":[{"profile_id":"p1","version":4}],"quote_path":[1]}');
             INSERT INTO scout_source_history_events VALUES(7,'source-7','{"quote_path":[1],"event":"history"}');
             INSERT INTO scout_source_history_metadata VALUES(1,'epoch',1,0);
             INSERT INTO scout_worker_results VALUES('assignment-1',x'0102',x'7b22616e73776572223a312c2271756f74655f70617468223a5b315d7d',10);
@@ -53,6 +57,8 @@ class OfflinePathMigrationTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT variant_rotation_cursor FROM scout_metadata").fetchone()[0], 2)
         payload = json.loads(db.execute("SELECT payload FROM scout_records WHERE collection='outbox'").fetchone()[0])
         self.assertEqual(payload, {"assignment_id": "a1", "source_cursor": 7, "quantity": 2})
+        profile = json.loads(db.execute("SELECT payload FROM scout_records WHERE collection='scout_learning_profiles' AND record_key='BTC-USDT'").fetchone()[0])
+        self.assertEqual(profile, {"profiles": [{"profile_id": "p1", "version": 4}]})
         self.assertEqual(db.execute("SELECT assignment_id,request_hash,completed_at_ms FROM scout_worker_results").fetchone(), ("assignment-1", b"\x01\x02", 10))
         self.assertEqual(db.execute("SELECT request_id,request_hash,payload_json,created_at_ms FROM scout_learning_candidate_batches").fetchone(), ("request-1", b"\x03\x04", b'{"candidates":[]}', 11))
         objects = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')")}
