@@ -1,11 +1,67 @@
+use anyhow::Context;
 use rusqlite::OptionalExtension;
 const NORMALIZED_SETTINGS_FORMAT_VERSION: i64 = 1;
 
 fn settings_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("AUTO_TRADER_STATE_FILE") {
-        return PathBuf::from(path);
+    let base = base_settings_path();
+    let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") else {
+        return base;
+    };
+    paper_account_epoch::state_path_for_marker(&base, &PathBuf::from(marker_path))
+        .expect("paper account epoch marker must be valid; refusing legacy-state fallback")
+        .0
+}
+
+fn base_settings_path() -> PathBuf {
+    std::env::var_os("AUTO_TRADER_STATE_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("auto_trader_state.json"))
+}
+
+fn load_settings_for_active_paper_epoch(
+    base_path: &PathBuf,
+    active_path: &PathBuf,
+) -> anyhow::Result<Option<Settings>> {
+    if let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        let (_, marker) = paper_account_epoch::state_path_for_marker(
+            base_path,
+            &PathBuf::from(marker_path),
+        )?;
+        if let Some(marker) = marker {
+            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?
+                .parse::<f64>()?;
+            marker.validate_configured_balance(configured_cash)?;
+        }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("auto_trader_state.json")
+    let active_database = settings_database_path(active_path);
+    if active_database.exists() || active_path.exists() {
+        return read_settings_database(&active_database)
+            .map_err(|error| anyhow::anyhow!("read active AutoTrader epoch: {error}"));
+    }
+    let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") else {
+        return read_settings_database(&active_database)
+            .map_err(|error| anyhow::anyhow!("read AutoTrader Settings: {error}"));
+    };
+    let (_, Some(epoch)) = paper_account_epoch::state_path_for_marker(
+        base_path,
+        &PathBuf::from(marker_path),
+    )? else {
+        return read_settings_database(&active_database)
+            .map_err(|error| anyhow::anyhow!("read AutoTrader Settings: {error}"));
+    };
+    let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?
+        .parse::<f64>()?;
+    epoch.validate_configured_balance(configured_cash)?;
+    let previous = paper_account_epoch::prior_state_path(base_path, &epoch)?
+        .context("active paper account epoch has no previous state path")?;
+    let previous_database = settings_database_path(&previous);
+    let mut settings = read_settings_database(&previous_database)
+        .map_err(|error| anyhow::anyhow!("read previous AutoTrader Settings: {error}"))?
+        .context("previous AutoTrader Settings snapshot is missing; refusing to initialize an epoch without preserving configuration")?;
+    settings.start_new_paper_account_epoch(&epoch);
+    persist_settings_snapshot(&active_database, &settings)
+        .map_err(|(_, error)| anyhow::anyhow!("persist new AutoTrader epoch: {error}"))?;
+    Ok(Some(settings))
 }
 
 fn persist_settings(path: &PathBuf, settings: &Settings) -> Result<(), (StatusCode, String)> {

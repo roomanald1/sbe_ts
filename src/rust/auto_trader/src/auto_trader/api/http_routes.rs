@@ -1165,11 +1165,16 @@ fn spawn_decision_audit_worker(
 }
 
 pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
+    let base_state_file_path = base_settings_path();
     let state_file_path = settings_path();
     let settings_path = settings_database_path(&state_file_path);
-    let database_state = read_settings_database(&settings_path).unwrap_or_else(|error| {
+    let database_state = load_settings_for_active_paper_epoch(
+        &base_state_file_path,
+        &state_file_path,
+    )
+    .unwrap_or_else(|error| {
         panic!(
-            "Could not read AutoTrader SQLite state {}: {error}",
+            "Could not initialize AutoTrader paper account epoch at {}: {error:#}",
             settings_path.display()
         )
     });

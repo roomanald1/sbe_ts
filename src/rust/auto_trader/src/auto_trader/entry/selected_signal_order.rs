@@ -1763,6 +1763,13 @@ async fn submit_selected_signal_attempt(
         market_cache_lookup_ms,
         market_http_fetch_ms,
     } = request;
+    let epoch_started_at_ms = state.settings.lock().await.paper_account_epoch_started_at_ms;
+    if signal_predates_paper_account_epoch(signal.timestamp, epoch_started_at_ms) {
+        return Ok(skipped_for_signal(
+            signal,
+            "Signal predates the active paper-account epoch",
+        ));
+    }
     // The settings mutex serializes the gate/profile update and immutable
     // decision-context capture below. Reservation rechecks live gates under
     // the mutex before writing.
@@ -2795,6 +2802,22 @@ async fn submit_selected_signal_attempt(
         filled_quantity: None,
         entry_diagnostic: None,
     })
+}
+
+#[cfg(test)]
+mod paper_account_epoch_signal_tests {
+    use super::signal_predates_paper_account_epoch;
+
+    #[test]
+    fn old_epoch_signals_are_rejected_but_new_epoch_signals_are_eligible() {
+        let epoch_started_at_ms = 10_000;
+        assert!(signal_predates_paper_account_epoch(1_000, epoch_started_at_ms));
+        assert!(!signal_predates_paper_account_epoch(10_001, epoch_started_at_ms));
+    }
+}
+
+fn signal_predates_paper_account_epoch(signal_timestamp_ms: u64, epoch_started_at_ms: u64) -> bool {
+    epoch_started_at_ms > 0 && signal_timestamp_ms < epoch_started_at_ms
 }
 
 // Lower-activity calendar periods get a larger measured-edge cushion. Calendar

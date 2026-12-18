@@ -8,6 +8,7 @@ benchmark-support = []
 
 [dependencies]
 anyhow = "1.0.104"
+paper_account_epoch = { path = "../paper_account_epoch" }
 axum = "0.8.9"
 dashmap = "6.1.0"
 futures-util = "0.3.34"

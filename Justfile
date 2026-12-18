@@ -48,6 +48,18 @@ rebuild-services:
 rebuild-changed-services:
     ./rebuild-changed-services.sh
 
+# Preflight or execute a recoverable paper-account reset, for example:
+# just paper-reset-account 10000
+# just paper-reset-account 10000 true
+paper-reset-account balance execute="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{execute}}" in
+      false) python3 scripts/local/paper_account_reset.py --initial-balance-usd "{{balance}}" ;;
+      true) python3 scripts/local/paper_account_reset.py --initial-balance-usd "{{balance}}" --execute ;;
+      *) echo "execute must be true or false" >&2; exit 2 ;;
+    esac
+
 # Rebuild infrastructure first, then every system service.
 rebuild-all:
     ./rebuild-all.sh

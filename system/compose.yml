@@ -54,7 +54,7 @@ services:
   position-management:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: position_management, BIN: position_management, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${POSITION_MANAGEMENT_MEMORY_LIMIT:-8G}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, POSITION_MANAGEMENT_RSOCKET_PORT: 10005, POSITIONS_FILE: /data/positions.json, PAPER_ACCOUNT_INITIAL_CASH: "10000", PAPER_OKX_SPOT_MAKER_FEE_RATE: "0.0008", PAPER_OKX_SPOT_TAKER_FEE_RATE: "0.001" }
+    environment: { SERVICE_LOG_DIR: /var/log/app, FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, POSITION_MANAGEMENT_RSOCKET_PORT: 10005, POSITIONS_FILE: /data/positions.json, PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, PAPER_ACCOUNT_INITIAL_CASH: "${PAPER_ACCOUNT_INITIAL_CASH:-10000}", PAPER_OKX_SPOT_MAKER_FEE_RATE: "0.0008", PAPER_OKX_SPOT_TAKER_FEE_RATE: "0.001" }
     volumes: ["../logs:/var/log/app", "position-management-data:/data"]
     ports: ["11002:3002", "10105:10005"]
     restart: unless-stopped
@@ -66,7 +66,7 @@ services:
   paper-exchange:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: paper_exchange, BIN: paper_exchange, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${PAPER_EXCHANGE_MEMORY_LIMIT:-256M}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_PORT: 10006, PAPER_EXCHANGE_EXECUTION_LEDGER_FILE: /data/paper_exchange_matches.sqlite, PAPER_EXCHANGE_PORTFOLIO_ID: paper-default, PAPER_ACCOUNT_INITIAL_CASH: "10000", PAPER_EXCHANGE_FEE_SCHEDULE_ID: v35-paper-sim-spot, PAPER_EXCHANGE_FEE_SCHEDULE_VERSION: v1, PAPER_OKX_SPOT_MAKER_FEE_RATE: "0.0008", PAPER_OKX_SPOT_TAKER_FEE_RATE: "0.001" }
+    environment: { SERVICE_LOG_DIR: /var/log/app, FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_PORT: 10006, PAPER_EXCHANGE_EXECUTION_LEDGER_FILE: /data/paper_exchange_matches.sqlite, PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, PAPER_EXCHANGE_PORTFOLIO_ID: paper-default, PAPER_ACCOUNT_INITIAL_CASH: "${PAPER_ACCOUNT_INITIAL_CASH:-10000}", PAPER_EXCHANGE_FEE_SCHEDULE_ID: v35-paper-sim-spot, PAPER_EXCHANGE_FEE_SCHEDULE_VERSION: v1, PAPER_OKX_SPOT_MAKER_FEE_RATE: "0.0008", PAPER_OKX_SPOT_TAKER_FEE_RATE: "0.001" }
     volumes: ["../logs:/var/log/app", "paper-exchange-data:/data"]
     ports: ["11003:3003", "10106:10006"]
     restart: unless-stopped
@@ -85,7 +85,7 @@ services:
   auto-trader:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: auto_trader, BIN: auto_trader, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${AUTO_TRADER_MEMORY_LIMIT:-3G}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "4", AUTO_TRADER_RSOCKET_PORT: 10006, AUTO_TRADER_ENTRIES_PAUSED: "${AUTO_TRADER_ENTRIES_PAUSED:-true}", LEARNING_OBSERVATION_ONLY: "${LEARNING_OBSERVATION_ONLY:-false}", AUTO_TRADER_LIVE_CONTEXT_REFRESH_SECONDS: "${AUTO_TRADER_LIVE_CONTEXT_REFRESH_SECONDS:-30}", AUTO_TRADER_MAX_PENDING_LIVE_SIGNAL_ITEMS: "${AUTO_TRADER_MAX_PENDING_LIVE_SIGNAL_ITEMS:-256}", POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, INSIGHTS_RPC_RSOCKET_URL: ws://insights:10007, INSIGHTS_BROWSER_RSOCKET_URL: ws://insights:10011, LEARNING_RSOCKET_URL: ws://learning:10010, AUTO_TRADER_STATE_FILE: /data/auto_trader_state.json }
+    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "4", AUTO_TRADER_RSOCKET_PORT: 10006, AUTO_TRADER_ENTRIES_PAUSED: "${AUTO_TRADER_ENTRIES_PAUSED:-true}", LEARNING_OBSERVATION_ONLY: "${LEARNING_OBSERVATION_ONLY:-false}", AUTO_TRADER_LIVE_CONTEXT_REFRESH_SECONDS: "${AUTO_TRADER_LIVE_CONTEXT_REFRESH_SECONDS:-30}", AUTO_TRADER_MAX_PENDING_LIVE_SIGNAL_ITEMS: "${AUTO_TRADER_MAX_PENDING_LIVE_SIGNAL_ITEMS:-256}", PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, PAPER_ACCOUNT_INITIAL_CASH: "${PAPER_ACCOUNT_INITIAL_CASH:-10000}", POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, INSIGHTS_RPC_RSOCKET_URL: ws://insights:10007, INSIGHTS_BROWSER_RSOCKET_URL: ws://insights:10011, LEARNING_RSOCKET_URL: ws://learning:10010, AUTO_TRADER_STATE_FILE: /data/auto_trader_state.json }
     volumes: ["../logs:/var/log/app", "position-management-data:/data"]
     depends_on:
       position-management: { condition: service_healthy }
@@ -127,6 +127,8 @@ services:
       LEARNING_LISTEN_ADDR: 0.0.0.0:3010
       LEARNING_RSOCKET_LISTEN_ADDR: 0.0.0.0:10010
       LEARNING_STATE_FILE: /data/learning_state.sqlite
+      PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json
+      PAPER_ACCOUNT_INITIAL_CASH: "${PAPER_ACCOUNT_INITIAL_CASH:-10000}"
       LEARNING_OBSERVATION_ONLY: "${LEARNING_OBSERVATION_ONLY:-false}"
       AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006
       MALLOC_ARENA_MAX: ${LEARNING_MALLOC_ARENA_MAX:-4}

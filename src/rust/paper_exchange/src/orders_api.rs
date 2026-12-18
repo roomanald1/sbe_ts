@@ -2753,6 +2753,17 @@ pub fn router(market: Arc<MarketData>) -> anyhow::Result<Router> {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join("paper_exchange_matches.sqlite")
         });
+    let ledger_path = if let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        let (path, marker) =
+            paper_account_epoch::state_path_for_marker(&ledger_path, &PathBuf::from(marker_path))?;
+        if let Some(marker) = marker {
+            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
+            marker.validate_configured_balance(configured_cash)?;
+        }
+        path
+    } else {
+        ledger_path
+    };
     initialize_simulator_account_evidence(&ledger_path)?;
     Ok(router_with_path(market, ledger_path))
 }

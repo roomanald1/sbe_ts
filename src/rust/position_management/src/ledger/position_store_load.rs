@@ -90,6 +90,21 @@ impl PositionStore {
             .map(PathBuf::from)
             .map(|path| path.with_extension("sqlite"))
             .unwrap_or_else(|| json_path.with_extension("sqlite"));
+        let path = match std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+            Some(marker_path) => {
+                let (path, marker) = paper_account_epoch::state_path_for_marker(
+                    &path,
+                    &PathBuf::from(marker_path),
+                )?;
+                if let Some(marker) = marker {
+                    let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?
+                        .parse::<f64>()?;
+                    marker.validate_configured_balance(configured_cash)?;
+                }
+                path
+            }
+            None => path,
+        };
         Self::load_from_path(path).await
     }
 

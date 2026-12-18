@@ -8,8 +8,21 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("LEARNING_RSOCKET_LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:10010".into());
     let worker_endpoints = std::env::var("SCOUT_WORKER_ENDPOINTS").unwrap_or_default();
     let path = std::env::var("LEARNING_STATE_FILE")
-        .map(Into::into)
-        .unwrap_or_else(|_| "learning_state.sqlite".into());
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("learning_state.sqlite"));
+    let path = if let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        let (path, marker) = paper_account_epoch::state_path_for_marker(
+            &path,
+            &std::path::PathBuf::from(marker_path),
+        )?;
+        if let Some(marker) = marker {
+            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
+            marker.validate_configured_balance(configured_cash)?;
+        }
+        path
+    } else {
+        path
+    };
     let listener = tokio::net::TcpListener::bind(&address).await?;
     println!("Learning service listening on http://{address}");
     let (_domain_router, coordinator) =

@@ -4321,6 +4321,17 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     let dashboard = versioned_lifecycle_dashboard(fixture_index, "source-700001");
     state.settings_path = unique_path("state");
     state.dated_carry_path = unique_path("dated-carry");
+    let epoch = paper_account_epoch::PaperAccountEpoch {
+        epoch_id: "lifecycle-reset-epoch".into(),
+        started_at_ms: 1,
+        initial_balance_usd: 10_000.0,
+        previous_epoch_id: Some("legacy".into()),
+    };
+    state
+        .settings
+        .lock()
+        .await
+        .start_new_paper_account_epoch(&epoch);
     // persist_settings_snapshot writes SQLite directly at settings_path; the
     // .sqlite sibling is only used by the settings JSON-path resolver.
     let sqlite_path = state.settings_path.clone();
@@ -4470,6 +4481,11 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     let mut restored_settings = read_settings_database(&sqlite_path)
         .unwrap()
         .expect("durable settings snapshot after reservation");
+    assert_eq!(restored_settings.paper_account_epoch_id, epoch.epoch_id);
+    assert_eq!(
+        restored_settings.paper_account_epoch_started_at_ms,
+        epoch.started_at_ms
+    );
     // Clear position gates in this isolated restored fixture so its result
     // demonstrates the persisted event key, not the existing-position gate.
     restored_settings.positions.clear();

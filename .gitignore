@@ -63,6 +63,7 @@ src/rust/position_management/auto_trader_state.sqlite
 *.sqlite-shm
 *.sqlite3-wal
 *.sqlite3-shm
+backups/paper-account-reset/
 *.db-wal
 *.db-shm
 

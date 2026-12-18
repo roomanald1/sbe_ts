@@ -6,6 +6,10 @@ impl Default for AutoOrderType {
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     #[serde(default)]
+    paper_account_epoch_id: String,
+    #[serde(default)]
+    paper_account_epoch_started_at_ms: u64,
+    #[serde(default)]
     enabled: bool,
     /// Durable entry-only operational pause; exits and protection stay active.
     #[serde(default = "default_entries_paused")]
@@ -243,6 +247,71 @@ struct Settings {
 }
 
 impl Settings {
+    fn start_new_paper_account_epoch(
+        &mut self,
+        epoch: &paper_account_epoch::PaperAccountEpoch,
+    ) {
+        self.paper_account_epoch_id = epoch.epoch_id.clone();
+        self.paper_account_epoch_started_at_ms = epoch.started_at_ms;
+        self.used_notional_today = 0.0;
+        self.dated_carry_reserved_usd = 0.0;
+        self.realized_pnl = 0.0;
+        self.daily_loss_limit_reduced = false;
+        self.closed_trade_returns_percent.clear();
+        self.closed_trade_timestamps_ms.clear();
+        self.closed_trade_realized_usd.clear();
+        self.closed_trade_fees_usd.clear();
+        self.closed_trade_audit.clear();
+        self.closed_trade_metrics_version = 0;
+        self.daily_realized_pnl = 0.0;
+        self.pnl_utc_day.clear();
+        self.utc_day.clear();
+        self.orders.clear();
+        self.canonical_lifecycle_links.clear();
+        self.canonical_lifecycle_sequence = 0;
+        self.canonical_lifecycle_epoch = epoch.epoch_id.clone();
+        self.exploratory_event_reservations.clear();
+        self.scout_execution_assignments.clear();
+        self.post_stop_reentry_cooldowns.clear();
+        self.strategy_episode_reset_generations.clear();
+        self.positions.clear();
+        self.strategy_positions.clear();
+        self.learning.clear();
+        self.paper_learning_exploration_until_ms = 0;
+        self.contextual_stop_loss_percents.clear();
+        self.learned_context_stats.clear();
+        self.learned_context_thresholds.clear();
+        self.learned_execution_stats.clear();
+        self.risk_limited_sizing = false;
+        self.feedback_outbox.clear();
+        self.missed_opportunity_last_enqueued_at_ms.clear();
+        self.post_exit_observations.clear();
+        self.post_exit_adaptation_history.clear();
+        self.exit_timing_feedback_outbox.clear();
+        self.exit_timing_history_backfill_version = 0;
+        self.recent_profile_context_returns.clear();
+        self.execution_learning.clear();
+        self.execution_learning_imported = false;
+        self.execution_learning_order_ids.clear();
+        self.execution_feedback_outbox.clear();
+        self.execution_fill_evidence_by_order.clear();
+        self.learning_feedback_stats.clear();
+        self.last_hedge_at.clear();
+        self.last_decision.clear();
+        self.last_decision_at = 0;
+        self.entry_diagnostic_history.clear();
+        self.entry_diagnostic_history_checkpoint_requested_through_ms = None;
+        self.entry_diagnostic_history_checkpoint_requested_cycles = 0;
+        self.entry_diagnostic_history_checkpoint_requested_bytes = 0;
+        self.last_risk_note.clear();
+        self.last_signal_at.clear();
+        self.last_signal_direction.clear();
+        self.last_signal_strength.clear();
+        self.entry_floor_lift_until_ms.clear();
+        self.daily_strategy_signal_cursors.clear();
+        self.advance_entry_decision_revision();
+    }
+
     pub(super) fn entry_decision_revision(&self) -> u64 {
         self.entry_decision_revision
     }
@@ -761,6 +830,8 @@ fn default_live_scout_parameter_samples() -> usize {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            paper_account_epoch_id: "legacy".into(),
+            paper_account_epoch_started_at_ms: 0,
             enabled: false,
             entries_paused: default_entries_paused(),
             strategies: default_strategies(),
@@ -1167,6 +1238,101 @@ mod canonical_lifecycle_identity_tests {
         .unwrap();
         assert!(settings.canonical_lifecycle_links.is_empty());
         assert_eq!(settings.canonical_lifecycle_sequence, 0);
+    }
+}
+
+#[cfg(test)]
+mod paper_account_epoch_reset_tests {
+    use super::*;
+
+    #[test]
+    fn new_epoch_clears_operational_learning_but_preserves_strategy_configuration() {
+        let mut settings = Settings::default();
+        let strategy_config = settings.strategies.clone();
+        settings.enabled = true;
+        settings.entries_paused = true;
+        settings.used_notional_today = 125.0;
+        settings.realized_pnl = 24.0;
+        settings.paper_learning_exploration_until_ms = 99;
+        settings.risk_limited_sizing = true;
+        settings
+            .contextual_stop_loss_percents
+            .insert("BTC-USDT".into(), 0.02);
+        settings.learned_context_stats.insert(
+            "old-context".into(),
+            strategy::ContextLearningStat {
+                samples: 1,
+                positive: 1,
+                realized_pnl: 24.0,
+                updated_at_ms: 5,
+            },
+        );
+        settings.learned_context_thresholds.insert(
+            "old-context".into(),
+            strategy::ContextThresholds {
+                strength_floor: 0.5,
+                exploration_score_floor: 0.5,
+                learning_samples: 1,
+                positive_rate: Some(1.0),
+                scout_outcome_samples: 1,
+                scout_outcome_positive_rate: Some(1.0),
+                scout_outcome_realized_pnl: 24.0,
+            },
+        );
+        settings.learned_execution_stats.insert(
+            "old-context".into(),
+            strategy::ExecutionLearningStat {
+                samples: 1,
+                filled_samples: 1,
+                fill_rate_total: 1.0,
+                cost_notional: 0.0,
+                all_in_cost_notional_bps: 0.0,
+                updated_at_ms: 5,
+            },
+        );
+        settings
+            .strategy_parameter_overrides
+            .insert("BTC-USDT".into(), 1.25);
+        settings.exploratory_event_reservations.insert("old-event".into(), 5);
+        settings.daily_strategy_signal_cursors.insert("BTC-USDT".into(), 9);
+        settings.learning.insert(
+            "old-strategy".into(),
+            LearningStats {
+                samples: 1,
+                positive: 1,
+                realized_pnl: 24.0,
+                ..LearningStats::default()
+            },
+        );
+
+        let epoch = paper_account_epoch::PaperAccountEpoch {
+            epoch_id: "reset-test-epoch".into(),
+            started_at_ms: 1_800_000_000_000,
+            initial_balance_usd: 10_000.0,
+            previous_epoch_id: Some("legacy".into()),
+        };
+        settings.start_new_paper_account_epoch(&epoch);
+
+        assert_eq!(settings.paper_account_epoch_id, "reset-test-epoch");
+        assert_eq!(settings.paper_account_epoch_started_at_ms, epoch.started_at_ms);
+        assert_eq!(settings.strategies, strategy_config);
+        assert!(settings.enabled);
+        assert!(settings.entries_paused);
+        assert_eq!(settings.used_notional_today, 0.0);
+        assert_eq!(settings.realized_pnl, 0.0);
+        assert_eq!(settings.paper_learning_exploration_until_ms, 0);
+        assert!(!settings.risk_limited_sizing);
+        assert!(settings.contextual_stop_loss_percents.is_empty());
+        assert!(settings.learned_context_stats.is_empty());
+        assert!(settings.learned_context_thresholds.is_empty());
+        assert!(settings.learned_execution_stats.is_empty());
+        assert_eq!(settings.strategy_parameter_overrides.get("BTC-USDT"), Some(&1.25));
+        assert!(settings.orders.is_empty());
+        assert!(settings.positions.is_empty());
+        assert!(settings.strategy_positions.is_empty());
+        assert!(settings.exploratory_event_reservations.is_empty());
+        assert!(settings.daily_strategy_signal_cursors.is_empty());
+        assert!(settings.learning.is_empty());
     }
 }
 
