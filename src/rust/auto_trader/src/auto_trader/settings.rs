@@ -253,6 +253,9 @@ impl Settings {
     ) {
         self.paper_account_epoch_id = epoch.epoch_id.clone();
         self.paper_account_epoch_started_at_ms = epoch.started_at_ms;
+        // A reset must leave the account inert until the operator explicitly
+        // resumes paper entries after validating the new epoch.
+        self.entries_paused = true;
         self.used_notional_today = 0.0;
         self.dated_carry_reserved_usd = 0.0;
         self.realized_pnl = 0.0;
@@ -1250,7 +1253,7 @@ mod paper_account_epoch_reset_tests {
         let mut settings = Settings::default();
         let strategy_config = settings.strategies.clone();
         settings.enabled = true;
-        settings.entries_paused = true;
+        settings.entries_paused = false;
         settings.used_notional_today = 125.0;
         settings.realized_pnl = 24.0;
         settings.paper_learning_exploration_until_ms = 99;

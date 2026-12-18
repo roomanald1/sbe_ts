@@ -4332,6 +4332,9 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
         .lock()
         .await
         .start_new_paper_account_epoch(&epoch);
+    // Reset leaves the new epoch paused; explicitly model the operator's
+    // post-verification resume before exercising the new trade lifecycle.
+    state.settings.lock().await.entries_paused = false;
     // persist_settings_snapshot writes SQLite directly at settings_path; the
     // .sqlite sibling is only used by the settings JSON-path resolver.
     let sqlite_path = state.settings_path.clone();

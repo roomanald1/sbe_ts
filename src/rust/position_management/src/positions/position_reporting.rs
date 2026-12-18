@@ -3056,7 +3056,11 @@ async fn get_operational_positions(
             quote_fx_rate: valid_fx, quote_fx_updated_at_ms: fx_at.filter(|_| fx_valid),
             quote_fx_source_record_id: fx_id.filter(|_| fx_valid).cloned(),
             executable_close_side: mark_is_valid.then(|| close_side.to_owned()),
-            executable_mark: mark_is_valid.then_some(close_mark.unwrap()), mark_age_ms,
+            // `then_some` eagerly evaluates its argument; `close_mark` is
+            // legitimately absent while the initial verified market mark is
+            // still loading during service startup. Preserve that state as
+            // `None` instead of panicking in the reporting task.
+            executable_mark: close_mark.filter(|_| mark_is_valid), mark_age_ms,
             executable_bid: mark.filter(|_| mark_is_valid).and_then(|mark| mark.bid),
             executable_ask: mark.filter(|_| mark_is_valid).and_then(|mark| mark.ask),
             mark_source_system: mark.and_then(|mark| mark.source_system.clone()),
@@ -4825,6 +4829,40 @@ mod financial_snapshot_tests {
                 .as_deref(),
             Some("paper-book:v1:pex-epoch:BTC-USD:10")
         );
+    }
+
+    #[tokio::test]
+    async fn operational_positions_without_a_verified_mark_do_not_panic() {
+        let store = Arc::new(test_store());
+        let mut opening = trade(
+            "open-without-mark",
+            TradeSide::Buy,
+            1.0,
+            100.0,
+            1,
+            -0.1,
+            true,
+            Some("open-without-mark"),
+        );
+        opening.symbol = "BTC-USD".into();
+        opening.lifecycle = Some(complete_lifecycle_link());
+        store.ledger.lock().await.trades.push(opening);
+
+        let response = get_operational_positions(
+            State(store),
+            Query(PositionSourceQuery {
+                source: Some("auto".into()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert_eq!(response.positions.len(), 1);
+        assert_eq!(response.positions[0].executable_mark, None);
+        assert!(response.positions[0]
+            .valuation_reasons
+            .contains(&"executable_mark_missing"));
     }
 
     #[test]

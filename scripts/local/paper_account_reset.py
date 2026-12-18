@@ -219,10 +219,13 @@ def compose_config(environment: dict[str, str]) -> dict[str, Any]:
         raise ResetError(f"Compose did not return machine-readable JSON: {error}") from error
 
 
-def inspect_running_containers() -> list[dict[str, Any]]:
-    output = run(["docker", "compose", "-f", str(COMPOSE_FILE), "ps", "--format", "json"])
+def inspect_compose_containers() -> list[dict[str, Any]]:
+    # The operator may deliberately stop the trading stack before a reset.
+    # Inspect stopped containers too: their immutable Compose configuration
+    # and volume mounts are still available and are needed to prove the target.
+    output = run(["docker", "compose", "-f", str(COMPOSE_FILE), "ps", "--all", "--format", "json"])
     if not output:
-        raise ResetError("no running containers found for the requested Compose project")
+        raise ResetError("no Compose containers found for the requested paper deployment")
     try:
         parsed = json.loads(output)
         return parsed if isinstance(parsed, list) else [parsed]
@@ -233,30 +236,50 @@ def inspect_running_containers() -> list[dict[str, Any]]:
             raise ResetError(f"could not parse Compose container identity: {error}") from error
 
 
-def verify_runtime_identity(containers: list[dict[str, Any]], volumes: dict[str, str]) -> list[str]:
+def verify_runtime_identity(
+    containers: list[dict[str, Any]],
+    volumes: dict[str, str],
+    initial_balance: float,
+) -> list[str]:
     active: dict[str, dict[str, Any]] = {}
     for item in containers:
         service = item.get("Service") or item.get("service")
         container_id = item.get("ID") or item.get("Id") or item.get("id")
         if service and container_id:
+            if service in active:
+                raise ResetError(f"multiple Compose containers found for singleton service {service}")
             active[service] = item
     absent = [name for name in REQUIRED_SERVICES if name not in active]
     if absent:
-        raise ResetError(f"cannot conclusively identify running paper services: {absent}")
+        raise ResetError(f"cannot conclusively identify deployed paper service containers: {absent}")
+
+    compose_file = str((REPO_ROOT / COMPOSE_FILE).resolve())
+    compose_workdir = str((REPO_ROOT / COMPOSE_FILE).resolve().parent)
 
     target = {"paper-exchange", "position-management", "auto-trader", "learning"}
     stopped = sorted(
         name for name in active
-        if name in target or name == "insights" or name.startswith("strategy-")
+        if (name in target or name == "insights" or name.startswith("strategy-"))
+        and str(active[name].get("State") or active[name].get("state") or "").lower() == "running"
     )
     for service in REQUIRED_SERVICES:
         item = active[service]
         inspected = json.loads(run(["docker", "inspect", item.get("ID") or item.get("Id") or item.get("id")]))[0]
         labels = inspected.get("Config", {}).get("Labels", {})
+        state = item.get("State") or item.get("state")
+        if str(state).lower() not in {"running", "exited"}:
+            raise ResetError(f"deployed {service} container is in unsupported state {state!r}")
         if labels.get("com.docker.compose.project") != "sbe-system":
-            raise ResetError(f"running {service} is not owned by the expected Compose project")
+            raise ResetError(f"deployed {service} is not owned by the expected Compose project")
         if labels.get("com.docker.compose.service") != service:
-            raise ResetError(f"running container identity mismatch for {service}")
+            raise ResetError(f"deployed container identity mismatch for {service}")
+        if labels.get("com.docker.compose.project.config_files") != compose_file:
+            raise ResetError(
+                f"deployed {service} was created from a different Compose checkout; "
+                f"expected {compose_file}, found {labels.get('com.docker.compose.project.config_files')}"
+            )
+        if labels.get("com.docker.compose.project.working_dir") != compose_workdir:
+            raise ResetError(f"deployed {service} Compose working directory does not match this checkout")
         actual_env = parse_environment(inspected.get("Config", {}).get("Env"))
         for key in actual_env:
             upper = key.upper()
@@ -266,12 +289,24 @@ def verify_runtime_identity(containers: list[dict[str, Any]], volumes: dict[str,
                 raise ResetError(f"running {service} has a live-exchange credential or mode variable ({key})")
         for key, value in PAPER_ENDPOINTS.get(service, {}).items():
             if actual_env.get(key) != value:
-                raise ResetError(f"running {service}.{key} is not paper-only")
+                raise ResetError(f"deployed {service}.{key} is not paper-only")
+        configured_balance = actual_env.get("PAPER_ACCOUNT_INITIAL_CASH")
+        if configured_balance is None and service in {"paper-exchange", "position-management"}:
+            raise ResetError(f"deployed {service} has no explicit paper-account starting balance")
+        if configured_balance is not None:
+            try:
+                actual_balance = float(configured_balance)
+            except ValueError as error:
+                raise ResetError(f"deployed {service} has an invalid paper-account starting balance") from error
+            if actual_balance != initial_balance:
+                raise ResetError(
+                    f"deployed {service} PAPER_ACCOUNT_INITIAL_CASH={actual_balance}; expected {initial_balance}"
+                )
         mounts = inspected.get("Mounts", [])
         data_volumes = [m.get("Name") for m in mounts if m.get("Destination") == "/data"]
         expected_volume = volumes.get(service) or volumes.get("position-management")
         if data_volumes != [expected_volume]:
-            raise ResetError(f"running {service} /data volume does not match Compose configuration")
+            raise ResetError(f"deployed {service} /data volume does not match Compose configuration")
     return stopped
 
 
@@ -331,6 +366,13 @@ def read_current_epoch(volume: str) -> dict[str, Any] | None:
         return marker
     except json.JSONDecodeError as error:
         raise ResetError(f"invalid existing epoch marker in {volume}: {error}") from error
+
+
+def verify_epoch_markers(volumes: dict[str, str], expected: dict[str, Any]) -> dict[str, dict[str, Any] | None]:
+    markers = {name: read_current_epoch(volume) for name, volume in volumes.items()}
+    if any(marker != expected for marker in markers.values()):
+        raise ResetError(f"paper services disagree on the active epoch marker: {markers}")
+    return markers
 
 
 def inspect_epoch_database(volume: str, filenames: tuple[str, ...], kind: str) -> dict[str, Any]:
@@ -411,10 +453,14 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
     balance = float(args.initial_balance_usd)
     environment = os.environ.copy()
     environment["PAPER_ACCOUNT_INITIAL_CASH"] = format(balance, ".15g")
+    # The new epoch remains inert until an operator explicitly resumes it.
+    # Strategy/Insights containers are only restored if they were running
+    # before quiescence; AutoTrader itself starts paused in all cases.
+    environment["AUTO_TRADER_ENTRIES_PAUSED"] = "true"
     config = compose_config(environment)
     volumes = validate_compose_identity(config, balance)
-    containers = inspect_running_containers()
-    services_to_stop = verify_runtime_identity(containers, volumes)
+    containers = inspect_compose_containers()
+    services_to_stop = verify_runtime_identity(containers, volumes, balance)
     if any(service.startswith("strategy-scout-") for service in services_to_stop):
         # Compose excludes profile services from unqualified start commands,
         # even when they were running and were explicitly stopped above.
@@ -425,6 +471,13 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
             "project": config["name"],
             "paper_services": list(REQUIRED_SERVICES),
             "services_to_quiesce": services_to_stop,
+            "required_paper_containers": {
+                name: str(next(
+                    (item.get("State") or item.get("state") for item in containers
+                     if (item.get("Service") or item.get("service")) == name), "unknown"
+                ))
+                for name in REQUIRED_SERVICES
+            },
             "state_volumes": volumes,
             "initial_balance_usd": balance,
             "learning_observation_only": parse_environment(
@@ -479,7 +532,8 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
     timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     destination = backup_root / f"paper-account-reset-{timestamp}-{epoch_id}"
     destination.mkdir(parents=True, exist_ok=False)
-    run(["docker", "compose", "-f", str(COMPOSE_FILE), "stop", *services_to_stop], capture=True)
+    if services_to_stop:
+        run(["docker", "compose", "-f", str(COMPOSE_FILE), "stop", *services_to_stop], capture=True)
 
     backups = {}
     epoch_activation_started = False
@@ -550,6 +604,7 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
             (active_database_filename("learning_state.sqlite", active_epoch),),
             "learning",
         )
+        active_markers = verify_epoch_markers(volumes, marker)
         if (pex.get("opening_count") != 1 or pex.get("opening_balance_usd") != balance
                 or pex.get("match_requests") != 0 or pex.get("match_fills") != 0):
             raise ResetError(f"fresh Paper Exchange epoch failed account checks: {pex}")
@@ -572,6 +627,14 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
             run(["docker", "compose", "-f", str(COMPOSE_FILE), "start", *others], env=environment)
             wait_for_healthy(others)
         manifest["verification"] = {
+            "epoch_id": active_epoch,
+            "epoch_markers": active_markers,
+            "active_database_files": {
+                "paper_exchange": active_database_filename("paper_exchange_matches.sqlite", active_epoch),
+                "position_management": active_database_filename("positions.sqlite", active_epoch),
+                "auto_trader": active_database_filename("auto_trader_state.sqlite", active_epoch),
+                "learning": active_database_filename("learning_state.sqlite", active_epoch),
+            },
             "paper_exchange": pex,
             "position_management_and_auto_trader": pm,
             "learning": learning,
@@ -579,23 +642,26 @@ def reset(args: argparse.Namespace) -> dict[str, Any]:
             "new_epoch_opening_balance_usd": balance,
             "healthy_services": [*REQUIRED_SERVICES, *others],
             "new_epoch_trade_lifecycle": "covered by isolated crate integration regressions",
+            "auto_trader_entries_paused": True,
             "recovered_incomplete_epoch": pending_epoch,
         }
         manifest["status"] = "services_restarted_and_fresh_state_verified"
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         return manifest
-    except Exception:
-        # A failed backup has changed no database state, so restore service
-        # availability. Once epoch activation starts, keep all writers stopped
-        # because some volumes may already point at the new epoch.
-        if not epoch_activation_started:
+    except Exception as reset_error:
+        # Never restore trading services after a failed reset: the operator
+        # requested quiescence, and a partial activation must remain inert.
+        # Stopping an already stopped service is harmless and prevents a
+        # partially restarted epoch from continuing without full verification.
+        if epoch_activation_started:
             try:
-                run(["docker", "compose", "-f", str(COMPOSE_FILE), "start", *services_to_stop], env=environment)
-            except Exception as restart_error:
+                to_stop = sorted(set(services_to_stop) | set(REQUIRED_SERVICES))
+                run(["docker", "compose", "-f", str(COMPOSE_FILE), "stop", *to_stop], capture=True)
+            except Exception as stop_error:
                 raise ResetError(
-                    f"reset failed before epoch activation and services could not be restarted; "
-                    f"recoverable backup material remains at {destination}: {restart_error}"
-                )
+                    f"reset failed after epoch activation and services could not be held stopped; "
+                    f"recoverable backup material remains at {destination}: {stop_error}"
+                ) from reset_error
         raise
 
 
