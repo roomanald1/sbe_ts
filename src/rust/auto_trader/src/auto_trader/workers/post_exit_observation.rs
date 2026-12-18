@@ -78,6 +78,9 @@ async fn collect_due_post_exit_observations_with_clock(
     state: &AutoTraderState,
     now_ms: impl Fn() -> u64,
 ) -> Result<(), String> {
+    if !state.settings.lock().await.learning_enabled {
+        return Ok(());
+    }
     let now = now_ms();
     let mut settings = state.settings.lock().await;
     let mut generated = Vec::new();
@@ -181,6 +184,9 @@ async fn collect_due_post_exit_observations_with_clock(
 }
 
 async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), String> {
+    if !state.settings.lock().await.learning_enabled {
+        return Ok(());
+    }
     let backfilled = {
         let mut settings = state.settings.lock().await;
         backfill_exit_timing_history(&mut settings)

@@ -50,6 +50,10 @@ async fn run_scout_market_stream(
     stream_key: String,
 ) {
     loop {
+        if !learning_control_enabled(&service).await {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            continue;
+        }
         let client = match RSocketFactory::connect()
             .transport(WebsocketClientTransport::from(endpoint.as_str()))
             .acceptor(Box::new(|| Box::new(EchoRSocket)))
@@ -68,7 +72,18 @@ async fn run_scout_market_stream(
                 .set_data(serde_json::to_vec(&serde_json::json!({"symbol":symbol})).unwrap_or_default())
                 .build(),
         );
-        while let Some(item) = source.next().await {
+        let mut control_poll = tokio::time::interval(std::time::Duration::from_millis(500));
+        let mut enabled = true;
+        while enabled {
+            tokio::select! {
+                _ = control_poll.tick() => {
+                    // Runtime-control reads use the existing Learning RSocket
+                    // route. Any propagation/read failure stops evidence
+                    // acquisition until the authoritative control is healthy.
+                    enabled = learning_control_enabled(&service).await;
+                }
+                item = source.next() => {
+                    let Some(item) = item else { break; };
             let payload = match item {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -83,6 +98,8 @@ async fn run_scout_market_stream(
             if let Err(error) = process_scout_executable_mark(&service, &mark).await {
                 eprintln!("WARN Scout executable-mark processing deferred: symbol={symbol} error={error}");
             }
+                }
+            }
         }
         drop(client);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -96,6 +113,23 @@ async fn run_scout_market_stream(
             return;
         }
     }
+}
+
+async fn learning_control_enabled(service: &ServiceState) -> bool {
+    let response = strategies::request_learning_route(
+        &service.learning_rsocket_url,
+        &strategies::ScoutCoordinatorRouteCommand {
+            request_id: format!("scout-runtime-control:{}", service.scout.path.display()),
+            strategy: None,
+            method: strategies::ScoutWorkerHttpMethod::Get,
+            path: "/runtime-control".into(),
+            payload: serde_json::Value::Null,
+        },
+    )
+    .await;
+    response.is_ok_and(|response| {
+        (200..300).contains(&response.status) && response.body["learning_enabled"] == true
+    })
 }
 
 async fn process_scout_executable_mark(

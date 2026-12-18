@@ -14,6 +14,17 @@ struct Settings {
     /// Durable entry-only operational pause; exits and protection stay active.
     #[serde(default = "default_entries_paused")]
     entries_paused: bool,
+    /// Durable mirror of the Learning service's authoritative runtime control.
+    /// False is the safe default for new/legacy state; strict strategy execution
+    /// does not depend on this switch.
+    #[serde(default)]
+    learning_enabled: bool,
+    #[serde(default = "default_learning_observation_only")]
+    learning_observation_only: bool,
+    #[serde(default = "default_promotion_approval_mode")]
+    promotion_approval_mode: String,
+    #[serde(default)]
+    learning_control_audit: Vec<serde_json::Value>,
     #[serde(
         default = "default_strategies",
         alias = "research_strategies",
@@ -823,6 +834,12 @@ fn default_entries_paused() -> bool {
             )
         })
 }
+fn default_learning_observation_only() -> bool {
+    strategy::learning_observation_only_enabled()
+}
+fn default_promotion_approval_mode() -> String {
+    "manual".to_owned()
+}
 fn default_live_scout_parameter_samples() -> usize {
     3
 }
@@ -834,6 +851,10 @@ impl Default for Settings {
             paper_account_epoch_started_at_ms: 0,
             enabled: false,
             entries_paused: default_entries_paused(),
+            learning_enabled: false,
+            learning_observation_only: default_learning_observation_only(),
+            promotion_approval_mode: default_promotion_approval_mode(),
+            learning_control_audit: Vec::new(),
             strategies: default_strategies(),
             signal_strategies_enabled: default_signal_strategies_enabled(),
             max_order_notional: default_order_limit(),

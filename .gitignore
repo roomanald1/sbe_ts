@@ -79,3 +79,5 @@ backups/paper-account-reset/
 *.profraw
 *.profdata
 *.core
+
+/backups/**

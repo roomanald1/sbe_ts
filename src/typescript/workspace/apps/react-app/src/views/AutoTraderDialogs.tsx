@@ -194,6 +194,61 @@ export function AutoTraderSettingsDialog({
           </button>
         </div>
         <div className="auto-trader-limits">
+          <fieldset className="auto-trader-strategy-options">
+            <legend>LEARNING &amp; SCOUT CONTROL</legend>
+            <label>
+              <input
+                type="checkbox"
+                checked={state.learningEnabled}
+                disabled={state.busy}
+                onChange={(event) =>
+                  model.setLearningControl(
+                    event.target.checked,
+                    state.learningObservationOnly,
+                    state.promotionApprovalMode,
+                  )
+                }
+              />
+              Enable Learning and exploratory Scouts
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={state.learningObservationOnly}
+                disabled={state.busy}
+                onChange={(event) =>
+                  model.setLearningControl(
+                    state.learningEnabled,
+                    event.target.checked,
+                    state.promotionApprovalMode,
+                  )
+                }
+              />
+              Observation only (do not adopt policy changes)
+            </label>
+            <label>
+              PROMOTION APPROVAL
+              <select
+                value={state.promotionApprovalMode}
+                disabled={state.busy}
+                onChange={(event) =>
+                  model.setLearningControl(
+                    state.learningEnabled,
+                    state.learningObservationOnly,
+                    event.target.value as 'manual' | 'automatic',
+                  )
+                }
+              >
+                <option value="manual">Manual</option>
+                <option value="automatic">Automatic</option>
+              </select>
+            </label>
+            <small>
+              Turning Learning off pauses exploratory Scout entries and Learning
+              feedback; strict approved strategies and open-position exits
+              remain active.
+            </small>
+          </fieldset>
           <fieldset
             className="auto-trader-strategy-options"
             title="Live and candle-derived insight strategies share the same AutoTrader portfolio exposure, daily loss, and open-position limits."

@@ -2,6 +2,9 @@
 struct StatusResponse {
     enabled: bool,
     entries_paused: bool,
+    learning_enabled: bool,
+    learning_observation_only: bool,
+    promotion_approval_mode: String,
     audit_healthy: bool,
     audit_failure_latched: bool,
     decision_audit_queue_depth: usize,
@@ -334,6 +337,12 @@ struct EnabledRequest {
 #[derive(Deserialize)]
 struct EntryPauseRequest {
     paused: bool,
+}
+#[derive(Clone, Deserialize)]
+struct LearningControlRequest {
+    learning_enabled: bool,
+    observation_only: bool,
+    promotion_approval_mode: String,
 }
 #[derive(Clone, Serialize)]
 struct DecisionParameter {

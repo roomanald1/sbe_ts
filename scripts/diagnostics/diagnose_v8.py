@@ -144,8 +144,10 @@ def brief(d):
     lines.append('\nNo function-level runtime attribution established. Full evidence: evidence.json.')
     return '\n'.join(lines)+'\n'
 
+import diagnose_runtime_profile
+
 def main():
-    p=argparse.ArgumentParser();p.add_argument('mode',choices=['source','profile']);p.add_argument('--current');p.add_argument('--reuse-source',action='store_true');p.add_argument('--sql',type=pathlib.Path);p.add_argument('--attribution',type=pathlib.Path);p.add_argument('--compiler-log');p.add_argument('--metrics-before',type=pathlib.Path);p.add_argument('--metrics-after',type=pathlib.Path);p.add_argument('--container',action='append',default=[]);p.add_argument('--seconds',type=int,default=15);p.add_argument('--out',type=pathlib.Path,default=DOWNLOADS);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('mode',choices=['source','profile']);p.add_argument('--current');p.add_argument('--reuse-source',action='store_true');p.add_argument('--sql',type=pathlib.Path);p.add_argument('--attribution',type=pathlib.Path);p.add_argument('--compiler-log');p.add_argument('--metrics-before',type=pathlib.Path);p.add_argument('--metrics-after',type=pathlib.Path);p.add_argument('--container',action='append',default=[]);p.add_argument('--seconds',type=int,default=15);p.add_argument('--runtime',action='store_true');p.add_argument('--out',type=pathlib.Path,default=DOWNLOADS);a=p.parse_args()
     if not 5<=a.seconds<=60 or len(a.container)>3:p.error('5–60 seconds, max 3 containers')
     if a.mode=='source' and not a.current:p.error('--current required')
     if a.mode=='profile' and not a.container:p.error('--container required')
@@ -157,8 +159,31 @@ def main():
     enrich(d,sql_plans(read_json(a.sql)) if a.sql else [],attribution(read_json(a.attribution)) if a.attribution else [])
     if a.metrics_before:d['instrumentation']=counter_delta(read_json(a.metrics_before),read_json(a.metrics_after))
     if a.mode=='profile':
-        print('[PROFILE] bounded thread samples',flush=True)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:d['profiles']=list(pool.map(lambda n:profile(n,a.seconds),a.container))
+        if a.runtime:
+            print('[PROFILE] bounded runtime profiling',flush=True)
+            d['runtime_profiles'] = []
+            runtime_dir = pathlib.Path(tempfile.mkdtemp(prefix='sbe-runtime-profile-'))
+            for name in a.container:
+                target = runtime_dir / re.sub(r'[^a-zA-Z0-9_.-]', '_', name)
+                d['runtime_profiles'].append(
+                    diagnose_runtime_profile.collect(name, a.seconds, target)
+                )
+        else:
+            print('[PROFILE] bounded thread samples',flush=True)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                d['profiles']=list(pool.map(lambda n:profile(n,a.seconds),a.container))
     a.out.mkdir(parents=True,exist_ok=True);out=pathlib.Path(tempfile.mkdtemp(prefix=datetime.datetime.now().strftime('sbe-diagnose-v8-%Y%m%d-%H%M%S-'),dir=a.out));d['timestamp']=datetime.datetime.now(datetime.timezone.utc).isoformat();(out/'evidence.json').write_text(json.dumps(d,indent=2));(out/'source-brief.txt').write_text(brief(d));print(brief(d));print('Archive:',shutil.make_archive(str(out),'zip',out))
+    if a.mode=='profile' and a.runtime:
+        for item in d['runtime_profiles']:
+            print('[RUNTIME]', item['container'], item['status'],
+                  'perf=' + item.get('perf_status','not attempted'), flush=True)
+        for source in runtime_dir.rglob('*'):
+            if source.is_file():
+                target = out / 'runtime' / source.relative_to(runtime_dir)
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(source,target)
+        (out/'evidence.json').write_text(json.dumps(d,indent=2))
+        shutil.make_archive(str(out),'zip',out)
+        shutil.rmtree(runtime_dir)
     return 0
 if __name__=='__main__':raise SystemExit(main())

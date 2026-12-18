@@ -292,6 +292,9 @@ fn select_cycle_signal<'a>(
             eligible_candidate_count: strict_candidates.len(),
         });
     }
+    if !input.allow_exploratory {
+        return Err(skipped("Learning/Scouts are disabled; exploratory fallback is paused"));
+    }
     let exploration_strength_floor = MIN_EXPLORATION_STRENGTH * risk_floor_scale(risk_appetite);
     let exploratory_candidates = fresh_directional
         .iter()
@@ -405,6 +408,7 @@ mod signal_selection_behavior_tests {
             learning_thresholds: &EMPTY_LEARNING_THRESHOLDS,
             open_positions: &EMPTY_POSITIONS,
             max_entries_per_auto_position: 3,
+            allow_exploratory: true,
         }
     }
 
@@ -450,6 +454,34 @@ mod signal_selection_behavior_tests {
         assert!(passes_pullback_confirmation(&pullback));
         pullback.direction = "neutral".into();
         assert!(!passes_pullback_confirmation(&pullback));
+    }
+
+    #[test]
+    fn exploratory_fallback_is_suppressed_when_learning_is_off() {
+        let exploratory = signal(0.9, 0.9, None, false);
+        let signals = vec![exploratory.clone()];
+        let fresh = vec![&exploratory];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.allow_exploratory = false;
+        assert!(select_cycle_signal(selection_input).is_err());
+    }
+
+    #[test]
+    fn approved_strict_entry_remains_selectable_when_learning_is_off() {
+        // Dated carry has a separate strict execution contract and no
+        // Learning dependency; it is representative of an already-approved
+        // strategy entry rather than an exploratory Scout candidate.
+        let approved = signal(0.8, 0.8, Some("dated-futures-carry"), true);
+        let signals = vec![approved.clone()];
+        let fresh = vec![&approved];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.allow_exploratory = false;
+        let selected = select_cycle_signal(selection_input)
+            .unwrap_or_else(|_| panic!("strict approved strategy must remain selectable"));
+        assert_eq!(selected.signal.strategy.as_deref(), Some("dated-futures-carry"));
+        assert!(!selected.exploratory);
     }
 
     #[test]

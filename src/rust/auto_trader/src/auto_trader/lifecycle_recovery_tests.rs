@@ -6519,6 +6519,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             }),
         "the synthetic handoff must mark its otherwise production-shaped evidence"
     );
+    {
+        let mut settings = state.settings.lock().await;
+        // The Learning handoff below is only test-fixture construction. Run
+        // the production lifecycle itself with the runtime gate disabled.
+        settings.learning_enabled = true;
+        settings.learning_observation_only = false;
+        settings.promotion_approval_mode = "automatic".into();
+    }
     AutoTraderSocketApi::for_test_state(state.clone())
         .apply_learning_snapshot(adapted_snapshot.clone())
         .await;
@@ -6758,6 +6766,18 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     // have no order: durable-before-submit and cross-symbol progress are both
     // required by the lock-scope optimization.
     let durable_writer_gate = state.settings_persist_write_lock.clone().lock_owned().await;
+    {
+        let mut settings = state.settings.lock().await;
+        settings.learning_enabled = false;
+        settings.learning_observation_only = true;
+        settings.promotion_approval_mode = "manual".into();
+    }
+    // Keep the real Paper Exchange and Position Management endpoints alive,
+    // but make Learning genuinely unavailable throughout strict entry, fill,
+    // position maintenance, and protective exit.
+    unsafe {
+        std::env::remove_var("LEARNING_RSOCKET_URL");
+    }
     let entry_state = state.clone();
     let entry_task = tokio::spawn(async move { run_cycle_inner(&entry_state, dashboard).await });
     let _entry_task_abort = AbortOnDrop(entry_task.abort_handle());
@@ -7727,11 +7747,43 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     {
         let settings = state.settings.lock().await;
         assert!(
+            settings
+                .post_exit_observations
+                .iter()
+                .any(|item| item["event_id"] == post_exit_event_id),
+            "Learning Off retains the durable post-exit observation for later delivery"
+        );
+        assert!(
             !settings
                 .exit_timing_feedback_outbox
                 .iter()
                 .any(|item| { item["event_id"] == post_exit_event_id })
         );
+    }
+
+    // Resume Learning in observation-only/manual mode after the financial
+    // lifecycle is committed. The retained tracker can now advance to the
+    // durable feedback outbox without approving or activating policy.
+    unsafe {
+        std::env::set_var("LEARNING_RSOCKET_URL", &exchange_endpoint);
+    }
+    let enabled_control = crate::service_rpc::learning_request(
+        strategy::ScoutWorkerHttpMethod::Put,
+        "/runtime-control",
+        Some(serde_json::json!({
+            "learning_enabled": true,
+            "observation_only": true,
+            "promotion_approval_mode": "manual"
+        })),
+    )
+    .await
+    .expect("Learning control resumes through its durable API");
+    assert_eq!(enabled_control.status, 200);
+    {
+        let mut settings = state.settings.lock().await;
+        settings.learning_enabled = true;
+        settings.learning_observation_only = true;
+        settings.promotion_approval_mode = "manual".into();
     }
 
     collect_due_post_exit_observations_with_clock(&state, || tracker_observe_at_ms)
@@ -8167,6 +8219,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     {
         let prior_settings = state.settings.lock().await.clone();
         let mut pair_settings = pair_state.settings.lock().await;
+        // The composed test resumes Learning explicitly after the strict
+        // lifecycle check so its independent paired-Scout phase continues to
+        // exercise the existing On behavior.
+        pair_settings.learning_enabled = true;
+        pair_settings.learning_observation_only = true;
+        pair_settings.promotion_approval_mode = "manual".into();
         pair_settings.learned_profiles = prior_settings.learned_profiles;
         pair_settings.learned_walk_forward_evidence = prior_settings.learned_walk_forward_evidence;
         pair_settings.learned_exit_protection_policies =

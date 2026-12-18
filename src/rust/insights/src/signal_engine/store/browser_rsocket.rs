@@ -7,9 +7,7 @@ use serde_json::Value;
 use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
-use super::{
-    SignalStore, StrategySnapshotHistoryQuery, signal_ui_snapshot,
-};
+use super::{SignalStore, StrategySnapshotHistoryQuery, signal_ui_snapshot};
 
 #[derive(Deserialize)]
 struct BrowserRequest {
@@ -290,13 +288,9 @@ mod tests {
     #[test]
     fn parses_and_decodes_browser_query_parameters() {
         let (path, query) =
-            split_path_query("/signals/research-features?since=123&limit=1000")
-                .unwrap();
+            split_path_query("/signals/research-features?since=123&limit=1000").unwrap();
         assert_eq!(path, "/signals/research-features");
-        assert_eq!(
-            query.get("since").map(String::as_str),
-            Some("123")
-        );
+        assert_eq!(query.get("since").map(String::as_str), Some("123"));
         assert_eq!(query.get("limit").map(String::as_str), Some("1000"));
         assert_eq!(decode_query_component("a+b").unwrap(), "a b");
     }

@@ -1063,6 +1063,12 @@ fn spawn_scout_replay_scheduler(
             if !coordinator.enabled {
                 continue;
             }
+            if !crate::load_runtime_control(&coordinator.state.path)
+                .map(|control| control.learning_enabled)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             if coordinator.worker_endpoints.is_empty() {
                 eprintln!("Skipping autonomous Scout replay: no worker endpoints configured");
                 continue;
@@ -1195,7 +1201,13 @@ impl ScoutCoordinator {
                 .snapshot;
                 let scout_snapshot =
                     serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null);
-                let observation_only = strategy::learning_observation_only_enabled();
+                let runtime_control =
+                    crate::load_runtime_control(&snapshot_publisher.state.path).unwrap_or_default();
+                if !runtime_control.learning_enabled {
+                    continue;
+                }
+                let observation_only = runtime_control.observation_only
+                    || runtime_control.promotion_approval_mode != "automatic";
                 if should_publish_scout_profile_snapshot(observation_only, scout_baseline_published)
                 {
                     for strategy in Strategy::all() {
@@ -2640,6 +2652,19 @@ impl ScoutCoordinator {
         timeout: Duration,
         connection: impl Future<Output = anyhow::Result<Arc<Client>>>,
     ) -> anyhow::Result<ScoutWorkerRouteResult> {
+        if command.method != ScoutWorkerHttpMethod::Get
+            && !crate::load_runtime_control(&self.state.path)
+                .map_err(anyhow::Error::msg)?
+                .learning_enabled
+        {
+            return Ok(ScoutWorkerRouteResult {
+                request_id: command.request_id,
+                strategy: command.strategy,
+                status: 503,
+                body: serde_json::json!({"error":"learning_disabled"}),
+                elapsed_ms: None,
+            });
+        }
         // Treat the configured worker timeout as one end-to-end budget. A
         // fresh timeout for connection setup and request/response would let a
         // cold connection plus a slow worker consume nearly twice the bound.
@@ -2752,6 +2777,18 @@ impl ScoutCoordinator {
         command: ScoutCoordinatorRouteCommand,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
         let path = command.path.split('?').next().unwrap_or(&command.path);
+        if path != "/runtime-control"
+            && command.method != ScoutWorkerHttpMethod::Get
+            && !crate::load_runtime_control(&self.state.path)
+                .map_err(anyhow::Error::msg)?
+                .learning_enabled
+        {
+            return Ok(ScoutCoordinatorRouteResult {
+                request_id: command.request_id,
+                status: 503,
+                body: serde_json::json!({"error":"learning_disabled"}),
+            });
+        }
         if path == "/scout-replay/paired-returns" && command.method == ScoutWorkerHttpMethod::Get {
             return self.scout_paired_return_stream(&command.request_id).await;
         }
@@ -3480,7 +3517,9 @@ fn replay_history_status(
 fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
     matches!(
         (method, path),
-        (ScoutWorkerHttpMethod::Get, "/profiles")
+        (ScoutWorkerHttpMethod::Get, "/runtime-control")
+            | (ScoutWorkerHttpMethod::Put, "/runtime-control")
+            | (ScoutWorkerHttpMethod::Get, "/profiles")
             | (ScoutWorkerHttpMethod::Get, "/decision-funnel")
             | (ScoutWorkerHttpMethod::Get, "/decision-snapshot")
             | (ScoutWorkerHttpMethod::Get, "/summary")
@@ -5972,6 +6011,19 @@ impl RSocket for CoordinatorResponder {
         }
         let request: ScoutCoordinatorRequest =
             serde_json::from_slice(data).context("invalid Scout coordinator request")?;
+        if !crate::load_runtime_control(&self.0.state.path)
+            .map_err(anyhow::Error::msg)?
+            .learning_enabled
+            && matches!(
+                &request,
+                ScoutCoordinatorRequest::CandidateBatch(_)
+                    | ScoutCoordinatorRequest::CandidateBatchDurable(_)
+                    | ScoutCoordinatorRequest::StrategyReplay(_)
+                    | ScoutCoordinatorRequest::Feedback(_)
+            )
+        {
+            bail!("Learning/Scouts are disabled; evidence processing is paused");
+        }
         let result = match request {
             ScoutCoordinatorRequest::CandidateBatch(request) => {
                 ScoutCoordinatorResponse::CandidateBatch(

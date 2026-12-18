@@ -147,6 +147,14 @@ async fn apply_learning_snapshot_inner(
     test_only_synthetic_walk_forward: bool,
     observation_only: bool,
 ) {
+    let controls = state.settings.lock().await;
+    if !controls.learning_enabled
+        || controls.learning_observation_only
+        || controls.promotion_approval_mode != "automatic"
+    {
+        return;
+    }
+    drop(controls);
     // Observation-only is an adoption boundary, not an evidence-ingestion
     // boundary: Learning continues persisting and analyzing snapshots, while
     // AutoTrader retains its last durable active policy set unchanged.
@@ -883,6 +891,9 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
             ticker.tick().await;
             let lane = service_lane;
             service_lane = (service_lane + 1) % 4;
+            if !publisher_state.settings.lock().await.learning_enabled {
+                continue;
+            }
             if lane == 0 {
                 let registration = {
                     let settings = publisher_state.settings.lock().await;
@@ -3292,6 +3303,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         .route(
             "/positions/auto-trader/entry-pause",
             axum::routing::put(set_entries_paused),
+        )
+        .route(
+            "/positions/auto-trader/learning-control",
+            get(get_learning_control).put(set_learning_control),
         )
         .route(
             "/positions/auto-trader/dated-carry",

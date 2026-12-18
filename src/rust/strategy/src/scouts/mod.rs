@@ -337,9 +337,7 @@ mod tests {
                 };
                 let event_id = match &event {
                     FeedbackEvent::ScoutOutcome { event_id, .. }
-                    | FeedbackEvent::TradeOutcome { event_id, .. } => {
-                        event_id.clone()
-                    }
+                    | FeedbackEvent::TradeOutcome { event_id, .. } => event_id.clone(),
                 };
                 let fail = self.requests.fetch_add(1, Ordering::SeqCst) >= self.successes;
                 let acknowledgement = if fail {
