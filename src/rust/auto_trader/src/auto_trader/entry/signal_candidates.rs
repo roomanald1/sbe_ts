@@ -568,6 +568,7 @@ struct SignalSelectionInput<'a> {
     risk_appetite: f64,
     open_positions: &'a BTreeMap<String, TraderPosition>,
     max_entries_per_auto_position: u32,
+    allow_exploratory: bool,
 }
 
 fn format_no_tradeable_bias(

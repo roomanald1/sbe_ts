@@ -942,6 +942,7 @@ dependencies = [
  "http 1.5.0",
  "http-body-util",
  "libc",
+ "paper_account_epoch",
  "reqwest",
  "rsocket_rust",
  "rsocket_rust_transport_websocket",
@@ -1113,6 +1114,15 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "paper_account_epoch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

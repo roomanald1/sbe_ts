@@ -2193,7 +2193,13 @@ fn service_state(path: PathBuf) -> Result<ServiceState, String> {
             );
         }
     }
-    feedback::reconcile_scout_profiles(&mut stored);
+    let runtime_control = load_runtime_control(&path)?;
+    if runtime_control.learning_enabled
+        && !runtime_control.observation_only
+        && runtime_control.promotion_approval_mode == "automatic"
+    {
+        feedback::reconcile_scout_profiles(&mut stored);
+    }
     recover_abandoned_evidence_requests(&mut stored, now_ms());
     if !stored.outcome_history_truncated {
         rebuild_trade_profile_metrics(&mut stored, now_ms());
@@ -2208,6 +2214,10 @@ fn service_state(path: PathBuf) -> Result<ServiceState, String> {
 
 fn service_router(service: ServiceState) -> Router {
     Router::new()
+        .route(
+            "/runtime-control",
+            get(get_runtime_control).put(put_runtime_control),
+        )
         .route("/profiles", get(get_profiles).post(register_profile))
         .route("/decision-snapshot", get(get_decision_snapshot))
         .route("/summary", get(get_summary))
@@ -2230,6 +2240,162 @@ fn service_router(service: ServiceState) -> Router {
         .route("/execution-decision", post(execution_decision))
         .route("/execution-outcomes", post(execution_outcome))
         .with_state(service)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct LearningRuntimeControl {
+    pub(crate) learning_enabled: bool,
+    pub(crate) observation_only: bool,
+    pub(crate) promotion_approval_mode: String,
+    #[serde(default)]
+    pub(crate) generation: u64,
+    #[serde(default)]
+    pub(crate) updated_at_ms: u64,
+}
+
+impl Default for LearningRuntimeControl {
+    fn default() -> Self {
+        Self {
+            learning_enabled: false,
+            observation_only: strategy::learning_observation_only_enabled(),
+            promotion_approval_mode: "manual".into(),
+            generation: 0,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+pub(crate) fn load_runtime_control(path: &Path) -> Result<LearningRuntimeControl, String> {
+    let connection = open_state_db(path)?;
+    let read = |key: &str| -> Result<Option<i64>, String> {
+        connection
+            .query_row(
+                "SELECT value FROM learning_config WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("could not read Learning runtime control: {error}"))
+    };
+    let mut control = LearningRuntimeControl::default();
+    if let Some(value) = read("runtime_learning_enabled")? {
+        control.learning_enabled = value == 1;
+    }
+    if let Some(value) = read("runtime_observation_only")? {
+        control.observation_only = value == 1;
+    }
+    if let Some(value) = read("runtime_promotion_approval_mode")? {
+        control.promotion_approval_mode = if value == 1 { "automatic" } else { "manual" }.into();
+    }
+    control.generation = read("runtime_control_generation")?
+        .unwrap_or_default()
+        .max(0) as u64;
+    control.updated_at_ms = read("runtime_control_updated_at_ms")?
+        .unwrap_or_default()
+        .max(0) as u64;
+    Ok(control)
+}
+
+async fn get_runtime_control(
+    State(service): State<ServiceState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let control = load_runtime_control(&service.path)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let connection =
+        open_state_db(&service.path).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let mut statement = connection.prepare(
+        "SELECT generation, updated_at_ms, learning_enabled, observation_only, promotion_approval_mode FROM learning_runtime_control_audit ORDER BY generation DESC LIMIT 128",
+    ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let audit = statement
+        .query_map([], |row| {
+            Ok(serde_json::json!({
+                "generation": row.get::<_, i64>(0)?,
+                "updated_at_ms": row.get::<_, i64>(1)?,
+                "learning_enabled": row.get::<_, i64>(2)? != 0,
+                "observation_only": row.get::<_, i64>(3)? != 0,
+                "promotion_approval_mode": row.get::<_, String>(4)?,
+            }))
+        })
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "learning_enabled": control.learning_enabled,
+        "observation_only": control.observation_only,
+        "promotion_approval_mode": control.promotion_approval_mode,
+        "generation": control.generation,
+        "updated_at_ms": control.updated_at_ms,
+        "audit": audit,
+    })))
+}
+
+async fn put_runtime_control(
+    State(service): State<ServiceState>,
+    Json(mut incoming): Json<LearningRuntimeControl>,
+) -> Result<Json<LearningRuntimeControl>, (StatusCode, String)> {
+    if !matches!(
+        incoming.promotion_approval_mode.as_str(),
+        "manual" | "automatic"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "promotion_approval_mode must be manual or automatic".into(),
+        ));
+    }
+    // Serialize transitions with feedback processing. Feedback holds this same
+    // state lock from its final control check through durable commit, so work
+    // admitted under an older generation cannot activate after a transition.
+    let _state = service.state.lock().await;
+    let mut connection =
+        open_state_db(&service.path).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let current_generation: i64 = transaction
+        .query_row(
+            "SELECT value FROM learning_config WHERE key = 'runtime_control_generation'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .unwrap_or(0);
+    incoming.generation = (current_generation.max(0) as u64).saturating_add(1);
+    incoming.updated_at_ms = now_ms();
+    for (key, value) in [
+        ("runtime_learning_enabled", incoming.learning_enabled as i64),
+        ("runtime_observation_only", incoming.observation_only as i64),
+        (
+            "runtime_promotion_approval_mode",
+            (incoming.promotion_approval_mode == "automatic") as i64,
+        ),
+        (
+            "runtime_control_generation",
+            i64::try_from(incoming.generation).unwrap_or(i64::MAX),
+        ),
+        (
+            "runtime_control_updated_at_ms",
+            i64::try_from(incoming.updated_at_ms).unwrap_or(i64::MAX),
+        ),
+    ] {
+        transaction.execute("INSERT INTO learning_config(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", rusqlite::params![key, value]).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    }
+    transaction.execute(
+        "INSERT INTO learning_runtime_control_audit(generation, updated_at_ms, learning_enabled, observation_only, promotion_approval_mode) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![
+            i64::try_from(incoming.generation).unwrap_or(i64::MAX),
+            i64::try_from(incoming.updated_at_ms).unwrap_or(i64::MAX),
+            incoming.learning_enabled as i64,
+            incoming.observation_only as i64,
+            incoming.promotion_approval_mode,
+        ],
+    ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    transaction
+        .commit()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    service.state_updates.notify_one();
+    Ok(Json(incoming))
 }
 
 /// Operations-only HTTP surface. Domain requests are served through the
@@ -2292,6 +2458,13 @@ fn open_state_db(path: &Path) -> Result<rusqlite::Connection, String> {
             "PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS learning_metadata (id INTEGER PRIMARY KEY CHECK (id = 1), accepted_events INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_config (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS learning_runtime_control_audit (
+                 generation INTEGER PRIMARY KEY,
+                 updated_at_ms INTEGER NOT NULL,
+                 learning_enabled INTEGER NOT NULL,
+                 observation_only INTEGER NOT NULL,
+                 promotion_approval_mode TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS learning_variants (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_variant_recency (id TEXT PRIMARY KEY, last_seen_ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS learning_variant_recency_latest ON learning_variant_recency(last_seen_ms DESC, id DESC);
@@ -4399,6 +4572,57 @@ mod tests {
         app.oneshot(builder.body(Body::from(body.unwrap_or_default())).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runtime_control_defaults_off_and_persists_manual_observation_policy_and_audit() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-runtime-control-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let app = router(path.clone()).unwrap();
+        let default = json_request(app.clone(), "GET", "/runtime-control", None).await;
+        assert_eq!(default.status(), StatusCode::OK);
+        let default_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(default.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_body["learning_enabled"], false);
+        assert_eq!(default_body["promotion_approval_mode"], "manual");
+
+        let request = serde_json::json!({
+            "learning_enabled": true,
+            "observation_only": true,
+            "promotion_approval_mode": "manual"
+        });
+        let updated = json_request(
+            app,
+            "PUT",
+            "/runtime-control",
+            Some(serde_json::to_vec(&request).unwrap()),
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        let restarted = router(path.clone()).unwrap();
+        let current = json_request(restarted, "GET", "/runtime-control", None).await;
+        assert_eq!(current.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(current.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["learning_enabled"], true);
+        assert_eq!(body["observation_only"], true);
+        assert_eq!(body["promotion_approval_mode"], "manual");
+        assert_eq!(body["generation"], 1);
+        assert_eq!(body["audit"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[tokio::test]

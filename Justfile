@@ -60,6 +60,18 @@ paper-reset-account balance execute="false":
       *) echo "execute must be true or false" >&2; exit 2 ;;
     esac
 
+# Preflight or execute a recoverable standalone Learning reset.
+# just learning-reset
+# just learning-reset true
+learning-reset execute="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{execute}}" in
+      false) python3 scripts/local/learning_reset.py ;;
+      true) python3 scripts/local/learning_reset.py --execute ;;
+      *) echo "execute must be true or false" >&2; exit 2 ;;
+    esac
+
 # Rebuild infrastructure first, then every system service.
 rebuild-all:
     ./rebuild-all.sh

@@ -9,6 +9,16 @@ pub(super) async fn accept_feedback(
     State(service): State<ServiceState>,
     Json(event): Json<FeedbackEvent>,
 ) -> Result<Json<FeedbackResult>, (StatusCode, String)> {
+    let runtime_control = crate::load_runtime_control(&service.path)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if !runtime_control.learning_enabled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Learning is disabled; feedback remains queued at its producer".into(),
+        ));
+    }
+    let allow_policy_activation =
+        !runtime_control.observation_only && runtime_control.promotion_approval_mode == "automatic";
     let (_, symbol, _, _, _) = event_parts(&event);
     if !strategy::is_autotrader_symbol_allowed(symbol) {
         return Err((
@@ -74,6 +84,15 @@ pub(super) async fn accept_feedback(
             ));
         }
         let mut state = service.state.lock().await;
+        if !crate::load_runtime_control(&service.path)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?
+            .learning_enabled
+        {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Learning is disabled; feedback remains queued at its producer".into(),
+            ));
+        }
         if has_seen_feedback_id(&state, &service.path, event_id)? {
             return Ok(Json(FeedbackResult {
                 accepted: true,
@@ -176,6 +195,18 @@ pub(super) async fn accept_feedback(
         ));
     }
     let mut state = service.state.lock().await;
+    // Re-read after taking the same lock used by runtime-control transitions.
+    // A request admitted before Off/Manual must not activate policy afterward.
+    let runtime_control = crate::load_runtime_control(&service.path)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if !runtime_control.learning_enabled {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Learning is disabled; feedback remains queued at its producer".into(),
+        ));
+    }
+    let allow_policy_activation =
+        !runtime_control.observation_only && runtime_control.promotion_approval_mode == "automatic";
     if has_seen_feedback_id(&state, &service.path, event_id)? {
         return Ok(Json(FeedbackResult {
             accepted: true,
@@ -226,8 +257,10 @@ pub(super) async fn accept_feedback(
     register_scout_baseline_if_missing(&mut state, &event, symbol, strategy);
     let (update, outcome_history_compacted) =
         append_profile_outcome(&mut state, &event, symbol, strategy, parameters)?;
-    update_active_profile(&mut state, &event, &profile_key, &update);
-    if matches!(&event, FeedbackEvent::ScoutOutcome { .. }) {
+    if allow_policy_activation {
+        update_active_profile(&mut state, &event, &profile_key, &update);
+    }
+    if allow_policy_activation && matches!(&event, FeedbackEvent::ScoutOutcome { .. }) {
         let minimum_parameter_samples = state.minimum_live_scout_parameter_samples;
         let candidate_family_id = event_candidate_family_id(&event);
         let triggering_block_id = event_independence_block_id(&event);
@@ -241,7 +274,9 @@ pub(super) async fn accept_feedback(
             triggering_block_id,
         );
     }
-    train_threshold_parameters(&mut state, &event, symbol, strategy, &profile_key, &update);
+    if allow_policy_activation {
+        train_threshold_parameters(&mut state, &event, symbol, strategy, &profile_key, &update);
+    }
     enqueue_strategy_replay(&mut state, &event);
     if matches!(&event, FeedbackEvent::ScoutOutcome { .. }) {
         state.scout_feedback_ingress.observe_acceptance(now_ms());

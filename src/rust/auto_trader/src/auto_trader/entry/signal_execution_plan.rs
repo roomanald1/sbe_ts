@@ -4227,6 +4227,7 @@ mod signal_execution_budget_tests {
             risk_appetite: 1.0,
             open_positions: &positions,
             max_entries_per_auto_position: 3,
+            allow_exploratory: true,
         })
         .unwrap_or_else(|_| panic!("legacy metric precheck considers this signal eligible"));
         assert!(selection.exploratory);
@@ -5862,6 +5863,7 @@ mod signal_execution_budget_tests {
                     risk_appetite: 1.0,
                     open_positions: &positions,
                     max_entries_per_auto_position: 3,
+            allow_exploratory: true,
                 })
                 .unwrap_or_else(|_| {
                     panic!(

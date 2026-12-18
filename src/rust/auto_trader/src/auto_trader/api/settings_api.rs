@@ -45,6 +45,92 @@ fn validate_active_live_strategy_profiles(
     Ok(())
 }
 
+async fn get_learning_control(
+    State(_state): State<AutoTraderState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let response = crate::service_rpc::learning_request(
+        strategy::ScoutWorkerHttpMethod::Get,
+        "/runtime-control",
+        None,
+    )
+    .await
+    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Learning control read failed: {error}")))?;
+    if !(200..300).contains(&response.status) {
+        return Err((StatusCode::BAD_GATEWAY, format!("Learning control read returned {}", response.status)));
+    }
+    Ok(Json(response.body))
+}
+
+async fn set_learning_control(
+    State(state): State<AutoTraderState>,
+    Json(request): Json<LearningControlRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !matches!(request.promotion_approval_mode.as_str(), "manual" | "automatic") {
+        return Err((StatusCode::BAD_REQUEST, "promotion_approval_mode must be manual or automatic".into()));
+    }
+    let timestamp = state.now_ms();
+    let before = {
+        let mut settings = state.settings.lock().await;
+        let before = serde_json::json!({
+            "learning_enabled": settings.learning_enabled,
+            "observation_only": settings.learning_observation_only,
+            "promotion_approval_mode": settings.promotion_approval_mode,
+        });
+        // Gate local exploratory routes before attempting cross-service
+        // propagation. A failed Learning call therefore fails closed.
+        settings.learning_enabled = false;
+        request_settings_persist(&state)?;
+        before
+    };
+    persist_settings_snapshot_durable(&state).await?;
+    let response = crate::service_rpc::learning_request(
+        strategy::ScoutWorkerHttpMethod::Put,
+        "/runtime-control",
+        Some(serde_json::json!({
+            "learning_enabled": request.learning_enabled,
+            "observation_only": request.observation_only,
+            "promotion_approval_mode": request.promotion_approval_mode,
+        })),
+    )
+    .await
+    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Learning control propagation failed; AutoTrader remains fail-closed: {error}")))?;
+    if !(200..300).contains(&response.status) {
+        return Err((StatusCode::BAD_GATEWAY, format!("Learning control propagation returned {}; AutoTrader remains fail-closed", response.status)));
+    }
+    let timestamp = timestamp.max(response.body["updated_at_ms"].as_u64().unwrap_or_default());
+    {
+        let mut settings = state.settings.lock().await;
+        settings.learning_enabled = request.learning_enabled;
+        settings.learning_observation_only = request.observation_only;
+        settings.promotion_approval_mode = request.promotion_approval_mode.clone();
+        settings.learning_control_audit.push(serde_json::json!({
+            "updated_at_ms": timestamp,
+            "before": before,
+            "learning_enabled": request.learning_enabled,
+            "observation_only": request.observation_only,
+            "promotion_approval_mode": request.promotion_approval_mode,
+        }));
+        if settings.learning_control_audit.len() > 128 {
+            settings.learning_control_audit.remove(0);
+        }
+        request_settings_persist(&state)?;
+    }
+    if let Err(error) = persist_settings_snapshot_durable(&state).await {
+        let _ = crate::service_rpc::learning_request(
+            strategy::ScoutWorkerHttpMethod::Put,
+            "/runtime-control",
+            Some(serde_json::json!({
+                "learning_enabled": false,
+                "observation_only": request.observation_only,
+                "promotion_approval_mode": request.promotion_approval_mode,
+            })),
+        ).await;
+        state.settings.lock().await.learning_enabled = false;
+        return Err(error);
+    }
+    get_learning_control(State(state)).await
+}
+
 async fn set_enabled(
     State(state): State<AutoTraderState>,
     Json(request): Json<EnabledRequest>,

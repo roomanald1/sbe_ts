@@ -613,6 +613,9 @@ export function parseAuditQueueLossWatermark(
 
 export type AutoTraderState = {
   enabled: boolean;
+  learningEnabled: boolean;
+  learningObservationOnly: boolean;
+  promotionApprovalMode: 'manual' | 'automatic';
   auditHealthy: boolean;
   auditFailureLatched: boolean;
   decisionAuditQueueDepth: number;
@@ -771,6 +774,9 @@ const emptyDecisionQuality: AutoTraderDecisionQuality = {
 
 type TraderStatus = {
   enabled: boolean;
+  learning_enabled?: boolean;
+  learning_observation_only?: boolean;
+  promotion_approval_mode?: 'manual' | 'automatic';
   audit_healthy?: boolean;
   audit_failure_latched?: boolean;
   decision_audit_queue_depth?: number;
@@ -949,6 +955,9 @@ export function hasCompleteActivityClosedOutcomeCounts(
 export class AutoTraderModel {
   readonly state$ = new BehaviorSubject<AutoTraderState>({
     enabled: false,
+    learningEnabled: false,
+    learningObservationOnly: true,
+    promotionApprovalMode: 'manual',
     auditHealthy: true,
     auditFailureLatched: false,
     decisionAuditQueueDepth: 0,
@@ -1418,6 +1427,9 @@ export class AutoTraderModel {
       this.state$.next({
         ...this.state$.value,
         enabled: status.enabled,
+        learningEnabled: status.learning_enabled ?? false,
+        learningObservationOnly: status.learning_observation_only ?? true,
+        promotionApprovalMode: status.promotion_approval_mode ?? 'manual',
         auditHealthy: status.audit_healthy ?? true,
         auditFailureLatched: status.audit_failure_latched ?? false,
         decisionAuditQueueDepth: status.decision_audit_queue_depth ?? 0,
@@ -1838,6 +1850,37 @@ export class AutoTraderModel {
         ...this.state$.value,
         busy: false,
         error: 'Could not change Auto Trader state.',
+      });
+    }
+  }
+
+  async setLearningControl(
+    learningEnabled: boolean,
+    observationOnly: boolean,
+    promotionApprovalMode: 'manual' | 'automatic',
+  ) {
+    this.state$.next({ ...this.state$.value, busy: true, error: undefined });
+    try {
+      const response = await autoTraderFetch(
+        '/positions/auto-trader/learning-control',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            learning_enabled: learningEnabled,
+            observation_only: observationOnly,
+            promotion_approval_mode: promotionApprovalMode,
+          }),
+        },
+      );
+      if (!response.ok) throw new Error();
+      await this.refresh();
+      this.state$.next({ ...this.state$.value, busy: false });
+    } catch {
+      this.state$.next({
+        ...this.state$.value,
+        busy: false,
+        error: 'Could not update Learning and Scout controls.',
       });
     }
   }

@@ -1234,6 +1234,16 @@ async fn submit_scout_execution_assignment(
         persist_scout_assignment_receipt(state, receipt.clone()).await?;
         return Ok(receipt);
     }
+    if !state.settings.lock().await.learning_enabled {
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            "Learning/Scouts are disabled; exploratory Scout assignment was not submitted",
+            now_ms,
+        );
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
     {
         let settings = state.settings.lock().await;
         if let Some(existing) = settings
@@ -3020,6 +3030,42 @@ mod selected_signal_order_fee_tests {
             scout_assignment_comparison_id(&assignment.family_id, &assignment.paired_action_sha256)
                 .unwrap();
         assignment
+    }
+
+    #[tokio::test]
+    async fn scout_assignment_ingress_is_persistently_rejected_when_learning_is_off() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-assignment-learning-off-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms(),
+        ));
+        let mut state = crate::auto_trader::strategy_cleanup_integration_tests::test_state(
+            Settings::default(),
+        );
+        state.settings_path = path.clone();
+        let mut assignment = source_backed_scout_assignment();
+        assignment.request_id = "learning-off-assignment".into();
+        let receipt = submit_scout_execution_assignment(&state, assignment)
+            .await
+            .expect("disabled Scout assignment is a durable no-order receipt");
+        assert_eq!(receipt.disposition, "no_order");
+        assert_eq!(receipt.reserved_notional_usd, 0.0);
+        assert!(receipt.reason.as_deref().unwrap_or_default().contains("disabled"));
+        let persisted = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(persisted.scout_execution_assignments.len(), 1);
+        assert!(
+            !persisted.execution_feedback_outbox.iter().any(|event| {
+                event.event_id == "scout-arm-no-order:v1:learning-off-assignment"
+            }),
+            "normal paired-arm assignment receipts do not synthesize abstention feedback"
+        );
+        assert_eq!(
+            persisted.scout_execution_assignments["learning-off-assignment"].disposition,
+            "no_order"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     fn source_backed_passive_retest_assignment() -> ScoutExecutionAssignment {
