@@ -139,6 +139,50 @@ class RetireHistoricalPricePathsTests(unittest.TestCase):
             0,
         )
 
+    def test_large_json_table_is_scrubbed_across_bounded_read_batches(self) -> None:
+        batch_size = MIGRATION.READ_BATCH_SIZE
+        row_count = batch_size * 3 + 7
+        self.connection.execute(
+            "CREATE TABLE settings_fixture(id INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        self.connection.executemany(
+            "INSERT INTO settings_fixture(id,payload) VALUES(?,?)",
+            [
+                (index, f'{{"sequence":{index},"price_path":[{{"bid":1}}],"keep":true}}')
+                for index in range(row_count)
+            ],
+        )
+        self.connection.commit()
+
+        result = MIGRATION.migrate(self.connection)
+
+        self.assertGreaterEqual(result["scrubbed_json_rows"], row_count)
+        rows = self.connection.execute(
+            "SELECT payload FROM settings_fixture ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(rows), row_count)
+        for (payload,) in rows:
+            value = __import__("json").loads(payload)
+            self.assertNotIn("price_path", value)
+            self.assertTrue(value["keep"])
+
+    def test_without_rowid_tables_use_their_primary_key_for_bounded_scrub(self) -> None:
+        self.connection.execute(
+            "CREATE TABLE without_rowid_settings(key TEXT PRIMARY KEY, payload TEXT NOT NULL) WITHOUT ROWID"
+        )
+        self.connection.execute(
+            "INSERT INTO without_rowid_settings VALUES('settings', '{\"price_path\":[1],\"keep\":true}')"
+        )
+        self.connection.commit()
+
+        MIGRATION.migrate(self.connection)
+
+        row = self.connection.execute(
+            "SELECT key,payload FROM without_rowid_settings"
+        ).fetchone()
+        self.assertEqual(row[0], "settings")
+        self.assertEqual(__import__("json").loads(row[1]), {"keep": True})
+
 
 if __name__ == "__main__":
     unittest.main()

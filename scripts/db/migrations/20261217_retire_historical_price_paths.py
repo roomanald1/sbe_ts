@@ -57,6 +57,7 @@ SCALAR_RENAMES = {
     "price_path_last_event_quote_source_record_id": "last_mark_source_record_id",
     "price_path_last_event_timestamp_ms": "last_mark_timestamp_ms",
 }
+READ_BATCH_SIZE = 256
 
 
 def scrub(value: Any) -> tuple[Any, bool]:
@@ -66,12 +67,13 @@ def scrub(value: Any) -> tuple[Any, bool]:
         result = {}
         for key, child in value.items():
             if key == "quote_path_evidence":
-                result[key] = {
+                replacement = {
                     "schema_version": 1,
                     "status": "unavailable",
                     "reason": "historical_quote_path_retired",
                 }
-                changed = True
+                result[key] = replacement
+                changed |= child != replacement
                 continue
             if key in RETIRED_KEYS:
                 changed = True
@@ -164,21 +166,22 @@ def _copy_excursion_rows(
         else "NULL"
         for column in target_columns
     )
-    rows = connection.execute(f'SELECT {select} FROM "{source}"').fetchall()
     before = connection.total_changes
     insert = f"INSERT OR IGNORE INTO {destination} VALUES ({','.join('?' for _ in target_columns)})"
-    for row in rows:
-        values = dict(zip(target_columns, row))
-        if (
-            values["trade_id"] is None
-            or not str(values["trade_id"]).strip()
-            or values["entry_timestamp_ms"] is None
-        ):
-            continue
-        for key, default in defaults.items():
-            if values[key] is None:
-                values[key] = default
-        connection.execute(insert, tuple(values[column] for column in target_columns))
+    cursor = connection.execute(f'SELECT {select} FROM "{source}"')
+    while rows := cursor.fetchmany(READ_BATCH_SIZE):
+        for row in rows:
+            values = dict(zip(target_columns, row))
+            if (
+                values["trade_id"] is None
+                or not str(values["trade_id"]).strip()
+                or values["entry_timestamp_ms"] is None
+            ):
+                continue
+            for key, default in defaults.items():
+                if values[key] is None:
+                    values[key] = default
+            connection.execute(insert, tuple(values[column] for column in target_columns))
     return connection.total_changes - before
 
 
@@ -197,7 +200,7 @@ def _remove_path_tables(connection: sqlite3.Connection) -> list[str]:
 
 
 def _scrub_json_columns(connection: sqlite3.Connection) -> int:
-    """Scrub JSON text everywhere without dropping unrelated records or fields."""
+    """Stream JSON scrubbing in bounded, independently committed table chunks."""
     changed_rows = 0
     for table in _table_names(connection, "table"):
         columns = _table_columns(connection, table)
@@ -208,73 +211,80 @@ def _scrub_json_columns(connection: sqlite3.Connection) -> int:
             continue
         primary_key = [row[1] for row in sorted(columns, key=lambda col: col[5]) if row[5]]
         try:
-            rows = connection.execute(
-                f'SELECT rowid,{",".join(f"\"{column}\"" for column in text_columns)} FROM "{table}"'
-            ).fetchall()
+            query = (
+                f'SELECT rowid,{",".join(f"\"{column}\"" for column in text_columns)} FROM "{table}" LIMIT 0'
+            )
+            connection.execute(query).close()
             rowid_mode = True
         except sqlite3.OperationalError:
             if not primary_key:
                 continue
-            rows = connection.execute(
-                f'SELECT {",".join(f"\"{column}\"" for column in primary_key + text_columns)} FROM "{table}"'
-            ).fetchall()
+            query = (
+                f'SELECT {",".join(f"\"{column}\"" for column in primary_key + text_columns)} FROM "{table}" LIMIT 0'
+            )
+            connection.execute(query).close()
             rowid_mode = False
-        if not rows:
-            continue
         trigger_rows = connection.execute(
             "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name=? AND sql IS NOT NULL",
             (table,),
         ).fetchall()
-        table_updates = []
-        for row in rows:
-            row_key = row[0] if rowid_mode else tuple(row[: len(primary_key)])
-            values = list(row[1:] if rowid_mode else row[len(primary_key) :])
-            cleaned_values = []
-            dirty = False
-            for value in values:
-                if not isinstance(value, str):
-                    cleaned_values.append(value)
-                    continue
-                try:
-                    decoded = json.loads(value)
-                except json.JSONDecodeError:
-                    cleaned_values.append(value)
-                    continue
-                cleaned, changed = scrub(decoded)
-                cleaned_values.append(
-                    json.dumps(cleaned, separators=(",", ":")) if changed else value
-                )
-                dirty |= changed
-            if dirty:
-                table_updates.append((row_key, cleaned_values))
-        if not table_updates:
-            continue
-        # Some audit/Scout tables enforce append-only rows or derive source
-        # events on update. The offline scrub preserves trigger definitions but
-        # does not create extra events while removing only retired fields.
-        for name, _ in trigger_rows:
-            connection.execute(f'DROP TRIGGER "{name}"')
-        set_clause = ",".join(f'"{column}"=?' for column in text_columns)
-        for key, values in table_updates:
-            if rowid_mode:
-                connection.execute(
-                    f'UPDATE "{table}" SET {set_clause} WHERE rowid=?', (*values, key)
-                )
-            else:
-                where = " AND ".join(f'"{column}"=?' for column in primary_key)
-                connection.execute(
-                    f'UPDATE "{table}" SET {set_clause} WHERE {where}',
-                    (*values, *key),
-                )
-        for _, definition in trigger_rows:
-            connection.execute(definition)
-        changed_rows += len(table_updates)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            # Some append-only audit/Scout tables derive source events on
+            # update. Suppress those triggers during this intentional rewrite,
+            # then restore their exact SQL before committing each table.
+            for name, _ in trigger_rows:
+                connection.execute(f'DROP TRIGGER "{name}"')
+            set_clause = ",".join(f'"{column}"=?' for column in text_columns)
+            cursor = connection.execute(query.removesuffix(" LIMIT 0"))
+            while rows := cursor.fetchmany(READ_BATCH_SIZE):
+                for row in rows:
+                    row_key = row[0] if rowid_mode else tuple(row[: len(primary_key)])
+                    values = list(row[1:] if rowid_mode else row[len(primary_key) :])
+                    cleaned_values = []
+                    dirty = False
+                    for value in values:
+                        if not isinstance(value, str):
+                            cleaned_values.append(value)
+                            continue
+                        try:
+                            decoded = json.loads(value)
+                        except json.JSONDecodeError:
+                            cleaned_values.append(value)
+                            continue
+                        cleaned, changed = scrub(decoded)
+                        cleaned_values.append(
+                            json.dumps(cleaned, separators=(",", ":")) if changed else value
+                        )
+                        dirty |= changed
+                    if not dirty:
+                        continue
+                    if rowid_mode:
+                        connection.execute(
+                            f'UPDATE "{table}" SET {set_clause} WHERE rowid=?',
+                            (*cleaned_values, row_key),
+                        )
+                    else:
+                        where = " AND ".join(f'"{column}"=?' for column in primary_key)
+                        connection.execute(
+                            f'UPDATE "{table}" SET {set_clause} WHERE {where}',
+                            (*cleaned_values, *row_key),
+                        )
+                    changed_rows += 1
+            for _, definition in trigger_rows:
+                connection.execute(definition)
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
     return changed_rows
 
 
 def migrate(connection: sqlite3.Connection) -> dict[str, Any]:
-    """Run the data/schema removal atomically on a caller-supplied connection."""
+    """Scrub JSON incrementally, then atomically retire path-specific schemas."""
     connection.row_factory = sqlite3.Row
+    connection.commit()
+    changed_rows = _scrub_json_columns(connection)
     connection.execute("BEGIN IMMEDIATE")
     try:
         staging = "sim052_trade_excursion_summaries"
@@ -287,7 +297,6 @@ def migrate(connection: sqlite3.Connection) -> dict[str, Any]:
         connection.execute("DROP TABLE IF EXISTS trade_excursion_summaries")
         connection.execute(f'ALTER TABLE "{staging}" RENAME TO trade_excursion_summaries')
         removed_tables = _remove_path_tables(connection)
-        changed_rows = _scrub_json_columns(connection)
         connection.commit()
         return {
             "copied_existing_excursion_rows": copied_existing,
