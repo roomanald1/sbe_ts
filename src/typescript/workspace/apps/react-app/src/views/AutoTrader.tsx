@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AutoTraderPageModel } from '../models/AutoTraderPageModel';
-import { decisionStatusFreshness } from '../models/AutoTraderModel';
 import { AutoTraderExitPolicyModel } from '../models/AutoTraderExitPolicyModel';
 import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
 import { useBehaviorSnapshot } from '@workspace/ui-platform';
@@ -21,27 +20,15 @@ export function AutoTrader() {
       ),
     [pageModel],
   );
-  const [clockNow, setClockNow] = useState(() => Date.now());
   const [exitPoliciesOpen, setExitPoliciesOpen] = useState(false);
   useEffect(() => {
     pageModel.start();
     return () => pageModel.stop();
   }, [pageModel]);
-  useEffect(() => {
-    const timer = setInterval(() => setClockNow(Date.now()), 5_000);
-    return () => clearInterval(timer);
-  }, []);
   const page = useBehaviorSnapshot(pageModel.state$);
   const model = pageModel.trader;
   const state = page.trader;
   const { settingsOpen, parametersOpen } = page;
-  const decisionFreshness = decisionStatusFreshness(
-    state.enabled,
-    state.latestDurableDecisionAtMs,
-    state.autoTraderStatusLastSuccessAtMs,
-    state.autoTraderStatusRefreshError,
-    clockNow,
-  );
   return (
     <section
       className={
@@ -135,31 +122,6 @@ export function AutoTrader() {
               {state.auditFailureLatched
                 ? 'Restore AutoTrader audit storage, then restart Auto Trader to clear the latched queue overflow.'
                 : 'Auto Trader will resume entries after queued audit writes recover.'}{' '}
-            </span>
-          </div>
-        )}
-        {decisionFreshness.stalled && (
-          <div className="auto-trader-audit-alert" role="alert">
-            <strong>No new AutoTrader decisions</strong>
-            <span>
-              No decision has completed for {decisionFreshness.ageMinutes}{' '}
-              minutes. Strategy workers normally report at least every five
-              minutes; check their report failures and AutoTrader RSocket
-              health.
-            </span>
-          </div>
-        )}
-        {decisionFreshness.durableEvidenceUnavailable && (
-          <div className="auto-trader-audit-alert" role="alert">
-            <strong>
-              {decisionFreshness.statusUnavailable
-                ? 'AutoTrader decision status unavailable'
-                : 'Durable decision freshness unavailable'}
-            </strong>
-            <span>
-              No durable decision timestamp is exposed by the active stream;
-              this is unknown, not evidence that no decisions occurred.{' '}
-              {decisionFreshness.detail}
             </span>
           </div>
         )}

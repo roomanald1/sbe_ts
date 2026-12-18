@@ -1331,8 +1331,8 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
-    model.setFunnelTimeRange('1h');
     await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.funnelView.timeRange, '24h');
     assert.ok(paths.includes('/positions/auto-trader/funnel'));
     assert.ok(paths.every((path) => !path.toLowerCase().includes('insights')));
     assert.equal(
@@ -1804,7 +1804,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     first.selectFunnelStageForCycle('cycle-a', 'Strategy candidates');
     assert.equal(first.state$.value.funnelView.selectedStage, null);
     assert.equal(second.state$.value.funnelView.sourceMode, 'auto_trader');
-    assert.equal(second.state$.value.funnelView.timeRange, 'latest');
+    assert.equal(second.state$.value.funnelView.timeRange, '24h');
     first.stop();
     second.stop();
   });
@@ -1829,7 +1829,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       dimension: 'pair',
       eligibilityMode: 'exploratoryEligibility',
       sourceMode: 'auto_trader',
-      timeRange: 'latest',
+      timeRange: '24h',
       symbolFilter: 'BTC-USDT',
       strategyFilter: 'trend-50-200',
       profileIdFilter: 'profile-v2',
@@ -1844,7 +1844,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       dimension: 'strategy',
       eligibilityMode: 'strictEligibility',
       sourceMode: 'auto_trader',
-      timeRange: 'latest',
+      timeRange: '24h',
       symbolFilter: '',
       strategyFilter: '',
       profileIdFilter: '',

@@ -1126,7 +1126,7 @@ const initialDecisionFunnelViewState: DecisionFunnelViewState = {
   dimension: 'strategy',
   eligibilityMode: 'strictEligibility',
   sourceMode: 'auto_trader',
-  timeRange: 'latest',
+  timeRange: '24h',
   symbolFilter: '',
   strategyFilter: '',
   profileIdFilter: '',

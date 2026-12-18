@@ -69,7 +69,13 @@ const performanceTimeRangeLabel = (
     ? 'last 7 days'
     : range === '30d'
       ? 'last 30 days'
-      : 'all returned rows';
+      : range === '90d'
+        ? 'last 90 days'
+        : range === 'ytd'
+          ? 'year to date (UTC)'
+          : range === 'custom'
+            ? 'custom UTC dates'
+            : 'all returned rows';
 const pct = (v: unknown) =>
   typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) + '%' : '—';
 const reasonAge = (timestamp: number | undefined) => {
@@ -1328,9 +1334,59 @@ export function AutoTraderStrategyPerformanceWidget({
             >
               <option value="7d">Last 7 days</option>
               <option value="30d">Last 30 days</option>
+              <option value="90d">Last 90 days</option>
+              <option value="ytd">Year to date (UTC)</option>
+              <option value="custom">Custom dates (UTC)</option>
               <option value="all">All returned rows</option>
             </select>
           </label>
+          {viewState.performanceTimeRange === 'custom' && (
+            <>
+              <label>
+                From (UTC)
+                <input
+                  type="date"
+                  aria-label="Strategy performance custom start date UTC"
+                  value={viewState.performanceCustomRange.from}
+                  onChange={(event) =>
+                    model.setPerformanceCustomRange({
+                      ...viewState.performanceCustomRange,
+                      from: event.target.value,
+                    })
+                  }
+                />
+              </label>
+              <label>
+                Through (UTC)
+                <input
+                  type="date"
+                  aria-label="Strategy performance custom end date UTC"
+                  value={viewState.performanceCustomRange.through}
+                  onChange={(event) =>
+                    model.setPerformanceCustomRange({
+                      ...viewState.performanceCustomRange,
+                      through: event.target.value,
+                    })
+                  }
+                />
+              </label>
+              {(!viewState.performanceCustomRange.from ||
+                !viewState.performanceCustomRange.through) && (
+                <span className="muted" role="status">
+                  Choose both UTC dates; no rows are included until the range is
+                  complete.
+                </span>
+              )}
+              {viewState.performanceCustomRange.from &&
+                viewState.performanceCustomRange.through &&
+                viewState.performanceCustomRange.from >
+                  viewState.performanceCustomRange.through && (
+                  <span className="warning" role="alert">
+                    Start date must not be after the end date.
+                  </span>
+                )}
+            </>
+          )}
         </div>
       )}
       <OperatorTabBar
@@ -1559,6 +1615,8 @@ export function AutoTraderStrategyPerformanceWidget({
               Counts include returned closed audit rows with close timestamps in
               the selected range ending{' '}
               {new Date(viewState.performanceWindowEndMs).toLocaleString()}.{' '}
+              Custom dates are inclusive UTC days; future timestamps are
+              excluded as of that sample time.{' '}
               {viewState.performanceRowsMissingCloseTimestamp.toLocaleString()}{' '}
               returned closed row(s) without a usable close timestamp{' '}
               {viewState.performanceTimeRange === 'all'

@@ -16,56 +16,6 @@ import { learningRpc } from '../learning_rsocket';
 import { sharedGet } from '../shared_get';
 
 const WORKER_DECISION_STATUS_POLL_MS = 2_000;
-export const STALE_AUTO_TRADER_DECISION_MS = 6 * 60_000;
-
-export type DecisionStatusFreshness = {
-  stalled: boolean;
-  statusUnavailable: boolean;
-  durableEvidenceUnavailable: boolean;
-  ageMinutes: number | null;
-  detail?: string;
-};
-
-/** Missing durable evidence is unknown, not proof that decisions have stalled. */
-export function decisionStatusFreshness(
-  enabled: boolean,
-  latestDurableDecisionAtMs: number | null,
-  statusLastSuccessAtMs: number | null,
-  statusRefreshError: string | null,
-  now: number,
-): DecisionStatusFreshness {
-  if (!enabled) {
-    return {
-      stalled: false,
-      statusUnavailable: false,
-      durableEvidenceUnavailable: false,
-      ageMinutes: 0,
-    };
-  }
-  const statusUnavailable =
-    statusRefreshError !== null || statusLastSuccessAtMs === null;
-  if (latestDurableDecisionAtMs === null) {
-    return {
-      stalled: false,
-      statusUnavailable,
-      durableEvidenceUnavailable: true,
-      ageMinutes: null,
-      detail:
-        statusRefreshError ??
-        'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
-    };
-  }
-  const ageMinutes = Math.floor(
-    Math.max(0, now - latestDurableDecisionAtMs) / 60_000,
-  );
-  return {
-    stalled: now - latestDurableDecisionAtMs >= STALE_AUTO_TRADER_DECISION_MS,
-    statusUnavailable,
-    durableEvidenceUnavailable: false,
-    ageMinutes,
-    ...(statusRefreshError ? { detail: statusRefreshError } : {}),
-  };
-}
 
 export type AutoTraderOrder = {
   timestamp: number;
@@ -635,7 +585,6 @@ export type AutoTraderState = {
   minimumScoutParameterSamples: string;
   lastDecision: string;
   lastDecisionAt: number;
-  latestDurableDecisionAtMs: number | null;
   decisionsSinceTrade: number;
   gapReasons: Array<{ reason: string; count: number }>;
   gateHits: Array<{ gate: string; count: number }>;
@@ -908,7 +857,6 @@ export class AutoTraderModel {
     serverExplorationPercent: 10,
     lastDecision: '',
     lastDecisionAt: 0,
-    latestDurableDecisionAtMs: null,
     decisionsSinceTrade: 0,
     gapReasons: [],
     gateHits: [],

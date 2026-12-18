@@ -369,6 +369,10 @@ fn compact_auto_trader_audit_event(event: &serde_json::Value) -> anyhow::Result<
 fn persist_auto_trader_audit_batch(database_path: &PathBuf, events: &[serde_json::Value]) -> anyhow::Result<()> {
     if events.is_empty() { return Ok(()); }
     anyhow::ensure!(events.len() <= 128, "audit batch exceeds 128 events");
+    // Audit batches and settings snapshots share the AutoTrader SQLite file.
+    // Serialize all in-process writers so snapshots cannot contend with the
+    // audit transaction and turn durable event acknowledgement into lock errors.
+    let _sqlite_write_guard = sqlite_write_guard();
     let mut connection = rusqlite::Connection::open(database_path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
     connection.execute_batch(
@@ -717,6 +721,9 @@ fn replace_dated_carry_rows(
 }
 
 fn read_dated_carry_database(path: &PathBuf) -> rusqlite::Result<Option<DatedCarryBook>> {
+    // This recovery read may create/upgrade dated-carry tables. Serialize its
+    // schema writes with the same database's other in-process transactions.
+    let _sqlite_write_guard = sqlite_write_guard();
     let connection = rusqlite::Connection::open(path)?;
     // The database may already exist from an older auto-trader version that
     // did not create the dated-carry tables. Make reads safe across upgrades,
@@ -1500,6 +1507,10 @@ fn persist_durable_entry_reservation_record(
             "entry_intent_directory_prepare",
             directory_started.elapsed().as_secs_f64() * 1_000.0,
         ));
+
+        // Entry reservations, settings snapshots and audit batches share this
+        // SQLite file. Hold the common in-process writer guard through commit.
+        let _sqlite_write_guard = sqlite_write_guard();
 
         let database_existed = path.exists();
         let open_started = Instant::now();

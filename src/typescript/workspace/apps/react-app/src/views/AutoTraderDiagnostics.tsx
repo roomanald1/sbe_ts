@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AgGridReact } from 'ag-grid-react';
 import {
@@ -1187,6 +1187,7 @@ function PersistedAutoTraderFunnelContent({
   windowName: PersistedFunnelWindowName;
   onRefresh: () => void;
 }) {
+  const [routineDetailsOpen, setRoutineDetailsOpen] = useState(false);
   const window = state.data?.windows.find((row) => row.window === windowName);
   const routineWindow = state.data?.routineDiagnostics?.find(
     (row) => row.window === windowName,
@@ -1198,12 +1199,15 @@ function PersistedAutoTraderFunnelContent({
       ? `${value.toLocaleString()} observed · incomplete`
       : value.toLocaleString();
   };
-  const labels = [
+  const primaryMetrics = [
     ['Unique opportunities', metrics?.uniqueOpportunities],
     ['Evaluated decisions', metrics?.evaluatedDecisions],
     ['Order attempts', metrics?.orderAttempts],
     ['Accepted orders', metrics?.acceptedOrders],
     ['Actual fills', metrics?.actualFills],
+  ] as const;
+  const detailLabels = [
+    ...primaryMetrics,
     ['Partially filled orders', metrics?.partiallyFilledOrders],
     ['Strategy rejections (separate population)', metrics?.strategyRejections],
     ['Order rejections (separate population)', metrics?.orderRejections],
@@ -1233,200 +1237,233 @@ function PersistedAutoTraderFunnelContent({
             className="decision-funnel-caveat"
             role={window.completeness.status === 'complete' ? 'note' : 'status'}
           >
-            Counts are separate authoritative populations; no event implies a
-            later stage. Opportunities and decisions are deduplicated by
-            canonical identity. Rejections are reported separately.{' '}
             {window.completeness.status === 'complete'
-              ? 'Capture is complete for this observation window.'
+              ? 'Complete capture for this window.'
               : window.completeness.status === 'partial'
-                ? 'Capture is incomplete; observed counts are lower bounds and downstream conversion is not inferred.'
-                : 'Capture completeness is unknown; counts may be incomplete.'}
+                ? 'Partial capture; counts are observed lower bounds.'
+                : 'Coverage is unknown; counts may be incomplete.'}{' '}
+            Missing identity{' '}
+            {formatCount(window.completeness.missingOpportunityIdentityCount)} ·
+            queue loss {formatCount(window.completeness.queueLossCount)}
           </p>
-          <CompactTable label={`${windowName} AutoTrader causal funnel counts`}>
-            <thead>
-              <tr>
-                <th scope="col">Population</th>
-                <th scope="col">Observed count</th>
-                <th scope="col">Identity / evidence unit</th>
-              </tr>
-            </thead>
-            <tbody>
-              {labels.map(([label, count]) => (
-                <tr key={label}>
-                  <th scope="row">{label}</th>
-                  <td>{formatCount(count)}</td>
+          <OperatorMetricStrip
+            label={`${windowName} AutoTrader funnel stages`}
+            metrics={primaryMetrics.map(([label, count]) => ({
+              label,
+              value: formatCount(count),
+            }))}
+          />
+          <p className="decision-funnel-caveat">
+            Rejections are separate populations: strategy{' '}
+            {formatCount(metrics?.strategyRejections)} · order{' '}
+            {formatCount(metrics?.orderRejections)}. Each stage counts its own
+            authoritative identity; no stage is inferred from the one before it.
+          </p>
+          <details className="decision-funnel-details">
+            <summary>Count definitions and execution detail</summary>
+            <CompactTable
+              label={`${windowName} AutoTrader causal funnel counts`}
+            >
+              <thead>
+                <tr>
+                  <th scope="col">Population</th>
+                  <th scope="col">Observed count</th>
+                  <th scope="col">Identity / evidence unit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {detailLabels.map(([label, count]) => (
+                  <tr key={label}>
+                    <th scope="row">{label}</th>
+                    <td>{formatCount(count)}</td>
+                    <td>
+                      {label === 'Unique opportunities'
+                        ? 'Unique versioned Strategy source opportunities'
+                        : label === 'Evaluated decisions'
+                          ? 'Unique AutoTrader decision identity'
+                          : label === 'Order attempts'
+                            ? 'Unique submitted order-attempt identity'
+                            : label === 'Accepted orders'
+                              ? 'Exchange-acknowledged orders'
+                              : label === 'Actual fills'
+                                ? 'Unique exchange fill identity'
+                                : label === 'Partially filled orders'
+                                  ? 'Distinct orders partially filled at observation time'
+                                  : label ===
+                                      'Strategy rejections (separate population)'
+                                    ? 'Unique strategy rejection audit event IDs'
+                                    : 'Orders rejected by an authoritative execution response'}
+                    </td>
+                  </tr>
+                ))}
+                <tr>
+                  <th scope="row">Missing opportunity identity</th>
                   <td>
-                    {label === 'Unique opportunities'
-                      ? 'Unique versioned Strategy source opportunities'
-                      : label === 'Evaluated decisions'
-                        ? 'Unique AutoTrader decision identity'
-                        : label === 'Order attempts'
-                          ? 'Unique submitted order-attempt identity'
-                          : label === 'Accepted orders'
-                            ? 'Exchange-acknowledged orders'
-                            : label === 'Actual fills'
-                              ? 'Unique exchange fill identity'
-                              : label === 'Partially filled orders'
-                                ? 'Distinct orders partially filled at observation time'
-                                : label ===
-                                    'Strategy rejections (separate population)'
-                                  ? 'Unique strategy rejection audit event IDs'
-                                  : 'Orders rejected by an authoritative execution response'}
+                    {formatCount(
+                      window.completeness.missingOpportunityIdentityCount,
+                    )}
+                  </td>
+                  <td>
+                    Events that cannot be assigned to a canonical opportunity
                   </td>
                 </tr>
-              ))}
-              <tr>
-                <th scope="row">Missing opportunity identity</th>
-                <td>
-                  {formatCount(
-                    window.completeness.missingOpportunityIdentityCount,
-                  )}
-                </td>
-                <td>
-                  Events that cannot be assigned to a canonical opportunity
-                </td>
-              </tr>
-              <tr>
-                <th scope="row">Audit queue loss</th>
-                <td>{formatCount(window.completeness.queueLossCount)}</td>
-                <td>Known dropped audit events in the observation window</td>
-              </tr>
-            </tbody>
-          </CompactTable>
-          <p role="note">
-            Window: {new Date(window.windowStartMs).toLocaleString()} →{' '}
-            {new Date(window.windowEndMs).toLocaleString()} · completeness:{' '}
-            {window.completeness.status}.
-          </p>
-          <h4>Routine no-signal diagnostics · {windowName}</h4>
-          {routineWindow ? (
-            <>
-              <p className="decision-funnel-caveat" role="note">
-                These are bounded, transient in-memory aggregates grouped by
-                symbol, strategy, phase and minute. They are not durable
-                Learning or trading-decision evidence. Coverage starts at{' '}
-                {new Date(routineWindow.coverageStartMs).toLocaleString()};
-                missing identities, aggregate-cap drops or process restart gaps
-                make the counts partial.
-              </p>
-              <CompactTable
-                label={`${windowName} routine AutoTrader diagnostics`}
-              >
-                <thead>
-                  <tr>
-                    <th scope="col">Aggregate</th>
-                    <th scope="col">Observed count</th>
-                    <th scope="col">Meaning</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <th scope="row">Routine evaluations</th>
-                    <td>
-                      {routineWindow.metrics.routineEvaluations.toLocaleString()}
-                      {routineWindow.completeness.status === 'partial'
-                        ? ' · partial coverage'
-                        : ''}
-                    </td>
-                    <td>
-                      Repeated no-signal diagnostic evaluations; not unique
-                      opportunities
-                    </td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Unique opportunities</th>
-                    <td>
-                      {routineWindow.metrics.uniqueOpportunities === null
-                        ? 'Unknown'
-                        : `${routineWindow.metrics.uniqueOpportunities.toLocaleString()}${routineWindow.completeness.missingOpportunityIdentityCount + routineWindow.completeness.identityOverflowCount > 0 ? ' observed · incomplete identity' : ''}`}
-                    </td>
-                    <td>
-                      Distinct versioned source identities observed by the
-                      aggregate
-                    </td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Repeated evaluations</th>
-                    <td>
-                      {routineWindow.metrics.repeatedEvaluations === null
-                        ? 'Unknown'
-                        : routineWindow.metrics.repeatedEvaluations.toLocaleString()}
-                    </td>
-                    <td>
-                      Evaluations beyond distinct opportunity identities;
-                      unknown if identity coverage is incomplete
-                    </td>
-                  </tr>
-                  <tr>
-                    <th scope="row">Durable rows suppressed at producer</th>
-                    <td>
-                      {routineWindow.metrics.durableRowsSuppressed.toLocaleString()}
-                    </td>
-                    <td>
-                      Routine events aggregated before queue or SQLite admission
-                    </td>
-                  </tr>
-                  <tr>
-                    <th scope="row">
-                      Missing identities / identity overflow / aggregate drops
-                    </th>
-                    <td>
-                      {routineWindow.completeness.missingOpportunityIdentityCount.toLocaleString()}{' '}
-                      /{' '}
-                      {routineWindow.completeness.identityOverflowCount.toLocaleString()}{' '}
-                      /{' '}
-                      {routineWindow.completeness.droppedAggregateCount.toLocaleString()}
-                    </td>
-                    <td>
-                      Missing or untracked identities cannot be deduplicated;
-                      cap drops are not counted as zero
-                    </td>
-                  </tr>
-                </tbody>
-              </CompactTable>
-              {routineWindow.groups.length > 0 && (
-                <CompactTable label={`${windowName} routine diagnostic groups`}>
+                <tr>
+                  <th scope="row">Audit queue loss</th>
+                  <td>{formatCount(window.completeness.queueLossCount)}</td>
+                  <td>Known dropped audit events in the observation window</td>
+                </tr>
+              </tbody>
+            </CompactTable>
+            <p role="note">
+              Window: {new Date(window.windowStartMs).toLocaleString()} →{' '}
+              {new Date(window.windowEndMs).toLocaleString()} ·{' '}
+              {window.completeness.status}.
+            </p>
+          </details>
+          <details
+            className="decision-funnel-details"
+            onToggle={(event) =>
+              setRoutineDetailsOpen(event.currentTarget.open)
+            }
+          >
+            <summary>
+              Routine diagnostics (transient) ·{' '}
+              {routineWindow
+                ? `${routineWindow.metrics.routineEvaluations.toLocaleString()} evaluations · ${routineWindow.completeness.status} · ${routineWindow.completeness.droppedAggregateCount.toLocaleString()} dropped`
+                : 'unavailable'}
+            </summary>
+            {routineDetailsOpen && routineWindow ? (
+              <>
+                <p className="decision-funnel-caveat" role="note">
+                  These are bounded, transient in-memory aggregates grouped by
+                  symbol, strategy, phase and minute. They are not durable
+                  Learning or trading-decision evidence. Coverage starts at{' '}
+                  {new Date(routineWindow.coverageStartMs).toLocaleString()};
+                  missing identities, aggregate-cap drops or process restart
+                  gaps make the counts partial.
+                </p>
+                <CompactTable
+                  label={`${windowName} routine AutoTrader diagnostics`}
+                >
                   <thead>
                     <tr>
-                      <th scope="col">Minute</th>
-                      <th scope="col">Symbol</th>
-                      <th scope="col">Strategy / phase</th>
-                      <th scope="col">Evaluations</th>
-                      <th scope="col">Unique opportunities</th>
-                      <th scope="col">Repeated evaluations</th>
+                      <th scope="col">Aggregate</th>
+                      <th scope="col">Observed count</th>
+                      <th scope="col">Meaning</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {routineWindow.groups.map((group) => (
-                      <tr
-                        key={`${group.bucketStartMs}:${group.symbol}:${group.strategy}:${group.phase}`}
-                      >
-                        <td>
-                          {new Date(group.bucketStartMs).toLocaleString()}
-                        </td>
-                        <td>{group.symbol}</td>
-                        <td>
-                          {group.strategy} · {group.phase}
-                        </td>
-                        <td>{group.evaluationCount.toLocaleString()}</td>
-                        <td>{group.uniqueOpportunities.toLocaleString()}</td>
-                        <td>
-                          {group.repeatedEvaluations === null
-                            ? 'Unknown'
-                            : group.repeatedEvaluations.toLocaleString()}
-                        </td>
-                      </tr>
-                    ))}
+                    <tr>
+                      <th scope="row">Routine evaluations</th>
+                      <td>
+                        {routineWindow.metrics.routineEvaluations.toLocaleString()}
+                        {routineWindow.completeness.status === 'partial'
+                          ? ' · partial coverage'
+                          : ''}
+                      </td>
+                      <td>
+                        Repeated no-signal diagnostic evaluations; not unique
+                        opportunities
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Unique opportunities</th>
+                      <td>
+                        {routineWindow.metrics.uniqueOpportunities === null
+                          ? 'Unknown'
+                          : `${routineWindow.metrics.uniqueOpportunities.toLocaleString()}${routineWindow.completeness.missingOpportunityIdentityCount + routineWindow.completeness.identityOverflowCount > 0 ? ' observed · incomplete identity' : ''}`}
+                      </td>
+                      <td>
+                        Distinct versioned source identities observed by the
+                        aggregate
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Repeated evaluations</th>
+                      <td>
+                        {routineWindow.metrics.repeatedEvaluations === null
+                          ? 'Unknown'
+                          : routineWindow.metrics.repeatedEvaluations.toLocaleString()}
+                      </td>
+                      <td>
+                        Evaluations beyond distinct opportunity identities;
+                        unknown if identity coverage is incomplete
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Durable rows suppressed at producer</th>
+                      <td>
+                        {routineWindow.metrics.durableRowsSuppressed.toLocaleString()}
+                      </td>
+                      <td>
+                        Routine events aggregated before queue or SQLite
+                        admission
+                      </td>
+                    </tr>
+                    <tr>
+                      <th scope="row">
+                        Missing identities / identity overflow / aggregate drops
+                      </th>
+                      <td>
+                        {routineWindow.completeness.missingOpportunityIdentityCount.toLocaleString()}{' '}
+                        /{' '}
+                        {routineWindow.completeness.identityOverflowCount.toLocaleString()}{' '}
+                        /{' '}
+                        {routineWindow.completeness.droppedAggregateCount.toLocaleString()}
+                      </td>
+                      <td>
+                        Missing or untracked identities cannot be deduplicated;
+                        cap drops are not counted as zero
+                      </td>
+                    </tr>
                   </tbody>
                 </CompactTable>
-              )}
-            </>
-          ) : (
-            <p role="status">
-              Routine no-signal aggregates are unavailable, not zero; no
-              current-process aggregate snapshot was returned.
-            </p>
-          )}
+                {routineWindow.groups.length > 0 && (
+                  <CompactTable
+                    label={`${windowName} routine diagnostic groups`}
+                  >
+                    <thead>
+                      <tr>
+                        <th scope="col">Minute</th>
+                        <th scope="col">Symbol</th>
+                        <th scope="col">Strategy / phase</th>
+                        <th scope="col">Evaluations</th>
+                        <th scope="col">Unique opportunities</th>
+                        <th scope="col">Repeated evaluations</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {routineWindow.groups.map((group) => (
+                        <tr
+                          key={`${group.bucketStartMs}:${group.symbol}:${group.strategy}:${group.phase}`}
+                        >
+                          <td>
+                            {new Date(group.bucketStartMs).toLocaleString()}
+                          </td>
+                          <td>{group.symbol}</td>
+                          <td>
+                            {group.strategy} · {group.phase}
+                          </td>
+                          <td>{group.evaluationCount.toLocaleString()}</td>
+                          <td>{group.uniqueOpportunities.toLocaleString()}</td>
+                          <td>
+                            {group.repeatedEvaluations === null
+                              ? 'Unknown'
+                              : group.repeatedEvaluations.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </CompactTable>
+                )}
+              </>
+            ) : routineDetailsOpen ? (
+              <p role="status">
+                Routine no-signal aggregates are unavailable, not zero; no
+                current-process aggregate snapshot was returned.
+              </p>
+            ) : null}
+          </details>
         </>
       )}
       <button type="button" onClick={onRefresh}>
@@ -1598,15 +1635,21 @@ function DecisionFunnelPanelContent({
     persistedAutoTraderFunnel.data?.windows.find(
       (window) => window.window === timeRange,
     ) ?? null;
+  const shouldProcessCycleRows =
+    sourceMode === 'auto_trader' && (!persistedMode || tab === 'heatmap');
   const orderedCycles = useMemo(
     () =>
-      filterFunnelCycles(
-        [...cycles].sort((left, right) => left.timestampMs - right.timestampMs),
-        sourceMode,
-        timeRange,
-        nowMs,
-      ),
-    [cycles, sourceMode, timeRange, nowMs],
+      shouldProcessCycleRows
+        ? filterFunnelCycles(
+            [...cycles].sort(
+              (left, right) => left.timestampMs - right.timestampMs,
+            ),
+            sourceMode,
+            timeRange,
+            nowMs,
+          )
+        : [],
+    [cycles, sourceMode, timeRange, nowMs, shouldProcessCycleRows],
   );
   const allRecords = useMemo(
     () => candidateFunnelRecords(orderedCycles),
@@ -1759,7 +1802,10 @@ function DecisionFunnelPanelContent({
         ];
   const heatmapCycles =
     timeRange === 'latest' ? [...cycles] : [...orderedCycles];
-  const heatmapSourceRecords = candidateFunnelRecords(heatmapCycles);
+  const heatmapSourceRecords =
+    tab === 'heatmap' && shouldProcessCycleRows
+      ? candidateFunnelRecords(heatmapCycles)
+      : [];
   const heatmapRecords = filterCandidateFunnelRecords(heatmapSourceRecords, {
     // Symbol and strategy are the matrix axes. Their single-select funnel
     // filters must not collapse the heatmap to one row and column.
@@ -2305,26 +2351,28 @@ function DecisionFunnelPanelContent({
               </option>
             </select>
           </label>
-          <label>
-            Group
-            <select
-              aria-label={
-                sourceMode === 'scout'
-                  ? 'Group Scout records by'
-                  : 'Group candidates by'
-              }
-              value={dimension}
-              onChange={(event) =>
-                onSetDimension?.(
-                  event.target.value as DecisionFunnelViewState['dimension'],
-                )
-              }
-            >
-              <option value="strategy">Strategy</option>
-              <option value="symbol">Symbol</option>
-              <option value="pair">Symbol / strategy</option>
-            </select>
-          </label>
+          {!persistedMode && (
+            <label>
+              Group
+              <select
+                aria-label={
+                  sourceMode === 'scout'
+                    ? 'Group Scout records by'
+                    : 'Group candidates by'
+                }
+                value={dimension}
+                onChange={(event) =>
+                  onSetDimension?.(
+                    event.target.value as DecisionFunnelViewState['dimension'],
+                  )
+                }
+              >
+                <option value="strategy">Strategy</option>
+                <option value="symbol">Symbol</option>
+                <option value="pair">Symbol / strategy</option>
+              </select>
+            </label>
+          )}
           {sourceMode === 'auto_trader' &&
             !persistedMode &&
             tab !== 'heatmap' && (

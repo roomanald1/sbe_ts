@@ -73,8 +73,20 @@ describe('Strategy Performance dashboard title', () => {
     assert.match(html, /aria-label="Strategy performance"/);
     assert.match(html, /aria-label="Strategy performance period"/);
     assert.match(html, /<option value="7d" selected="">Last 7 days<\/option>/);
+    assert.match(html, /<option value="90d">Last 90 days<\/option>/);
+    assert.match(html, /<option value="ytd">Year to date \(UTC\)<\/option>/);
+    assert.match(html, /<option value="custom">Custom dates \(UTC\)<\/option>/);
     assert.match(html, /Refreshing outcomes|closed audit rows|Scout outcomes/);
     assert.doesNotMatch(html, /<strong>Strategy Performance<\/strong>/);
+  });
+
+  it('keeps custom UTC date inputs hidden by default', () => {
+    const html = renderToStaticMarkup(
+      createElement(StrategyPerformanceWidget, {
+        widgetId: 'strategy-performance-custom-period',
+      }),
+    );
+    assert.doesNotMatch(html, /Strategy performance custom start date UTC/);
   });
 
   it('shows descriptive audit metrics and keeps certificate-only metrics unavailable', () => {

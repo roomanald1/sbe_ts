@@ -183,6 +183,64 @@ test('performance time windows use close timestamps and expose omitted timestamp
   assert.equal(all.missingCloseTimestampRows, 1);
 });
 
+test('90 day, UTC year-to-date and custom date windows use closed-trade close times', () => {
+  const now = Date.UTC(2026, 5, 15, 12);
+  const rows = [
+    closedAuditOutcome('today', Date.UTC(2026, 5, 15, 11)),
+    closedAuditOutcome('year-start', Date.UTC(2026, 0, 1)),
+    closedAuditOutcome('prior-year', Date.UTC(2025, 11, 31, 23, 59)),
+    closedAuditOutcome('outside-custom', Date.UTC(2026, 4, 31, 23, 59)),
+    closedAuditOutcome('ninety-day-boundary', now - 90 * 86_400_000),
+    closedAuditOutcome('before-ninety-day-boundary', now - 90 * 86_400_000 - 1),
+    closedAuditOutcome('future', now + 1),
+    closedAuditOutcome('open', Date.UTC(2026, 5, 14), 'Open'),
+  ];
+
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, '90d', now).rows.map(
+      ({ rowId }) => rowId,
+    ),
+    ['today', 'outside-custom', 'ninety-day-boundary'],
+  );
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, 'ytd', now).rows.map(
+      ({ rowId }) => rowId,
+    ),
+    [
+      'today',
+      'year-start',
+      'outside-custom',
+      'ninety-day-boundary',
+      'before-ninety-day-boundary',
+    ],
+  );
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, 'custom', now, {
+      from: '2026-06-01',
+      through: '2026-06-15',
+    }).rows.map(({ rowId }) => rowId),
+    ['today'],
+  );
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, 'custom', now, {
+      from: '2026-06-16',
+      through: '2026-06-15',
+    }).rows,
+    [],
+  );
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, 'custom', now, {
+      from: '2026-06-16',
+      through: '2026-06-30',
+    }).rows,
+    [],
+  );
+  assert.deepEqual(
+    projectStrategyPerformanceOutcomeWindow(rows, 'custom', now).rows,
+    [],
+  );
+});
+
 test('coverage projection groups only closed audit rows and preserves source classification', () => {
   const rows = [
     {
@@ -574,6 +632,22 @@ test('performance period selection and filtered rows are per widget model', () =
     first.model.state$.value.performanceRowsMissingCloseTimestamp,
     1,
   );
+  first.model.setPerformanceTimeRange('custom');
+  assert.deepEqual(first.model.state$.value.performanceRows, []);
+  const todayUtc = new Date(now).toISOString().slice(0, 10);
+  const yesterdayUtc = new Date(now - 86_400_000).toISOString().slice(0, 10);
+  first.model.setPerformanceCustomRange({
+    from: yesterdayUtc,
+    through: todayUtc,
+  });
+  assert.deepEqual(
+    first.model.state$.value.performanceRows.map(({ rowId }) => rowId),
+    ['recent'],
+  );
+  assert.deepEqual(second.model.state$.value.performanceCustomRange, {
+    from: '',
+    through: '',
+  });
   assert.equal(second.model.state$.value.performanceTimeRange, '7d');
   assert.deepEqual(second.model.state$.value.performanceRows, []);
   first.model.dispose();

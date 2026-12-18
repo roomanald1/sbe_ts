@@ -2,7 +2,6 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AutoTraderModel,
-  decisionStatusFreshness,
   hasCompleteActivityClosedOutcomeCounts,
   parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
@@ -14,91 +13,6 @@ import {
 } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
-  it('reports missing durable decision evidence as unknown rather than stalled', () => {
-    const now = 1_900_000_000_000;
-    assert.deepEqual(decisionStatusFreshness(true, null, now, null, now), {
-      stalled: false,
-      statusUnavailable: false,
-      durableEvidenceUnavailable: true,
-      ageMinutes: null,
-      detail:
-        'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
-    });
-    assert.deepEqual(
-      decisionStatusFreshness(
-        true,
-        null,
-        null,
-        'AutoTrader status request timed out',
-        now,
-      ),
-      {
-        stalled: false,
-        statusUnavailable: true,
-        durableEvidenceUnavailable: true,
-        ageMinutes: null,
-        detail: 'AutoTrader status request timed out',
-      },
-    );
-    assert.deepEqual(decisionStatusFreshness(false, null, null, null, now), {
-      stalled: false,
-      statusUnavailable: false,
-      durableEvidenceUnavailable: false,
-      ageMinutes: 0,
-    });
-  });
-
-  it('uses durable decision evidence only when supplied; status timestamps cannot substitute', () => {
-    const now = 1_900_000_000_000;
-    const staleDecisionAt = now - 6 * 60_000;
-    const known = decisionStatusFreshness(
-      true,
-      staleDecisionAt,
-      now,
-      null,
-      now,
-    );
-    assert.equal(known.stalled, true);
-    assert.equal(known.durableEvidenceUnavailable, false);
-    assert.equal(known.ageMinutes, 6);
-
-    const noAuditEvidence = decisionStatusFreshness(true, null, now, null, now);
-    assert.equal(noAuditEvidence.stalled, false);
-    assert.equal(noAuditEvidence.durableEvidenceUnavailable, true);
-    assert.equal(noAuditEvidence.ageMinutes, null);
-  });
-
-  it('does not infer a recovered durable decision from an AutoTrader status poll', () => {
-    const now = 1_900_000_000_000;
-    const model = new AutoTraderModel();
-    model.state$.next({
-      ...model.state$.value,
-      enabled: true,
-      lastDecisionAt: now,
-      latestDurableDecisionAtMs: null,
-      autoTraderStatusLastSuccessAtMs: now,
-      autoTraderStatusRefreshError: null,
-    });
-    assert.deepEqual(
-      decisionStatusFreshness(
-        model.state$.value.enabled,
-        model.state$.value.latestDurableDecisionAtMs,
-        model.state$.value.autoTraderStatusLastSuccessAtMs,
-        model.state$.value.autoTraderStatusRefreshError,
-        now,
-      ),
-      {
-        stalled: false,
-        statusUnavailable: false,
-        durableEvidenceUnavailable: true,
-        ageMinutes: null,
-        detail:
-          'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
-      },
-    );
-    model.stop();
-  });
-
   it('does not publish identical successful worker decision status polls', async () => {
     const model = new AutoTraderModel();
     setAutoTraderRpcRequesterForTests(

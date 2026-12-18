@@ -475,6 +475,54 @@ function persistedFunnelState(
 }
 
 describe('DecisionFunnelPanel', () => {
+  it('uses a compact canonical 24h summary and skips cycle rows by default', () => {
+    const cycleCount = 1_000;
+    const cycleRows = Array.from({ length: cycleCount }, (_, index) => {
+      const row = {
+        ...cycle([]),
+        cycleId: `cycle-${index}`,
+        timestampMs: 1_800_000_000_000 + index,
+      };
+      Object.defineProperty(row, 'candidateDetails', {
+        get() {
+          throw new Error('cycle candidate details should stay unmaterialized');
+        },
+      });
+      return row;
+    });
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        nowMs: 1_800_000_000_000,
+        cycles: cycleRows,
+        viewState: {
+          tab: 'funnel',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'auto_trader',
+          timeRange: '24h',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+        persistedAutoTraderFunnel: persistedFunnelState(),
+      }),
+    );
+
+    assert.match(markup, /24h AutoTrader funnel stages/);
+    assert.match(markup, /Unique opportunities/);
+    assert.match(markup, /Evaluated decisions/);
+    assert.match(markup, /Order attempts/);
+    assert.match(markup, /Accepted orders/);
+    assert.match(markup, /Actual fills/);
+    assert.match(markup, /Missing identity/);
+    assert.match(markup, /queue loss/);
+    assert.match(markup, /Routine diagnostics \(transient\)/);
+    assert.doesNotMatch(markup, /Routine evaluations/);
+  });
+
   it('shows source-specific unavailable filter dimensions in cycle, persisted and Scout modes', () => {
     const viewState = (
       sourceMode: DecisionFunnelViewState['sourceMode'],
@@ -597,7 +645,7 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
     assert.match(persistedMarkup, /Showing retained AutoTrader counts from/);
-    assert.match(persistedMarkup, /Capture is incomplete/);
+    assert.match(persistedMarkup, /Partial capture/);
     assert.match(
       persistedMarkup,
       /Accepted orders[\s\S]*?<td>0 observed · incomplete<\/td>/,
@@ -738,11 +786,12 @@ describe('DecisionFunnelPanel', () => {
       /Missing opportunity identity[\s\S]*?1 observed · incomplete/,
     );
     assert.match(markup, /Audit queue loss[\s\S]*?2 observed · incomplete/);
-    assert.match(markup, /Routine no-signal diagnostics · 24h/);
-    assert.match(markup, /Routine evaluations[\s\S]*?12 · partial coverage/);
-    assert.match(markup, /Durable rows suppressed at producer[\s\S]*?12/);
-    assert.match(markup, /Repeated evaluations[\s\S]*?Unknown/);
-    assert.match(markup, /transient in-memory aggregates/);
+    assert.match(
+      markup,
+      /Routine diagnostics \(transient\) · 12 evaluations · partial/,
+    );
+    assert.doesNotMatch(markup, /Durable rows suppressed at producer/);
+    assert.doesNotMatch(markup, /Routine evaluations/);
     assert.match(markup, /no missing stage is inferred/);
     assert.doesNotMatch(markup, /Conversion/);
   });
@@ -775,7 +824,7 @@ describe('DecisionFunnelPanel', () => {
         persistedAutoTraderFunnel: state,
       }),
     );
-    assert.match(markup, /Capture completeness is unknown/);
+    assert.match(markup, /Coverage is unknown/);
     assert.match(markup, /Unique opportunities[\s\S]*?<td>Unknown<\/td>/);
     assert.match(markup, /Order attempts[\s\S]*?<td>Unknown<\/td>/);
     assert.match(markup, /Accepted orders[\s\S]*?<td>0<\/td>/);

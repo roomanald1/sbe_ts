@@ -115,7 +115,17 @@ export type StrategyPerformanceView =
   | 'history'
   | 'exit-policies';
 export type StrategyPerformanceSource = 'autotrader' | 'scouts';
-export type StrategyPerformanceTimeRange = '7d' | '30d' | 'all';
+export type StrategyPerformanceTimeRange =
+  | '7d'
+  | '30d'
+  | '90d'
+  | 'ytd'
+  | 'custom'
+  | 'all';
+export type StrategyPerformanceCustomRange = {
+  from: string;
+  through: string;
+};
 
 export type StrategyPerformanceOutcomeWindow = {
   rows: AutoTraderOutcome[];
@@ -149,9 +159,21 @@ export function projectStrategyPerformanceOutcomeWindow(
   rows: readonly AutoTraderOutcome[],
   timeRange: StrategyPerformanceTimeRange,
   windowEndMs: number,
+  customRange: StrategyPerformanceCustomRange = { from: '', through: '' },
 ): StrategyPerformanceOutcomeWindow {
   const closedRows = rows.filter((row) => row.status === 'Closed');
   let missingCloseTimestampRows = 0;
+  const customStartMs = parseUtcDateInput(customRange.from);
+  const customThroughMs = parseUtcDateInput(customRange.through);
+  const validCustomRange =
+    customStartMs !== undefined &&
+    customThroughMs !== undefined &&
+    customStartMs <= customThroughMs;
+  const customEndMs =
+    validCustomRange && customThroughMs !== undefined
+      ? customThroughMs + 86_400_000 - 1
+      : undefined;
+  const ytdStartMs = Date.UTC(new Date(windowEndMs).getUTCFullYear(), 0, 1);
   const boundedRows = closedRows.filter((row) => {
     const closedAt = row.closedAt;
     if (
@@ -163,10 +185,35 @@ export function projectStrategyPerformanceOutcomeWindow(
       return timeRange === 'all';
     }
     if (timeRange === 'all') return true;
-    const durationMs = timeRange === '7d' ? 7 * 86_400_000 : 30 * 86_400_000;
+    if (timeRange === 'custom') {
+      return (
+        validCustomRange &&
+        customStartMs !== undefined &&
+        customEndMs !== undefined &&
+        closedAt >= customStartMs &&
+        closedAt <= Math.min(customEndMs, windowEndMs)
+      );
+    }
+    if (timeRange === 'ytd')
+      return closedAt >= ytdStartMs && closedAt <= windowEndMs;
+    const durationMs =
+      timeRange === '7d'
+        ? 7 * 86_400_000
+        : timeRange === '30d'
+          ? 30 * 86_400_000
+          : 90 * 86_400_000;
     return closedAt >= windowEndMs - durationMs && closedAt <= windowEndMs;
   });
   return { rows: boundedRows, missingCloseTimestampRows };
+}
+
+function parseUtcDateInput(value: string): number | undefined {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+  const timestamp = Date.parse(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(timestamp)) return undefined;
+  return new Date(timestamp).toISOString().slice(0, 10) === value
+    ? timestamp
+    : undefined;
 }
 
 export type ScoutOutcomeCountRow = {
@@ -588,6 +635,7 @@ export type AutoTraderStrategyPerformanceState = {
   view: StrategyPerformanceView;
   sourceView: StrategyPerformanceSource;
   performanceTimeRange: StrategyPerformanceTimeRange;
+  performanceCustomRange: StrategyPerformanceCustomRange;
   performanceWindowEndMs: number;
   performanceRows: AutoTraderOutcome[];
   performanceRowsMissingCloseTimestamp: number;
@@ -662,6 +710,7 @@ export class AutoTraderStrategyPerformanceModel {
       view: 'performance',
       sourceView: 'autotrader',
       performanceTimeRange: '7d',
+      performanceCustomRange: { from: '', through: '' },
       performanceWindowEndMs,
       performanceRows: performanceWindow.rows,
       performanceRowsMissingCloseTimestamp:
@@ -678,6 +727,7 @@ export class AutoTraderStrategyPerformanceModel {
           outcomes.rows,
           this.state$.value.performanceTimeRange,
           this.state$.value.performanceWindowEndMs,
+          this.state$.value.performanceCustomRange,
         );
         this.patch({
           outcomes,
@@ -763,9 +813,37 @@ export class AutoTraderStrategyPerformanceModel {
       this.state$.value.outcomes.rows,
       timeRange,
       performanceWindowEndMs,
+      this.state$.value.performanceCustomRange,
     );
     this.patch({
       performanceTimeRange: timeRange,
+      performanceWindowEndMs,
+      performanceRows: window.rows,
+      performanceRowsMissingCloseTimestamp: window.missingCloseTimestampRows,
+    });
+  }
+
+  setPerformanceCustomRange(customRange: StrategyPerformanceCustomRange): void {
+    if (this.disposed) return;
+    const normalized = {
+      from:
+        parseUtcDateInput(customRange.from) === undefined
+          ? ''
+          : customRange.from,
+      through:
+        parseUtcDateInput(customRange.through) === undefined
+          ? ''
+          : customRange.through,
+    };
+    const performanceWindowEndMs = this.now();
+    const window = projectStrategyPerformanceOutcomeWindow(
+      this.state$.value.outcomes.rows,
+      this.state$.value.performanceTimeRange,
+      performanceWindowEndMs,
+      normalized,
+    );
+    this.patch({
+      performanceCustomRange: normalized,
       performanceWindowEndMs,
       performanceRows: window.rows,
       performanceRowsMissingCloseTimestamp: window.missingCloseTimestampRows,

@@ -3778,6 +3778,7 @@ async fn scout_assignment_route_persists_fail_closed_revsfp_dispositions() {
     let mut state = benchmark_precomputed_ingress_state("scout-assignment-route");
     state.settings_path = unique_path("scout-assignment-route");
     state.dated_carry_path = unique_path("scout-assignment-route-carry");
+    state.settings.lock().await.learning_enabled = true;
     let state_path = state.settings_path.clone();
     let app = scout_assignment_router_for_test(state.clone());
 
@@ -4320,6 +4321,9 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     let dashboard = versioned_lifecycle_dashboard(fixture_index, "source-700001");
     state.settings_path = unique_path("state");
     state.dated_carry_path = unique_path("dated-carry");
+    // This lifecycle installs a local Learning responder and uses its
+    // exploratory fallback; mirror the responder's enabled state.
+    state.settings.lock().await.learning_enabled = true;
     let epoch = paper_account_epoch::PaperAccountEpoch {
         epoch_id: "lifecycle-reset-epoch".into(),
         started_at_ms: 1,
@@ -6351,6 +6355,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
 
     let fixture_index = 700_101;
     let mut state = benchmark_precomputed_ingress_state("real-pm-lifecycle");
+    state.settings.lock().await.learning_enabled = true;
     artifact_cleanup.add(state.settings_path.clone());
     let autotrader_clock = Arc::clone(&paper_clock);
     state.benchmark_clock = Some(Arc::new(move || autotrader_clock.load(Ordering::Acquire)));
@@ -12071,6 +12076,10 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
     let mut state = benchmark_precomputed_ingress_state("lost-pm-ack");
     state.settings_path = settings_path.clone();
     state.dated_carry_path = carry_path.clone();
+    // This scenario starts a local Learning service and uses an explicitly
+    // exploratory benchmark signal; mirror that enabled service state so the
+    // production fallback gate reaches the lost-ack lifecycle under test.
+    state.settings.lock().await.learning_enabled = true;
     let run_result = run_cycle_inner(
         &state,
         versioned_lifecycle_dashboard(fixture_index, "lost-ack-source-700201"),
