@@ -2406,7 +2406,6 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
         inject_learned_parameters(&settings, &mut signal);
         let dashboard = Dashboard {
             best: vec![signal.clone()],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,
@@ -5238,7 +5237,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
     let market = benchmark_local_market(now_ms);
     let dashboard = Dashboard {
         best: vec![signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -5280,7 +5278,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         benchmark_fixture_state(bearish_settings.clone(), "triangle-real-pm-lifecycle", 1);
     let bearish_dashboard = Dashboard {
         best: vec![bearish_signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -5452,7 +5449,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         benchmark_fixture_state(rev123_settings.clone(), "rev123-real-pm-lifecycle", 3);
     let rev123_dashboard = Dashboard {
         best: vec![rev123_signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -5590,7 +5586,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
     );
     let short_dashboard = Dashboard {
         best: vec![short_signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -5599,7 +5594,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
     mismatched_symbol_signal.symbol = "BTC-USDT".into();
     let mismatched_symbol_dashboard = Dashboard {
         best: vec![mismatched_symbol_signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -5763,7 +5757,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
     );
     let wedge_dashboard = Dashboard {
         best: vec![wedge_signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -6091,7 +6084,6 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         &mismatched,
         &Dashboard {
             best: vec![mismatched.clone()],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,

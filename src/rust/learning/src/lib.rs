@@ -17,7 +17,7 @@ use std::{
 #[cfg(test)]
 use strategy::StrategyThresholdObservation;
 use strategy::{
-    ContextLearningStat, ContextMissedOpportunityBand, ContextThresholdInput,
+    ContextLearningStat, ContextThresholdInput,
     ContextThresholdRequest, ContextThresholdResponse, ContextThresholds, ExecutionLearningRequest,
     ExecutionLearningResponse, ExecutionLearningStat, ExecutionOutcomeEvent, FeedbackEvent,
     LearnedProfileSnapshot, ParameterSpec, ScoutComparisonMetadata, StrategyProfile,
@@ -275,10 +275,6 @@ struct LearningState {
     active_profiles: BTreeMap<String, StrategyProfile>,
     #[serde(default)]
     context_learning: BTreeMap<String, ContextLearningStat>,
-    // Bounded Learning-owned counterfactual evidence. Existing state files
-    // deserialize this as empty; do not fabricate evidence from raw signals.
-    #[serde(default)]
-    missed_opportunity_bands: Vec<ContextMissedOpportunityBand>,
     #[serde(default)]
     execution_learning: BTreeMap<String, ExecutionLearningStat>,
     /// Per exact strategy/execution profile outcome coverage. Legacy state
@@ -295,8 +291,6 @@ struct LearningState {
     exit_timing_observations: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     strategy_replay_jobs: BTreeMap<String, StrategyReplayJob>,
-    #[serde(default)]
-    missed_opportunity_jobs: BTreeMap<String, MissedOpportunityJob>,
     #[serde(default)]
     scout_replay_runs: BTreeMap<String, serde_json::Value>,
     /// Durable online-look ledger for paired Scout promotion. Overflow fails
@@ -1294,7 +1288,6 @@ impl Default for LearningState {
             variants: BTreeMap::new(),
             active_profiles: BTreeMap::new(),
             context_learning: BTreeMap::new(),
-            missed_opportunity_bands: Vec::new(),
             execution_learning: BTreeMap::new(),
             execution_outcome_cohorts: BTreeMap::new(),
             execution_outcome_cohorts_overflowed: false,
@@ -1302,7 +1295,6 @@ impl Default for LearningState {
             seen_execution_event_ids: BTreeSet::new(),
             exit_timing_observations: BTreeMap::new(),
             strategy_replay_jobs: BTreeMap::new(),
-            missed_opportunity_jobs: BTreeMap::new(),
             scout_replay_runs: BTreeMap::new(),
             scout_promotion_look_history: BTreeMap::new(),
             scout_promotion_look_history_overflowed: false,
@@ -1920,51 +1912,6 @@ struct StrategyReplayHorizonResult {
     complete: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct MissedOpportunityJob {
-    event_id: String,
-    observed_at_ms: u64,
-    symbol: String,
-    strategy: String,
-    profile_id: String,
-    parameters: BTreeMap<String, f64>,
-    direction: String,
-    strength: f64,
-    score: f64,
-    learning_context: String,
-    status: StrategyReplayStatus,
-    reason: Option<String>,
-    horizons: BTreeMap<u64, MissedOpportunityHorizon>,
-    #[serde(default)]
-    history_cursor: Option<String>,
-    #[serde(default)]
-    pages_scanned: usize,
-    #[serde(default)]
-    coverage_start_ms: Option<u64>,
-    #[serde(default)]
-    coverage_through_ms: Option<u64>,
-    #[serde(default)]
-    corrupt_records: usize,
-    #[serde(default)]
-    archived_days_unscanned: usize,
-    #[serde(default)]
-    archived_days_unavailable: usize,
-    #[serde(default)]
-    cadence_gap_detected: bool,
-    #[serde(default)]
-    cadence_gap_at_ms: Option<u64>,
-    #[serde(default)]
-    reference_price: Option<f64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct MissedOpportunityHorizon {
-    mark_price: Option<f64>,
-    timestamp_ms: Option<u64>,
-    gross_directional_return_percent: Option<f64>,
-    complete: bool,
-}
-
 #[derive(Clone)]
 struct ServiceState {
     state: Arc<Mutex<LearningState>>,
@@ -2147,14 +2094,6 @@ fn event_parts(event: &FeedbackEvent) -> (&str, &str, &str, &BTreeMap<String, f6
             parameters,
             ..
         } => (event_id, symbol, strategy, parameters, profile_id.clone()),
-        FeedbackEvent::MissedOpportunityCandidate {
-            event_id,
-            symbol,
-            strategy,
-            profile_id,
-            parameters,
-            ..
-        } => (event_id, symbol, strategy, parameters, profile_id.clone()),
     }
 }
 
@@ -2183,14 +2122,6 @@ fn service_state(path: PathBuf) -> Result<ServiceState, String> {
             job.updated_at_ms = now_ms();
             job.reason =
                 Some("resumed from its durable history cursor after Learning restarted".into());
-        }
-    }
-    for job in stored.missed_opportunity_jobs.values_mut() {
-        if job.status == StrategyReplayStatus::Running {
-            job.status = StrategyReplayStatus::Pending;
-            job.reason = Some(
-                "resumed from durable snapshot-history cursor after Learning restarted".into(),
-            );
         }
     }
     feedback::reconcile_scout_profiles(&mut stored);
@@ -2305,10 +2236,8 @@ fn open_state_db(path: &Path) -> Result<rusqlite::Connection, String> {
              CREATE TABLE IF NOT EXISTS learning_exit_timing_observations (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_strategy_replay_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_scout_replay_runs (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS learning_missed_opportunity_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_evidence_requests (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS learning_evidence_gain_records (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS learning_missed_opportunity_bands (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS learning_evidence_gain_records (id TEXT PRIMARY KEY, payload TEXT NOT NULL);",
         )
         .map_err(|error| {
             format!(
@@ -3823,11 +3752,6 @@ fn load_state(path: &Path) -> Result<LearningState, String> {
         )?;
         load_map(
             &connection,
-            "learning_missed_opportunity_jobs",
-            &mut state.missed_opportunity_jobs,
-        )?;
-        load_map(
-            &connection,
             "learning_evidence_requests",
             &mut state.evidence_requests,
         )?;
@@ -3837,8 +3761,6 @@ fn load_state(path: &Path) -> Result<LearningState, String> {
             MAX_EVIDENCE_GAIN_RECORDS,
             &mut state.evidence_gain_records,
         )?;
-        state.missed_opportunity_bands =
-            load_recent_rows(&connection, "learning_missed_opportunity_bands", 2_000)?;
         backfill_variant_recency(&connection)?;
         let mut variant_history_truncated = false;
         for id in state.active_profiles.values().map(variant_key) {
@@ -4087,11 +4009,6 @@ pub(crate) fn persist_normalized_with_variant_recency(
     )?;
     write_map(
         &transaction,
-        "learning_missed_opportunity_jobs",
-        &state.missed_opportunity_jobs,
-    )?;
-    write_map(
-        &transaction,
         "learning_evidence_requests",
         &state.evidence_requests,
     )?;
@@ -4100,13 +4017,6 @@ pub(crate) fn persist_normalized_with_variant_recency(
         "learning_evidence_gain_records",
         &state.evidence_gain_records,
     )?;
-    let bands = state
-        .missed_opportunity_bands
-        .iter()
-        .enumerate()
-        .map(|(id, band)| (id as i64, band))
-        .collect::<Vec<_>>();
-    sync_rows(&transaction, "learning_missed_opportunity_bands", &bands)?;
     sync_ids_preserving_history(
         &transaction,
         "learning_seen_execution_event_ids",

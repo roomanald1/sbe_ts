@@ -25,6 +25,14 @@ def run(args, timeout=30):
 def result(code,status,observed,**kw): return dict(code=code,status=status,observed=observed,**kw)
 def parse_kv(s):
     return {k:int(v) for k,v in re.findall(r'^([a-z_]+)\s+(\d+)$',s,re.M)}
+def insights_memory_sample():
+    try:
+        from urllib.request import urlopen
+        with urlopen('http://127.0.0.1:11004/internal/queue-metrics', timeout=3) as response:
+            value=json.loads(response.read(65537))
+        return value if isinstance(value,list) else {'error':'invalid application queue metrics'}
+    except Exception as error:
+        return {'error':str(error)[:300]}
 def classify_worker(a,b,seconds):
     if a.get('id')!=b.get('id') or not a.get('id'): return None
     x,y=a.get('cpu',{}),b.get('cpu',{})
@@ -50,7 +58,8 @@ def snapshot(pattern=None):
         rc3,end,_=run(['docker','inspect','--format','{{.Id}} {{.Image}} {{.State.Pid}} {{.State.StartedAt}} {{.RestartCount}}',n],8)
         if rc3 or end.strip()!=identity.strip():return n,{'error':'identity changed during probe'}
         parts=identity.split()
-        return n,dict(id=identity.strip(),host_pid=int(parts[2]),restarts=int(parts[4]),top=parse_top(top) if not rc2 else None,memory=val('memory.current'),limit=val('memory.max'),swap=val('memory.swap.current'),pids=val('pids.current'),cpu=parse_kv(sections.get('cpu.stat','')),composition=parse_kv(sections.get('memory.stat','')),raw=sections,at=time.monotonic())
+        app_memory=insights_memory_sample() if re.search('insights',n,re.I) else None
+        return n,dict(id=identity.strip(),host_pid=int(parts[2]),restarts=int(parts[4]),top=parse_top(top) if not rc2 else None,memory=val('memory.current'),limit=val('memory.max'),swap=val('memory.swap.current'),pids=val('pids.current'),cpu=parse_kv(sections.get('cpu.stat','')),composition=parse_kv(sections.get('memory.stat','')),app_memory=app_memory,raw=sections,at=time.monotonic())
     with cf.ThreadPoolExecutor(max_workers=4) as pool:return dict(pool.map(one,names)),None
 
 def writes(x):
@@ -67,6 +76,7 @@ def compare(a,b,mode):
         w1,w2=writes(x),writes(y); rate=(w2-w1)/elapsed*60/1e6 if elapsed>0 and w1 is not None and w2 is not None and w2>=w1 else None
         m,l=y.get('memory'),y.get('limit'); pct=100*m/l if m is not None and l else None
         metrics=dict(memory_pct=round(pct,1) if pct is not None else None,swap_bytes=y.get('swap'),pids=y.get('pids'),throttled_period_fraction=ratio,write_MB_min=round(rate,2) if rate is not None else None,seconds=round(elapsed,1))
+        if 'insights' in n.lower(): metrics['application_memory']=y.get('app_memory')
         flags=[]
         if pct is not None and pct>=95:flags.append('memory pressure threshold')
         if ratio is not None and ratio>=.8:flags.append('CPU quota throttling threshold')

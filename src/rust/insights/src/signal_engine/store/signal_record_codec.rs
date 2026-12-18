@@ -651,8 +651,12 @@ enum LegacyShiftedSnapshotRecord {
 }
 
 fn compress_record(record: &StoredSignalRecord) -> Result<Vec<u8>> {
+    compress_record_measured(record).map(|(compressed, _)| compressed)
+}
+
+fn compress_record_measured(record: &StoredSignalRecord) -> Result<(Vec<u8>, u64)> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    if let StoredSignalRecord::Evaluation(evaluation) = record {
+    let serialized_bytes = if let StoredSignalRecord::Evaluation(evaluation) = record {
         let mut value = serde_json::to_value(evaluation)?;
         let object = value
             .as_object_mut()
@@ -669,12 +673,17 @@ fn compress_record(record: &StoredSignalRecord) -> Result<Vec<u8>> {
         // records remain decodable, but never write it in the versioned
         // path-free envelope.
         object.remove("scout_path_evidence");
+        let payload = serde_json::to_vec(&value)?;
         encoder.write_all(b"SEv2")?;
-        encoder.write_all(&serde_json::to_vec(&value)?)?;
+        encoder.write_all(&payload)?;
+        payload.len().saturating_add(4) as u64
     } else {
-        encoder.write_all(&bincode::serialize(record)?)?;
-    }
-    Ok(encoder.finish()?)
+        let payload = bincode::serialize(record)?;
+        let bytes = payload.len() as u64;
+        encoder.write_all(&payload)?;
+        bytes
+    };
+    Ok((encoder.finish()?, serialized_bytes))
 }
 
 fn record_kind(record: &StoredSignalRecord) -> i64 {

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     http::StatusCode,
-    routing::{get, post},
+    routing::get,
 };
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -21,9 +21,6 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 const PRICE_WINDOW_MS: u64 = 3_610_000;
 const TRADE_WINDOW_MS: u64 = 300_000;
 const ABSORPTION_WINDOW_MS: u64 = 60_000;
-const STRATEGY_REJECTION_AUDIT_RETENTION_MS: u64 = 60 * 60 * 1_000;
-const AUDIT_DETAIL_RETENTION_DAYS: i64 = 90;
-const UTC_DAY_MS: i64 = 86_400_000;
 const MAX_BOOK_AGE_MS: u64 = 5_000;
 const MAX_PRICE_LOOKBACK_GAP_MS: u64 = 5_000;
 /// Heavy research capture is sampled independently from live signal generation.
@@ -167,11 +164,6 @@ include!("store/signal_store_types.rs");
 include!("store/signal_record_codec.rs");
 
 include!("store/signal_store_database.rs");
-include!("store/signal_store_auto_trader_funnel.rs");
-include!("store/signal_store_audit.rs");
-include!("store/signal_store_execution_quality.rs");
-const DECISION_QUALITY_MIN_COHORT_SAMPLES: usize = 10;
-include!("store/signal_store_decision_quality.rs");
 include!("store/signal_store_routes.rs");
 include!("store/signal_store_market_data.rs");
 include!("store/signal_store_research_history.rs");
@@ -183,7 +175,11 @@ include!("store/signal_store_record_writes.rs");
 mod browser_rsocket;
 pub use browser_rsocket::serve_insights_browser_rsocket;
 
-fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<WriteRequest>) {
+fn run_database_writer_with_stats(
+    mut connection: Connection,
+    mut receiver: mpsc::Receiver<WriteRequest>,
+    memory: Arc<SignalWriterMemoryStats>,
+) {
     const MAX_BATCH_REQUESTS: usize = 128;
     while let Some(first) = receiver.blocking_recv() {
         let mut batch = vec![first];
@@ -193,35 +189,32 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 Err(_) => break,
             }
         }
+        let mut batch_records = 0_usize;
+        let mut batch_serialized_bytes = 0_u64;
+        let mut batch_compressed_bytes = 0_u64;
+        let write_started_at = std::time::Instant::now();
         let result = (|| -> Result<()> {
             // Do serialization and compression before taking SQLite's write lock.
             let mut signal_rows = Vec::new();
-            let mut audit_rows = Vec::new();
             let mut structure_identity_checkpoints = Vec::new();
             let mut structure_checkpoints = Vec::new();
-            let audit_maintenance_requested = batch
-                .iter()
-                .any(|request| matches!(&request.operation, WriteOperation::AuditMaintenance));
-            let strategy_rejection_retention_requested = batch.iter().any(|request| {
-                matches!(
-                    &request.operation,
-                    WriteOperation::StrategyRejectionRetention
-                )
-            });
-            let audit_daily_retention_requested = batch
-                .iter()
-                .any(|request| matches!(&request.operation, WriteOperation::AuditDailyRetention));
-            for request in &batch {
-                match &request.operation {
-                    WriteOperation::Records(records) => {
-                        for record in records {
-                            signal_rows.push((
-                                record_timestamp(record) as i64,
-                                record_kind(record),
-                                compress_record(record)?,
-                            ));
-                        }
+            for request in &mut batch {
+                if let WriteOperation::Records(records) = &mut request.operation {
+                    for record in records.drain(..) {
+                        let timestamp = record_timestamp(&record) as i64;
+                        let kind = record_kind(&record);
+                        let (payload, serialized_bytes) = compress_record_measured(&record)?;
+                        batch_records += 1;
+                        batch_serialized_bytes =
+                            batch_serialized_bytes.saturating_add(serialized_bytes);
+                        batch_compressed_bytes =
+                            batch_compressed_bytes.saturating_add(payload.len() as u64);
+                        signal_rows.push((timestamp, kind, payload));
                     }
+                    continue;
+                }
+                match &request.operation {
+                    WriteOperation::Records(_) => unreachable!("records handled above"),
                     WriteOperation::StructureIdentityCheckpoint(checkpoint) => {
                         let payload = serde_json::to_vec(checkpoint)?;
                         if payload.len() > MAX_STRUCTURE_IDENTITY_CHECKPOINT_BYTES
@@ -271,52 +264,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                             model.clone(),
                         ));
                     }
-                    WriteOperation::Audit { decision_id, stage, timestamp, symbol, payload } => {
-                        let parsed_payload: serde_json::Value = serde_json::from_slice(payload)?;
-                        let funnel_event = autotrader_funnel_event(
-                            decision_id,
-                            stage,
-                            *timestamp,
-                            Some(symbol.as_str()),
-                            &parsed_payload,
-                        );
-                        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                        encoder.write_all(payload)?;
-                        audit_rows.push((
-                            decision_id,
-                            stage,
-                            timestamp,
-                            symbol,
-                            encoder.finish()?,
-                            funnel_event,
-                        ));
-                    }
-                    WriteOperation::AuditBatch(records) => {
-                        for record in records {
-                            let parsed_payload: serde_json::Value =
-                                serde_json::from_slice(&record.payload)?;
-                            let funnel_event = autotrader_funnel_event(
-                                &record.decision_id,
-                                &record.stage,
-                                record.timestamp,
-                                Some(&record.symbol),
-                                &parsed_payload,
-                            );
-                            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-                            encoder.write_all(&record.payload)?;
-                            audit_rows.push((
-                                &record.decision_id,
-                                &record.stage,
-                                &record.timestamp,
-                                &record.symbol,
-                                encoder.finish()?,
-                                funnel_event,
-                            ));
-                        }
-                    }
-                    WriteOperation::AuditMaintenance
-                    | WriteOperation::AuditDailyRetention
-                    | WriteOperation::StrategyRejectionRetention => {}
+
                 }
             }
             let transaction = connection.transaction()?;
@@ -494,70 +442,18 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     [],
                 )?;
             }
-            if !audit_rows.is_empty() {
-                let rejection_audit_cutoff = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .saturating_sub(STRATEGY_REJECTION_AUDIT_RETENTION_MS as u128) as i64;
-                let mut insert = transaction.prepare(
-                    "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(decision_id, stage) DO UPDATE SET timestamp=excluded.timestamp, symbol=excluded.symbol, payload=excluded.payload",
-                )?;
-                for (decision_id, stage, timestamp, symbol, payload, funnel_event) in audit_rows {
-                    if stage == "strategy_rejection" && *timestamp < rejection_audit_cutoff {
-                        continue;
-                    }
-                    persist_auto_trader_funnel_event(&transaction, &funnel_event)?;
-                    insert.execute(params![decision_id, stage, timestamp, symbol, payload])?;
-                }
-            }
-            if audit_maintenance_requested {
-                let as_of_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                prune_auto_trader_funnel_storage(&transaction, as_of_ms)?;
-            }
-            if strategy_rejection_retention_requested {
-                let as_of_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                transaction.execute(
-                    "DELETE FROM auto_trader_audit
-                     WHERE stage = 'strategy_rejection' AND timestamp < ?1",
-                    [as_of_ms.saturating_sub(STRATEGY_REJECTION_AUDIT_RETENTION_MS as i64)],
-                )?;
-            }
-            if audit_daily_retention_requested {
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                let today_start = now_ms.div_euclid(UTC_DAY_MS) * UTC_DAY_MS;
-                let detail_cutoff = today_start - AUDIT_DETAIL_RETENTION_DAYS * UTC_DAY_MS;
-                transaction.execute(
-                    r#"INSERT INTO auto_trader_audit_daily_summary (day_start_ms, stage, symbol, record_count)
-                       SELECT (timestamp / ?1) * ?1, stage, COALESCE(symbol, ''), COUNT(*)
-                       FROM auto_trader_audit
-                       WHERE timestamp < ?2
-                       GROUP BY (timestamp / ?1) * ?1, stage, COALESCE(symbol, '')
-                       ON CONFLICT(day_start_ms, stage, symbol) DO UPDATE
-                       SET record_count = record_count + excluded.record_count"#,
-                    params![UTC_DAY_MS, detail_cutoff],
-                )?;
-                transaction.execute(
-                    "DELETE FROM auto_trader_audit WHERE timestamp < ?1",
-                    [detail_cutoff],
-                )?;
-            }
             transaction.commit()?;
             Ok(())
         })()
         .map_err(|error| error.to_string());
+        memory.record_batch(
+            batch.len(),
+            batch_records,
+            batch_serialized_bytes,
+            batch_compressed_bytes,
+            write_started_at.elapsed(),
+            result.is_err(),
+        );
         for request in batch {
             let _ = request.ack.send(result.clone());
         }

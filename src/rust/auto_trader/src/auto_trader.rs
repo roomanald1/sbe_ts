@@ -217,7 +217,6 @@ mod strategy_cleanup_integration_tests {
             state_updates,
             live_profile_updates: tokio::sync::broadcast::channel(1).0,
             settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-            latest_missed_opportunity_bands: Arc::new(Mutex::new(Arc::new(Vec::new()))),
             latest_execution_parameters: Arc::new(Mutex::new(None)),
             capital_allocation_snapshot: Arc::new(Mutex::new(CapitalAllocationSnapshot::default())),
             cycle_lock: Arc::new(Mutex::new(())),

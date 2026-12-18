@@ -4,7 +4,6 @@ import {
   AutoTraderModel,
   decisionStatusFreshness,
   hasCompleteActivityClosedOutcomeCounts,
-  latestDurableDecisionTimestamp,
   parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
   projectWorkerDecisionStatus,
@@ -15,131 +14,68 @@ import {
 } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
-  it('distinguishes a genuine stale decision from unavailable status polling', () => {
+  it('reports missing durable decision evidence as unknown rather than stalled', () => {
     const now = 1_900_000_000_000;
-    const sixMinutesAgo = now - 6 * 60_000;
+    assert.deepEqual(decisionStatusFreshness(true, null, now, null, now), {
+      stalled: false,
+      statusUnavailable: false,
+      durableEvidenceUnavailable: true,
+      ageMinutes: null,
+      detail:
+        'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
+    });
     assert.deepEqual(
       decisionStatusFreshness(
         true,
-        sixMinutesAgo,
-        now - 1_000,
         null,
-        now - 10 * 60_000,
-        now,
-      ),
-      { stalled: true, statusUnavailable: false, ageMinutes: 6 },
-    );
-    assert.deepEqual(
-      decisionStatusFreshness(
-        true,
-        sixMinutesAgo,
-        now - 1_000,
+        null,
         'AutoTrader status request timed out',
-        now - 10 * 60_000,
         now,
       ),
       {
-        stalled: true,
+        stalled: false,
         statusUnavailable: true,
-        ageMinutes: 6,
+        durableEvidenceUnavailable: true,
+        ageMinutes: null,
         detail: 'AutoTrader status request timed out',
       },
     );
-    const noInitialStatus = decisionStatusFreshness(
+    assert.deepEqual(decisionStatusFreshness(false, null, null, null, now), {
+      stalled: false,
+      statusUnavailable: false,
+      durableEvidenceUnavailable: false,
+      ageMinutes: 0,
+    });
+  });
+
+  it('uses durable decision evidence only when supplied; status timestamps cannot substitute', () => {
+    const now = 1_900_000_000_000;
+    const staleDecisionAt = now - 6 * 60_000;
+    const known = decisionStatusFreshness(
       true,
+      staleDecisionAt,
+      now,
       null,
-      null,
-      null,
-      now - 10 * 60_000,
       now,
     );
-    assert.equal(noInitialStatus.statusUnavailable, true);
-    assert.equal(noInitialStatus.stalled, true);
+    assert.equal(known.stalled, true);
+    assert.equal(known.durableEvidenceUnavailable, false);
+    assert.equal(known.ageMinutes, 6);
+
+    const noAuditEvidence = decisionStatusFreshness(true, null, now, null, now);
+    assert.equal(noAuditEvidence.stalled, false);
+    assert.equal(noAuditEvidence.durableEvidenceUnavailable, true);
+    assert.equal(noAuditEvidence.ageMinutes, null);
   });
 
-  it('uses only durable decision audit rows, not evaluation or rejection timestamps', () => {
-    const completedAt = 1_899_999_000_000;
-    const evaluationAt = 1_900_000_000_000;
-    assert.equal(
-      latestDurableDecisionTimestamp({
-        decision_audit: {
-          items: [
-            {
-              decision_id: 'reject-1',
-              stage: 'strategy_rejection',
-              timestamp: evaluationAt,
-            },
-            { decision_id: '', stage: 'decision', timestamp: evaluationAt },
-            { decision_id: 'invalid', stage: 'decision', timestamp: 'now' },
-            {
-              decision_id: 'decision-1',
-              stage: 'decision',
-              timestamp: completedAt,
-            },
-          ],
-        },
-      }),
-      completedAt,
-    );
-    assert.equal(
-      latestDurableDecisionTimestamp({
-        decision_audit: {
-          items: [
-            {
-              decision_id: 'reject-2',
-              stage: 'strategy_rejection',
-              timestamp: evaluationAt,
-            },
-          ],
-        },
-      }),
-      null,
-    );
-    assert.equal(
-      decisionStatusFreshness(
-        true,
-        completedAt,
-        evaluationAt,
-        null,
-        evaluationAt - 60_000,
-        evaluationAt,
-      ).stalled,
-      true,
-      'a fresh evaluation/status timestamp cannot clear a stale durable decision alert',
-    );
-  });
-
-  it('returns to authoritative freshness state after status polling recovers', () => {
+  it('does not infer a recovered durable decision from an AutoTrader status poll', () => {
     const now = 1_900_000_000_000;
     const model = new AutoTraderModel();
-    const firstDecisionAt = now - 10 * 60_000;
-    const recoveredDecisionAt = now;
     model.state$.next({
       ...model.state$.value,
       enabled: true,
-      lastDecisionAt: firstDecisionAt,
-      latestDurableDecisionAtMs: firstDecisionAt,
-      autoTraderStatusLastSuccessAtMs: now - 30_000,
-      autoTraderStatusRefreshError: 'AutoTrader status request timed out',
-    });
-    assert.equal(
-      decisionStatusFreshness(
-        model.state$.value.enabled,
-        model.state$.value.latestDurableDecisionAtMs,
-        model.state$.value.autoTraderStatusLastSuccessAtMs,
-        model.state$.value.autoTraderStatusRefreshError,
-        now - 10 * 60_000,
-        now,
-      ).statusUnavailable,
-      true,
-    );
-    const recovered = projectWorkerDecisionStatus(model.state$.value, {
-      last_decision_at: recoveredDecisionAt,
-    });
-    model.state$.next({
-      ...model.state$.value,
-      ...(recovered ?? {}),
-      latestDurableDecisionAtMs: recoveredDecisionAt,
+      lastDecisionAt: now,
+      latestDurableDecisionAtMs: null,
       autoTraderStatusLastSuccessAtMs: now,
       autoTraderStatusRefreshError: null,
     });
@@ -149,10 +85,16 @@ describe('AutoTraderModel', () => {
         model.state$.value.latestDurableDecisionAtMs,
         model.state$.value.autoTraderStatusLastSuccessAtMs,
         model.state$.value.autoTraderStatusRefreshError,
-        now - 10 * 60_000,
         now,
       ),
-      { stalled: false, statusUnavailable: false, ageMinutes: 0 },
+      {
+        stalled: false,
+        statusUnavailable: false,
+        durableEvidenceUnavailable: true,
+        ageMinutes: null,
+        detail:
+          'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
+      },
     );
     model.stop();
   });

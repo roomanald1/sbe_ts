@@ -40,14 +40,34 @@ pub struct SignalBar {
 /// Namespaced identity of one source record, supplied by its producer. This
 /// is deliberately not derivable from candle values or event timestamps.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourceRecordIdentity(Arc<SourceRecordIdentityParts>);
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceRecordIdentity {
-    pub producer_namespace: String,
-    pub source_epoch: String,
-    pub record_id: String,
+pub struct SourceRecordIdentityParts {
+    pub producer_namespace: Arc<str>,
+    pub source_epoch: Arc<str>,
+    pub record_id: Arc<str>,
 }
 
 impl SourceRecordIdentity {
+    pub fn new(
+        producer_namespace: impl Into<Arc<str>>,
+        source_epoch: impl Into<Arc<str>>,
+        record_id: impl Into<Arc<str>>,
+    ) -> Self {
+        Self(Arc::new(SourceRecordIdentityParts {
+            producer_namespace: producer_namespace.into(),
+            source_epoch: source_epoch.into(),
+            record_id: record_id.into(),
+        }))
+    }
+
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn is_valid(&self) -> bool {
         fn component(value: &str) -> bool {
             !value.is_empty()
@@ -58,6 +78,14 @@ impl SourceRecordIdentity {
         component(&self.producer_namespace)
             && component(&self.source_epoch)
             && component(&self.record_id)
+    }
+}
+
+impl std::ops::Deref for SourceRecordIdentity {
+    type Target = SourceRecordIdentityParts;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 

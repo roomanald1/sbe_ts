@@ -1621,6 +1621,17 @@ fn signal_audit_payload(
     take_profit_percent: f64,
 ) -> serde_json::Value {
     let decision_id = signal_decision_id(signal);
+    let canonical_source_id = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|decision| decision.get("live_worker_event_id").and_then(serde_json::Value::as_str))
+        .filter(|id| !id.is_empty() && id.starts_with("strategy-insight:v1:") && !id.chars().any(char::is_control));
+    let canonical_decision_identity_version = canonical_source_id.and_then(|_| {
+        signal.strategy_decision.as_ref()
+            .and_then(|decision| decision.get("live_worker_event_identity_version"))
+            .and_then(serde_json::Value::as_u64)
+            .filter(|version| *version == 1)
+    });
     let mut audited_components = serde_json::to_value(&signal.components).unwrap_or_default();
     if let (Some(component_values), Some(parameters)) = (
         audited_components.as_object_mut(),
@@ -1648,6 +1659,8 @@ fn signal_audit_payload(
     let mut payload = serde_json::json!({
         "record_schema_version": 3,
         "decision_id": decision_id,
+        "canonical_decision_id": canonical_decision_identity_version.map(|_| canonical_source_id.unwrap_or_default()),
+        "canonical_decision_identity_version": canonical_decision_identity_version,
         "stage": stage,
         "timestamp": timestamp,
         "signal_timestamp": signal.timestamp,
@@ -1721,6 +1734,14 @@ fn strategy_rejection_audit_payload(
         "{}|strategy:{strategy}|phase:{phase}|audit:{timestamp_ms}",
         signal_decision_id(signal),
     ));
+    payload["rejection_phase"] = serde_json::json!(phase);
+    if payload["canonical_decision_identity_version"].as_u64() == Some(1) {
+        if let Some(source_id) = payload["canonical_decision_id"].as_str().filter(|id| id.len() <= 160) {
+            payload["event_id"] = serde_json::json!(format!(
+                "strategy-rejection:v1:{source_id}:{strategy}:{phase}"
+            ));
+        }
+    }
     let mut entry_gate = signal
         .entry_gate
         .clone()
@@ -2009,8 +2030,7 @@ fn queue_strategy_rejection_audit(
     take_profit_percent: f64,
     phase: &str,
 ) {
-    enqueue_strategy_rejection_audit(
-        &state.audit_tx,
+    let payload = strategy_rejection_audit_payload(
         signal,
         strategy,
         reason,
@@ -2019,6 +2039,7 @@ fn queue_strategy_rejection_audit(
         take_profit_percent,
         phase,
     );
+    queue_auto_trader_audit(state, payload);
 }
 
 fn queue_strategy_rejection_audit_with_gate_measurements(
@@ -2045,6 +2066,7 @@ fn queue_strategy_rejection_audit_with_gate_measurements(
     queue_auto_trader_audit(state, payload);
 }
 
+#[cfg(test)]
 fn enqueue_strategy_rejection_audit(
     queue: &AuditQueue,
     signal: &Signal,
@@ -2067,12 +2089,33 @@ fn enqueue_strategy_rejection_audit(
 }
 
 fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) {
+    if payload.get("stage").and_then(serde_json::Value::as_str) == Some("strategy_rejection")
+        && payload.get("rejection_phase").and_then(serde_json::Value::as_str) == Some("neutral_probe")
+    {
+        // Neutral score probes are exploratory no-signal diagnostics, not
+        // actionable trading decisions. Aggregate before queue admission so
+        // they never create individual durable audit rows.
+        state.audit_tx.aggregate_routine_evaluation(&payload);
+        return;
+    }
+    // Drop the repeated full live-feature vector before it enters bounded queue
+    // memory; persistence and consumers receive the same compact audit contract.
+    let payload = match compact_auto_trader_audit_event(&payload) {
+        Ok((_, _, _, _, compact)) => serde_json::from_str(&compact).unwrap_or(payload),
+        Err(error) => {
+            crate::service_log!("ERROR", "Could not compact AutoTrader audit event; retaining original diagnostics: {error}");
+            payload
+        }
+    };
     let is_execution = payload
         .get("stage")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|stage| {
             stage == "entry"
+                || stage == "order_attempt"
+                || stage == "order_rejection"
                 || stage == "entry_fill"
+                || stage == "entry_status"
                 || stage == "dated_carry_entry"
                 || stage.starts_with("exit")
         });
@@ -2088,6 +2131,7 @@ fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) 
         // execution queue never evicts; an admission failure is always fatal.
         AuditEnqueueResult::Queued
         | AuditEnqueueResult::Coalesced
+        | AuditEnqueueResult::Deduplicated
         | AuditEnqueueResult::EvictedOld => {}
         AuditEnqueueResult::Dropped => {
             let bit = if is_execution { 2 } else { 1 };
@@ -2102,73 +2146,28 @@ fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) 
     }
 }
 
-async fn store_auto_trader_audit(payload: &serde_json::Value) -> bool {
-    match crate::service_rpc::insights_browser_request(
-        "POST",
-        "/signals/auto-trader-audit",
-        Some(payload.clone()),
-    )
-    .await
-    {
-        Ok(response) if (200..300).contains(&response.status) => true,
-        Ok(response) => {
-            crate::service_log!(
-                "ERROR",
-                "Auto-trader audit write failed with status {}",
-                response.status
-            );
-            false
-        }
-        Err(error) => {
-            crate::service_log!("ERROR", "Auto-trader audit write failed: {error}");
-            false
-        }
-    }
+async fn store_auto_trader_audit(database_path: &PathBuf, payload: &serde_json::Value) -> bool {
+    store_auto_trader_audit_batch(database_path, std::slice::from_ref(payload)).await
 }
 
-async fn store_auto_trader_audit_batch(payloads: &[serde_json::Value]) -> bool {
-    const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
-    if payloads.len() == 1 && serialized_json_value_bytes(&payloads[0]) > MAX_BATCH_BYTES {
-        // Preserve the pre-batch route for a single event that cannot fit the
-        // bounded batch envelope; never split or reject an audit identity.
-        return store_auto_trader_audit(&payloads[0]).await;
-    }
-    let payload = serde_json::Value::Array(payloads.to_vec());
-    match crate::service_rpc::insights_browser_request(
-        "POST",
-        "/signals/auto-trader-audit/batch",
-        Some(payload),
-    )
-    .await
-    {
-        Ok(response) if (200..300).contains(&response.status) => true,
-        Ok(response) => {
-            crate::service_log!(
-                "ERROR",
-                "Auto-trader audit batch write failed with status {}",
-                response.status
-            );
-            false
-        }
-        Err(error) => {
-            crate::service_log!("ERROR", "Auto-trader audit batch write failed: {error}");
-            false
-        }
-    }
+async fn store_auto_trader_audit_batch(database_path: &PathBuf, payloads: &[serde_json::Value]) -> bool {
+    let path = database_path.clone();
+    let events = payloads.to_vec();
+    tokio::task::spawn_blocking(move || persist_auto_trader_audit_batch(&path, &events))
+        .await
+        .is_ok_and(|result| result.is_ok())
 }
 
 async fn store_auto_trader_audit_batch_until_saved(
+    database_path: &PathBuf,
     payloads: &[serde_json::Value],
     audit_health: &AtomicU64,
     healthy_bit: u64,
 ) {
     let mut retry_delay = Duration::from_secs(1);
-    while !store_auto_trader_audit_batch(payloads).await {
+    while !store_auto_trader_audit_batch(database_path, payloads).await {
         if audit_health.fetch_and(!healthy_bit, Ordering::Relaxed) & healthy_bit != 0 {
-            crate::service_log!(
-                "ERROR",
-                "Auto-trader audit persistence unavailable; new signal entries are paused while queued batches retry"
-            );
+            crate::service_log!("ERROR", "Auto-trader local audit persistence unavailable; new signal entries are paused while queued batches retry");
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -2176,21 +2175,12 @@ async fn store_auto_trader_audit_batch_until_saved(
 }
 
 async fn store_execution_audit_until_saved(
+    database_path: &PathBuf,
     payload: &serde_json::Value,
     audit_health: &AtomicU64,
     healthy_bit: u64,
 ) {
-    let mut retry_delay = Duration::from_secs(1);
-    while !store_auto_trader_audit(payload).await {
-        if audit_health.fetch_and(!healthy_bit, Ordering::Relaxed) & healthy_bit != 0 {
-            crate::service_log!(
-                "ERROR",
-                "Auto-trader audit persistence unavailable; new signal entries are paused while queued events retry"
-            );
-        }
-        tokio::time::sleep(retry_delay).await;
-        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
-    }
+    store_auto_trader_audit_batch_until_saved(database_path, std::slice::from_ref(payload), audit_health, healthy_bit).await;
 }
 
 #[cfg(test)]
@@ -3090,121 +3080,35 @@ mod strategy_lot_pnl_tests {
 #[cfg(test)]
 mod audit_retry_tests {
     use super::*;
-    use rsocket_rust::prelude::*;
-    use rsocket_rust_transport_websocket::WebsocketServerTransport;
-    use std::sync::{Arc, Mutex};
-
-    struct InsightsEndpointGuard(Option<String>);
-
-    impl InsightsEndpointGuard {
-        fn set(endpoint: String) -> Self {
-            let previous = std::env::var("INSIGHTS_BROWSER_RSOCKET_URL").ok();
-            unsafe { std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", endpoint) };
-            Self(previous)
-        }
-    }
-
-    impl Drop for InsightsEndpointGuard {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => unsafe {
-                    std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", previous)
-                },
-                None => unsafe { std::env::remove_var("INSIGHTS_BROWSER_RSOCKET_URL") },
-            }
-        }
-    }
-
-    struct RetryResponder {
-        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
-    }
-
-    #[rsocket_rust::async_trait]
-    impl RSocket for RetryResponder {
-        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn request_response(
-            &self,
-            payload: Payload,
-        ) -> rsocket_rust::Result<Option<Payload>> {
-            let request: crate::service_rpc::RpcRequest =
-                serde_json::from_slice(payload.data().unwrap())?;
-            let mut requests = self.requests.lock().unwrap();
-            requests.push(request);
-            let status = if requests.len() == 1 { 503 } else { 202 };
-            let response = crate::service_rpc::RpcResponse {
-                status,
-                body: serde_json::json!({"accepted": status == 202}),
-                headers: Default::default(),
-            };
-            Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response).unwrap())
-                    .build(),
-            ))
-        }
-
-        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn request_channel(
-            &self,
-            _requests: Flux<rsocket_rust::Result<Payload>>,
-        ) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-    }
 
     #[tokio::test]
-    async fn failed_insights_audit_request_retries_same_event_without_reopening_entries() {
-        let _environment = service_endpoint_environment_lock();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let responder_requests = Arc::clone(&requests);
-        let server = RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(address.to_string()))
-            .acceptor(Box::new(move |_, _| {
-                Ok(Box::new(RetryResponder {
-                    requests: Arc::clone(&responder_requests),
-                }))
-            }))
-            .serve();
-        let server_task = tokio::spawn(server);
-        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
+    async fn audit_persistence_is_idempotent_compact_and_preserves_execution_evidence() {
+        let path = std::env::temp_dir().join(format!("auto-trader-audit-compact-{}.sqlite", current_time_ms()));
         let payload = serde_json::json!({
-            "decision_id": "decision:v1:audit-retry-once",
-            "stage": "decision",
-            "timestamp": 1_800_000_000_000_u64,
+            "record_schema_version": 3,
+            "decision_id": "decision:v1:compact-test",
+            "stage": "entry_fill",
+            "timestamp": current_time_ms(),
+            "signal_timestamp": current_time_ms() - 10,
             "symbol": "BTC-USDT",
-            "decision": {"status": "held"}
+            "strategy": "live-momentum",
+            "learning_profile_id": "profile:v1",
+            "learning_profile_version": 8,
+            "fill_id": "fill-1",
+            "fees": 0.25,
+            "reason": "partial fill",
+            "signal_components": {"large": "redundant"},
         });
-        let audit_health = AtomicU64::new(1);
-        store_execution_audit_until_saved(&payload, &audit_health, 1).await;
-
-        let attempts = requests.lock().unwrap().clone();
-        assert_eq!(attempts.len(), 2, "one failed write is retried once");
-        assert_eq!(
-            attempts[0], attempts[1],
-            "retry preserves exact audit identity and body"
-        );
-        assert_eq!(attempts[0].method, "POST");
-        assert_eq!(attempts[0].path, "/signals/auto-trader-audit");
-        assert_eq!(attempts[0].body.as_ref(), Some(&payload));
-        assert_eq!(audit_health.load(Ordering::Relaxed) & 1, 0);
-
-        server_task.abort();
+        assert!(store_auto_trader_audit(&path, &payload).await);
+        assert!(store_auto_trader_audit(&path, &payload).await);
+        let records = load_auto_trader_audit_events(&path, Some("entry_fill"), None, 10).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["learning_profile_version"], 8);
+        assert_eq!(records[0]["fill_id"], "fill-1");
+        assert_eq!(records[0]["fees"], 0.25);
+        assert_eq!(records[0]["reason"], "partial fill");
+        assert!(records[0].get("signal_components").is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

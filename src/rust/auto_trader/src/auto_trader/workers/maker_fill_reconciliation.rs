@@ -924,6 +924,34 @@ async fn reconcile_maker_fills(
             order.realized_pnl += realized;
             record_strategy_order_realized_pnl(order, strategy_realized);
             order.processed_fill_trade_ids.push(fill.id.clone());
+            if order.purpose == "signal" {
+                let mut fill_audit = serde_json::json!({
+                    "decision_id": order.decision_id,
+                    "stage": "entry_fill",
+                    "timestamp": fill.timestamp.unwrap_or_else(current_time_ms),
+                    "source_timestamp_ms": fill.timestamp,
+                    "symbol": order.symbol,
+                    "strategy": order.strategy,
+                    "status": "filled",
+                    "exchange_order_id": order.execution_order_id,
+                    "order_quantity": order.quantity,
+                    "filled_quantity": fill.quantity,
+                    "price": fill.execution_price,
+                    "fees": fill.fee,
+                    "fee_known": fill.fee_known,
+                    "fee_currency": fill.fee_currency,
+                    "paper_exchange_execution_id": fill.paper_exchange_execution_id,
+                });
+                if let Some(fill_id) = fill.fill_id.as_deref() {
+                    fill_audit["fill_id"] = serde_json::json!(fill_id);
+                    fill_audit["event_id"] = serde_json::json!(format!("entry-fill:v1:{fill_id}"));
+                }
+                if let Some(snapshot) = order.revalidation_snapshot.as_ref() {
+                    fill_audit["opportunity_id"] = serde_json::json!(snapshot.opportunity_id);
+                    fill_audit["opportunity_identity_version"] = serde_json::json!(snapshot.event_identity_version);
+                }
+                queue_auto_trader_audit(state, fill_audit);
+            }
             if matches!(order.purpose.as_str(), "signal" | "scout") {
                 if let Ok(raw_fill) = serde_json::to_value(&fill) {
                     record_order_fill_fee_evidence(
@@ -972,7 +1000,7 @@ async fn reconcile_maker_fills(
                 serde_json::json!({
                     "decision_id": order.decision_id,
                     "trade_id": order.decision_id,
-                    "stage": if order.purpose == "signal" { "entry_fill" } else { "exit_fill" },
+                    "stage": if order.purpose == "signal" { "entry_status" } else { "exit_fill" },
                     "timestamp": current_time_ms(),
                     "symbol": order.symbol,
                     "strategy": order.strategy,

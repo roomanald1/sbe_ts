@@ -11,10 +11,6 @@ import {
   waitForAutoTraderSnapshot,
   type AutoTraderUiSnapshot,
 } from '../auto_trader_stream';
-import {
-  subscribeInsightsStream,
-  type InsightsUiSnapshot,
-} from '../insights_stream';
 import { autoTraderFetch, autoTraderRpc } from '../auto_trader_rsocket';
 import { learningRpc } from '../learning_rsocket';
 import { sharedGet } from '../shared_get';
@@ -25,67 +21,50 @@ export const STALE_AUTO_TRADER_DECISION_MS = 6 * 60_000;
 export type DecisionStatusFreshness = {
   stalled: boolean;
   statusUnavailable: boolean;
-  ageMinutes: number;
+  durableEvidenceUnavailable: boolean;
+  ageMinutes: number | null;
   detail?: string;
 };
 
-/** Keep durable-decision staleness independent from AutoTrader status transport. */
+/** Missing durable evidence is unknown, not proof that decisions have stalled. */
 export function decisionStatusFreshness(
   enabled: boolean,
   latestDurableDecisionAtMs: number | null,
   statusLastSuccessAtMs: number | null,
   statusRefreshError: string | null,
-  mountedAt: number,
   now: number,
 ): DecisionStatusFreshness {
   if (!enabled) {
-    return { stalled: false, statusUnavailable: false, ageMinutes: 0 };
+    return {
+      stalled: false,
+      statusUnavailable: false,
+      durableEvidenceUnavailable: false,
+      ageMinutes: 0,
+    };
   }
-  // /positions/auto-trader.last_decision_at advances for evaluations and
-  // rejections. Only Insights' durable `decision` audit row proves completion.
-  const decisionReferenceAt = latestDurableDecisionAtMs ?? mountedAt;
+  const statusUnavailable =
+    statusRefreshError !== null || statusLastSuccessAtMs === null;
+  if (latestDurableDecisionAtMs === null) {
+    return {
+      stalled: false,
+      statusUnavailable,
+      durableEvidenceUnavailable: true,
+      ageMinutes: null,
+      detail:
+        statusRefreshError ??
+        'Durable decision freshness is unavailable; use AutoTrader audit and funnel evidence.',
+    };
+  }
   const ageMinutes = Math.floor(
-    Math.max(0, now - decisionReferenceAt) / 60_000,
+    Math.max(0, now - latestDurableDecisionAtMs) / 60_000,
   );
   return {
-    // Keep the last-known decision age visible even when status polling fails;
-    // the separate unavailable flag means its currentness cannot be verified.
-    stalled: now - decisionReferenceAt >= STALE_AUTO_TRADER_DECISION_MS,
-    statusUnavailable:
-      statusRefreshError !== null || statusLastSuccessAtMs === null,
+    stalled: now - latestDurableDecisionAtMs >= STALE_AUTO_TRADER_DECISION_MS,
+    statusUnavailable,
+    durableEvidenceUnavailable: false,
     ageMinutes,
-    ...(statusRefreshError !== null || statusLastSuccessAtMs === null
-      ? {
-          detail:
-            statusRefreshError ??
-            'Waiting for the first AutoTrader status response',
-        }
-      : {}),
+    ...(statusRefreshError ? { detail: statusRefreshError } : {}),
   };
-}
-
-/** Latest completed decision represented in the durable Insights audit page. */
-export function latestDurableDecisionTimestamp(
-  snapshot: InsightsUiSnapshot,
-): number | null {
-  const items = snapshot.decision_audit?.items;
-  if (!Array.isArray(items)) return null;
-  let latest: number | null = null;
-  for (const item of items) {
-    const timestamp = item.timestamp;
-    if (
-      item.stage === 'decision' &&
-      typeof item.decision_id === 'string' &&
-      item.decision_id.trim().length > 0 &&
-      typeof timestamp === 'number' &&
-      Number.isSafeInteger(timestamp) &&
-      timestamp >= 0 &&
-      (latest === null || timestamp > latest)
-    ) {
-      latest = timestamp;
-    }
-  }
-  return latest;
 }
 
 export type AutoTraderOrder = {
@@ -685,8 +664,6 @@ export type AutoTraderState = {
   activitySnapshotLastError: string | null;
   openPositionSymbols: string[];
   ledgerOpenPositionSymbols: string[];
-  executionQuality: AutoTraderExecutionQuality;
-  decisionQuality: AutoTraderDecisionQuality;
   scoutOpenPositions: number;
   pendingScoutParameters: AutoTraderPendingScoutParameter[];
 
@@ -711,62 +688,6 @@ export type AutoTraderState = {
   strategyParameterOverrides: Record<string, number>;
   decisionParametersError?: string;
   error?: string;
-};
-export type AutoTraderDecisionQuality = {
-  decision_samples: number;
-  filled_entry_samples: number;
-  unresolved_trade_samples: number;
-  unpriced_closed_trade_samples: number;
-  completed_trade_samples: number;
-  scout_filled_entry_samples?: number;
-  scout_unresolved_trade_samples?: number;
-  scout_unpriced_closed_trade_samples?: number;
-  scout_completed_trade_samples?: number;
-  history_truncated: boolean;
-  cohorts: Array<{
-    dimension: string;
-    value: string;
-    completed_trade_samples: number;
-    average_net_return_percent: number;
-    win_rate: number;
-    total_net_pnl: number | null;
-    pnl_quote_currency: string | null;
-    preliminary: boolean;
-  }>;
-};
-export type AutoTraderExecutionQuality = {
-  order_samples: number;
-  filled_order_samples: number;
-  partial_fill_samples: number;
-  unfilled_order_samples: number;
-  measured_fill_samples: number;
-  reference_price_coverage_percent?: number;
-  average_fill_rate?: number;
-  average_implementation_shortfall_bps?: number;
-  average_fee_bps?: number;
-  average_all_in_cost_bps?: number;
-  average_submit_response_ms?: number;
-  response_latency_samples: number;
-  history_truncated: boolean;
-  last_updated_at?: number;
-};
-const emptyExecutionQuality: AutoTraderExecutionQuality = {
-  order_samples: 0,
-  filled_order_samples: 0,
-  partial_fill_samples: 0,
-  unfilled_order_samples: 0,
-  measured_fill_samples: 0,
-  response_latency_samples: 0,
-  history_truncated: false,
-};
-const emptyDecisionQuality: AutoTraderDecisionQuality = {
-  decision_samples: 0,
-  filled_entry_samples: 0,
-  unresolved_trade_samples: 0,
-  unpriced_closed_trade_samples: 0,
-  completed_trade_samples: 0,
-  history_truncated: false,
-  cohorts: [],
 };
 
 type TraderStatus = {
@@ -1002,8 +923,6 @@ export class AutoTraderModel {
     activitySnapshotLastError: null,
     openPositionSymbols: [],
     ledgerOpenPositionSymbols: [],
-    executionQuality: emptyExecutionQuality,
-    decisionQuality: emptyDecisionQuality,
     scoutOpenPositions: 0,
     pendingScoutParameters: [],
     scoutLearningSamples: 0,
@@ -1050,7 +969,6 @@ export class AutoTraderModel {
   private usdRates: Record<string, number> = {};
   private stopPositionStream?: () => void;
   private stopAutoTraderStream?: () => void;
-  private stopInsightsStream?: () => void;
   private streamRefreshTimer?: ReturnType<typeof setTimeout>;
   private lastStreamRefreshAt = 0;
   private decisionParametersRefreshInFlight = false;
@@ -1108,26 +1026,6 @@ export class AutoTraderModel {
       });
       this.scheduleStreamRefresh();
     });
-    this.stopInsightsStream = subscribeInsightsStream((snapshot) => {
-      const durableDecisionAt = latestDurableDecisionTimestamp(snapshot);
-      const currentDurableDecisionAt =
-        this.state$.value.latestDurableDecisionAtMs;
-      this.state$.next({
-        ...this.state$.value,
-        latestDurableDecisionAtMs:
-          durableDecisionAt !== null &&
-          (currentDurableDecisionAt === null ||
-            durableDecisionAt > currentDurableDecisionAt)
-            ? durableDecisionAt
-            : currentDurableDecisionAt,
-        executionQuality:
-          (snapshot.execution_quality as AutoTraderExecutionQuality) ??
-          this.state$.value.executionQuality,
-        decisionQuality:
-          (snapshot.decision_quality as AutoTraderDecisionQuality) ??
-          this.state$.value.decisionQuality,
-      });
-    });
     void Promise.all([waitForAutoTraderSnapshot(), waitForPositionSnapshot()])
       .then(() => {
         if (this.timer) void this.refresh();
@@ -1161,8 +1059,6 @@ export class AutoTraderModel {
     this.stopPositionStream = undefined;
     this.stopAutoTraderStream?.();
     this.stopAutoTraderStream = undefined;
-    this.stopInsightsStream?.();
-    this.stopInsightsStream = undefined;
   }
 
   setLimits(

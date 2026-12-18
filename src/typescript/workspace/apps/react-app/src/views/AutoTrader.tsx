@@ -21,7 +21,6 @@ export function AutoTrader() {
       ),
     [pageModel],
   );
-  const mountedAt = useMemo(() => Date.now(), []);
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [exitPoliciesOpen, setExitPoliciesOpen] = useState(false);
   useEffect(() => {
@@ -41,7 +40,6 @@ export function AutoTrader() {
     state.latestDurableDecisionAtMs,
     state.autoTraderStatusLastSuccessAtMs,
     state.autoTraderStatusRefreshError,
-    mountedAt,
     clockNow,
   );
   return (
@@ -135,7 +133,7 @@ export function AutoTrader() {
               · {state.auditDroppedEvents.toLocaleString()} audit events
               dropped.{' '}
               {state.auditFailureLatched
-                ? 'Restore Insights audit storage, then restart Auto Trader to clear the latched queue overflow.'
+                ? 'Restore AutoTrader audit storage, then restart Auto Trader to clear the latched queue overflow.'
                 : 'Auto Trader will resume entries after queued audit writes recover.'}{' '}
             </span>
           </div>
@@ -151,14 +149,17 @@ export function AutoTrader() {
             </span>
           </div>
         )}
-        {decisionFreshness.statusUnavailable && (
+        {decisionFreshness.durableEvidenceUnavailable && (
           <div className="auto-trader-audit-alert" role="alert">
-            <strong>AutoTrader decision status unavailable</strong>
+            <strong>
+              {decisionFreshness.statusUnavailable
+                ? 'AutoTrader decision status unavailable'
+                : 'Durable decision freshness unavailable'}
+            </strong>
             <span>
-              The latest durable decision audit is{' '}
-              {decisionFreshness.ageMinutes} minutes old, but current decision
-              processing cannot be verified.{' '}
-              {decisionFreshness.detail ?? 'AutoTrader status is unavailable'}
+              No durable decision timestamp is exposed by the active stream;
+              this is unknown, not evidence that no decisions occurred.{' '}
+              {decisionFreshness.detail}
             </span>
           </div>
         )}

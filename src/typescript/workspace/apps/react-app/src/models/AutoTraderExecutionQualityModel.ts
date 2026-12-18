@@ -1,9 +1,5 @@
 import { BehaviorSubject, type Subscription } from 'rxjs';
-import {
-  AutoTraderModel,
-  type AutoTraderExecutionQuality,
-  type AutoTraderOrder,
-} from './AutoTraderModel';
+import { AutoTraderModel, type AutoTraderOrder } from './AutoTraderModel';
 import { positionFetch } from '../position_api';
 
 export const MAX_EXECUTION_QUALITY_ORDERS = 100;
@@ -114,6 +110,32 @@ export type ExecutionOrderRow = {
   marketPaths: MatchedMarketPath[];
 };
 
+export type ExecutionAggregateSummary = {
+  status: 'unavailable';
+  reason: 'Insights quality stream retired';
+  orderSamples: null;
+  filledOrderSamples: null;
+  partialFillSamples: null;
+  measuredFillSamples: null;
+  averageFeeBps: null;
+  averageAllInCostBps: null;
+  historyTruncated: null;
+  lastUpdatedAtMs: null;
+};
+
+const unavailableExecutionSummary: ExecutionAggregateSummary = {
+  status: 'unavailable',
+  reason: 'Insights quality stream retired',
+  orderSamples: null,
+  filledOrderSamples: null,
+  partialFillSamples: null,
+  measuredFillSamples: null,
+  averageFeeBps: null,
+  averageAllInCostBps: null,
+  historyTruncated: null,
+  lastUpdatedAtMs: null,
+};
+
 export type ExecutionQualitySnapshot = {
   rows: ExecutionOrderRow[];
   visibleRows: ExecutionOrderRow[];
@@ -134,7 +156,7 @@ export type ExecutionQualitySnapshot = {
   filters: { symbol: string; outcome: ExecutionOutcome | '' };
   availableOrderCount: number;
   displayedOrderCount: number;
-  summary: AutoTraderExecutionQuality;
+  summary: ExecutionAggregateSummary;
   loading: boolean;
   nowMs: number;
   pathEvidence: ExecutionPathData;
@@ -433,7 +455,6 @@ export function buildExecutionOrderRows(
 
 export function buildExecutionQualitySnapshot(
   orders: readonly ExecutionOrderEvidence[],
-  summary: AutoTraderExecutionQuality,
   loading: boolean,
   pathEvidence: ExecutionPathData = emptyPathData,
 ): ExecutionQualitySnapshot {
@@ -526,7 +547,7 @@ export function buildExecutionQualitySnapshot(
     filters: { symbol: '', outcome: '' },
     availableOrderCount: orders.length,
     displayedOrderCount: joined.rows.length,
-    summary,
+    summary: unavailableExecutionSummary,
     loading,
     nowMs: Date.now(),
     pathEvidence,
@@ -656,7 +677,6 @@ export class AutoTraderExecutionQualityModel {
     const state = this.source.state$.value;
     const base = buildExecutionQualitySnapshot(
       state.orders as ExecutionOrderEvidence[],
-      state.executionQuality,
       state.loading,
       this.pathData,
     );

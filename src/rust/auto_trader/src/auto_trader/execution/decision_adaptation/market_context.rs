@@ -124,7 +124,6 @@ fn adaptive_strength_floor(learning: &BTreeMap<String, LearningStats>, context: 
 fn adaptive_exploration_score_floor(
     learning: &BTreeMap<String, LearningStats>,
     context: &str,
-    missed_opportunity_bands: &[MissedOpportunityGateBand],
 ) -> f64 {
     let stats = entry_context_learning_stats(learning, context);
     let win_rate = smoothed_win_rate(&stats);
@@ -147,55 +146,7 @@ fn adaptive_exploration_score_floor(
     } else {
         MIN_EXPLORATION_SCORE
     };
-    // Five-minute counterfactual stop/target outcomes may relax gates when they
-    // are profitable. Longer terminal outcomes also inform the score floor when
-    // mature cohorts show that otherwise-rejected signals need more time to turn
-    // net positive. This changes entry selection, not live position exit timing.
-    let short_horizon_floor = missed_opportunity_bands
-        .iter()
-        .filter(|band| {
-            band.gate == MissedOpportunityGate::Score
-                && band.symbol.is_none()
-                && band.horizon_seconds == 300
-                && band.threshold >= COUNTERFACTUAL_SCORE_MIN_THRESHOLD
-                && band.threshold < learned_floor
-                && band.stop_target_sample_count >= COUNTERFACTUAL_RELAXATION_SAMPLES
-                && band
-                    .stop_target_average_net_return_percent
-                    .is_some_and(|value| value > 0.0)
-                && band
-                    .stop_target_positive_net_rate
-                    .is_some_and(|value| value >= 0.55)
-        })
-        .map(|band| band.threshold)
-        .min_by(f64::total_cmp)
-        .unwrap_or(learned_floor);
-    let longer_horizon_floor = missed_opportunity_bands
-        .iter()
-        .filter(|band| {
-            band.gate == MissedOpportunityGate::Score
-                && band.symbol.is_none()
-                && matches!(band.horizon_seconds, 900 | 3_600)
-                && band.threshold >= COUNTERFACTUAL_SCORE_MIN_THRESHOLD
-                && band.threshold < learned_floor
-                && band.sample_count >= COUNTERFACTUAL_RELAXATION_SAMPLES
-                && band.average_net_return_percent.is_some_and(|value| value > 0.0)
-                && band.positive_net_rate.is_some_and(|value| value >= 0.55)
-                // Reject a later recovery if the path would already have hit
-                // the configured stop before the longer horizon elapsed.
-                && band.stop_target_sample_count >= COUNTERFACTUAL_RELAXATION_SAMPLES
-                && band.stop_target_average_net_return_percent.is_some_and(|value| value > 0.0)
-                && band.stop_target_positive_net_rate.is_some_and(|value| value >= 0.55)
-                && band.time_to_profit_sample_count >= COUNTERFACTUAL_RELAXATION_SAMPLES
-                && band.time_to_profit_rate.is_some_and(|value| value >= 0.50)
-                && band.average_time_to_profit_seconds.is_some_and(|value| {
-                    value > 300.0 && value <= band.horizon_seconds as f64
-                })
-        })
-        .map(|band| band.threshold)
-        .min_by(f64::total_cmp)
-        .unwrap_or(learned_floor);
-    short_horizon_floor.min(longer_horizon_floor)
+    learned_floor
 }
 
 fn is_mixed_market_context(context: &str) -> bool {
@@ -221,7 +172,7 @@ mod scout_floor_tests {
         );
 
         assert!(adaptive_strength_floor(&learning, context) > MIN_STRENGTH);
-        assert!(adaptive_exploration_score_floor(&learning, context, &[]) > MIN_EXPLORATION_SCORE);
+        assert!(adaptive_exploration_score_floor(&learning, context) > MIN_EXPLORATION_SCORE);
     }
 
     #[test]

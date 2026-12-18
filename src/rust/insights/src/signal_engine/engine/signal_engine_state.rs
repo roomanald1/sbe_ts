@@ -2718,6 +2718,7 @@ fn structure_market_stream_label(
 #[cfg(test)]
 mod live_bar_tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use super::{
         CanonicalOpportunityDisposition, LIVE_BAR_SOURCE_RECORD_LIMIT, ResearchSetupDetails,
@@ -2727,6 +2728,58 @@ mod live_bar_tests {
         mint_structure_occurrence_identity,
     };
     use crate::signals::StructureClosedCandleCheckpoint;
+
+    #[test]
+    fn source_identity_clones_share_exact_strings_across_live_intervals() {
+        let mut engine = SignalEngine::default();
+        let source = SourceRecordIdentity::new(
+
+                "feed.okx.trade:BTC-USDT",
+
+                "0123456789abcdef0123456789abcdef",
+
+                "feed-record-00000000000000000001",
+
+            );
+
+        engine.record_bar_sample(1_000, 100.0, None, Some(&source));
+
+        let interval_records = [5, 15, 60, 300, 900, 3_600]
+            .map(|interval| {
+                engine.live_bars_for_interval(interval).unwrap()[0]
+                    .source_records[0]
+                    .clone()
+            });
+        for records in &interval_records[1..] {
+            assert_eq!(records, &interval_records[0]);
+            assert!(records.shares_storage_with(&interval_records[0]));
+            assert!(Arc::ptr_eq(
+                &records.producer_namespace,
+                &interval_records[0].producer_namespace
+            ));
+            assert!(Arc::ptr_eq(
+                &records.source_epoch,
+                &interval_records[0].source_epoch
+            ));
+            assert!(Arc::ptr_eq(
+                &records.record_id,
+                &interval_records[0].record_id
+            ));
+        }
+        assert_eq!(
+            std::mem::size_of::<SourceRecordIdentity>(),
+            std::mem::size_of::<usize>(),
+            "each retained interval copy must be one shared pointer"
+        );
+        assert_eq!(
+            serde_json::to_value(&interval_records[0]).unwrap(),
+            serde_json::json!({
+                "producerNamespace": "feed.okx.trade:BTC-USDT",
+                "sourceEpoch": "0123456789abcdef0123456789abcdef",
+                "recordId": "feed-record-00000000000000000001"
+            })
+        );
+    }
 
     #[test]
     fn live_price_feature_history_is_second_bucketed_and_window_bounded() {
@@ -4186,11 +4239,15 @@ mod live_bar_tests {
         for (minute, (open, high, low, close)) in bars.into_iter().enumerate() {
             let open_time_ms = minute as u64 * 60_000;
             let close_time_ms = open_time_ms + 59_999;
-            let source = SourceRecordIdentity {
-                producer_namespace: "feed.test.trade".into(),
-                source_epoch: "epoch-7".into(),
-                record_id: format!("bar-{minute}"),
-            };
+            let source = SourceRecordIdentity::new(
+
+                    "feed.test.trade",
+
+                    "epoch-7",
+
+                    format!("bar-{minute}"),
+
+                );
             engine.structure_model.update_with_source_lineage(
                 Candle {
                     open_time_ms,
@@ -4317,11 +4374,15 @@ mod live_bar_tests {
         for (minute, (open, high, low, close)) in bars.into_iter().enumerate() {
             let open_time_ms = minute as u64 * 60_000;
             let close_time_ms = open_time_ms + 59_999;
-            let source = SourceRecordIdentity {
-                producer_namespace: "feed.test.trade".into(),
-                source_epoch: "epoch-7".into(),
-                record_id: format!("bar-{minute}"),
-            };
+            let source = SourceRecordIdentity::new(
+
+                    "feed.test.trade",
+
+                    "epoch-7",
+
+                    format!("bar-{minute}"),
+
+                );
             restarted.structure_model.update_with_source_lineage(
                 Candle {
                     open_time_ms,
@@ -4391,11 +4452,15 @@ mod live_bar_tests {
             for (sample_index, price) in samples.iter().copied().enumerate() {
                 let timestamp = minute as u64 * 60_000 + sample_index as u64 * 1_000;
                 let trade_id = format!("trade-{minute}-{sample_index}");
-                let source = SourceRecordIdentity {
-                    producer_namespace: "feed.okx.trade".into(),
-                    source_epoch: "session-17".into(),
-                    record_id: trade_id.clone(),
-                };
+                let source = SourceRecordIdentity::new(
+
+                        "feed.okx.trade",
+
+                        "session-17",
+
+                        trade_id.clone(),
+
+                    );
                 engine.ingest_structure_trade_with_source(
                     timestamp,
                     price,
@@ -4679,11 +4744,15 @@ mod live_bar_tests {
                 occurrences: Vec::new(),
             }),
         );
-        let source = SourceRecordIdentity {
-            producer_namespace: "feed.okx.trade".to_owned(),
-            source_epoch: "reseed-epoch".to_owned(),
-            record_id: "reseed-head".to_owned(),
-        };
+        let source = SourceRecordIdentity::new(
+
+                "feed.okx.trade",
+
+                "reseed-epoch",
+
+                "reseed-head",
+
+            );
         let head = StructureClosedCandleCheckpoint {
             symbol: symbol.to_owned(),
             closed_bar_epoch: 20,
@@ -5050,11 +5119,15 @@ mod live_bar_tests {
 
     #[test]
     fn producer_lineage_is_exact_bounded_and_survives_closed_candle_checkpoint_replay() {
-        let source = |record_id: String| SourceRecordIdentity {
-            producer_namespace: "feed-x".into(),
-            source_epoch: "session-7".into(),
-            record_id,
-        };
+        let source = |record_id: String| SourceRecordIdentity::new(
+
+                "feed-x",
+
+                "session-7",
+
+                record_id,
+
+            );
         let mut engine = SignalEngine::default();
         for index in 0..=LIVE_BAR_SOURCE_RECORD_LIMIT {
             let lineage = source(format!("trade-{index}"));
@@ -5092,7 +5165,7 @@ mod live_bar_tests {
             checkpoint
                 .source_records
                 .iter()
-                .map(|record| record.record_id.as_str())
+                .map(|record| record.record_id.as_ref())
                 .collect::<Vec<_>>(),
             vec!["r1", "r2"]
         );

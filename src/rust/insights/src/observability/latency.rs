@@ -172,6 +172,10 @@ pub fn record_dropped_research_records(count: usize) {
     DROPPED_RESEARCH_RECORDS.fetch_add(count as u64, Ordering::Relaxed);
 }
 
+pub fn dropped_research_records() -> u64 {
+    DROPPED_RESEARCH_RECORDS.load(Ordering::Relaxed)
+}
+
 pub fn snapshot() -> Value {
     json!({
         "event_queue_wait": EVENT_QUEUE_WAIT.snapshot(),

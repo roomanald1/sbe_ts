@@ -7108,8 +7108,7 @@ fn scout_outbox_disposition_record(
         ScoutOutboxItem::Learning(event) => {
             let observed_at_ms = match event {
                 FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
-                | FeedbackEvent::TradeOutcome { observed_at_ms, .. }
-                | FeedbackEvent::MissedOpportunityCandidate { observed_at_ms, .. } => {
+                | FeedbackEvent::TradeOutcome { observed_at_ms, .. } => {
                     Some(*observed_at_ms)
                 }
             };
@@ -7948,8 +7947,7 @@ async fn acknowledge_scout_outbox(
 fn feedback_event_id(event: &FeedbackEvent) -> &str {
     match event {
         FeedbackEvent::ScoutOutcome { event_id, .. }
-        | FeedbackEvent::TradeOutcome { event_id, .. }
-        | FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => event_id,
+        | FeedbackEvent::TradeOutcome { event_id, .. } => event_id,
     }
 }
 

@@ -646,7 +646,6 @@ impl CorrelatedMarketOrderReadySession {
         let symbol = signal.symbol.clone();
         let dashboard = Dashboard {
             best: vec![signal],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::from([(symbol.clone(), executable_market)])),
             queued_at: None,
             queue_wait_ms: None,
@@ -2594,7 +2593,6 @@ fn benchmark_precomputed_ingress_dashboard(index: usize, symbol: &str) -> Dashbo
     let market = benchmark_local_market(timestamp_ms);
     Dashboard {
         best: vec![signal],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::from([(symbol.to_owned(), market)])),
         queued_at: None,
         queue_wait_ms: None,
@@ -2713,7 +2711,6 @@ fn benchmark_precomputed_scout_ioc_dashboard(
     (
         Dashboard {
             best: vec![signal],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::from([(symbol.to_owned(), market)])),
             queued_at: None,
             queue_wait_ms: None,
@@ -4489,7 +4486,6 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         state_updates,
         live_profile_updates: tokio::sync::broadcast::channel(1).0,
         settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        latest_missed_opportunity_bands: Arc::new(Mutex::new(Arc::new(Vec::new()))),
         latest_execution_parameters: Arc::new(Mutex::new(None)),
         capital_allocation_snapshot: Arc::new(Mutex::new(CapitalAllocationSnapshot::default())),
         cycle_lock: Arc::new(Mutex::new(())),

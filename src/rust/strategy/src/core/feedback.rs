@@ -1,7 +1,4 @@
-use super::{
-    ContextLearningStat, ContextMissedOpportunityBand, ExecutionLearningStat, ParameterSpec,
-    StrategyProfile,
-};
+use super::{ContextLearningStat, ExecutionLearningStat, ParameterSpec, StrategyProfile};
 use crate::StrategyWalkForwardEvidence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,8 +46,6 @@ pub struct LearnedProfileSnapshot {
     /// Precomputed context thresholds pushed to AutoTrader with Learning state.
     #[serde(default)]
     pub context_thresholds: BTreeMap<String, crate::ContextThresholds>,
-    #[serde(default)]
-    pub missed_opportunity_bands: Vec<ContextMissedOpportunityBand>,
     #[serde(default)]
     pub execution_learning: BTreeMap<String, ExecutionLearningStat>,
     #[serde(default)]
@@ -4128,18 +4123,6 @@ pub enum ScoutComparisonMetadata {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FeedbackEvent {
-    MissedOpportunityCandidate {
-        event_id: String,
-        observed_at_ms: u64,
-        symbol: String,
-        strategy: String,
-        profile_id: String,
-        parameters: BTreeMap<String, f64>,
-        direction: String,
-        strength: f64,
-        score: f64,
-        learning_context: String,
-    },
     ScoutOutcome {
         event_id: String,
         observed_at_ms: u64,

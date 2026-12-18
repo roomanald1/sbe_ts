@@ -1407,13 +1407,6 @@ async fn run_cycle_inner(
         .iter()
         .filter(|signal| signal.strategy_candidate || signal.strategy.is_some())
         .count();
-    let mut missed_bands = (*dashboard.missed_opportunity_bands).clone();
-    missed_bands.retain(|band| {
-        band.symbol
-            .as_deref()
-            .is_none_or(strategy::is_autotrader_symbol_allowed)
-    });
-    dashboard.missed_opportunity_bands = Arc::new(missed_bands);
     let cycle_started_at = Instant::now();
     {
         let mut settings = state.settings.lock().await;
@@ -1423,8 +1416,6 @@ async fn run_cycle_inner(
             settings.advance_entry_decision_revision();
         }
     }
-    *state.latest_missed_opportunity_bands.lock().await =
-        Arc::clone(&dashboard.missed_opportunity_bands);
     let timestamp_ms = state.now_ms();
     let now = timestamp_ms / 1_000;
     let cycle_id = format!(
@@ -2355,86 +2346,6 @@ async fn run_cycle_inner(
                     "cycle_selection",
                 );
                 queue_auto_trader_audit(state, payload);
-            }
-            // Learning receives at most one actual Strategy candidate per
-            // cycle. Generic feed signals and Scout probes are not attributed
-            // missed opportunities.
-            if let Some(candidate) = selection_signals
-                .iter()
-                .filter(|signal| {
-                    signal
-                        .strategy
-                        .as_deref()
-                        .and_then(Strategy::from_name)
-                        .is_some_and(|strategy| strategy.is_live_insight())
-                })
-                .filter(|signal| {
-                    signal.strategy_candidate
-                        && strategy::is_autotrader_symbol_allowed(&signal.symbol)
-                        && matches!(signal.direction.as_str(), "bullish" | "bearish")
-                        && signal.strength.is_finite()
-                        && signal.score.is_finite()
-                })
-                .max_by(|left, right| left.strength.total_cmp(&right.strength))
-            {
-                let strategy = candidate.strategy.as_deref().unwrap_or_default();
-                let parameters = signal_strategy_parameters(candidate);
-                let profile_id = strategy::profile_id(&candidate.symbol, strategy, &parameters);
-                let signal_timestamp_ms = if candidate.timestamp < 1_000_000_000_000 {
-                    candidate.timestamp.saturating_mul(1_000)
-                } else {
-                    candidate.timestamp
-                };
-                let event_id = format!(
-                    "missed:{}:{}:{}",
-                    candidate.symbol, strategy, signal_timestamp_ms
-                );
-                let event = FeedbackEvent::MissedOpportunityCandidate {
-                    event_id: event_id.clone(),
-                    observed_at_ms: signal_timestamp_ms,
-                    symbol: candidate.symbol.clone(),
-                    strategy: strategy.to_owned(),
-                    profile_id,
-                    parameters,
-                    direction: candidate.direction.clone(),
-                    strength: candidate.strength,
-                    score: candidate.score,
-                    learning_context: market_context(candidate),
-                };
-                let mut settings = state.settings.lock().await;
-                match enqueue_scheduled_missed_opportunity_feedback(
-                    &mut settings,
-                    event,
-                    state.now_ms(),
-                ) {
-                    MissedFeedbackEnqueueResult::Queued
-                    | MissedFeedbackEnqueueResult::CoalescedExistingCase => {
-                        drop(settings);
-                        let _ = request_settings_persist(state);
-                    }
-                    MissedFeedbackEnqueueResult::EvictedOldestMissed => {
-                        drop(settings);
-                        record_feedback_terminal_drop(
-                            state,
-                            "missed_opportunity",
-                            &format!("Evicted oldest missed-opportunity candidate for {event_id}"),
-                            FeedbackTerminalDropKind::EvictedOldest,
-                        )
-                        .await;
-                    }
-                    MissedFeedbackEnqueueResult::DroppedOutcomeCapacity => {
-                        drop(settings);
-                        record_feedback_terminal_drop(
-                            state,
-                            "missed_opportunity",
-                            &format!("Dropped missed-opportunity candidate {event_id}: feedback outbox is full of trade/scout outcomes"),
-                            FeedbackTerminalDropKind::OutcomeCapacity,
-                        )
-                        .await;
-                    }
-                    MissedFeedbackEnqueueResult::Duplicate
-                    | MissedFeedbackEnqueueResult::Throttled => {}
-                }
             }
             record_cycle_candidate_blockers(
                 state,

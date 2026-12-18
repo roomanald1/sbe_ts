@@ -10,7 +10,6 @@ struct CandidateEntryReview {
 
 fn review_candidate_entry(
     candidate: &Signal,
-    dashboard: &Dashboard,
     learning_thresholds: &BTreeMap<String, strategy::ContextThresholds>,
     risk_appetite: f64,
 ) -> CandidateEntryReview {
@@ -23,26 +22,8 @@ fn review_candidate_entry(
     let learned_score = learned
         .map(|thresholds| thresholds.exploration_score_floor)
         .unwrap_or(MIN_EXPLORATION_SCORE);
-    let strength_floor = (adaptive_missed_opportunity_floor_for_signal(
-        learned_strength,
-        MissedOpportunityGate::Strength,
-        &dashboard.missed_opportunity_bands,
-        &candidate.symbol,
-        &candidate.direction,
-        candidate.strategy.as_deref(),
-        context.split(':').nth(1).unwrap_or(&context),
-    ) * risk_scale)
-        .clamp(0.0, 1.0);
-    let score_floor = (adaptive_missed_opportunity_floor_for_signal(
-        learned_score,
-        MissedOpportunityGate::Score,
-        &dashboard.missed_opportunity_bands,
-        &candidate.symbol,
-        &candidate.direction,
-        candidate.strategy.as_deref(),
-        context.split(':').nth(1).unwrap_or(&context),
-    ) * risk_scale)
-        .max(0.0);
+    let strength_floor = (learned_strength * risk_scale).clamp(0.0, 1.0);
+    let score_floor = (learned_score * risk_scale).max(0.0);
     let strength_weak = candidate.strength < strength_floor;
     let mixed_context = is_mixed_market_context(&context);
     let score_weak = candidate.score.abs() < score_floor;

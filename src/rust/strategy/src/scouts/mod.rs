@@ -337,8 +337,7 @@ mod tests {
                 };
                 let event_id = match &event {
                     FeedbackEvent::ScoutOutcome { event_id, .. }
-                    | FeedbackEvent::TradeOutcome { event_id, .. }
-                    | FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => {
+                    | FeedbackEvent::TradeOutcome { event_id, .. } => {
                         event_id.clone()
                     }
                 };
@@ -510,8 +509,7 @@ mod tests {
                 };
                 let event_id = match event {
                     FeedbackEvent::ScoutOutcome { event_id, .. }
-                    | FeedbackEvent::TradeOutcome { event_id, .. }
-                    | FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => event_id,
+                    | FeedbackEvent::TradeOutcome { event_id, .. } => event_id,
                 };
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(Some(

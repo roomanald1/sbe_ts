@@ -1661,12 +1661,6 @@ async fn get_decision_snapshot_with_test_token(
         contextual_stop_loss_percents,
         context_learning: state.context_learning.clone(),
         context_thresholds: context::snapshot_context_thresholds(&state, now_ms()),
-        missed_opportunity_bands: state
-            .missed_opportunity_bands
-            .iter()
-            .take(2_000)
-            .cloned()
-            .collect(),
         execution_learning: state.execution_learning.clone(),
         walk_forward_evidence,
         scout_parameter_variants: scout_parameter_variant_snapshots(&state),
@@ -2326,7 +2320,6 @@ struct ReplayReadinessSummary {
     persisted_state_available: bool,
     scout_replay_runs: PersistedRunSummary,
     strategy_replay_jobs: ReplayJobSummary,
-    missed_opportunity_jobs: ReplayJobSummary,
     retention: ReplayRetentionSummary,
 }
 
@@ -2362,7 +2355,6 @@ struct ReplayRetentionSummary {
     seen_execution_event_ids_overflowed: bool,
     scout_replay_runs_at_limit: bool,
     strategy_replay_jobs_at_limit: bool,
-    missed_opportunity_jobs_at_limit: bool,
 }
 
 fn status_counts(
@@ -2401,7 +2393,6 @@ fn timestamp_summary(
 fn replay_readiness_summary(state: &LearningState, now_ms: u64) -> ReplayReadinessSummary {
     const SCOUT_REPLAY_LIMIT: usize = 32;
     const STRATEGY_REPLAY_LIMIT: usize = 10_000;
-    const MISSED_OPPORTUNITY_LIMIT: usize = 10_000;
     let scout_runs = state.scout_replay_runs.values().collect::<Vec<_>>();
     let scout_counts = status_counts(
         scout_runs
@@ -2446,34 +2437,6 @@ fn replay_readiness_summary(state: &LearningState, now_ms: u64) -> ReplayReadine
         now_ms,
         state.strategy_replay_jobs.len() >= STRATEGY_REPLAY_LIMIT,
     );
-    let missed_counts = status_counts(
-        state
-            .missed_opportunity_jobs
-            .values()
-            .map(|job| format!("{:?}", job.status).to_lowercase()),
-        &[
-            "pending",
-            "running",
-            "completed",
-            "failed",
-            "unsupported",
-            "unknown",
-        ],
-    );
-    let (
-        oldest_missed,
-        latest_missed,
-        latest_missed_age,
-        timestamped_missed_count,
-        missed_at_limit,
-    ) = timestamp_summary(
-        state
-            .missed_opportunity_jobs
-            .values()
-            .map(|job| job.observed_at_ms),
-        now_ms,
-        state.missed_opportunity_jobs.len() >= MISSED_OPPORTUNITY_LIMIT,
-    );
     ReplayReadinessSummary {
         persisted_state_available: true,
         scout_replay_runs: PersistedRunSummary {
@@ -2494,23 +2457,12 @@ fn replay_readiness_summary(state: &LearningState, now_ms: u64) -> ReplayReadine
             timestamped_job_count: timestamped_strategy_count,
             at_retention_limit: strategy_at_limit,
         },
-        missed_opportunity_jobs: ReplayJobSummary {
-            job_count: state.missed_opportunity_jobs.len(),
-            counts_by_status: missed_counts,
-            timestamp_source: "observed_at_ms".to_owned(),
-            oldest_timestamp_ms: oldest_missed,
-            latest_timestamp_ms: latest_missed,
-            latest_age_ms: latest_missed_age,
-            timestamped_job_count: timestamped_missed_count,
-            at_retention_limit: missed_at_limit,
-        },
         retention: ReplayRetentionSummary {
             outcome_history_truncated: state.outcome_history_truncated,
             seen_event_ids_overflowed: state.seen_event_ids_overflowed,
             seen_execution_event_ids_overflowed: state.seen_execution_event_ids_overflowed,
             scout_replay_runs_at_limit: scout_at_limit,
             strategy_replay_jobs_at_limit: strategy_at_limit,
-            missed_opportunity_jobs_at_limit: missed_at_limit,
         },
     }
 }
@@ -3641,15 +3593,6 @@ mod tests {
             state
                 .strategy_replay_jobs
                 .insert(id.into(), strategy_job(id, status, timestamp));
-            let missed: MissedOpportunityJob = serde_json::from_value(serde_json::json!({
-                "event_id": id, "observed_at_ms": timestamp, "symbol": "BTC-USDT",
-                "strategy": "live-momentum", "profile_id": "profile", "parameters": {},
-                "direction": "long", "strength": 0.5, "score": 0.5,
-                "learning_context": "long:trend:BTC-USDT", "status": status,
-                "reason": null, "horizons": {}
-            }))
-            .unwrap();
-            state.missed_opportunity_jobs.insert(id.into(), missed);
             state.scout_replay_runs.insert(
                 format!("run-{id}"),
                 serde_json::json!({
@@ -4925,8 +4868,7 @@ pub(super) fn now_ms() -> u64 {
 pub(super) fn event_observed_at(event: &FeedbackEvent) -> u64 {
     match event {
         FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
-        | FeedbackEvent::TradeOutcome { observed_at_ms, .. }
-        | FeedbackEvent::MissedOpportunityCandidate { observed_at_ms, .. } => *observed_at_ms,
+        | FeedbackEvent::TradeOutcome { observed_at_ms, .. } => *observed_at_ms,
     }
 }
 

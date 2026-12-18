@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
-import type { AutoTraderExecutionQuality } from '../models/AutoTraderModel';
 import {
   buildExecutionQualitySnapshot,
   parseExecutionPathData,
@@ -29,18 +28,6 @@ before(async () => {
 after(async () => {
   await viteServer?.close();
 });
-
-const quality: AutoTraderExecutionQuality = {
-  order_samples: 2,
-  filled_order_samples: 0,
-  partial_fill_samples: 0,
-  unfilled_order_samples: 2,
-  measured_fill_samples: 0,
-  response_latency_samples: 2,
-  average_submit_response_ms: 4.5,
-  history_truncated: false,
-  last_updated_at: 1_800_000_000_000,
-};
 
 function order(
   overrides: Partial<ExecutionOrderEvidence> = {},
@@ -81,8 +68,18 @@ describe('ExecutionQualityPanel', () => {
         status: 'expired',
         failure_reason: 'Passive order expired without a fill',
       }),
+      order({
+        timestamp: 1_800_000_000_200,
+        symbol: 'SOL-USDT',
+        decision_id: 'decision-fill',
+        execution_order_id: 'order-fill',
+        status: 'filled',
+        filled_quantity: 1,
+        failure_reason: undefined,
+        fees_paid: 0.02,
+      }),
     ];
-    const base = buildExecutionQualitySnapshot(rows, quality, false);
+    const base = buildExecutionQualitySnapshot(rows, false);
     const state = {
       ...base,
       view: 'orders' as const,
@@ -95,8 +92,12 @@ describe('ExecutionQualityPanel', () => {
       }),
     );
     assert.match(markup, /Execution quality summary/);
-    assert.match(markup, /Filled/);
-    assert.match(markup, /of 2 orders/);
+    assert.match(
+      markup,
+      /Aggregate execution metrics are unavailable, not zero/,
+    );
+    assert.match(markup, /decision-fill/);
+    assert.match(markup, /Fee amount[\s\S]*?0\.020000000/);
     assert.match(markup, /Post-only crossing rejection/);
     assert.match(markup, /Passive order expired/);
     assert.match(markup, /Decision bid \/ ask/);
@@ -109,8 +110,10 @@ describe('ExecutionQualityPanel', () => {
     assert.match(markup, /Filter execution orders by outcome/);
   });
 
-  it('renders empty returned orders and zero summary fills without claiming complete history', () => {
-    const base = buildExecutionQualitySnapshot([], quality, false);
+  it('distinguishes unavailable aggregate metrics from zero returned rows', () => {
+    const base = buildExecutionQualitySnapshot([], false);
+    assert.equal(base.summary.status, 'unavailable');
+    assert.equal(base.summary.orderSamples, null);
     const state = { ...base, view: 'orders' as const };
     const markup = renderToStaticMarkup(
       createElement(ExecutionQualityPanel, {
@@ -119,13 +122,16 @@ describe('ExecutionQualityPanel', () => {
       }),
     );
     assert.match(markup, /No AutoTrader order records were returned/);
-    assert.match(markup, /of 2 orders/);
+    assert.match(
+      markup,
+      /Aggregate execution metrics are unavailable, not zero/,
+    );
     assert.match(markup, /Zero records do not establish complete history/);
   });
 
   it('keeps missing legacy matcher-path fields unavailable instead of showing zero retained paths', () => {
     const legacyPaths = parseExecutionPathData({ orders: [] }, { orders: [] });
-    const base = buildExecutionQualitySnapshot([], quality, false, legacyPaths);
+    const base = buildExecutionQualitySnapshot([], false, legacyPaths);
     const state = { ...base, view: 'history' as const };
     const markup = renderToStaticMarkup(
       createElement(ExecutionQualityPanel, {
@@ -186,7 +192,6 @@ describe('ExecutionQualityPanel', () => {
     );
     const base = buildExecutionQualitySnapshot(
       [sourceOrder],
-      quality,
       false,
       pathEvidence,
     );

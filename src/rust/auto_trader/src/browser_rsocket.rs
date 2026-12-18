@@ -365,7 +365,10 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     matches!(
         (method, path),
-        (&Method::GET, "/positions/auto-trader")
+        (&Method::GET, "/positions/auto-trader/audit")
+            | (&Method::GET, "/positions/auto-trader/execution-audit")
+            | (&Method::GET, "/positions/auto-trader/funnel")
+            | (&Method::GET, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader/entry-pause")
             | (&Method::PUT, "/positions/auto-trader/settings")
@@ -375,10 +378,6 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/positions/auto-trader/parameters")
             | (&Method::GET, "/internal/strategy/daily-scan-parameters")
             | (&Method::POST, "/internal/strategy/daily-diagnostics")
-            | (
-                &Method::GET,
-                "/positions/auto-trader/missed-opportunity-bands"
-            )
             | (&Method::GET, "/positions/auto-trader/activity")
             | (&Method::GET, "/internal/monitoring-metrics")
             | (&Method::GET, "/internal/learning-feedback-queues")
@@ -610,6 +609,18 @@ mod tests {
             "/positions/auto-trader/parameters"
         ));
         assert!(is_allowed_route(
+            &Method::GET,
+            "/positions/auto-trader/audit?stage=decision&limit=10"
+        ));
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/positions/auto-trader/execution-audit?execution=true&limit=10"
+        ));
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/positions/auto-trader/funnel"
+        ));
+        assert!(!is_allowed_route(
             &Method::GET,
             "/positions/auto-trader/missed-opportunity-bands"
         ));

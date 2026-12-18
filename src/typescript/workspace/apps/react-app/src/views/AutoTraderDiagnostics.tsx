@@ -44,11 +44,8 @@ import {
   type ActivityOrderFilter,
   type DiagnosticsRow,
   type DownstreamRuntimeSummary,
-  type PersistedFunnelCoverageStatus,
   type PersistedFunnelWindowName,
-  type PersistedAutoTraderFunnelGroupCount,
   type PersistedAutoTraderFunnelState,
-  type PersistedAutoTraderFunnelDetailSelection,
   type FunnelCandidate,
   type LearningEvidenceGainState,
   type PersistedDecisionAuditLossWatermarkState,
@@ -792,13 +789,6 @@ function explicitEligibility(value: boolean | null | undefined): string {
   return 'Unknown';
 }
 
-function persistedCoverageLabel(status: PersistedFunnelCoverageStatus): string {
-  if (status === 'stored_source_records_complete')
-    return 'Complete for stored Insights source rows';
-  if (status === 'partial') return 'Partial stored-source window';
-  return 'Unavailable outside stored-source coverage';
-}
-
 function LearningEvidenceGainPanel({
   state,
 }: {
@@ -1157,8 +1147,8 @@ function PersistedDecisionAuditLossWatermarkPanel({
       ]
     : null;
   return (
-    <section aria-label="Insights stored decision audit loss watermark">
-      <h4>Insights stored watermark · {period}</h4>
+    <section aria-label="AutoTrader stored decision audit loss watermark">
+      <h4>AutoTrader stored watermark · {period}</h4>
       <p role={status === 'stale' ? 'alert' : 'status'}>
         {statusLabel} · {reportAge}
         {data === null
@@ -1180,493 +1170,268 @@ function PersistedDecisionAuditLossWatermarkPanel({
         </p>
       )}
       <p className="decision-funnel-caveat">
-        This Insights record covers AutoTrader decision-queue omissions only; it
-        is separate from audit stage and opportunity counts and does not
-        establish complete market-event, opportunity, or downstream persistence
-        coverage.
+        This AutoTrader record covers decision-queue omissions only; it is
+        separate from audit stage and opportunity counts and does not establish
+        complete market-event, opportunity, or downstream persistence coverage.
       </p>
     </section>
   );
 }
 
-function persistedOpportunityIdentityLabel(
-  row: PersistedAutoTraderFunnelGroupCount | undefined,
-  windowStatus: PersistedFunnelCoverageStatus,
-): string {
-  if (
-    !row ||
-    windowStatus === 'unavailable' ||
-    row.opportunityIdentityStatus === 'unavailable' ||
-    row.knownDistinctOpportunityCount === null
-  )
-    return 'Unavailable · identity not supported';
-  if (row.opportunityIdentityStatus === 'partial')
-    return `At least ${row.knownDistinctOpportunityCount.toLocaleString()} known · lower bound`;
-  return `${row.knownDistinctOpportunityCount.toLocaleString()} · exact for stored rows`;
-}
-
-function persistedIdentityEventCoverage(
-  row: PersistedAutoTraderFunnelGroupCount | undefined,
-): string {
-  if (!row) return 'Event identity coverage unavailable';
-  return `${row.opportunityIdentityAvailableEventCount.toLocaleString()} identified · ${row.opportunityIdentityUnavailableEventCount.toLocaleString()} unidentified event rows`;
-}
-
 function PersistedAutoTraderFunnelContent({
   state,
   windowName,
-  dimension,
-  onSelectStage,
-  onSelectGroup,
-  onLoadMore,
   onRefresh,
 }: {
   state: PersistedAutoTraderFunnelState;
   windowName: PersistedFunnelWindowName;
-  dimension: DecisionFunnelViewState['dimension'];
-  onSelectStage: (stageFamily: string) => void;
-  onSelectGroup: (selection: PersistedAutoTraderFunnelDetailSelection) => void;
-  onLoadMore: () => void;
   onRefresh: () => void;
 }) {
-  const summary = state.data;
-  const window = summary?.windows.find((item) => item.window === windowName);
-  const selected = state.selectedDetail;
-  const details = state.detailPage;
-  const completeWindow =
-    window?.captureStatus === 'stored_source_records_complete';
-  const stageCountByFamily = new Map(
-    window?.stageCounts.map((row) => [row.stageFamily, row]) ?? [],
+  const window = state.data?.windows.find((row) => row.window === windowName);
+  const routineWindow = state.data?.routineDiagnostics?.find(
+    (row) => row.window === windowName,
   );
-  const groupedRows =
-    dimension === 'symbol'
-      ? (window?.symbolCounts ?? [])
-      : dimension === 'strategy'
-        ? (window?.strategyCounts ?? [])
-        : (window?.symbolStrategyCounts ?? []);
-  const groupName = (row: PersistedAutoTraderFunnelGroupCount) =>
-    dimension === 'symbol'
-      ? (row.symbol ?? 'Symbol unavailable')
-      : dimension === 'strategy'
-        ? (row.strategy ?? 'Strategy unavailable')
-        : `${row.symbol ?? 'Symbol unavailable'} · ${row.strategy ?? 'Strategy unavailable'}`;
-  const groupSelection = (
-    row: PersistedAutoTraderFunnelGroupCount,
-  ): PersistedAutoTraderFunnelDetailSelection => ({
-    stageFamily: row.stageFamily,
-    ...(dimension === 'symbol' ? { symbol: row.symbol } : {}),
-    ...(dimension === 'strategy' ? { strategy: row.strategy } : {}),
-    ...(dimension === 'pair'
-      ? { symbol: row.symbol, strategy: row.strategy }
-      : {}),
-    label: `${row.stageFamily} · ${groupName(row)}`,
-  });
-  const formatAsOf = (timestampMs: number) =>
-    new Date(timestampMs).toLocaleString();
+  const metrics = window?.metrics;
+  const formatCount = (value: number | null | undefined) => {
+    if (value === null || value === undefined) return 'Unknown';
+    return window?.completeness.status === 'partial'
+      ? `${value.toLocaleString()} observed · incomplete`
+      : value.toLocaleString();
+  };
+  const labels = [
+    ['Unique opportunities', metrics?.uniqueOpportunities],
+    ['Evaluated decisions', metrics?.evaluatedDecisions],
+    ['Order attempts', metrics?.orderAttempts],
+    ['Accepted orders', metrics?.acceptedOrders],
+    ['Actual fills', metrics?.actualFills],
+    ['Partially filled orders', metrics?.partiallyFilledOrders],
+    ['Strategy rejections (separate population)', metrics?.strategyRejections],
+    ['Order rejections (separate population)', metrics?.orderRejections],
+  ] as const;
   return (
-    <section aria-label={`${windowName} persisted AutoTrader audit events`}>
-      {!summary && (
-        <p role="status">
+    <section aria-label={`${windowName} AutoTrader funnel`}>
+      {!window && (
+        <p role={state.status === 'loading' ? 'status' : 'alert'}>
           {state.status === 'loading'
-            ? 'Loading persisted Insights audit windows…'
-            : `Persisted Insights audit summary unavailable${state.error ? ` · ${state.error}` : ''}. Counts are unavailable, not zero.`}
+            ? 'Loading AutoTrader funnel…'
+            : `AutoTrader funnel unavailable${state.error ? ` · ${state.error}` : ''}. Counts are unknown, not zero.`}
         </p>
       )}
-      {state.status === 'stale' && summary && (
-        <p role="alert" aria-label="Persisted Insights summary stale">
-          Stale persisted Insights summary · retained data as of{' '}
-          {state.fetchedAtMs === null
-            ? 'timestamp unavailable'
-            : formatAsOf(state.fetchedAtMs)}
-          {state.error ? ` · refresh failed: ${state.error}` : ''}
-        </p>
-      )}
-      {summary && window && (
+      {window && (
         <>
-          <h3>Persisted Insights audit event populations by stage family</h3>
-          <p className="decision-funnel-caveat">
-            Source-backed audit event populations by stage family. Stage
-            families are independent and may be non-monotonic; the producer
-            defines no shared denominator, so no conversion or cross-source
-            total is computed. Upstream completeness is Unknown because the
-            source has no loss watermark. Distinct opportunities are a separate
-            metric: partial known counts are lower bounds, and unsupported
-            identity is unavailable rather than zero.
-          </p>
-          <OperatorMetricStrip
-            label={`${windowName} persisted source coverage`}
-            metrics={[
-              {
-                label: 'Stored-source coverage',
-                value:
-                  window.captureStatus === 'stored_source_records_complete'
-                    ? 'Complete'
-                    : window.captureStatus === 'partial'
-                      ? 'Partial'
-                      : 'Unavailable',
-                detail: persistedCoverageLabel(window.captureStatus),
-              },
-              {
-                label: 'Upstream completeness',
-                value: 'Unknown',
-                detail: 'No upstream audit emission watermark is available.',
-                tone: 'warning',
-              },
-              {
-                label: 'Window as of',
-                value: formatAsOf(window.windowEndMs),
-                detail: `${formatAsOf(window.windowStartMs)} → ${formatAsOf(window.windowEndMs)}`,
-              },
-              {
-                label: 'Retained / complete from',
-                value: formatAsOf(summary.retainedFromMs),
-                detail: `Complete from ${formatAsOf(summary.completeFromMs)}`,
-              },
-              {
-                label: 'Opportunity identity coverage',
-                value:
-                  window.opportunityIdentityCaptureStatus ===
-                  'stored_source_records_complete'
-                    ? 'Complete'
-                    : window.opportunityIdentityCaptureStatus === 'partial'
-                      ? 'Partial'
-                      : 'Unavailable',
-                detail: `Retained from ${formatAsOf(summary.opportunityIdentityRetainedFromMs)} · complete from ${formatAsOf(summary.opportunityIdentityCompleteFromMs)}. Partial group values are lower bounds; upstream completeness remains Unknown.`,
-                tone:
-                  window.opportunityIdentityCaptureStatus ===
-                  'stored_source_records_complete'
-                    ? undefined
-                    : 'warning',
-              },
-            ]}
-          />
-          <CompactTable
-            label={`${windowName} audit populations by stage family`}
-          >
-            <thead>
-              <tr>
-                <th scope="col">Stage family</th>
-                <th scope="col">Population definition</th>
-                <th scope="col">Source stages</th>
-                <th scope="col">Stored event records</th>
-                <th scope="col">Known distinct opportunities</th>
-                <th scope="col">Drilldown</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summary.stageDefinitions.map((definition) => {
-                const countRow = stageCountByFamily.get(definition.stageFamily);
-                const count = countRow?.count;
-                const countLabel = !definition.supported
-                  ? 'Unsupported'
-                  : window.captureStatus === 'unavailable'
-                    ? 'Unavailable · outside stored coverage'
-                    : count !== undefined
-                      ? count.toLocaleString()
-                      : completeWindow
-                        ? '0'
-                        : 'No stored row · partial window';
-                const canInspect =
-                  definition.supported &&
-                  window.captureStatus !== 'unavailable' &&
-                  count !== undefined &&
-                  count > 0;
-                return (
-                  <tr key={definition.stageFamily}>
-                    <th scope="row">{definition.stageFamily}</th>
-                    <td>
-                      {definition.population} · {definition.definition}
-                    </td>
-                    <td>{definition.sourceStagePattern}</td>
-                    <td>{countLabel}</td>
-                    <td>
-                      {persistedOpportunityIdentityLabel(
-                        countRow,
-                        window.opportunityIdentityCaptureStatus,
-                      )}
-                      {countRow && (
-                        <small>
-                          {persistedIdentityEventCoverage(countRow)}
-                        </small>
-                      )}
-                    </td>
-                    <td>
-                      {canInspect ? (
-                        <button
-                          type="button"
-                          aria-label={`Inspect ${definition.stageFamily} audit records`}
-                          aria-pressed={
-                            selected?.stageFamily === definition.stageFamily &&
-                            selected.label ===
-                              `${definition.stageFamily} audit records`
-                          }
-                          onClick={() => onSelectStage(definition.stageFamily)}
-                        >
-                          Inspect records
-                        </button>
-                      ) : (
-                        'Unavailable'
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </CompactTable>
-          <h3>
-            Grouped {dimension === 'pair' ? 'symbol / strategy' : dimension}{' '}
-            counts
-          </h3>
-          {window.truncated && (
-            <p role="status">
-              Group results are capped. Omitted groups:{' '}
-              {Object.entries(window.omittedGroupsByDimension)
-                .map(([dimensionName, count]) => `${dimensionName} ${count}`)
-                .join(' · ') || 'count unavailable'}
-              .
+          <h3>AutoTrader causal funnel · {windowName}</h3>
+          {state.status === 'stale' && (
+            <p role="alert">
+              Showing retained AutoTrader counts from{' '}
+              {state.fetchedAtMs === null
+                ? 'an unknown time'
+                : new Date(state.fetchedAtMs).toLocaleString()}
+              ; the latest refresh failed, so the values may be stale.
             </p>
           )}
-          <CompactTable label={`${windowName} audit counts by ${dimension}`}>
+          <p
+            className="decision-funnel-caveat"
+            role={window.completeness.status === 'complete' ? 'note' : 'status'}
+          >
+            Counts are separate authoritative populations; no event implies a
+            later stage. Opportunities and decisions are deduplicated by
+            canonical identity. Rejections are reported separately.{' '}
+            {window.completeness.status === 'complete'
+              ? 'Capture is complete for this observation window.'
+              : window.completeness.status === 'partial'
+                ? 'Capture is incomplete; observed counts are lower bounds and downstream conversion is not inferred.'
+                : 'Capture completeness is unknown; counts may be incomplete.'}
+          </p>
+          <CompactTable label={`${windowName} AutoTrader causal funnel counts`}>
             <thead>
               <tr>
-                <th scope="col">Stage family</th>
-                <th scope="col">
-                  {dimension === 'pair' ? 'Symbol / strategy' : dimension}
-                </th>
-                <th scope="col">Stored event records</th>
-                <th scope="col">Known distinct opportunities</th>
-                <th scope="col">Drilldown</th>
+                <th scope="col">Population</th>
+                <th scope="col">Observed count</th>
+                <th scope="col">Identity / evidence unit</th>
               </tr>
             </thead>
             <tbody>
-              {groupedRows.map((row, index) => (
-                <tr
-                  key={`${row.stageFamily}:${row.symbol ?? ''}:${row.strategy ?? ''}:${index}`}
-                >
-                  <th scope="row">{row.stageFamily}</th>
-                  <td>{groupName(row)}</td>
+              {labels.map(([label, count]) => (
+                <tr key={label}>
+                  <th scope="row">{label}</th>
+                  <td>{formatCount(count)}</td>
                   <td>
-                    {window.captureStatus === 'unavailable'
-                      ? 'Unavailable'
-                      : row.count.toLocaleString()}
-                  </td>
-                  <td>
-                    {persistedOpportunityIdentityLabel(
-                      row,
-                      window.opportunityIdentityCaptureStatus,
-                    )}
-                    <small>{persistedIdentityEventCoverage(row)}</small>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      aria-label={`Inspect ${row.stageFamily} ${groupName(row)} audit records`}
-                      aria-pressed={
-                        selected?.label === groupSelection(row).label
-                      }
-                      disabled={
-                        window.captureStatus === 'unavailable' ||
-                        row.count === 0
-                      }
-                      onClick={() => onSelectGroup(groupSelection(row))}
-                    >
-                      Inspect records
-                    </button>
+                    {label === 'Unique opportunities'
+                      ? 'Unique versioned Strategy source opportunities'
+                      : label === 'Evaluated decisions'
+                        ? 'Unique AutoTrader decision identity'
+                        : label === 'Order attempts'
+                          ? 'Unique submitted order-attempt identity'
+                          : label === 'Accepted orders'
+                            ? 'Exchange-acknowledged orders'
+                            : label === 'Actual fills'
+                              ? 'Unique exchange fill identity'
+                              : label === 'Partially filled orders'
+                                ? 'Distinct orders partially filled at observation time'
+                                : label ===
+                                    'Strategy rejections (separate population)'
+                                  ? 'Unique strategy rejection audit event IDs'
+                                  : 'Orders rejected by an authoritative execution response'}
                   </td>
                 </tr>
               ))}
-              {groupedRows.length === 0 && (
-                <tr>
-                  <td colSpan={5}>
-                    {window.captureStatus === 'stored_source_records_complete'
-                      ? 'No stored groups were returned for this dimension.'
-                      : window.captureStatus === 'partial'
-                        ? 'No stored groups were returned for this partial source window.'
-                        : 'Grouped counts unavailable for this window.'}
-                  </td>
-                </tr>
-              )}
+              <tr>
+                <th scope="row">Missing opportunity identity</th>
+                <td>
+                  {formatCount(
+                    window.completeness.missingOpportunityIdentityCount,
+                  )}
+                </td>
+                <td>
+                  Events that cannot be assigned to a canonical opportunity
+                </td>
+              </tr>
+              <tr>
+                <th scope="row">Audit queue loss</th>
+                <td>{formatCount(window.completeness.queueLossCount)}</td>
+                <td>Known dropped audit events in the observation window</td>
+              </tr>
             </tbody>
           </CompactTable>
-          <h3>Reason-code counts</h3>
-          <CompactTable label={`${windowName} audit counts by reason code`}>
-            <thead>
-              <tr>
-                <th scope="col">Stage family</th>
-                <th scope="col">Reason code</th>
-                <th scope="col">Stored event records</th>
-                <th scope="col">Known distinct opportunities</th>
-                <th scope="col">Drilldown</th>
-              </tr>
-            </thead>
-            <tbody>
-              {window.reasonCounts.map((row, index) => {
-                const selection = {
-                  stageFamily: row.stageFamily,
-                  reasonCode: row.reasonCode,
-                  label: `${row.stageFamily} · ${row.reasonCode ?? 'reason unavailable'}`,
-                };
-                return (
-                  <tr
-                    key={`${row.stageFamily}:${row.reasonCode ?? ''}:${index}`}
-                  >
-                    <th scope="row">{row.stageFamily}</th>
-                    <td>{row.reasonCode ?? 'Reason unavailable'}</td>
+          <p role="note">
+            Window: {new Date(window.windowStartMs).toLocaleString()} →{' '}
+            {new Date(window.windowEndMs).toLocaleString()} · completeness:{' '}
+            {window.completeness.status}.
+          </p>
+          <h4>Routine no-signal diagnostics · {windowName}</h4>
+          {routineWindow ? (
+            <>
+              <p className="decision-funnel-caveat" role="note">
+                These are bounded, transient in-memory aggregates grouped by
+                symbol, strategy, phase and minute. They are not durable
+                Learning or trading-decision evidence. Coverage starts at{' '}
+                {new Date(routineWindow.coverageStartMs).toLocaleString()};
+                missing identities, aggregate-cap drops or process restart gaps
+                make the counts partial.
+              </p>
+              <CompactTable
+                label={`${windowName} routine AutoTrader diagnostics`}
+              >
+                <thead>
+                  <tr>
+                    <th scope="col">Aggregate</th>
+                    <th scope="col">Observed count</th>
+                    <th scope="col">Meaning</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <th scope="row">Routine evaluations</th>
                     <td>
-                      {window.captureStatus === 'unavailable'
-                        ? 'Unavailable'
-                        : row.count.toLocaleString()}
+                      {routineWindow.metrics.routineEvaluations.toLocaleString()}
+                      {routineWindow.completeness.status === 'partial'
+                        ? ' · partial coverage'
+                        : ''}
                     </td>
                     <td>
-                      {persistedOpportunityIdentityLabel(
-                        row,
-                        window.opportunityIdentityCaptureStatus,
-                      )}
-                      <small>{persistedIdentityEventCoverage(row)}</small>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        aria-label={`Inspect ${selection.label} audit records`}
-                        aria-pressed={selected?.label === selection.label}
-                        disabled={
-                          window.captureStatus === 'unavailable' ||
-                          row.count === 0 ||
-                          row.reasonCode === null
-                        }
-                        onClick={() => onSelectGroup(selection)}
-                      >
-                        Inspect records
-                      </button>
+                      Repeated no-signal diagnostic evaluations; not unique
+                      opportunities
                     </td>
                   </tr>
-                );
-              })}
-              {window.reasonCounts.length === 0 && (
-                <tr>
-                  <td colSpan={5}>
-                    No reason groups were returned for this window.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </CompactTable>
-          <section aria-label="Persisted audit event drilldown">
-            <h3>
-              {selected?.label ??
-                'Select a stage or group to inspect source records'}
-            </h3>
-            {selected && state.detailStatus === 'loading' && (
-              <p role="status">Loading bounded source record details…</p>
-            )}
-            {selected && state.detailError && (
-              <p role={state.detailStatus === 'stale' ? 'alert' : 'status'}>
-                Detail source {state.detailStatus}: {state.detailError}
-              </p>
-            )}
-            {selected && details && (
-              <>
-                <p role="note">
-                  {details.totalCount.toLocaleString()} matching audit records ·{' '}
-                  {details.records.length.toLocaleString()} loaded · detail
-                  available {details.detailAvailableCount.toLocaleString()} ·
-                  unavailable {details.detailUnavailableCount.toLocaleString()}{' '}
-                  · truncated {details.detailTruncatedCount.toLocaleString()} ·{' '}
-                  {persistedCoverageLabel(details.captureStatus)} · upstream
-                  completeness Unknown. Opportunity identity{' '}
-                  {persistedCoverageLabel(
-                    details.opportunityIdentityCaptureStatus,
-                  ).toLowerCase()}{' '}
-                  · complete from{' '}
-                  {formatAsOf(details.opportunityIdentityCompleteFromMs)} ·
-                  retained from{' '}
-                  {formatAsOf(details.opportunityIdentityRetainedFromMs)}.
-                  Loaded detail rows do not establish an affected-opportunity
-                  total.
-                </p>
-                <CompactTable label="Persisted AutoTrader source record details">
+                  <tr>
+                    <th scope="row">Unique opportunities</th>
+                    <td>
+                      {routineWindow.metrics.uniqueOpportunities === null
+                        ? 'Unknown'
+                        : `${routineWindow.metrics.uniqueOpportunities.toLocaleString()}${routineWindow.completeness.missingOpportunityIdentityCount + routineWindow.completeness.identityOverflowCount > 0 ? ' observed · incomplete identity' : ''}`}
+                    </td>
+                    <td>
+                      Distinct versioned source identities observed by the
+                      aggregate
+                    </td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Repeated evaluations</th>
+                    <td>
+                      {routineWindow.metrics.repeatedEvaluations === null
+                        ? 'Unknown'
+                        : routineWindow.metrics.repeatedEvaluations.toLocaleString()}
+                    </td>
+                    <td>
+                      Evaluations beyond distinct opportunity identities;
+                      unknown if identity coverage is incomplete
+                    </td>
+                  </tr>
+                  <tr>
+                    <th scope="row">Durable rows suppressed at producer</th>
+                    <td>
+                      {routineWindow.metrics.durableRowsSuppressed.toLocaleString()}
+                    </td>
+                    <td>
+                      Routine events aggregated before queue or SQLite admission
+                    </td>
+                  </tr>
+                  <tr>
+                    <th scope="row">
+                      Missing identities / identity overflow / aggregate drops
+                    </th>
+                    <td>
+                      {routineWindow.completeness.missingOpportunityIdentityCount.toLocaleString()}{' '}
+                      /{' '}
+                      {routineWindow.completeness.identityOverflowCount.toLocaleString()}{' '}
+                      /{' '}
+                      {routineWindow.completeness.droppedAggregateCount.toLocaleString()}
+                    </td>
+                    <td>
+                      Missing or untracked identities cannot be deduplicated;
+                      cap drops are not counted as zero
+                    </td>
+                  </tr>
+                </tbody>
+              </CompactTable>
+              {routineWindow.groups.length > 0 && (
+                <CompactTable label={`${windowName} routine diagnostic groups`}>
                   <thead>
                     <tr>
-                      <th>Timestamp</th>
-                      <th>Decision</th>
-                      <th>Stage</th>
-                      <th>Symbol / strategy</th>
-                      <th>Opportunity identity</th>
-                      <th>Reason</th>
-                      <th>Observed / required gates</th>
-                      <th>Detail status</th>
+                      <th scope="col">Minute</th>
+                      <th scope="col">Symbol</th>
+                      <th scope="col">Strategy / phase</th>
+                      <th scope="col">Evaluations</th>
+                      <th scope="col">Unique opportunities</th>
+                      <th scope="col">Repeated evaluations</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {details.records.map((record, index) => (
+                    {routineWindow.groups.map((group) => (
                       <tr
-                        key={`${record.timestampMs}:${record.decisionId}:${record.sourceStage}:${index}`}
+                        key={`${group.bucketStartMs}:${group.symbol}:${group.strategy}:${group.phase}`}
                       >
-                        <td>{formatAsOf(record.timestampMs)}</td>
-                        <td>{record.decisionId}</td>
                         <td>
-                          {record.stageFamily} · {record.sourceStage}
+                          {new Date(group.bucketStartMs).toLocaleString()}
                         </td>
+                        <td>{group.symbol}</td>
                         <td>
-                          {record.symbol ?? 'Symbol unavailable'} ·{' '}
-                          {record.strategy ?? 'Strategy unavailable'}
+                          {group.strategy} · {group.phase}
                         </td>
+                        <td>{group.evaluationCount.toLocaleString()}</td>
+                        <td>{group.uniqueOpportunities.toLocaleString()}</td>
                         <td>
-                          {record.opportunityId === null
-                            ? 'Unavailable'
-                            : `${record.opportunityId} · v${record.opportunityIdentityVersion}`}
-                        </td>
-                        <td>
-                          {record.reasonCode} ·{' '}
-                          {record.detail.reason ?? 'Reason text unavailable'}
-                        </td>
-                        <td>
-                          {record.detail.gates.length
-                            ? record.detail.gates.map((gate) => (
-                                <div key={gate.gateId}>
-                                  {gate.gateId}:{' '}
-                                  {gate.observed ?? 'Unavailable'}{' '}
-                                  {gate.operator ?? ''}{' '}
-                                  {gate.required ?? 'Unavailable'}{' '}
-                                  {gate.unit ?? ''} ·{' '}
-                                  {gate.status ?? 'status unavailable'}
-                                </div>
-                              ))
-                            : 'No exact gate measurements were retained.'}
-                        </td>
-                        <td>
-                          {record.detail.status ?? 'Status unavailable'}
-                          {record.detailTruncated ? ' · detail truncated' : ''}
+                          {group.repeatedEvaluations === null
+                            ? 'Unknown'
+                            : group.repeatedEvaluations.toLocaleString()}
                         </td>
                       </tr>
                     ))}
-                    {details.records.length === 0 && (
-                      <tr>
-                        <td colSpan={8}>
-                          No detail records were returned; summary availability
-                          counts remain source-reported.
-                        </td>
-                      </tr>
-                    )}
                   </tbody>
                 </CompactTable>
-                {details.nextCursor && (
-                  <button
-                    type="button"
-                    disabled={state.detailStatus === 'loading'}
-                    onClick={onLoadMore}
-                  >
-                    Load more source records
-                  </button>
-                )}
-              </>
-            )}
-          </section>
-          <button type="button" onClick={onRefresh}>
-            Refresh persisted audit summary
-          </button>
+              )}
+            </>
+          ) : (
+            <p role="status">
+              Routine no-signal aggregates are unavailable, not zero; no
+              current-process aggregate snapshot was returned.
+            </p>
+          )}
         </>
       )}
+      <button type="button" onClick={onRefresh}>
+        Refresh AutoTrader funnel
+      </button>
     </section>
   );
 }
@@ -1738,9 +1503,6 @@ function DecisionFunnelPanelContent({
     status: 'unavailable',
     data: null,
     fetchedAtMs: null,
-    selectedDetail: null,
-    detailStatus: 'idle',
-    detailPage: null,
   },
   learningEvidenceGains = {
     status: 'unavailable',
@@ -1752,9 +1514,6 @@ function DecisionFunnelPanelContent({
     data: null,
     fetchedAtMs: null,
   },
-  onSelectPersistedFunnelStage,
-  onSelectPersistedFunnelGroup,
-  onLoadMorePersistedFunnelDetails,
   onRefreshPersistedAutoTraderFunnel,
 }: {
   cycles: readonly FunnelCycle[];
@@ -1802,11 +1561,6 @@ function DecisionFunnelPanelContent({
   persistedAutoTraderFunnel?: PersistedAutoTraderFunnelState;
   learningEvidenceGains?: LearningEvidenceGainState;
   persistedDecisionAuditLossWatermark?: PersistedDecisionAuditLossWatermarkState;
-  onSelectPersistedFunnelStage?: (stageFamily: string) => void;
-  onSelectPersistedFunnelGroup?: (
-    selection: PersistedAutoTraderFunnelDetailSelection,
-  ) => void;
-  onLoadMorePersistedFunnelDetails?: () => void;
   onRefreshPersistedAutoTraderFunnel?: () => void;
 }) {
   const controls: DecisionFunnelViewState = viewState ?? {
@@ -2434,19 +2188,18 @@ function DecisionFunnelPanelContent({
               className="operator-status"
               data-tone={
                 persistedAutoTraderFunnel.status === 'available' &&
-                selectedPersistedWindow?.captureStatus ===
-                  'stored_source_records_complete'
+                selectedPersistedWindow?.completeness.status === 'complete'
                   ? 'positive'
                   : 'warning'
               }
             >
               {persistedAutoTraderFunnel.status === 'available'
-                ? `Insights stored-source window ${selectedPersistedWindow?.captureStatus ?? 'unavailable'} · upstream completeness unknown`
+                ? `AutoTrader capture ${selectedPersistedWindow?.completeness.status ?? 'unknown'}`
                 : persistedAutoTraderFunnel.status === 'stale'
-                  ? 'Persisted Insights source stale'
+                  ? 'Persisted AutoTrader source stale'
                   : persistedAutoTraderFunnel.status === 'loading'
-                    ? 'Loading persisted Insights source'
-                    : 'Persisted Insights source unavailable'}
+                    ? 'Loading persisted AutoTrader source'
+                    : 'Persisted AutoTrader source unavailable'}
             </span>
           ) : (
             <>
@@ -2479,7 +2232,7 @@ function DecisionFunnelPanelContent({
         footer={
           <span>
             {persistedMode
-              ? 'Persisted Insights audit events by stage family are independent populations. No monotonic funnel, conversion, or upstream completeness claim is made.'
+              ? 'AutoTrader funnel counts use canonical opportunity, decision and execution identities. Each population is shown separately; incomplete data is labeled and no missing stage is inferred.'
               : sourceMode === 'auto_trader'
                 ? 'Candidate detail rows may repeat across cycles and do not define complete signal, eligibility, fill or close denominators. Paper diagnostics only.'
                 : 'Scout planner, simulated-instance and outcome populations are separate source records. They do not establish market signal, physical fill or Learning disposition counts.'}
@@ -2654,7 +2407,7 @@ function DecisionFunnelPanelContent({
           {sourceMode === 'scout'
             ? 'The typed Scout response supports symbol and strategy grouping; exchange, profile/version, direction, horizon and policy filters are unavailable from this contract.'
             : persistedMode
-              ? 'Persisted Insights provides symbol and strategy groups only; exchange, profile/version, direction, horizon and policy filters are unavailable from this source.'
+              ? 'AutoTrader reports canonical funnel populations and evidence completeness; unrelated cycle filters do not apply to this source.'
               : 'Exchange, profile version, direction and horizon are not present in this cycle detail source.'}
         </p>
         {sourceMode === 'auto_trader' && !persistedMode && (
@@ -2696,14 +2449,6 @@ function DecisionFunnelPanelContent({
               <PersistedAutoTraderFunnelContent
                 state={persistedAutoTraderFunnel}
                 windowName={timeRange as PersistedFunnelWindowName}
-                dimension={dimension}
-                onSelectStage={(stageFamily) =>
-                  onSelectPersistedFunnelStage?.(stageFamily)
-                }
-                onSelectGroup={(selection) =>
-                  onSelectPersistedFunnelGroup?.(selection)
-                }
-                onLoadMore={() => onLoadMorePersistedFunnelDetails?.()}
                 onRefresh={() => onRefreshPersistedAutoTraderFunnel?.()}
               />
             ) : (
@@ -2846,7 +2591,7 @@ function DecisionFunnelPanelContent({
                           AutoTrader activity returned rows only. Coverage is
                           unknown: the response exposes no row cap, pagination,
                           or retention total. Rows below are not joined to cycle
-                          counts or Insights execution-quality counts. Snapshot
+                          counts or aggregate execution summaries. Snapshot
                           state:{' '}
                           {downstreamRuntime.autoTraderReturnedOrders.status};{' '}
                           {downstreamRuntime.autoTraderReturnedOrders.freshness}
@@ -3571,7 +3316,7 @@ function StrategyRejectionAuditPanel({
       >
         <h3>Strategy rejection audit · retained 1h</h3>
         <p className="decision-funnel-caveat">
-          Durable strategy-rejection records from the Insights audit source.
+          Durable strategy-rejection records from the AutoTrader audit source.
           This is an independent event list, not a cycle-stage total or funnel
           denominator. The source retains one hour; 24h and 7d rejection totals
           are unavailable.
@@ -3849,11 +3594,6 @@ function DownstreamRuntimeSection({
     typeof value === 'number' && Number.isFinite(value)
       ? value.toLocaleString()
       : '—';
-  const qualityCount = (available: boolean, value: number) =>
-    available ? count(value) : '—';
-  const truncation = (
-    value: DownstreamRuntimeSummary['insightsDecisionQuality']['truncation'],
-  ) => (value === 'unavailable' ? 'Unavailable' : value);
   const returnedOrderCount = (value: number) =>
     runtime.autoTraderReturnedOrders.status === 'available'
       ? count(value)
@@ -3882,48 +3622,7 @@ function DownstreamRuntimeSection({
         reconciliation, or Learning acceptance totals are inferred.
       </p>
       {sourceMode === 'scout' ? (
-        <section aria-label="Scout Insights decision quality">
-          <h4>Insights · Scout-specific decision quality</h4>
-          <OperatorKeyValueList
-            label="Scout-specific downstream source fields"
-            rows={[
-              {
-                label: 'Filled entries',
-                value: count(runtime.scoutDecisionQuality.filledEntrySamples),
-              },
-              {
-                label: 'Unresolved trades',
-                value: count(
-                  runtime.scoutDecisionQuality.unresolvedTradeSamples,
-                ),
-              },
-              {
-                label: 'Unpriced closed',
-                value: count(
-                  runtime.scoutDecisionQuality.unpricedClosedTradeSamples,
-                ),
-              },
-              {
-                label: 'Completed trades',
-                value: count(
-                  runtime.scoutDecisionQuality.completedTradeSamples,
-                ),
-              },
-              {
-                label: 'Freshness',
-                value: runtime.scoutDecisionQuality.freshness,
-              },
-              {
-                label: 'History truncation',
-                value: truncation(runtime.scoutDecisionQuality.truncation),
-              },
-            ]}
-          />
-          {!runtime.scoutDecisionQuality.available && (
-            <p role="status">
-              {runtime.scoutDecisionQuality.unavailableReason}
-            </p>
-          )}
+        <>
           <section aria-label="Strategy Scout worker outcomes">
             <h4>Strategy Scout · /outcomes</h4>
             <p>
@@ -4035,113 +3734,11 @@ function DownstreamRuntimeSection({
             Strategy /status or /scout-lifecycle/state, AutoTrader
             /internal/learning-feedback-queues, or Learning /summary. Those
             lifecycle populations remain unavailable; no counts are inferred
-            from outcomes or decision-quality samples.
+            from outcomes or retired Insights quality summaries.
           </p>
-        </section>
+        </>
       ) : (
         <>
-          <section aria-label="Insights decision quality">
-            <h4>Insights · AutoTrader decision quality</h4>
-            <OperatorKeyValueList
-              label="Insights decision-quality counts"
-              rows={[
-                {
-                  label: 'Decision samples',
-                  value: qualityCount(
-                    runtime.insightsDecisionQuality.available,
-                    runtime.insightsDecisionQuality.snapshot.decision_samples,
-                  ),
-                },
-                {
-                  label: 'Filled entries',
-                  value: qualityCount(
-                    runtime.insightsDecisionQuality.available,
-                    runtime.insightsDecisionQuality.snapshot
-                      .filled_entry_samples,
-                  ),
-                },
-                {
-                  label: 'Unresolved trades',
-                  value: qualityCount(
-                    runtime.insightsDecisionQuality.available,
-                    runtime.insightsDecisionQuality.snapshot
-                      .unresolved_trade_samples,
-                  ),
-                },
-                {
-                  label: 'Unpriced closed',
-                  value: qualityCount(
-                    runtime.insightsDecisionQuality.available,
-                    runtime.insightsDecisionQuality.snapshot
-                      .unpriced_closed_trade_samples,
-                  ),
-                },
-                {
-                  label: 'Completed trade samples',
-                  value: qualityCount(
-                    runtime.insightsDecisionQuality.available,
-                    runtime.insightsDecisionQuality.snapshot
-                      .completed_trade_samples,
-                  ),
-                },
-                {
-                  label: 'Freshness',
-                  value: runtime.insightsDecisionQuality.freshness,
-                },
-                {
-                  label: 'History truncation',
-                  value: truncation(runtime.insightsDecisionQuality.truncation),
-                },
-              ]}
-            />
-            {!runtime.insightsDecisionQuality.available && (
-              <p role="status">
-                {runtime.insightsDecisionQuality.unavailableReason}
-              </p>
-            )}
-          </section>
-          <section aria-label="Insights execution quality">
-            <h4>Insights · execution quality</h4>
-            <OperatorKeyValueList
-              label="Insights execution-quality counts"
-              rows={[
-                {
-                  label: 'Orders',
-                  value: qualityCount(
-                    runtime.insightsExecutionQuality.available,
-                    runtime.insightsExecutionQuality.snapshot.order_samples,
-                  ),
-                },
-                {
-                  label: 'Filled / partial / unfilled',
-                  value: runtime.insightsExecutionQuality.available
-                    ? `${count(runtime.insightsExecutionQuality.snapshot.filled_order_samples)} / ${count(runtime.insightsExecutionQuality.snapshot.partial_fill_samples)} / ${count(runtime.insightsExecutionQuality.snapshot.unfilled_order_samples)}`
-                    : '—',
-                },
-                {
-                  label: 'Measured fills / response samples',
-                  value: runtime.insightsExecutionQuality.available
-                    ? `${count(runtime.insightsExecutionQuality.snapshot.measured_fill_samples)} / ${count(runtime.insightsExecutionQuality.snapshot.response_latency_samples)}`
-                    : '—',
-                },
-                {
-                  label: 'Freshness',
-                  value: runtime.insightsExecutionQuality.freshness,
-                },
-                {
-                  label: 'History truncation',
-                  value: truncation(
-                    runtime.insightsExecutionQuality.truncation,
-                  ),
-                },
-              ]}
-            />
-            {!runtime.insightsExecutionQuality.available && (
-              <p role="status">
-                {runtime.insightsExecutionQuality.unavailableReason}
-              </p>
-            )}
-          </section>
           <section aria-label="AutoTrader activity downstream counts">
             <h4>AutoTrader activity</h4>
             <OperatorKeyValueList
@@ -4181,9 +3778,9 @@ function DownstreamRuntimeSection({
           <section aria-label="AutoTrader activity returned order rows">
             <h4>AutoTrader activity · returned order rows</h4>
             <p>
-              Separate from Insights execution quality and entry-cycle reports.
-              Only purpose=signal rows are shown as entry orders; protective and
-              other purposes stay separate.
+              Separate from entry-cycle reports. Only purpose=signal rows are
+              shown as entry orders; protective and other purposes stay
+              separate.
             </p>
             <OperatorKeyValueList
               label="AutoTrader returned activity order counts"
@@ -4390,13 +3987,6 @@ export function AutoTraderDiagnostics() {
         model.setFunnelSourceMode(mode),
       onSetTimeRange: (range: DecisionFunnelViewState['timeRange']) =>
         model.setFunnelTimeRange(range),
-      onSelectPersistedFunnelStage: (stageFamily: string) =>
-        model.selectPersistedFunnelStage(stageFamily),
-      onSelectPersistedFunnelGroup: (
-        selection: PersistedAutoTraderFunnelDetailSelection,
-      ) => model.selectPersistedFunnelGroup(selection),
-      onLoadMorePersistedFunnelDetails: () =>
-        model.loadMorePersistedFunnelDetails(),
       onRefreshPersistedAutoTraderFunnel: () =>
         model.refreshPersistedAutoTraderFunnel(),
       onSelectActivityOrderFilter: (filter: ActivityOrderFilter) =>

@@ -7,13 +7,6 @@ fn prepare_directional_signal_candidates(
     counterfactual_take_profit_percent: f64,
 ) -> PreparedSignals {
     let mut signals = dashboard.best.clone();
-    for signal in &mut signals {
-        let multiplier =
-            longer_horizon_score_multiplier(signal.score, &dashboard.missed_opportunity_bands);
-        if multiplier > 1.0 {
-            signal.score *= multiplier;
-        }
-    }
     let neutral_direction_floor = NEUTRAL_SCORE_DIRECTION_FLOOR * risk_floor_scale(risk_appetite);
     let mut inferred_direction_count = 0;
     for signal in &mut signals {

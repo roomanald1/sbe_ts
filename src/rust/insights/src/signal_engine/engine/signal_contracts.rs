@@ -223,8 +223,9 @@ impl StructureOpportunityAssociation {
         let mut source_events = std::collections::BTreeSet::new();
         if !self.source_records.iter().all(|source| {
             source.is_valid()
-                && source.producer_namespace == self.producer_opportunity.producer_namespace
-                && source.source_epoch == self.producer_opportunity.source_epoch
+                && source.producer_namespace.as_ref()
+                    == self.producer_opportunity.producer_namespace
+                && source.source_epoch.as_ref() == self.producer_opportunity.source_epoch
                 && source_events.insert(source)
         }) {
             return false;
@@ -605,16 +606,24 @@ mod structure_identity_contract_tests {
                 causal_episode_id: "episode-91".into(),
             },
             source_records: vec![
-                SourceRecordIdentity {
-                    producer_namespace: "feed-x".into(),
-                    source_epoch: "session-7".into(),
-                    record_id: "record-1".into(),
-                },
-                SourceRecordIdentity {
-                    producer_namespace: "feed-x".into(),
-                    source_epoch: "session-7".into(),
-                    record_id: "record-2".into(),
-                },
+                SourceRecordIdentity::new(
+
+                        "feed-x",
+
+                        "session-7",
+
+                        "record-1",
+
+                    ),
+                SourceRecordIdentity::new(
+
+                        "feed-x",
+
+                        "session-7",
+
+                        "record-2",
+
+                    ),
             ],
             occurrences: vec![
                 StructureOpportunityOccurrenceRef {
@@ -652,11 +661,15 @@ mod structure_identity_contract_tests {
 
         let mut unbounded_sources = association.clone();
         unbounded_sources.source_records = (0..=LIVE_BAR_SOURCE_RECORD_LIMIT)
-            .map(|index| SourceRecordIdentity {
-                producer_namespace: "feed-x".into(),
-                source_epoch: "session-7".into(),
-                record_id: format!("record-{index}"),
-            })
+            .map(|index| SourceRecordIdentity::new(
+
+                    "feed-x",
+
+                    "session-7",
+
+                    format!("record-{index}"),
+
+                ))
             .collect();
         assert!(!unbounded_sources.is_valid_shape());
 

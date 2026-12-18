@@ -134,8 +134,6 @@ struct Settings {
     #[serde(default)]
     feedback_outbox: Vec<strategy::FeedbackEvent>,
     #[serde(default)]
-    missed_opportunity_last_enqueued_at_ms: BTreeMap<String, u64>,
-    #[serde(default)]
     post_exit_observations: Vec<serde_json::Value>,
     #[serde(default)]
     post_exit_adaptation_history: Vec<serde_json::Value>,
@@ -287,7 +285,6 @@ impl Settings {
         self.learned_execution_stats.clear();
         self.risk_limited_sizing = false;
         self.feedback_outbox.clear();
-        self.missed_opportunity_last_enqueued_at_ms.clear();
         self.post_exit_observations.clear();
         self.post_exit_adaptation_history.clear();
         self.exit_timing_feedback_outbox.clear();
@@ -887,7 +884,6 @@ impl Default for Settings {
             strategy_positions: BTreeMap::new(),
             learning: BTreeMap::new(),
             feedback_outbox: Vec::new(),
-            missed_opportunity_last_enqueued_at_ms: BTreeMap::new(),
             post_exit_observations: Vec::new(),
             post_exit_adaptation_history: Vec::new(),
             exit_timing_feedback_outbox: Vec::new(),

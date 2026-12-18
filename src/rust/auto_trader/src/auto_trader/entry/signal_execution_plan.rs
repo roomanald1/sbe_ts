@@ -4529,7 +4529,6 @@ mod signal_execution_budget_tests {
     fn dashboard(best: Vec<Signal>) -> Dashboard {
         Dashboard {
             best,
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,
@@ -5674,7 +5673,6 @@ mod signal_execution_budget_tests {
         );
         let dashboard = Dashboard {
             best: Vec::new(),
-            missed_opportunity_bands: Arc::default(),
             markets: Arc::default(),
             queued_at: None,
             queue_wait_ms: None,
@@ -6883,7 +6881,6 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
             let state = benchmark_fixture_state(settings.clone(), "classical-pattern-entry", index);
             let dashboard = Dashboard {
                 best: vec![signal.clone()],
-                missed_opportunity_bands: Arc::new(Vec::new()),
                 markets: Arc::new(BTreeMap::new()),
                 queued_at: None,
                 queue_wait_ms: None,
@@ -7094,7 +7091,6 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
             let state = benchmark_fixture_state(settings.clone(), "rev123-entry-consumer", index);
             let dashboard = Dashboard {
                 best: vec![signal.clone()],
-                missed_opportunity_bands: Arc::new(Vec::new()),
                 markets: Arc::new(BTreeMap::new()),
                 queued_at: None,
                 queue_wait_ms: None,
@@ -7309,7 +7305,6 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
         let state = benchmark_fixture_state(settings.clone(), "rectangle-pm-consumer", 0);
         let dashboard = Dashboard {
             best: vec![signal.clone()],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,

@@ -6,7 +6,6 @@ import {
   type LearningEffectivenessSummary,
 } from './LearningEffectivenessModel';
 import { autoTraderRpc } from '../auto_trader_rsocket';
-import { insightsFetch } from '../insights_rsocket';
 import { learningRpc } from '../learning_rsocket';
 
 export const LEARNING_DECISION_WINDOW_MS = 10 * 60_000;
@@ -230,8 +229,9 @@ const requestLearningDecisions: GetDecisions = async (
       limit: String(LEARNING_DECISION_STAGE_LIMIT),
       stage,
     });
-    const response = await insightsFetch(
-      `/signals/auto-trader-audit?${query.toString()}`,
+    const response = await autoTraderRpc(
+      'GET',
+      `/positions/auto-trader/audit?${query.toString()}`,
     );
     if (!response.ok)
       throw new Error(`Decision history request failed (${response.status}).`);

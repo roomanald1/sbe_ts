@@ -84,6 +84,42 @@ fn choose_parameter_profile(
     0
 }
 
+#[cfg(test)]
+fn order_type_learning_stats(
+    context: &str,
+    kind: AutoOrderType,
+    learning: &BTreeMap<String, ExecutionLearningStats>,
+) -> ExecutionLearningStats {
+    aggregate_execution_quality(learning, &format!("{context}:P"), &format!(":exec:{kind:?}"))
+}
+
+#[cfg(test)]
+fn adapt_order_type(
+    baseline: AutoOrderType,
+    context: &str,
+    learning: &BTreeMap<String, ExecutionLearningStats>,
+    _risk_appetite: f64,
+) -> Option<AutoOrderType> {
+    let baseline_stats = order_type_learning_stats(context, baseline, learning);
+    if baseline_stats.samples < MIN_EXECUTION_QUALITY_SAMPLES
+        || baseline_stats.filled_samples < MIN_EXECUTION_QUALITY_FILLS
+        || baseline_stats.cost_notional <= 0.0
+    {
+        return Some(baseline);
+    }
+    let baseline_cost = baseline_stats.all_in_cost_notional_bps / baseline_stats.cost_notional;
+    let baseline_fill_rate = baseline_stats.fill_rate_total / baseline_stats.samples as f64;
+    ALL_ORDER_TYPES.iter().copied().filter(|kind| *kind != baseline).filter_map(|kind| {
+        let stats = order_type_learning_stats(context, kind, learning);
+        if stats.samples < MIN_EXECUTION_QUALITY_SAMPLES
+            || stats.filled_samples < MIN_EXECUTION_QUALITY_FILLS
+            || stats.cost_notional <= 0.0 { return None; }
+        let cost = stats.all_in_cost_notional_bps / stats.cost_notional;
+        let fill_rate = stats.fill_rate_total / stats.samples as f64;
+        (fill_rate + 0.05 >= baseline_fill_rate && cost + 0.5 < baseline_cost).then_some((kind, cost))
+    }).min_by(|left, right| left.1.total_cmp(&right.1)).map(|(kind, _)| kind).or(Some(baseline))
+}
+
 fn choose_order_type(signal: &Signal, risk_appetite: f64) -> AutoOrderType {
     let volatility = signal.components.volatility_1m_percent.unwrap_or(0.0).abs();
     let trend_units = signal

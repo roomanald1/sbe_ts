@@ -200,38 +200,6 @@ async fn apply_learning_snapshot_inner(
             .next()
             .is_some_and(|profile_id| allowed_profile_ids.contains(profile_id))
     });
-    snapshot.missed_opportunity_bands.retain(|band| {
-        band.symbol
-            .as_deref()
-            .is_none_or(strategy::is_autotrader_symbol_allowed)
-    });
-    let bands = snapshot
-        .missed_opportunity_bands
-        .iter()
-        .take(2_000)
-        .map(|band| MissedOpportunityGateBand {
-            gate: match band.gate.as_str() {
-                "score" => MissedOpportunityGate::Score,
-                "strength" => MissedOpportunityGate::Strength,
-                _ => MissedOpportunityGate::Other,
-            },
-            threshold: band.threshold,
-            symbol: band.symbol.clone(),
-            direction: band.direction.clone(),
-            strategy: band.strategy.clone(),
-            market_context: band.market_context.clone(),
-            horizon_seconds: band.horizon_seconds,
-            sample_count: band.sample_count,
-            average_net_return_percent: band.average_net_return_percent,
-            positive_net_rate: band.positive_net_rate,
-            time_to_profit_sample_count: band.time_to_profit_sample_count,
-            time_to_profit_rate: band.time_to_profit_rate,
-            average_time_to_profit_seconds: band.average_time_to_profit_seconds,
-            stop_target_sample_count: band.stop_target_sample_count,
-            stop_target_average_net_return_percent: band.stop_target_average_net_return_percent,
-            stop_target_positive_net_rate: band.stop_target_positive_net_rate,
-        })
-        .collect::<Vec<_>>();
     let mut settings = state.settings.lock().await;
     let mut changed = false;
     let mut decision_inputs_changed = false;
@@ -322,7 +290,6 @@ async fn apply_learning_snapshot_inner(
         }
     }
     drop(settings);
-    *state.latest_missed_opportunity_bands.lock().await = Arc::new(bands);
     if changed && !test_only_synthetic_walk_forward {
         notify_live_profile_updates(state);
     }
@@ -388,177 +355,14 @@ fn next_profile_registration_for_feedback(
             .iter()
             .find(|registration| &registration.profile.profile_id == profile_id)
             .cloned(),
-        // Missed-opportunity delivery has no registration prerequisite, so
-        // drain an unrelated registration alongside it instead of letting a
-        // large missed-opportunity backlog starve profile registration.
-        Some(FeedbackEvent::MissedOpportunityCandidate { .. }) => registrations.first().cloned(),
     }
 }
 
-fn next_feedback_event(feedback: &[FeedbackEvent], missed_lane: bool) -> Option<&FeedbackEvent> {
-    let is_missed =
-        |event: &&FeedbackEvent| matches!(event, FeedbackEvent::MissedOpportunityCandidate { .. });
-    if missed_lane {
-        feedback.iter().find(is_missed)
-    } else {
-        feedback.iter().find(|event| !is_missed(event))
-    }
+fn next_feedback_event(feedback: &[FeedbackEvent]) -> Option<&FeedbackEvent> {
+    feedback.first()
 }
 
 const FEEDBACK_OUTBOX_CAPACITY: usize = 10_000;
-
-#[derive(Debug, PartialEq, Eq)]
-enum MissedFeedbackEnqueueResult {
-    Queued,
-    EvictedOldestMissed,
-    CoalescedExistingCase,
-    Duplicate,
-    Throttled,
-    DroppedOutcomeCapacity,
-}
-
-fn missed_opportunity_case_key(event: &FeedbackEvent) -> Option<String> {
-    let FeedbackEvent::MissedOpportunityCandidate {
-        profile_id,
-        direction,
-        learning_context,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    Some(format!("{profile_id}|{direction}|{learning_context}"))
-}
-
-fn missed_opportunity_case_cooldown_ms(settings: &Settings, event: &FeedbackEvent) -> u64 {
-    const UNDER_COVERED_COOLDOWN_MS: u64 = 5 * 60 * 1_000;
-    const COVERED_COOLDOWN_MS: u64 = 30 * 60 * 1_000;
-    let FeedbackEvent::MissedOpportunityCandidate {
-        profile_id,
-        parameters,
-        learning_context,
-        ..
-    } = event
-    else {
-        return UNDER_COVERED_COOLDOWN_MS;
-    };
-    let regime = learning_context
-        .split(':')
-        .nth(1)
-        .filter(|regime| matches!(*regime, "range" | "trend" | "volatile" | "mixed"));
-    let evidence_key = regime.map_or_else(
-        || profile_id.clone(),
-        |regime| format!("{profile_id}|regime:{regime}"),
-    );
-    let Some(evidence) = settings.learned_walk_forward_evidence.get(&evidence_key) else {
-        return UNDER_COVERED_COOLDOWN_MS;
-    };
-    let minimum_samples = parameters
-        .get(StrategyParameterKey::ScoutMinimumWalkForwardSamples.as_str())
-        .copied()
-        .filter(|value| value.is_finite() && *value >= 1.0)
-        .map(|value| value.round() as usize)
-        .unwrap_or(10);
-    let maximum_age_ms = parameters
-        .get(StrategyParameterKey::ScoutMaximumEvidenceAgeSeconds.as_str())
-        .copied()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .map(|value| (value as u64).saturating_mul(1_000))
-        .unwrap_or(24 * 60 * 60 * 1_000);
-    if evidence.sample_count < minimum_samples
-        || evidence.last_sample_timestamp_ms == 0
-        || current_time_ms().saturating_sub(evidence.last_sample_timestamp_ms) > maximum_age_ms
-    {
-        UNDER_COVERED_COOLDOWN_MS
-    } else {
-        COVERED_COOLDOWN_MS
-    }
-}
-
-fn enqueue_scheduled_missed_opportunity_feedback(
-    settings: &mut Settings,
-    event: FeedbackEvent,
-    now_ms: u64,
-) -> MissedFeedbackEnqueueResult {
-    const MAX_SCHEDULED_CASES: usize = 20_000;
-    let Some(case_key) = missed_opportunity_case_key(&event) else {
-        return MissedFeedbackEnqueueResult::Duplicate;
-    };
-    let cooldown_ms = missed_opportunity_case_cooldown_ms(settings, &event);
-    if settings
-        .missed_opportunity_last_enqueued_at_ms
-        .get(&case_key)
-        .is_some_and(|last| now_ms.saturating_sub(*last) < cooldown_ms)
-    {
-        return MissedFeedbackEnqueueResult::Throttled;
-    }
-    let result = enqueue_missed_opportunity_feedback(&mut settings.feedback_outbox, event);
-    if matches!(
-        result,
-        MissedFeedbackEnqueueResult::Queued
-            | MissedFeedbackEnqueueResult::EvictedOldestMissed
-            | MissedFeedbackEnqueueResult::CoalescedExistingCase
-    ) {
-        settings
-            .missed_opportunity_last_enqueued_at_ms
-            .insert(case_key, now_ms);
-        while settings.missed_opportunity_last_enqueued_at_ms.len() > MAX_SCHEDULED_CASES {
-            let Some(oldest) = settings
-                .missed_opportunity_last_enqueued_at_ms
-                .iter()
-                .min_by_key(|(_, timestamp)| *timestamp)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            settings
-                .missed_opportunity_last_enqueued_at_ms
-                .remove(&oldest);
-        }
-    }
-    result
-}
-
-fn enqueue_missed_opportunity_feedback(
-    outbox: &mut Vec<FeedbackEvent>,
-    event: FeedbackEvent,
-) -> MissedFeedbackEnqueueResult {
-    let FeedbackEvent::MissedOpportunityCandidate { event_id, .. } = &event else {
-        return MissedFeedbackEnqueueResult::Duplicate;
-    };
-    if outbox
-        .iter()
-        .any(|pending| feedback_event_id(pending) == event_id)
-    {
-        return MissedFeedbackEnqueueResult::Duplicate;
-    }
-    let case_key = missed_opportunity_case_key(&event);
-    if let Some(index) = outbox.iter().position(|pending| {
-        matches!(pending, FeedbackEvent::MissedOpportunityCandidate { .. })
-            && missed_opportunity_case_key(pending) == case_key
-    }) {
-        outbox[index] = event;
-        return MissedFeedbackEnqueueResult::CoalescedExistingCase;
-    }
-    let mut evicted = false;
-    if outbox.len() >= FEEDBACK_OUTBOX_CAPACITY {
-        // Keep the newest missed-opportunity observations useful while never
-        // evicting acknowledged-value outcomes (trade and scout feedback).
-        let Some(oldest_missed) = outbox.iter().position(|pending| {
-            matches!(pending, FeedbackEvent::MissedOpportunityCandidate { .. })
-        }) else {
-            return MissedFeedbackEnqueueResult::DroppedOutcomeCapacity;
-        };
-        outbox.remove(oldest_missed);
-        evicted = true;
-    }
-    outbox.push(event);
-    if evicted {
-        MissedFeedbackEnqueueResult::EvictedOldestMissed
-    } else {
-        MissedFeedbackEnqueueResult::Queued
-    }
-}
 
 #[cfg(test)]
 mod strategy_pause_snapshot_tests {
@@ -823,116 +627,6 @@ mod strategy_pause_snapshot_tests {
     }
 
     #[test]
-    fn missed_opportunity_backlog_does_not_starve_profile_registration() {
-        let registration = strategy::StrategyProfileRegistration {
-            profile: strategy::StrategyProfile {
-                profile_id: "active-profile".into(),
-                version: 0,
-                symbol: "LINK-USDT".into(),
-                strategy: "live-momentum".into(),
-                parameters: BTreeMap::new(),
-                learning_samples: 0,
-                positive_samples: 0,
-                realized_pnl: 0.0,
-            },
-            specs: vec![],
-        };
-        let missed = FeedbackEvent::MissedOpportunityCandidate {
-            event_id: "missed".into(),
-            observed_at_ms: 1,
-            symbol: "LINK-USDT".into(),
-            strategy: "live-momentum".into(),
-            profile_id: "active-profile".into(),
-            parameters: BTreeMap::new(),
-            direction: "bullish".into(),
-            strength: 0.5,
-            score: 0.5,
-            learning_context: "long:trend:LINK-USDT:live-momentum".into(),
-        };
-        let registrations = [registration];
-        assert_eq!(
-            next_profile_registration_for_feedback(&registrations, Some(&missed))
-                .unwrap()
-                .profile
-                .profile_id,
-            "active-profile"
-        );
-    }
-
-    #[test]
-    fn trade_outcomes_bypass_missed_opportunities_at_the_feedback_queue_head() {
-        let missed = FeedbackEvent::MissedOpportunityCandidate {
-            event_id: "missed".into(),
-            observed_at_ms: 1,
-            symbol: "BTC-USDT".into(),
-            strategy: "live-momentum".into(),
-            profile_id: "missed-profile".into(),
-            parameters: BTreeMap::new(),
-            direction: "bullish".into(),
-            strength: 0.5,
-            score: 0.5,
-            learning_context: "long:trend:BTC-USDT:live-momentum".into(),
-        };
-        let trade = FeedbackEvent::TradeOutcome {
-            event_id: "trade".into(),
-            schema_version: None,
-            trade_id: None,
-            opportunity_id: None,
-            episode_id: None,
-            profile_hash: None,
-            profile_version: None,
-            execution_mode: None,
-            entry_policy: None,
-            source: None,
-            entry_profile_id: None,
-            observed_at_ms: 2,
-            learning_context: None,
-            symbol: "BTC-USDT".into(),
-            strategy: "live-momentum".into(),
-            profile_id: "trade-profile".into(),
-            parameters: BTreeMap::new(),
-            specs: vec![],
-            scout: false,
-            realized_pnl_usd: 1.0,
-            net_return_percent: 0.1,
-            threshold_observations: vec![],
-            replay_context: None,
-        };
-
-        assert!(matches!(
-            next_feedback_event(&[missed.clone(), trade.clone()], false),
-            Some(FeedbackEvent::TradeOutcome { .. })
-        ));
-        assert!(matches!(
-            next_feedback_event(&[missed.clone(), trade.clone()], true),
-            Some(FeedbackEvent::MissedOpportunityCandidate { .. })
-        ));
-        assert!(matches!(
-            next_feedback_event(&[missed.clone()], true),
-            Some(FeedbackEvent::MissedOpportunityCandidate { .. })
-        ));
-        let mut later_missed = missed.clone();
-        if let FeedbackEvent::MissedOpportunityCandidate { event_id, .. } = &mut later_missed {
-            *event_id = "missed-later".into();
-        }
-        let mut feedback = vec![missed.clone(), trade.clone(), later_missed];
-        assert_eq!(
-            feedback_event_id(next_feedback_event(&feedback, true).unwrap()),
-            "missed"
-        );
-        assert!(rotate_feedback_event_to_back(&mut feedback, "missed"));
-        assert_eq!(
-            feedback_event_id(next_feedback_event(&feedback, true).unwrap()),
-            "missed-later"
-        );
-        assert!(matches!(
-            next_feedback_event(&feedback, false),
-            Some(FeedbackEvent::TradeOutcome { .. })
-        ));
-        assert!(next_feedback_event(&[], false).is_none());
-    }
-
-    #[test]
     fn queue_lifecycle_stats_count_attempts_acknowledgements_rejections_and_drops() {
         let mut stats = LearningFeedbackQueueStats::default();
         stats.attempts = 3;
@@ -987,17 +681,29 @@ mod strategy_pause_snapshot_tests {
         assert!(!is_permanent_learning_rejection(503));
 
         let mut feedback = vec![
-            FeedbackEvent::MissedOpportunityCandidate {
-                event_id: "bad-missed".into(),
+            FeedbackEvent::ScoutOutcome {
+                event_id: "bad-scout".into(),
                 observed_at_ms: 1,
+                source_insight_event_id: None,
+                learning_context: None,
+                market_regime: None,
                 symbol: "BTC-USDT".into(),
                 strategy: "live-momentum".into(),
+                source_profile_id: None,
+                source_profile_version: None,
+                horizon_seconds: None,
                 profile_id: "profile".into(),
                 parameters: BTreeMap::new(),
-                direction: "bullish".into(),
-                strength: 0.5,
-                score: 0.5,
-                learning_context: "long:trend:BTC-USDT:live-momentum".into(),
+                baseline_parameters: BTreeMap::new(),
+                comparison: strategy::ScoutComparisonMetadata::Independent,
+                specs: vec![],
+                net_return_percent: 0.0,
+                structure_attribution: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
+                executable_arm_evidence: None,
             },
             FeedbackEvent::TradeOutcome {
                 event_id: "trade-outcome".into(),
@@ -1032,1084 +738,8 @@ mod strategy_pause_snapshot_tests {
             &mut feedback,
             "trade-outcome"
         ));
-        assert_eq!(feedback_event_id(&feedback[0]), "bad-missed");
+        assert_eq!(feedback_event_id(&feedback[0]), "bad-scout");
         assert_eq!(feedback_event_id(&feedback[1]), "trade-outcome");
-    }
-
-    #[test]
-    fn missed_opportunity_retention_evicts_oldest_missed_without_evicting_outcomes() {
-        let missed = |id: String| FeedbackEvent::MissedOpportunityCandidate {
-            event_id: id.clone(),
-            observed_at_ms: 1,
-            symbol: "BTC-USDT".into(),
-            strategy: "live-momentum".into(),
-            profile_id: "profile".into(),
-            parameters: BTreeMap::new(),
-            direction: "bullish".into(),
-            strength: 0.5,
-            score: 0.5,
-            learning_context: format!("long:trend:BTC-USDT:live-momentum:{id}"),
-        };
-        let mut outbox = (0..FEEDBACK_OUTBOX_CAPACITY)
-            .map(|index| missed(format!("missed-{index}")))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            enqueue_missed_opportunity_feedback(&mut outbox, missed("newest".into())),
-            MissedFeedbackEnqueueResult::EvictedOldestMissed
-        );
-        assert_eq!(outbox.len(), FEEDBACK_OUTBOX_CAPACITY);
-        assert!(
-            !outbox
-                .iter()
-                .any(|event| feedback_event_id(event) == "missed-0")
-        );
-        assert!(
-            outbox
-                .iter()
-                .any(|event| feedback_event_id(event) == "newest")
-        );
-
-        outbox.clear();
-        outbox.resize_with(FEEDBACK_OUTBOX_CAPACITY, || FeedbackEvent::TradeOutcome {
-            event_id: "trade".into(),
-            schema_version: None,
-            trade_id: None,
-            opportunity_id: None,
-            episode_id: None,
-            profile_hash: None,
-            profile_version: None,
-            execution_mode: None,
-            entry_policy: None,
-            source: None,
-            entry_profile_id: None,
-            observed_at_ms: 1,
-            learning_context: None,
-            symbol: "BTC-USDT".into(),
-            strategy: "live-momentum".into(),
-            profile_id: "profile".into(),
-            parameters: BTreeMap::new(),
-            specs: vec![],
-            scout: false,
-            realized_pnl_usd: 1.0,
-            net_return_percent: 0.1,
-            threshold_observations: vec![],
-            replay_context: None,
-        });
-        assert_eq!(
-            enqueue_missed_opportunity_feedback(&mut outbox, missed("cannot-fit".into())),
-            MissedFeedbackEnqueueResult::DroppedOutcomeCapacity
-        );
-        assert_eq!(outbox.len(), FEEDBACK_OUTBOX_CAPACITY);
-        assert!(
-            outbox
-                .iter()
-                .all(|event| matches!(event, FeedbackEvent::TradeOutcome { .. }))
-        );
-    }
-}
-
-pub fn router() -> Router {
-    router_with_socket().0
-}
-
-fn spawn_decision_audit_worker(
-    decision_queue: AuditQueue,
-    decision_health: Arc<AtomicU64>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        const MAX_BATCH_EVENTS: usize = 128;
-        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_BATCH_WAIT: Duration = Duration::from_millis(2);
-        const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-        let mut watermark_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + WATERMARK_INTERVAL,
-            WATERMARK_INTERVAL,
-        );
-        let watermark_in_flight = Arc::new(AtomicBool::new(false));
-        loop {
-            tokio::select! {
-                first = decision_queue.recv() => {
-                    let payloads = decision_queue.collect_batch(
-                        first,
-                        MAX_BATCH_EVENTS,
-                        MAX_BATCH_BYTES,
-                        MAX_BATCH_WAIT,
-                    ).await;
-                    let estimated_bytes = payloads.iter().fold(0usize, |total, payload| {
-                        total.saturating_add(estimate_json_value_bytes(payload))
-                    });
-                    store_auto_trader_audit_batch_until_saved(&payloads, &decision_health, 1).await;
-                    decision_queue.acknowledge_in_flight(payloads.len(), estimated_bytes);
-                    if decision_queue.depth() == 0 {
-                        decision_health.fetch_or(1, Ordering::Relaxed);
-                    }
-                }
-                _ = watermark_interval.tick() => {
-                    if !watermark_in_flight.swap(true, Ordering::AcqRel) {
-                        let observed_at_ms = current_epoch_ms();
-                        let watermark = decision_queue.loss_watermark(observed_at_ms);
-                        let payload = decision_audit_queue_loss_watermark_payload(
-                            watermark,
-                            observed_at_ms,
-                        );
-                        let in_flight = Arc::clone(&watermark_in_flight);
-                        tokio::spawn(async move {
-                            let _ = store_auto_trader_audit(&payload).await;
-                            in_flight.store(false, Ordering::Release);
-                        });
-                    }
-                }
-            }
-        }
-    })
-}
-
-pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
-    let base_state_file_path = base_settings_path();
-    let state_file_path = settings_path();
-    let settings_path = settings_database_path(&state_file_path);
-    let database_state = load_settings_for_active_paper_epoch(
-        &base_state_file_path,
-        &state_file_path,
-    )
-    .unwrap_or_else(|error| {
-        panic!(
-            "Could not initialize AutoTrader paper account epoch at {}: {error:#}",
-            settings_path.display()
-        )
-    });
-    let mut settings = database_state.unwrap_or_default();
-    migrate_closed_trade_metrics(&mut settings);
-    // The previous release defaulted this new cap to three, which can strand existing books above the cap.
-    if settings.max_open_positions == 3 {
-        settings.max_open_positions = default_max_open_positions();
-    }
-    for (symbol, position) in settings.positions.iter_mut() {
-        if position.trade_id.is_none() {
-            position.trade_id = position.entry_decision_id.clone();
-        }
-        if position.quantity.abs() > 1e-12 && position.strategy.is_none() {
-            position.strategy = strategy_from_entry_context(&position.entry_context);
-        }
-        if position.quantity.abs() > 1e-12
-            && position.entries > settings.max_entries_per_auto_position
-        {
-            let expected_strategy = position.strategy.as_deref();
-            let actual_entry_count = settings
-                .orders
-                .iter()
-                .filter(|order| {
-                    order.symbol == *symbol
-                        && matches!(order.purpose.as_str(), "signal" | "scout")
-                        && order.filled_quantity > 1e-12
-                })
-                .filter(|order| match expected_strategy {
-                    Some(strategy) => order.strategy.as_deref() == Some(strategy),
-                    None => order.strategy.as_deref().is_none_or(|strategy| {
-                        strategy == "generic-insight-signals" || strategy == "unattributed"
-                    }),
-                })
-                .filter_map(|order| order.decision_id.as_ref())
-                .collect::<BTreeSet<_>>()
-                .len();
-            position.entries = actual_entry_count
-                .max(1)
-                .min(settings.max_entries_per_auto_position as usize)
-                as u32;
-        } else if position.quantity.abs() > 1e-12 && position.entries == 0 {
-            position.entries = 1;
-        }
-    }
-    let legacy_positions = settings
-        .positions
-        .iter()
-        .filter(|(_, position)| position.quantity.abs() > 1e-12)
-        .map(|(symbol, position)| (symbol.clone(), position.clone()))
-        .collect::<Vec<_>>();
-    for (symbol, position) in legacy_positions {
-        let strategy = position
-            .strategy
-            .clone()
-            .unwrap_or_else(|| "unattributed".into());
-        let lots = settings
-            .strategy_positions
-            .entry(symbol.clone())
-            .or_default();
-        if lots.is_empty() {
-            lots.insert(strategy, position.clone());
-        }
-        let mut entries_by_category = BTreeMap::<String, u32>::new();
-        for (strategy, lot) in lots.iter() {
-            let category = strategy_category_key(strategy_category(Some(strategy)));
-            *entries_by_category.entry(category.to_owned()).or_default() += lot.entries;
-        }
-        if let Some(aggregate) = settings.positions.get_mut(&symbol) {
-            aggregate.entries_by_category = entries_by_category;
-        }
-    }
-    for lots in settings.strategy_positions.values_mut() {
-        for position in lots.values_mut() {
-            if position.trade_id.is_none() {
-                position.trade_id = position.entry_decision_id.clone();
-            }
-        }
-    }
-    let strategy_by_symbol = settings
-        .positions
-        .iter()
-        .filter_map(|(symbol, position)| {
-            position
-                .strategy
-                .as_ref()
-                .map(|strategy| (symbol.clone(), strategy.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    for order in &mut settings.orders {
-        if order.purpose == "stop-loss"
-            && order.strategy.as_deref() == Some("generic-insight-signals")
-        {
-            if let Some(strategy) = strategy_by_symbol.get(&order.symbol) {
-                order.strategy = Some(strategy.clone());
-            }
-        }
-    }
-    let initial_settings_snapshot_committed = match persist_settings(&settings_path, &settings) {
-        Ok(()) => true,
-        Err(error) => {
-            crate::service_log!(
-                "ERROR",
-                "Could not persist AutoTrader SQLite state: {}",
-                error.1
-            );
-            false
-        }
-    };
-    settings.used_notional_today = allocated_notional(&settings);
-    if settings.utc_day != utc_day() {
-        settings.utc_day = utc_day();
-    }
-    let enabled = std::env::var("AUTO_TRADER_ENABLED")
-        .map(|value| value == "true")
-        .unwrap_or(settings.enabled);
-    settings.enabled = enabled;
-    let durable_feedback_event_ids = feedback_event_ids_after_committed_startup_snapshot(
-        &settings,
-        initial_settings_snapshot_committed,
-    );
-    let audit_tx = AuditQueue::new(
-        DECISION_AUDIT_QUEUE_CAPACITY,
-        DECISION_AUDIT_QUEUE_MAX_BYTES,
-    );
-    let execution_audit_tx = AuditQueue::new(
-        EXECUTION_AUDIT_QUEUE_CAPACITY,
-        EXECUTION_AUDIT_QUEUE_MAX_BYTES,
-    );
-    let audit_health = Arc::new(AtomicU64::new(3));
-    let audit_failure_latched = Arc::new(AtomicBool::new(false));
-    let execution_queue = execution_audit_tx.clone();
-    let execution_health = Arc::clone(&audit_health);
-    tokio::spawn(async move {
-        loop {
-            let payload = execution_queue.recv().await;
-            let estimated_bytes = estimate_json_value_bytes(&payload);
-            store_execution_audit_until_saved(&payload, &execution_health, 2).await;
-            execution_queue.acknowledge_in_flight(1, estimated_bytes);
-            if execution_queue.depth() == 0 {
-                execution_health.fetch_or(2, Ordering::Relaxed);
-            }
-        }
-    });
-    let decision_queue = audit_tx.clone();
-    let decision_health = Arc::clone(&audit_health);
-    let _decision_audit_worker = spawn_decision_audit_worker(decision_queue, decision_health);
-    let carry_legacy_path = std::env::var_os("POSITIONS_FILE")
-        .map(PathBuf::from)
-        .and_then(|path| {
-            path.parent()
-                .map(|parent| parent.join("auto_trader_state.dated_carry.json"))
-        })
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| dated_carry_legacy_path(&state_file_path));
-    let carry_database_book = read_dated_carry_database(&settings_path)
-        .unwrap_or_else(|error| panic!("Could not read AutoTrader dated-carry state: {error}"));
-    let carry_book = match carry_database_book {
-        Some(book) => book,
-        None => {
-            let legacy_bytes = std::fs::read(&carry_legacy_path).ok();
-            let legacy = legacy_bytes
-                .as_deref()
-                .and_then(|bytes| serde_json::from_slice::<DatedCarryBook>(&bytes).ok());
-            let was_migrated = legacy.is_some();
-            let book = legacy.unwrap_or_default();
-            if legacy_bytes.is_some() || !carry_legacy_path.exists() {
-                persist_dated_carry_book(&settings_path, &book).unwrap_or_else(|error| {
-                    panic!("Could not migrate dated-carry state to SQLite: {error}")
-                });
-                if was_migrated {
-                    let _ = std::fs::remove_file(&carry_legacy_path);
-                }
-            }
-            book
-        }
-    };
-    reconcile_dated_carry_capital(&mut settings, &carry_book).unwrap_or_else(|error| {
-        panic!("Could not reconcile dated-carry capital before startup: {error}")
-    });
-    persist_settings(&state_file_path, &settings).unwrap_or_else(|(_, error)| {
-        panic!("Could not persist dated-carry capital reconciliation: {error}")
-    });
-    let (state_updates, _) = tokio::sync::broadcast::channel(64);
-    let (live_profile_updates, _) = tokio::sync::broadcast::channel(16);
-    let persisted_entry_diagnostic_history = settings.entry_diagnostic_history.clone();
-    let state = AutoTraderState {
-        #[cfg(any(feature = "benchmark-support", test))]
-        benchmark_clock: None,
-        #[cfg(test)]
-        test_position_management_endpoint: None,
-        #[cfg(test)]
-        test_paper_exchange_endpoint: None,
-        latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
-        strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
-        latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
-        latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
-        seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
-        enabled: Arc::new(AtomicBool::new(enabled)),
-        entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
-        settings: Arc::new(Mutex::new(settings)),
-        activity_snapshot: Arc::new(Mutex::new(None)),
-        activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
-        activity_snapshot_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
-        activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
-        activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
-        activity_snapshot_last_error: Arc::new(Mutex::new(None)),
-        settings_persist_notify: Arc::new(Notify::new()),
-        settings_persist_write_lock: Arc::new(Mutex::new(())),
-        entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
-            None,
-        )),
-        learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
-        running_excursion_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
-        settings_persist_revision: Arc::new(AtomicU64::new(0)),
-        settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
-        settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
-        settings_persist_batch_notify: Arc::new(Notify::new()),
-        durable_entry_reservation_batch: Arc::new(Mutex::new(Vec::new())),
-        durable_entry_reservation_batch_scheduled: Arc::new(AtomicBool::new(false)),
-        durable_feedback_event_ids: Arc::new(Mutex::new(durable_feedback_event_ids)),
-        state_updates,
-        live_profile_updates,
-        settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        latest_missed_opportunity_bands: Arc::new(Mutex::new(Arc::new(Vec::new()))),
-        latest_execution_parameters: Arc::new(Mutex::new(None)),
-        capital_allocation_snapshot: Arc::new(Mutex::new(CapitalAllocationSnapshot::default())),
-        cycle_lock: Arc::new(Mutex::new(())),
-        pending_daily_signals: Arc::new(Mutex::new(BTreeMap::new())),
-        daily_signal_notify: Arc::new(Notify::new()),
-        pending_live_signals: Arc::new(Mutex::new(BTreeMap::new())),
-        live_signal_notify: Arc::new(Notify::new()),
-        audit_tx,
-        execution_audit_tx,
-        audit_health,
-        audit_failure_latched,
-        gap_summary: Arc::new(std::sync::Mutex::new(
-            GapSummary::with_entry_diagnostic_history(persisted_entry_diagnostic_history),
-        )),
-        stale_signal_candidates_total: Arc::new(AtomicU64::new(0)),
-        stale_signal_cycles_total: Arc::new(AtomicU64::new(0)),
-        insight_processing_ms: Arc::new(Mutex::new(Vec::new())),
-        cycle_lock_wait_ms: Arc::new(Mutex::new(BTreeMap::new())),
-        cycle_lock_hold_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        cycle_lock_scope_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        settings_path: settings_path.clone(),
-        dated_carry: Arc::new(Mutex::new(carry_book)),
-        dated_carry_work_lock: Arc::new(Mutex::new(())),
-        dated_carry_path: settings_path.clone(),
-    };
-    start_settings_persistence_worker(&state);
-    start_activity_snapshot_worker(&state);
-    start_learning_feedback_worker(&state);
-    start_post_exit_observation_worker(&state);
-    let carry_sync_book = state.dated_carry.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(30));
-        loop {
-            ticker.tick().await;
-            let book = carry_sync_book.lock().await.clone();
-            if let Err(error) = sync_dated_carry_ledger(&book).await {
-                crate::service_log!("WARN", "Dated-carry position-manager sync failed: {error}");
-            }
-        }
-    });
-    let rates_worker_state = state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = refresh_usd_rates(&rates_worker_state).await {
-                crate::service_log!(
-                    "WARN",
-                    "USD allocation rates refresh failed; using cached rates: {}",
-                    error.1
-                );
-            }
-        }
-    });
-
-    let signal_worker_state = state.clone();
-    tokio::spawn(async move {
-        let mut prefer_daily = true;
-        // Let the keyed queues absorb a short burst, then merge the freshest
-        // reports into bounded dashboards before evaluating them. A small
-        // number of these coalesced cycles can run in parallel; this avoids
-        // repeating whole-dashboard work for every individual report.
-        let cycle_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIGNAL_CYCLES));
-        loop {
-            let daily_notification = signal_worker_state.daily_signal_notify.notified();
-            let live_notification = signal_worker_state.live_signal_notify.notified();
-            tokio::pin!(daily_notification);
-            tokio::pin!(live_notification);
-
-            let stale_live_candidates = {
-                let mut queue = signal_worker_state.pending_live_signals.lock().await;
-                discard_expired_live_signal_dashboards(&mut queue, current_time_ms())
-            };
-            if stale_live_candidates > 0 {
-                signal_worker_state
-                    .stale_signal_candidates_total
-                    .fetch_add(stale_live_candidates as u64, Ordering::Relaxed);
-            }
-            let has_pending = {
-                !signal_worker_state
-                    .pending_daily_signals
-                    .lock()
-                    .await
-                    .is_empty()
-                    || !signal_worker_state
-                        .pending_live_signals
-                        .lock()
-                        .await
-                        .is_empty()
-            };
-            if has_pending {
-                // Wait for a cycle slot before removing a dashboard from the
-                // coalescing queues. Otherwise a stale snapshot can sit outside
-                // the queues while waiting, even as newer reports replace it.
-                let Ok(permit) = Arc::clone(&cycle_slots).acquire_owned().await else {
-                    continue;
-                };
-                tokio::time::sleep(SIGNAL_BATCH_COALESCE_WINDOW).await;
-                // The queue may age while this task waits for a slot. Check it
-                // again after coalescing, immediately before dequeue.
-                let stale_live_candidates = {
-                    let mut queue = signal_worker_state.pending_live_signals.lock().await;
-                    discard_expired_live_signal_dashboards(&mut queue, current_time_ms())
-                };
-                if stale_live_candidates > 0 {
-                    signal_worker_state
-                        .stale_signal_candidates_total
-                        .fetch_add(stale_live_candidates as u64, Ordering::Relaxed);
-                }
-                let pending = if prefer_daily {
-                    let daily = {
-                        let mut queue = signal_worker_state.pending_daily_signals.lock().await;
-                        take_next_pending_signal_batch(&mut queue, MAX_SIGNAL_DASHBOARDS_PER_CYCLE)
-                    };
-                    if let Some(dashboard) = daily {
-                        Some((PendingSignalKind::Daily, dashboard))
-                    } else {
-                        let live = {
-                            let mut queue = signal_worker_state.pending_live_signals.lock().await;
-                            take_next_pending_signal_batch(
-                                &mut queue,
-                                MAX_SIGNAL_DASHBOARDS_PER_CYCLE,
-                            )
-                        };
-                        live.map(|dashboard| (PendingSignalKind::Live, dashboard))
-                    }
-                } else {
-                    let live = {
-                        let mut queue = signal_worker_state.pending_live_signals.lock().await;
-                        take_next_pending_signal_batch(&mut queue, MAX_SIGNAL_DASHBOARDS_PER_CYCLE)
-                    };
-                    if let Some(dashboard) = live {
-                        Some((PendingSignalKind::Live, dashboard))
-                    } else {
-                        let daily = {
-                            let mut queue = signal_worker_state.pending_daily_signals.lock().await;
-                            take_next_pending_signal_batch(
-                                &mut queue,
-                                MAX_SIGNAL_DASHBOARDS_PER_CYCLE,
-                            )
-                        };
-                        daily.map(|dashboard| (PendingSignalKind::Daily, dashboard))
-                    }
-                };
-
-                if let Some((kind, dashboard)) = pending {
-                    prefer_daily = kind == PendingSignalKind::Live;
-                    let enabled = {
-                        let settings = signal_worker_state.settings.lock().await;
-                        signal_worker_state.enabled.load(Ordering::Relaxed)
-                            && match kind {
-                                PendingSignalKind::Daily => {
-                                    settings.strategies.iter().any(|strategy| {
-                                        !strategy.is_live_insight() && !strategy.is_dated_carry()
-                                    })
-                                }
-                                PendingSignalKind::Live => {
-                                    settings.signal_strategies_enabled
-                                        || settings
-                                            .strategies
-                                            .iter()
-                                            .any(|strategy| !strategy.is_dated_carry())
-                                }
-                            }
-                    };
-                    if enabled {
-                        let worker = match kind {
-                            PendingSignalKind::Daily => "Daily strategy",
-                            PendingSignalKind::Live => "Live insight",
-                        };
-                        let state = signal_worker_state.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Err(error) = run_cycle(&state, dashboard).await {
-                                crate::service_log!("ERROR", "{worker} cycle failed: {}", error.1);
-                            }
-                        });
-                    }
-                } else {
-                    drop(permit);
-                }
-            } else {
-                tokio::select! {
-                    _ = &mut daily_notification => {},
-                    _ = &mut live_notification => {},
-                }
-            }
-        }
-    });
-
-    let position_worker_state = state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(5));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if position_worker_state.enabled.load(Ordering::Relaxed) {
-                if let Err(error) = run_position_maintenance(&position_worker_state).await {
-                    crate::service_log!(
-                        "ERROR",
-                        "Auto trader position maintenance failed: {}",
-                        error.1
-                    );
-                }
-            }
-        }
-    });
-
-    let hedge_worker_state = state.clone();
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if hedge_worker_state.enabled.load(Ordering::Relaxed) {
-                if let Err(error) = run_hedge_evaluation(&hedge_worker_state).await {
-                    crate::service_log!(
-                        "ERROR",
-                        "Auto trader hedge evaluation failed: {}",
-                        error.1
-                    );
-                }
-            }
-        }
-    });
-    let socket_api = AutoTraderSocketApi {
-        state: state.clone(),
-    };
-    let router = Router::new()
-        .route("/positions/auto-trader", get(get_status).put(set_enabled))
-        .route(
-            "/positions/auto-trader/entry-pause",
-            axum::routing::put(set_entries_paused),
-        )
-        .route(
-            "/positions/auto-trader/dated-carry",
-            get(get_dated_carry)
-                .put(update_dated_carry)
-                .post(close_dated_carry),
-        )
-        .route(
-            "/positions/auto-trader/parameters",
-            get(get_decision_parameters),
-        )
-        .route(
-            "/positions/auto-trader/parameters/v1",
-            get(get_compact_decision_parameters),
-        )
-        .route(
-            "/positions/auto-trader/parameters/scout-variants",
-            get(get_scout_parameter_variants),
-        )
-        .route(
-            "/internal/strategy/daily-scan-parameters",
-            get(get_daily_strategy_parameters),
-        )
-        .route(
-            "/internal/scout-execution-assignment",
-            axum::routing::post(post_scout_execution_assignment),
-        )
-        .route(
-            "/internal/strategy/daily-diagnostics",
-            axum::routing::post(update_daily_strategy_diagnostics),
-        )
-        .route(
-            "/positions/auto-trader/missed-opportunity-bands",
-            get(get_missed_opportunity_bands),
-        )
-        .route(
-            "/positions/auto-trader/settings",
-            axum::routing::put(update_settings),
-        )
-        .route("/positions/auto-trader/activity", get(get_activity))
-        .route("/internal/monitoring-metrics", get(get_monitoring_metrics))
-        .route(
-            "/internal/strategy/open-position-counts",
-            get(get_strategy_open_position_counts),
-        )
-        .route(
-            "/positions/auto-trader/learning-summary",
-            get(get_learning_summary),
-        )
-        .route(
-            "/internal/learning-feedback-queues",
-            get(get_learning_feedback_queue_status),
-        )
-        .with_state(state);
-    (router, socket_api)
-}
-
-async fn post_scout_execution_assignment(
-    State(state): State<AutoTraderState>,
-    Json(assignment): Json<ScoutExecutionAssignment>,
-) -> Result<Json<ScoutExecutionAssignmentReceipt>, (StatusCode, String)> {
-    submit_scout_execution_assignment(&state, assignment)
-        .await
-        .map(Json)
-}
-
-/// Bind the production assignment handler to an injected durable state for
-/// composed offline integration tests. Production continues to register the
-/// same handler on its full service router above.
-#[cfg(test)]
-pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router {
-    Router::new()
-        .route(
-            "/internal/scout-execution-assignment",
-            axum::routing::post(post_scout_execution_assignment),
-        )
-        .with_state(state)
-}
-
-async fn get_learning_summary(
-    State(state): State<AutoTraderState>,
-) -> axum::Json<serde_json::Value> {
-    let settings = state.settings.lock().await;
-    let mut summaries = BTreeMap::<String, (usize, usize, usize, usize, f64)>::new();
-    for profile in settings.learned_profiles.values() {
-        let totals = summaries.entry(profile.strategy.clone()).or_default();
-        totals.0 = totals.0.saturating_add(profile.learning_samples);
-        totals.1 = totals.1.saturating_add(profile.positive_samples);
-        if let Some(evidence) = settings
-            .learned_walk_forward_evidence
-            .get(&profile.profile_id)
-        {
-            totals.2 = totals.2.saturating_add(evidence.sample_count);
-            totals.3 = totals.3.saturating_add(
-                (evidence.positive_net_rate.unwrap_or_default() * evidence.sample_count as f64)
-                    .round() as usize,
-            );
-            totals.4 += evidence.average_net_return_percent.unwrap_or_default()
-                * evidence.sample_count as f64;
-        }
-    }
-    axum::Json(serde_json::Value::Array(
-        summaries
-            .into_iter()
-            .map(|(strategy, (samples, positive, scout_samples, scout_positive, scout_net))| {
-                serde_json::json!({
-                    "strategy": strategy,
-                    "learning_samples": samples,
-                    "positive_rate": (samples > 0).then_some(positive as f64 / samples as f64),
-                    "scout_outcome_samples": scout_samples,
-                    "scout_positive_rate": (scout_samples > 0).then_some(scout_positive as f64 / scout_samples as f64),
-                    "scout_average_net_return_percent": (scout_samples > 0).then_some(scout_net / scout_samples as f64),
-                })
-            })
-            .collect(),
-    ))
-}
-
-async fn get_learning_feedback_queue_status(
-    State(state): State<AutoTraderState>,
-) -> axum::Json<serde_json::Value> {
-    let settings = state.settings.lock().await;
-    let now_ms = current_time_ms();
-    let ages = |class: &str| {
-        settings
-            .feedback_outbox
-            .iter()
-            .filter_map(|event| {
-                let event_class = match event {
-                    FeedbackEvent::MissedOpportunityCandidate { .. } => "missed_opportunity",
-                    FeedbackEvent::ScoutOutcome { .. } => "scout_outcome",
-                    FeedbackEvent::TradeOutcome { .. } => "trade_outcome",
-                };
-                if (class == "trade_and_scout" && event_class == "missed_opportunity")
-                    || (class != "trade_and_scout" && class != event_class)
-                {
-                    return None;
-                }
-                let observed_at = match event {
-                    FeedbackEvent::MissedOpportunityCandidate { observed_at_ms, .. }
-                    | FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
-                    | FeedbackEvent::TradeOutcome { observed_at_ms, .. } => *observed_at_ms,
-                };
-                Some(now_ms.saturating_sub(observed_at))
-            })
-            .max()
-    };
-    let execution_oldest_age_ms = settings
-        .execution_feedback_outbox
-        .iter()
-        .map(|event| now_ms.saturating_sub(event.observed_at_ms))
-        .max();
-    axum::Json(serde_json::json!({
-        "feedback_capacity": FEEDBACK_OUTBOX_CAPACITY,
-        "feedback_depth": settings.feedback_outbox.len(),
-        "trade_and_scout_depth": settings.feedback_outbox.iter().filter(|event| !matches!(event, FeedbackEvent::MissedOpportunityCandidate { .. })).count(),
-        "trade_and_scout_oldest_age_ms": ages("trade_and_scout"),
-        "trade_outcome_depth": settings.feedback_outbox.iter().filter(|event| matches!(event, FeedbackEvent::TradeOutcome { .. })).count(),
-        "trade_outcome_oldest_age_ms": ages("trade_outcome"),
-        "scout_outcome_depth": settings.feedback_outbox.iter().filter(|event| matches!(event, FeedbackEvent::ScoutOutcome { .. })).count(),
-        "scout_outcome_oldest_age_ms": ages("scout_outcome"),
-        "missed_opportunity_depth": settings.feedback_outbox.iter().filter(|event| matches!(event, FeedbackEvent::MissedOpportunityCandidate { .. })).count(),
-        "missed_opportunity_oldest_age_ms": ages("missed_opportunity"),
-        "execution_depth": settings.execution_feedback_outbox.len(),
-        "execution_oldest_age_ms": execution_oldest_age_ms,
-        "profile_registration_depth": settings.profile_registration_outbox.len(),
-        "profile_registration_oldest_age_ms": settings.profile_registration_outbox.iter().filter_map(|item| settings.profile_registration_enqueued_at_ms.get(&item.profile.profile_id)).map(|queued_at| now_ms.saturating_sub(*queued_at)).max(),
-        "profile_registration_missing_enqueue_time_count": settings.profile_registration_outbox.iter().filter(|item| !settings.profile_registration_enqueued_at_ms.contains_key(&item.profile.profile_id)).count(),
-        "lifecycle": settings.learning_feedback_stats.clone(),
-    }))
-}
-
-enum FeedbackDeliveryResult {
-    Acknowledged,
-    Rejected { status: u16, reason: String },
-    TransientError { reason: String },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum FeedbackDeliveryOutcome {
-    Acknowledged,
-    PermanentRejection { status: u16, reason: String },
-    Retained,
-}
-
-fn is_permanent_learning_rejection(status: u16) -> bool {
-    matches!(status, 400 | 413 | 422)
-}
-
-const MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS: u64 = 60_000;
-
-fn missed_opportunity_capacity_retry_deferred(settings: &Settings, now_ms: u64) -> bool {
-    settings
-        .learning_feedback_stats
-        .get("missed_opportunity")
-        .is_some_and(|stats| {
-            stats
-                .latest_reason
-                .as_deref()
-                .is_some_and(|reason| {
-                    reason.contains("HTTP 503:")
-                        && reason.contains("Learning missed-opportunity queue is full")
-                })
-                && stats.latest_reason_at_ms.is_some_and(|last| {
-                    now_ms.saturating_sub(last) < MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS
-                })
-        })
-}
-
-fn bounded_feedback_reason(reason: String) -> String {
-    reason.chars().take(512).collect()
-}
-
-fn apply_feedback_delivery_stats(
-    stats: &mut LearningFeedbackQueueStats,
-    result: FeedbackDeliveryResult,
-    now_ms: u64,
-) {
-    match result {
-        FeedbackDeliveryResult::Acknowledged => {
-            stats.acknowledged = stats.acknowledged.saturating_add(1);
-        }
-        FeedbackDeliveryResult::Rejected { status, reason } => {
-            stats.rejected = stats.rejected.saturating_add(1);
-            stats.latest_reason = Some(bounded_feedback_reason(format!("HTTP {status}: {reason}")));
-            stats.latest_reason_at_ms = Some(now_ms);
-        }
-        FeedbackDeliveryResult::TransientError { reason } => {
-            stats.transient_errors = stats.transient_errors.saturating_add(1);
-            stats.latest_reason = Some(bounded_feedback_reason(reason));
-            stats.latest_reason_at_ms = Some(now_ms);
-        }
-    }
-}
-
-async fn record_feedback_attempt(state: &AutoTraderState, class: &str) {
-    let mut settings = state.settings.lock().await;
-    let stats = settings
-        .learning_feedback_stats
-        .entry(class.to_owned())
-        .or_default();
-    stats.attempts = stats.attempts.saturating_add(1);
-    stats.last_attempt_at_ms = Some(current_time_ms());
-    drop(settings);
-    request_feedback_stats_persist_if_due(state);
-}
-
-async fn record_feedback_delivery(
-    state: &AutoTraderState,
-    class: &str,
-    result: FeedbackDeliveryResult,
-) {
-    let mut settings = state.settings.lock().await;
-    let stats = settings
-        .learning_feedback_stats
-        .entry(class.to_owned())
-        .or_default();
-    apply_feedback_delivery_stats(stats, result, current_time_ms());
-    drop(settings);
-    request_feedback_stats_persist_if_due(state);
-}
-
-async fn record_feedback_terminal_drop(
-    state: &AutoTraderState,
-    class: &str,
-    reason: &str,
-    drop_kind: FeedbackTerminalDropKind,
-) {
-    let mut settings = state.settings.lock().await;
-    let stats = settings
-        .learning_feedback_stats
-        .entry(class.to_owned())
-        .or_default();
-    apply_feedback_terminal_drop_stats(stats, reason, drop_kind, current_time_ms());
-    drop(settings);
-    request_feedback_stats_persist_if_due(state);
-}
-
-const LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
-
-fn feedback_stats_checkpoint_is_due(
-    last_requested: &mut Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> bool {
-    if last_requested
-        .is_some_and(|last| now.duration_since(last) < LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL)
-    {
-        return false;
-    }
-    *last_requested = Some(now);
-    true
-}
-
-fn request_feedback_stats_persist_if_due(state: &AutoTraderState) {
-    let now = std::time::Instant::now();
-    let due = {
-        let mut last_requested = state
-            .learning_feedback_stats_last_checkpoint_requested_at
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        feedback_stats_checkpoint_is_due(&mut last_requested, now)
-    };
-    if due {
-        let _ = request_settings_persist(state);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FeedbackTerminalDropKind {
-    EvictedOldest,
-    OutcomeCapacity,
-    PermanentRejection,
-}
-
-fn apply_feedback_terminal_drop_stats(
-    stats: &mut LearningFeedbackQueueStats,
-    reason: &str,
-    drop_kind: FeedbackTerminalDropKind,
-    now_ms: u64,
-) {
-    stats.terminal_drops = stats.terminal_drops.saturating_add(1);
-    match drop_kind {
-        FeedbackTerminalDropKind::EvictedOldest => {
-            stats.evicted_oldest = stats.evicted_oldest.saturating_add(1);
-        }
-        FeedbackTerminalDropKind::OutcomeCapacity => {
-            stats.outcome_capacity_rejections = stats.outcome_capacity_rejections.saturating_add(1);
-        }
-        FeedbackTerminalDropKind::PermanentRejection => {
-            stats.permanent_rejections = stats.permanent_rejections.saturating_add(1);
-        }
-    }
-    stats.latest_reason = Some(bounded_feedback_reason(reason.to_owned()));
-    stats.latest_reason_at_ms = Some(now_ms);
-}
-
-async fn deliver_learning_payload(
-    state: &AutoTraderState,
-    class: &str,
-    path: &str,
-    payload: serde_json::Value,
-) -> FeedbackDeliveryOutcome {
-    record_feedback_attempt(state, class).await;
-    match crate::service_rpc::learning_request(
-        strategy::ScoutWorkerHttpMethod::Post,
-        path,
-        Some(payload),
-    )
-    .await
-    {
-        Ok(response) if (200..300).contains(&response.status) => {
-            record_feedback_delivery(state, class, FeedbackDeliveryResult::Acknowledged).await;
-            FeedbackDeliveryOutcome::Acknowledged
-        }
-        Ok(response) => {
-            let status = response.status;
-            let reason = response.body.to_string();
-            record_feedback_delivery(
-                state,
-                class,
-                FeedbackDeliveryResult::Rejected {
-                    status,
-                    reason: reason.clone(),
-                },
-            )
-            .await;
-            crate::service_log!(
-                "WARN",
-                "Learning rejected {class} with status {status}: {reason}"
-            );
-            if is_permanent_learning_rejection(status) {
-                FeedbackDeliveryOutcome::PermanentRejection { status, reason }
-            } else {
-                FeedbackDeliveryOutcome::Retained
-            }
-        }
-        Err(error) => {
-            let reason = error.to_string();
-            record_feedback_delivery(
-                state,
-                class,
-                FeedbackDeliveryResult::TransientError {
-                    reason: reason.clone(),
-                },
-            )
-            .await;
-            crate::service_log!("WARN", "Learning delivery for {class} failed: {reason}");
-            FeedbackDeliveryOutcome::Retained
-        }
-    }
-}
-
-fn feedback_event_id(event: &FeedbackEvent) -> &str {
-    match event {
-        FeedbackEvent::ScoutOutcome { event_id, .. }
-        | FeedbackEvent::TradeOutcome { event_id, .. }
-        | FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => event_id,
-    }
-}
-
-fn feedback_event_ids_after_committed_startup_snapshot(
-    settings: &Settings,
-    snapshot_committed: bool,
-) -> BTreeSet<String> {
-    if !snapshot_committed {
-        return BTreeSet::new();
-    }
-    settings
-        .feedback_outbox
-        .iter()
-        .map(feedback_event_id)
-        .filter(|event_id| !event_id.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-async fn ensure_feedback_event_durable(
-    state: &AutoTraderState,
-    event_id: &str,
-) -> Result<bool, (StatusCode, String)> {
-    if state
-        .durable_feedback_event_ids
-        .lock()
-        .await
-        .contains(event_id)
-    {
-        return Ok(false);
-    }
-    request_settings_persist(state)?;
-    persist_settings_snapshot_durable(state).await?;
-    state
-        .durable_feedback_event_ids
-        .lock()
-        .await
-        .insert(event_id.to_owned());
-    Ok(true)
-}
-
-#[cfg(test)]
-mod durable_feedback_event_tests {
-    use super::*;
-
-    #[test]
-    fn capacity_full_missed_feedback_uses_bounded_restart_safe_backoff() {
-        let last_failure = 1_000_000;
-        let mut settings = Settings::default();
-        settings.learning_feedback_stats.insert(
-            "missed_opportunity".to_owned(),
-            LearningFeedbackQueueStats {
-                latest_reason: Some(
-                    "HTTP 503: {\"error\":\"Learning missed-opportunity queue is full\"}"
-                        .to_owned(),
-                ),
-                latest_reason_at_ms: Some(last_failure),
-                ..LearningFeedbackQueueStats::default()
-            },
-        );
-        assert!(missed_opportunity_capacity_retry_deferred(
-            &settings,
-            last_failure + MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS - 1,
-        ));
-        assert!(!missed_opportunity_capacity_retry_deferred(
-            &settings,
-            last_failure + MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS,
-        ));
-
-        settings
-            .learning_feedback_stats
-            .get_mut("missed_opportunity")
-            .unwrap()
-            .latest_reason = Some("HTTP 503: Learning temporarily unavailable".to_owned());
-        assert!(!missed_opportunity_capacity_retry_deferred(
-            &settings,
-            last_failure + 1,
-        ));
     }
 
     #[test]
@@ -2308,19 +938,10 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                     }
                 }
             }
-            if lane == 1 || lane == 3 {
+            if lane == 1 {
                 let event = {
                     let settings = publisher_state.settings.lock().await;
-                    if lane == 3
-                        && missed_opportunity_capacity_retry_deferred(
-                            &settings,
-                            current_time_ms(),
-                        )
-                    {
-                        None
-                    } else {
-                        next_feedback_event(&settings.feedback_outbox, lane == 3).cloned()
-                    }
+                    next_feedback_event(&settings.feedback_outbox).cloned()
                 };
                 if let Some(event) = event {
                     let event_id = feedback_event_id(&event).to_owned();
@@ -2336,7 +957,6 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                         continue;
                     }
                     let class = match &event {
-                        FeedbackEvent::MissedOpportunityCandidate { .. } => "missed_opportunity",
                         FeedbackEvent::ScoutOutcome { .. } => "scout_outcome",
                         FeedbackEvent::TradeOutcome { .. } => "trade_outcome",
                     };
@@ -2369,36 +989,12 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                         }
                         FeedbackDeliveryOutcome::PermanentRejection { status, reason } => {
                             let mut settings = publisher_state.settings.lock().await;
-                            if matches!(&event, FeedbackEvent::MissedOpportunityCandidate { .. }) {
-                                settings
-                                    .feedback_outbox
-                                    .retain(|pending| feedback_event_id(pending) != event_id);
-                                drop(settings);
-                                publisher_state
-                                    .durable_feedback_event_ids
-                                    .lock()
-                                    .await
-                                    .remove(&event_id);
-                                record_feedback_terminal_drop(
-                                    &publisher_state,
-                                    class,
-                                    &format!(
-                                        "permanent HTTP {status} rejection for {event_id}: {reason}"
-                                    ),
-                                    FeedbackTerminalDropKind::PermanentRejection,
-                                )
-                                .await;
-                            } else {
-                                rotate_feedback_event_to_back(
-                                    &mut settings.feedback_outbox,
-                                    &event_id,
-                                );
-                                drop(settings);
-                                request_feedback_stats_persist_if_due(&publisher_state);
-                            }
-                            if matches!(&event, FeedbackEvent::MissedOpportunityCandidate { .. }) {
-                                let _ = request_settings_persist(&publisher_state);
-                            }
+                            rotate_feedback_event_to_back(
+                                &mut settings.feedback_outbox,
+                                &event_id,
+                            );
+                            drop(settings);
+                            request_feedback_stats_persist_if_due(&publisher_state);
                         }
                         FeedbackDeliveryOutcome::Retained => {
                             // A transient 5xx/queue-full response must not pin
@@ -3053,94 +1649,6 @@ async fn receive_strategy_decision(
                 &gate_measurements,
             );
         }
-        if report.decision == strategy::LiveStrategyDecision::Reject
-            && report.strategy.is_live_insight()
-            && strategy::is_autotrader_symbol_allowed(&report.symbol)
-            && matches!(report.signal.direction.as_str(), "bullish" | "bearish")
-            && report.signal.strength.is_finite()
-            && report.signal.score.is_finite()
-        {
-            let parameters = report
-                .signal
-                .strategy_decision
-                .as_ref()
-                .and_then(|decision| decision.get("strategy_parameters"))
-                .and_then(serde_json::Value::as_object)
-                .map(|parameters| {
-                    parameters
-                        .iter()
-                        .filter_map(|(key, value)| value.as_f64().map(|value| (key.clone(), value)))
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .unwrap_or_default();
-            let signal_timestamp_ms = if report.event_time_ms < 1_000_000_000_000 {
-                report.event_time_ms.saturating_mul(1_000)
-            } else {
-                report.event_time_ms
-            };
-            let event_id = format!(
-                "missed:{}:{}:{}:{}",
-                report.symbol,
-                report.strategy.as_str(),
-                report.profile_id,
-                signal_timestamp_ms
-            );
-            let feedback = FeedbackEvent::MissedOpportunityCandidate {
-                event_id: event_id.clone(),
-                observed_at_ms: signal_timestamp_ms,
-                symbol: report.symbol.clone(),
-                strategy: report.strategy.as_str().to_owned(),
-                profile_id: report.profile_id.clone(),
-                parameters,
-                direction: report.signal.direction.clone(),
-                strength: report.signal.strength,
-                score: report.signal.score,
-                learning_context: market_context(&report.signal),
-            };
-            let mut settings = state.settings.lock().await;
-            match enqueue_scheduled_missed_opportunity_feedback(
-                &mut settings,
-                feedback,
-                state.now_ms(),
-            ) {
-                MissedFeedbackEnqueueResult::Queued => {
-                    drop(settings);
-                    let _ = request_settings_persist(&state);
-                }
-                MissedFeedbackEnqueueResult::CoalescedExistingCase => {
-                    drop(settings);
-                    let _ = request_settings_persist(&state);
-                }
-                MissedFeedbackEnqueueResult::EvictedOldestMissed => {
-                    drop(settings);
-                    record_feedback_terminal_drop(
-                        &state,
-                        "missed_opportunity",
-                        "Evicted oldest missed-opportunity candidate at queue capacity",
-                        FeedbackTerminalDropKind::EvictedOldest,
-                    )
-                    .await;
-                    let _ = request_settings_persist(&state);
-                }
-                MissedFeedbackEnqueueResult::DroppedOutcomeCapacity => {
-                    drop(settings);
-                    record_feedback_terminal_drop(
-                        &state,
-                        "missed_opportunity",
-                        "Rejected candidate: feedback outbox is full of trade/scout outcomes",
-                        FeedbackTerminalDropKind::OutcomeCapacity,
-                    )
-                    .await;
-                    crate::service_log!(
-                        "WARN",
-                        "Dropped missed-opportunity feedback {}: feedback outbox is full of trade/scout outcomes",
-                        event_id
-                    );
-                }
-                MissedFeedbackEnqueueResult::Duplicate | MissedFeedbackEnqueueResult::Throttled => {
-                }
-            }
-        }
         return Ok(StatusCode::ACCEPTED);
     }
     if let Some(decision) = report
@@ -3167,7 +1675,6 @@ async fn receive_strategy_decision(
     let daily_strategy = is_independent_daily_strategy(report.strategy.as_str());
     let dashboard = Dashboard {
         best: vec![report.signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
@@ -3994,313 +2501,1293 @@ mod closed_trade_metrics_migration_tests {
 #[cfg(test)]
 mod decision_audit_worker_tests {
     use super::*;
-    use rsocket_rust::prelude::*;
-    use rsocket_rust_transport_websocket::WebsocketServerTransport;
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::Notify;
-
-    struct InsightsEndpointGuard(Option<String>);
-
-    impl InsightsEndpointGuard {
-        fn set(endpoint: String) -> Self {
-            let previous = std::env::var("INSIGHTS_BROWSER_RSOCKET_URL").ok();
-            unsafe { std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", endpoint) };
-            Self(previous)
-        }
-    }
-
-    impl Drop for InsightsEndpointGuard {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(previous) => unsafe {
-                    std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", previous)
-                },
-                None => unsafe { std::env::remove_var("INSIGHTS_BROWSER_RSOCKET_URL") },
-            }
-        }
-    }
-
-    #[derive(Clone)]
-    struct FailingThenRecoveringInsights {
-        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
-        retry_seen: Arc<Notify>,
-        release_retry: Arc<Notify>,
-    }
-
-    #[derive(Clone)]
-    struct RecordingBatchInsights {
-        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
-    }
-
-    #[rsocket_rust::async_trait]
-    impl RSocket for FailingThenRecoveringInsights {
-        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn request_response(
-            &self,
-            payload: Payload,
-        ) -> rsocket_rust::Result<Option<Payload>> {
-            let request: crate::service_rpc::RpcRequest =
-                serde_json::from_slice(payload.data().unwrap())?;
-            let attempt = {
-                let mut requests = self.requests.lock().unwrap();
-                requests.push(request);
-                requests.len()
-            };
-            let status = if attempt == 1 {
-                503
-            } else {
-                self.retry_seen.notify_one();
-                self.release_retry.notified().await;
-                202
-            };
-            let response = crate::service_rpc::RpcResponse {
-                status,
-                body: serde_json::json!({"persisted": status == 202}),
-                headers: Default::default(),
-            };
-            Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response).unwrap())
-                    .build(),
-            ))
-        }
-
-        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn request_channel(
-            &self,
-            _requests: Flux<rsocket_rust::Result<Payload>>,
-        ) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-    }
-
-    #[rsocket_rust::async_trait]
-    impl RSocket for RecordingBatchInsights {
-        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
-            anyhow::bail!("unsupported")
-        }
-
-        async fn request_response(
-            &self,
-            payload: Payload,
-        ) -> rsocket_rust::Result<Option<Payload>> {
-            let request: crate::service_rpc::RpcRequest =
-                serde_json::from_slice(payload.data().unwrap())?;
-            self.requests.lock().unwrap().push(request);
-            let response = crate::service_rpc::RpcResponse {
-                status: 204,
-                body: serde_json::Value::Null,
-                headers: Default::default(),
-            };
-            Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response).unwrap())
-                    .build(),
-            ))
-        }
-
-        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-
-        fn request_channel(
-            &self,
-            _requests: Flux<rsocket_rust::Result<Payload>>,
-        ) -> Flux<rsocket_rust::Result<Payload>> {
-            Box::pin(futures_util::stream::empty())
-        }
-    }
 
     #[tokio::test]
-    async fn decision_queue_recovers_health_only_after_retry_is_durable_and_drained() {
-        let _environment = service_endpoint_environment_lock();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let retry_seen = Arc::new(Notify::new());
-        let release_retry = Arc::new(Notify::new());
-        let responder = FailingThenRecoveringInsights {
-            requests: Arc::clone(&requests),
-            retry_seen: Arc::clone(&retry_seen),
-            release_retry: Arc::clone(&release_retry),
-        };
-        let server = RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(address.to_string()))
-            .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
-            .serve();
-        let server_task = tokio::spawn(server);
-        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-
-        let queue = AuditQueue::new(
-            DECISION_AUDIT_QUEUE_CAPACITY,
-            DECISION_AUDIT_QUEUE_MAX_BYTES,
-        );
-        let health = Arc::new(AtomicU64::new(3));
-        let payloads = (0..3)
-            .map(|index| {
-                serde_json::json!({
-                    "decision_id": format!("decision:v1:worker-retry-{index}"),
-                    "stage": "decision",
-                    "timestamp": 1_800_000_000_000_u64 + index as u64,
-                    "symbol": format!("S{index}-USDT"),
-                    "decision": {"status": "held"}
-                })
-            })
-            .collect::<Vec<_>>();
-        for payload in &payloads {
-            assert_eq!(queue.enqueue(payload.clone()), AuditEnqueueResult::Queued);
+    async fn auto_trader_owns_durable_batched_decision_audits() {
+        const EVENT_COUNT: usize = 256;
+        let database_path = std::env::temp_dir().join(format!(
+            "auto-trader-audit-owner-{}-{}.sqlite", std::process::id(), current_time_ms()
+        ));
+        let queue = AuditQueue::new(512, 4 * 1024 * 1024);
+        let health = Arc::new(AtomicU64::new(1));
+        for index in 0..EVENT_COUNT {
+            let event = serde_json::json!({
+                "record_schema_version": 3,
+                "decision_id": format!("decision:v1:owner:{index}"),
+                "stage": "decision",
+                "timestamp": current_time_ms(),
+                "symbol": "BTC-USDT",
+                "strategy": "live-momentum",
+                "learning_profile_id": "profile:v1",
+                "learning_profile_version": 4,
+                "status": "rejected",
+                "reason": "risk_gate",
+                "signal_components": {"large": "redundant market vector"},
+            });
+            assert_eq!(queue.enqueue(event), AuditEnqueueResult::Queued);
         }
-        let worker = spawn_decision_audit_worker(queue.clone(), Arc::clone(&health));
-
-        tokio::time::timeout(Duration::from_secs(3), retry_seen.notified())
-            .await
-            .expect("failed first request reaches the controlled retry");
-        assert_eq!(queue.depth(), 0, "event is in flight during retry");
-        assert_eq!(queue.in_flight_depth(), payloads.len());
-        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
-        assert_eq!(health.load(Ordering::Relaxed) & 1, 0);
-        assert_eq!(health.load(Ordering::Relaxed) & 2, 2);
-
-        release_retry.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while health.load(Ordering::Relaxed) & 1 == 0 {
-                tokio::task::yield_now().await;
+        let execution_queue = AuditQueue::new(8, 64 * 1024);
+        let worker = spawn_decision_audit_worker(
+            database_path.clone(), queue.clone(), execution_queue, Arc::clone(&health),
+        );
+        let records = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let records = tokio::task::spawn_blocking({
+                    let path = database_path.clone();
+                    move || load_auto_trader_audit_events(&path, Some("decision"), None, EVENT_COUNT)
+                }).await.unwrap().unwrap();
+                if records.len() == EVENT_COUNT { break records; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        })
-        .await
-        .expect("health recovers after the successful retry and empty queue");
+        }).await.expect("audit worker must persist every queued decision");
+        let ids = records.iter().filter_map(|event| event["decision_id"].as_str()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), EVENT_COUNT);
+        assert!(records.iter().all(|event| event["learning_profile_id"] == "profile:v1"));
+        assert!(records.iter().all(|event| event.get("signal_components").is_none()));
         assert_eq!(queue.depth(), 0);
-        assert_eq!(queue.in_flight_depth(), 0);
-        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
-
-        let attempts = requests.lock().unwrap().clone();
-        assert_eq!(
-            attempts.len(),
-            2,
-            "the single failed request is retried once"
-        );
-        assert_eq!(
-            attempts[0], attempts[1],
-            "retry keeps the exact decision identity"
-        );
-        assert_eq!(attempts[0].method, "POST");
-        assert_eq!(attempts[0].path, "/signals/auto-trader-audit/batch");
-        assert_eq!(attempts[0].body.as_ref().unwrap().as_array().unwrap(), &payloads);
-
+        assert_eq!(health.load(Ordering::Relaxed) & 1, 1);
+        let page = load_auto_trader_audit_page(&database_path, Some("decision"), None, None, false, 10).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 10);
+        assert!(page["nextCursor"].as_i64().is_some());
         worker.abort();
-        server_task.abort();
+
+        let execution_queue = AuditQueue::new(8, 64 * 1024);
+        let execution_worker = spawn_execution_audit_worker(
+            database_path.clone(), execution_queue.clone(), Arc::clone(&health),
+        );
+        assert_eq!(execution_queue.enqueue(serde_json::json!({
+            "decision_id": "decision:v1:owner:execution",
+            "stage": "entry_fill",
+            "timestamp": current_time_ms(),
+            "symbol": "BTC-USDT",
+            "trade_id": "trade-v1",
+            "fill_id": "fill-v1",
+            "fees": 0.12,
+            "reason": "confirmed fill",
+        })), AuditEnqueueResult::Queued);
+        let executions = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let path = database_path.clone();
+                let records = tokio::task::spawn_blocking(move || load_auto_trader_audit_events(&path, Some("entry_fill"), None, 10))
+                    .await.unwrap().unwrap();
+                if !records.is_empty() { break records; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("execution evidence must be durable");
+        assert_eq!(executions[0]["fill_id"], "fill-v1");
+        assert_eq!(executions[0]["fees"], 0.12);
+        let execution_page = load_auto_trader_audit_page(&database_path, None, None, None, true, 10).unwrap();
+        assert_eq!(execution_page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(execution_page["items"][0]["fill_id"], "fill-v1");
+        assert_eq!(execution_queue.depth(), 0);
+        execution_worker.abort();
+        let _ = std::fs::remove_file(database_path);
+    }
+
+    #[test]
+    fn auto_trader_funnel_counts_canonical_events_and_surfaces_incomplete_capture() {
+        let database_path = std::env::temp_dir().join(format!(
+            "auto-trader-funnel-owner-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let now = current_time_ms() as i64;
+        let opportunity = "strategy-insight:v1:source-event-1";
+        let empty = load_auto_trader_funnel_snapshot(&database_path).unwrap();
+        assert_eq!(empty["windows"][0]["completeness"]["status"], "unknown");
+        assert_eq!(empty["windows"][0]["metrics"]["uniqueOpportunities"], serde_json::Value::Null);
+        let mut events = vec![
+            serde_json::json!({
+                "decision_id":"decision:one","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"decision","timestamp":now-4_000,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"selected","opportunity_id":opportunity,
+                "opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"reject:momentum","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-3_000,
+                "symbol":"BTC-USDT","strategy":"mean-reversion","status":"rejected","opportunity_id":opportunity,
+                "opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"reject:reversion","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-2_000,
+                "symbol":"BTC-USDT","strategy":"breakout","status":"rejected","opportunity_id":opportunity,
+                "opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"decision:missing","canonical_decision_id":"decision:missing","stage":"decision","timestamp":now-1_000,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"selected"
+            }),
+            serde_json::json!({
+                "decision_id":"order:attempt-rejected","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-attempt:v1:client:rejected","stage":"order_attempt","timestamp":now-950,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"submitting","client_order_id":"client:rejected",
+                "opportunity_id":opportunity,"opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"order:rejected","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-rejection:v1:client:rejected","stage":"order_rejection","timestamp":now-900,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"rejected","client_order_id":"client:rejected",
+                "opportunity_id":opportunity,"opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"order:attempt-partial","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-attempt:v1:client:partial","stage":"order_attempt","timestamp":now-850,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"submitting","client_order_id":"client:partial",
+                "opportunity_id":opportunity,"opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"order:partial","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"entry","timestamp":now-800,
+                "symbol":"BTC-USDT","strategy":"live-momentum","status":"partially_filled","client_order_id":"client:partial",
+                "exchange_order_id":"exchange:partial","order_quantity":2.0,"filled_quantity":1.0,
+                "fill_ids":["exchange-fill:1"],"opportunity_id":opportunity,"opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"order:partial-fill-event","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"entry-fill:v1:exchange-fill:1","stage":"entry_fill","timestamp":now-790,
+                "source_timestamp_ms":now-790,"symbol":"BTC-USDT","strategy":"live-momentum","status":"filled","fill_id":"exchange-fill:1",
+                "exchange_order_id":"exchange:partial","opportunity_id":opportunity,"opportunity_identity_version":1
+            }),
+            serde_json::json!({
+                "decision_id":"decision-queue-loss-watermark:1:{}", "stage":"decision_queue_loss_watermark","timestamp":now,
+                "decision_audit_loss_watermark":{
+                    "observed_at_ms":now,"queue_started_at_ms":now-604_800_000,
+                    "one_hour":{"window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,"dropped_events":2,"coalesced_decisions":0,"complete":false},
+                    "twenty_four_hours":{"window_ms":86_400_000,"from_ms":now-86_400_000,"coverage_start_ms":now-86_400_000,"dropped_events":2,"coalesced_decisions":0,"complete":false},
+                    "seven_days":{"window_ms":604_800_000,"from_ms":now-604_800_000,"coverage_start_ms":now-604_800_000,"dropped_events":2,"coalesced_decisions":0,"complete":false}
+                },
+                "execution_audit_loss_watermark":{
+                    "one_hour":{"window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,"dropped_events":0,"coalesced_decisions":0,"complete":true},
+                    "twenty_four_hours":{"window_ms":86_400_000,"from_ms":now-86_400_000,"coverage_start_ms":now-86_400_000,"dropped_events":0,"coalesced_decisions":0,"complete":true},
+                    "seven_days":{"window_ms":604_800_000,"from_ms":now-604_800_000,"coverage_start_ms":now-604_800_000,"dropped_events":0,"coalesced_decisions":0,"complete":true}
+                }
+            }),
+        ];
+        // Duplicate delivery is idempotent in the existing audit table.
+        events.push(events[0].clone());
+        // Late arrival with an older event timestamp is still included once
+        // within the query window and does not manufacture another decision.
+        let mut late_duplicate = events[0].clone();
+        late_duplicate["timestamp"] = serde_json::json!(now - 50 * 60_000);
+        events.push(late_duplicate);
+        let mut repeated_strategy_rejection = events[1].clone();
+        repeated_strategy_rejection["timestamp"] = serde_json::json!(now - 1_700);
+        events.push(repeated_strategy_rejection);
+        // Stable event identity prevents a repeated rejection delivery from
+        // becoming another order rejection even if its timestamp changes.
+        let mut repeated_order_rejection = events[5].clone();
+        repeated_order_rejection["timestamp"] = serde_json::json!(now - 850);
+        events.push(repeated_order_rejection);
+        persist_auto_trader_audit_batch(&database_path, &events).unwrap();
+        let summary = load_auto_trader_funnel_snapshot(&database_path).unwrap();
+        let one_hour = &summary["windows"][0];
+        let metrics = &one_hour["metrics"];
+        assert_eq!(metrics["uniqueOpportunities"], 1);
+        assert_eq!(metrics["evaluatedDecisions"], 3);
+        assert_eq!(metrics["orderAttempts"], 2);
+        assert_eq!(metrics["acceptedOrders"], 1);
+        assert_eq!(metrics["actualFills"], 1);
+        assert_eq!(metrics["partiallyFilledOrders"], 1);
+        assert_eq!(metrics["strategyRejections"], 2);
+        assert_eq!(metrics["orderRejections"], 1);
+        assert_eq!(one_hour["completeness"]["queueLossCount"], 2);
+        assert_eq!(one_hour["completeness"]["missingOpportunityIdentityCount"], 1);
+        assert_eq!(one_hour["completeness"]["status"], "partial");
+        assert_eq!(summary["schemaVersion"], 2);
+        let _ = std::fs::remove_file(database_path);
+    }
+}
+
+#[derive(Deserialize)]
+struct AutoTraderAuditQuery {
+    since: Option<u64>,
+    execution: Option<bool>,
+    cursor: Option<i64>,
+    limit: Option<usize>,
+    stage: Option<String>,
+    decision_ids: Option<String>,
+}
+
+async fn get_auto_trader_audit(
+    State(state): State<AutoTraderState>,
+    axum::extract::Query(query): axum::extract::Query<AutoTraderAuditQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let path = state.settings_path.clone();
+    let execution_only = query.execution.unwrap_or(false);
+    let stage = query.stage;
+    let mut since = query.since;
+    if stage.as_deref() == Some("strategy_rejection") {
+        let cutoff = current_time_ms().saturating_sub(60 * 60 * 1_000);
+        since = Some(since.unwrap_or(cutoff).max(cutoff));
+    }
+    let cursor = query.cursor;
+    let limit = query.limit.unwrap_or(10_000);
+    let decision_ids = query.decision_ids;
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(ids) = decision_ids {
+            let items = load_auto_trader_execution_audits_by_decision_ids(&path, &ids)?;
+            Ok(serde_json::json!({"items": items, "nextCursor": null}))
+        } else {
+            load_auto_trader_audit_page(
+                &path,
+                stage.as_deref(),
+                since.map(|value| value as i64),
+                cursor,
+                execution_only,
+                limit,
+            )
+        }
+    }).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+      .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(result))
+}
+
+async fn get_auto_trader_funnel(
+    State(state): State<AutoTraderState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let path = state.settings_path.clone();
+    let mut result = tokio::task::spawn_blocking(move || load_auto_trader_funnel_snapshot(&settings_database_path(&path)))
+        .await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let now_ms = crate::auto_trader::current_time_ms();
+    result["routineDiagnostics"] = serde_json::Value::Array(state.audit_tx.routine_diagnostic_windows(now_ms));
+    Ok(Json(result))
+}
+
+pub fn router() -> Router {
+    router_with_socket().0
+}
+
+fn spawn_execution_audit_worker(
+    database_path: PathBuf,
+    execution_queue: AuditQueue,
+    execution_health: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let payload = execution_queue.recv().await;
+            let estimated_bytes = estimate_json_value_bytes(&payload);
+            store_execution_audit_until_saved(&database_path, &payload, &execution_health, 2).await;
+            execution_queue.acknowledge_in_flight(1, estimated_bytes);
+            if execution_queue.depth() == 0 {
+                execution_health.fetch_or(2, Ordering::Relaxed);
+            }
+        }
+    })
+}
+
+fn spawn_decision_audit_worker(
+    database_path: PathBuf,
+    decision_queue: AuditQueue,
+    execution_queue: AuditQueue,
+    decision_health: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        const MAX_BATCH_EVENTS: usize = 128;
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_BATCH_WAIT: Duration = Duration::from_millis(2);
+        const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        let mut watermark_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + WATERMARK_INTERVAL,
+            WATERMARK_INTERVAL,
+        );
+        let watermark_in_flight = Arc::new(AtomicBool::new(false));
+        loop {
+            tokio::select! {
+                first = decision_queue.recv() => {
+                    let payloads = decision_queue.collect_batch(
+                        first,
+                        MAX_BATCH_EVENTS,
+                        MAX_BATCH_BYTES,
+                        MAX_BATCH_WAIT,
+                    ).await;
+                    let estimated_bytes = payloads.iter().fold(0usize, |total, payload| {
+                        total.saturating_add(estimate_json_value_bytes(payload))
+                    });
+                    store_auto_trader_audit_batch_until_saved(&database_path, &payloads, &decision_health, 1).await;
+                    decision_queue.acknowledge_in_flight(payloads.len(), estimated_bytes);
+                    if decision_queue.depth() == 0 {
+                        decision_health.fetch_or(1, Ordering::Relaxed);
+                    }
+                }
+                _ = watermark_interval.tick() => {
+                    if !watermark_in_flight.swap(true, Ordering::AcqRel) {
+                        let observed_at_ms = current_epoch_ms();
+                        let watermark = decision_queue.loss_watermark(observed_at_ms);
+                        let execution_watermark = execution_queue.loss_watermark(observed_at_ms);
+                        let payload = decision_audit_queue_loss_watermark_payload(
+                            watermark,
+                            execution_watermark,
+                            observed_at_ms,
+                        );
+                        let in_flight = Arc::clone(&watermark_in_flight);
+                        let watermark_database_path = database_path.clone();
+                        tokio::spawn(async move {
+                            let _ = store_auto_trader_audit(&watermark_database_path, &payload).await;
+                            in_flight.store(false, Ordering::Release);
+                        });
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
+    let base_state_file_path = base_settings_path();
+    let state_file_path = settings_path();
+    let settings_path = settings_database_path(&state_file_path);
+    let database_state = load_settings_for_active_paper_epoch(
+        &base_state_file_path,
+        &state_file_path,
+    )
+    .unwrap_or_else(|error| {
+        panic!(
+            "Could not initialize AutoTrader paper account epoch at {}: {error:#}",
+            settings_path.display()
+        )
+    });
+    let mut settings = database_state.unwrap_or_default();
+    migrate_closed_trade_metrics(&mut settings);
+    // The previous release defaulted this new cap to three, which can strand existing books above the cap.
+    if settings.max_open_positions == 3 {
+        settings.max_open_positions = default_max_open_positions();
+    }
+    for (symbol, position) in settings.positions.iter_mut() {
+        if position.trade_id.is_none() {
+            position.trade_id = position.entry_decision_id.clone();
+        }
+        if position.quantity.abs() > 1e-12 && position.strategy.is_none() {
+            position.strategy = strategy_from_entry_context(&position.entry_context);
+        }
+        if position.quantity.abs() > 1e-12
+            && position.entries > settings.max_entries_per_auto_position
+        {
+            let expected_strategy = position.strategy.as_deref();
+            let actual_entry_count = settings
+                .orders
+                .iter()
+                .filter(|order| {
+                    order.symbol == *symbol
+                        && matches!(order.purpose.as_str(), "signal" | "scout")
+                        && order.filled_quantity > 1e-12
+                })
+                .filter(|order| match expected_strategy {
+                    Some(strategy) => order.strategy.as_deref() == Some(strategy),
+                    None => order.strategy.as_deref().is_none_or(|strategy| {
+                        strategy == "generic-insight-signals" || strategy == "unattributed"
+                    }),
+                })
+                .filter_map(|order| order.decision_id.as_ref())
+                .collect::<BTreeSet<_>>()
+                .len();
+            position.entries = actual_entry_count
+                .max(1)
+                .min(settings.max_entries_per_auto_position as usize)
+                as u32;
+        } else if position.quantity.abs() > 1e-12 && position.entries == 0 {
+            position.entries = 1;
+        }
+    }
+    let legacy_positions = settings
+        .positions
+        .iter()
+        .filter(|(_, position)| position.quantity.abs() > 1e-12)
+        .map(|(symbol, position)| (symbol.clone(), position.clone()))
+        .collect::<Vec<_>>();
+    for (symbol, position) in legacy_positions {
+        let strategy = position
+            .strategy
+            .clone()
+            .unwrap_or_else(|| "unattributed".into());
+        let lots = settings
+            .strategy_positions
+            .entry(symbol.clone())
+            .or_default();
+        if lots.is_empty() {
+            lots.insert(strategy, position.clone());
+        }
+        let mut entries_by_category = BTreeMap::<String, u32>::new();
+        for (strategy, lot) in lots.iter() {
+            let category = strategy_category_key(strategy_category(Some(strategy)));
+            *entries_by_category.entry(category.to_owned()).or_default() += lot.entries;
+        }
+        if let Some(aggregate) = settings.positions.get_mut(&symbol) {
+            aggregate.entries_by_category = entries_by_category;
+        }
+    }
+    for lots in settings.strategy_positions.values_mut() {
+        for position in lots.values_mut() {
+            if position.trade_id.is_none() {
+                position.trade_id = position.entry_decision_id.clone();
+            }
+        }
+    }
+    let strategy_by_symbol = settings
+        .positions
+        .iter()
+        .filter_map(|(symbol, position)| {
+            position
+                .strategy
+                .as_ref()
+                .map(|strategy| (symbol.clone(), strategy.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    for order in &mut settings.orders {
+        if order.purpose == "stop-loss"
+            && order.strategy.as_deref() == Some("generic-insight-signals")
+        {
+            if let Some(strategy) = strategy_by_symbol.get(&order.symbol) {
+                order.strategy = Some(strategy.clone());
+            }
+        }
+    }
+    let initial_settings_snapshot_committed = match persist_settings(&settings_path, &settings) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::service_log!(
+                "ERROR",
+                "Could not persist AutoTrader SQLite state: {}",
+                error.1
+            );
+            false
+        }
+    };
+    settings.used_notional_today = allocated_notional(&settings);
+    if settings.utc_day != utc_day() {
+        settings.utc_day = utc_day();
+    }
+    let enabled = std::env::var("AUTO_TRADER_ENABLED")
+        .map(|value| value == "true")
+        .unwrap_or(settings.enabled);
+    settings.enabled = enabled;
+    let durable_feedback_event_ids = feedback_event_ids_after_committed_startup_snapshot(
+        &settings,
+        initial_settings_snapshot_committed,
+    );
+    let audit_tx = AuditQueue::new(
+        DECISION_AUDIT_QUEUE_CAPACITY,
+        DECISION_AUDIT_QUEUE_MAX_BYTES,
+    );
+    let execution_audit_tx = AuditQueue::new(
+        EXECUTION_AUDIT_QUEUE_CAPACITY,
+        EXECUTION_AUDIT_QUEUE_MAX_BYTES,
+    );
+    let audit_health = Arc::new(AtomicU64::new(3));
+    let audit_failure_latched = Arc::new(AtomicBool::new(false));
+    let _execution_audit_worker = spawn_execution_audit_worker(
+        settings_path.clone(), execution_audit_tx.clone(), Arc::clone(&audit_health),
+    );
+    let decision_queue = audit_tx.clone();
+    let decision_health = Arc::clone(&audit_health);
+    let _decision_audit_worker = spawn_decision_audit_worker(
+        settings_path.clone(), decision_queue, execution_audit_tx.clone(), decision_health,
+    );
+    let carry_legacy_path = std::env::var_os("POSITIONS_FILE")
+        .map(PathBuf::from)
+        .and_then(|path| {
+            path.parent()
+                .map(|parent| parent.join("auto_trader_state.dated_carry.json"))
+        })
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| dated_carry_legacy_path(&state_file_path));
+    let carry_database_book = read_dated_carry_database(&settings_path)
+        .unwrap_or_else(|error| panic!("Could not read AutoTrader dated-carry state: {error}"));
+    let carry_book = match carry_database_book {
+        Some(book) => book,
+        None => {
+            let legacy_bytes = std::fs::read(&carry_legacy_path).ok();
+            let legacy = legacy_bytes
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice::<DatedCarryBook>(&bytes).ok());
+            let was_migrated = legacy.is_some();
+            let book = legacy.unwrap_or_default();
+            if legacy_bytes.is_some() || !carry_legacy_path.exists() {
+                persist_dated_carry_book(&settings_path, &book).unwrap_or_else(|error| {
+                    panic!("Could not migrate dated-carry state to SQLite: {error}")
+                });
+                if was_migrated {
+                    let _ = std::fs::remove_file(&carry_legacy_path);
+                }
+            }
+            book
+        }
+    };
+    reconcile_dated_carry_capital(&mut settings, &carry_book).unwrap_or_else(|error| {
+        panic!("Could not reconcile dated-carry capital before startup: {error}")
+    });
+    persist_settings(&state_file_path, &settings).unwrap_or_else(|(_, error)| {
+        panic!("Could not persist dated-carry capital reconciliation: {error}")
+    });
+    let (state_updates, _) = tokio::sync::broadcast::channel(64);
+    let (live_profile_updates, _) = tokio::sync::broadcast::channel(16);
+    let persisted_entry_diagnostic_history = settings.entry_diagnostic_history.clone();
+    let state = AutoTraderState {
+        #[cfg(any(feature = "benchmark-support", test))]
+        benchmark_clock: None,
+        #[cfg(test)]
+        test_position_management_endpoint: None,
+        #[cfg(test)]
+        test_paper_exchange_endpoint: None,
+        latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
+        strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
+        latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
+        latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
+        seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
+        enabled: Arc::new(AtomicBool::new(enabled)),
+        entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
+        settings: Arc::new(Mutex::new(settings)),
+        activity_snapshot: Arc::new(Mutex::new(None)),
+        activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_error: Arc::new(Mutex::new(None)),
+        settings_persist_notify: Arc::new(Notify::new()),
+        settings_persist_write_lock: Arc::new(Mutex::new(())),
+        entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
+            None,
+        )),
+        learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
+        running_excursion_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
+        settings_persist_revision: Arc::new(AtomicU64::new(0)),
+        settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
+        settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
+        settings_persist_batch_notify: Arc::new(Notify::new()),
+        durable_entry_reservation_batch: Arc::new(Mutex::new(Vec::new())),
+        durable_entry_reservation_batch_scheduled: Arc::new(AtomicBool::new(false)),
+        durable_feedback_event_ids: Arc::new(Mutex::new(durable_feedback_event_ids)),
+        state_updates,
+        live_profile_updates,
+        settings_persist_timings_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        latest_execution_parameters: Arc::new(Mutex::new(None)),
+        capital_allocation_snapshot: Arc::new(Mutex::new(CapitalAllocationSnapshot::default())),
+        cycle_lock: Arc::new(Mutex::new(())),
+        pending_daily_signals: Arc::new(Mutex::new(BTreeMap::new())),
+        daily_signal_notify: Arc::new(Notify::new()),
+        pending_live_signals: Arc::new(Mutex::new(BTreeMap::new())),
+        live_signal_notify: Arc::new(Notify::new()),
+        audit_tx,
+        execution_audit_tx,
+        audit_health,
+        audit_failure_latched,
+        gap_summary: Arc::new(std::sync::Mutex::new(
+            GapSummary::with_entry_diagnostic_history(persisted_entry_diagnostic_history),
+        )),
+        stale_signal_candidates_total: Arc::new(AtomicU64::new(0)),
+        stale_signal_cycles_total: Arc::new(AtomicU64::new(0)),
+        insight_processing_ms: Arc::new(Mutex::new(Vec::new())),
+        cycle_lock_wait_ms: Arc::new(Mutex::new(BTreeMap::new())),
+        cycle_lock_hold_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        cycle_lock_scope_ms: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        settings_path: settings_path.clone(),
+        dated_carry: Arc::new(Mutex::new(carry_book)),
+        dated_carry_work_lock: Arc::new(Mutex::new(())),
+        dated_carry_path: settings_path.clone(),
+    };
+    start_settings_persistence_worker(&state);
+    start_activity_snapshot_worker(&state);
+    start_learning_feedback_worker(&state);
+    start_post_exit_observation_worker(&state);
+    let carry_sync_book = state.dated_carry.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(30));
+        loop {
+            ticker.tick().await;
+            let book = carry_sync_book.lock().await.clone();
+            if let Err(error) = sync_dated_carry_ledger(&book).await {
+                crate::service_log!("WARN", "Dated-carry position-manager sync failed: {error}");
+            }
+        }
+    });
+    let rates_worker_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = refresh_usd_rates(&rates_worker_state).await {
+                crate::service_log!(
+                    "WARN",
+                    "USD allocation rates refresh failed; using cached rates: {}",
+                    error.1
+                );
+            }
+        }
+    });
+
+    let signal_worker_state = state.clone();
+    tokio::spawn(async move {
+        let mut prefer_daily = true;
+        // Let the keyed queues absorb a short burst, then merge the freshest
+        // reports into bounded dashboards before evaluating them. A small
+        // number of these coalesced cycles can run in parallel; this avoids
+        // repeating whole-dashboard work for every individual report.
+        let cycle_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SIGNAL_CYCLES));
+        loop {
+            let daily_notification = signal_worker_state.daily_signal_notify.notified();
+            let live_notification = signal_worker_state.live_signal_notify.notified();
+            tokio::pin!(daily_notification);
+            tokio::pin!(live_notification);
+
+            let stale_live_candidates = {
+                let mut queue = signal_worker_state.pending_live_signals.lock().await;
+                discard_expired_live_signal_dashboards(&mut queue, current_time_ms())
+            };
+            if stale_live_candidates > 0 {
+                signal_worker_state
+                    .stale_signal_candidates_total
+                    .fetch_add(stale_live_candidates as u64, Ordering::Relaxed);
+            }
+            let has_pending = {
+                !signal_worker_state
+                    .pending_daily_signals
+                    .lock()
+                    .await
+                    .is_empty()
+                    || !signal_worker_state
+                        .pending_live_signals
+                        .lock()
+                        .await
+                        .is_empty()
+            };
+            if has_pending {
+                // Wait for a cycle slot before removing a dashboard from the
+                // coalescing queues. Otherwise a stale snapshot can sit outside
+                // the queues while waiting, even as newer reports replace it.
+                let Ok(permit) = Arc::clone(&cycle_slots).acquire_owned().await else {
+                    continue;
+                };
+                tokio::time::sleep(SIGNAL_BATCH_COALESCE_WINDOW).await;
+                // The queue may age while this task waits for a slot. Check it
+                // again after coalescing, immediately before dequeue.
+                let stale_live_candidates = {
+                    let mut queue = signal_worker_state.pending_live_signals.lock().await;
+                    discard_expired_live_signal_dashboards(&mut queue, current_time_ms())
+                };
+                if stale_live_candidates > 0 {
+                    signal_worker_state
+                        .stale_signal_candidates_total
+                        .fetch_add(stale_live_candidates as u64, Ordering::Relaxed);
+                }
+                let pending = if prefer_daily {
+                    let daily = {
+                        let mut queue = signal_worker_state.pending_daily_signals.lock().await;
+                        take_next_pending_signal_batch(&mut queue, MAX_SIGNAL_DASHBOARDS_PER_CYCLE)
+                    };
+                    if let Some(dashboard) = daily {
+                        Some((PendingSignalKind::Daily, dashboard))
+                    } else {
+                        let live = {
+                            let mut queue = signal_worker_state.pending_live_signals.lock().await;
+                            take_next_pending_signal_batch(
+                                &mut queue,
+                                MAX_SIGNAL_DASHBOARDS_PER_CYCLE,
+                            )
+                        };
+                        live.map(|dashboard| (PendingSignalKind::Live, dashboard))
+                    }
+                } else {
+                    let live = {
+                        let mut queue = signal_worker_state.pending_live_signals.lock().await;
+                        take_next_pending_signal_batch(&mut queue, MAX_SIGNAL_DASHBOARDS_PER_CYCLE)
+                    };
+                    if let Some(dashboard) = live {
+                        Some((PendingSignalKind::Live, dashboard))
+                    } else {
+                        let daily = {
+                            let mut queue = signal_worker_state.pending_daily_signals.lock().await;
+                            take_next_pending_signal_batch(
+                                &mut queue,
+                                MAX_SIGNAL_DASHBOARDS_PER_CYCLE,
+                            )
+                        };
+                        daily.map(|dashboard| (PendingSignalKind::Daily, dashboard))
+                    }
+                };
+
+                if let Some((kind, dashboard)) = pending {
+                    prefer_daily = kind == PendingSignalKind::Live;
+                    let enabled = {
+                        let settings = signal_worker_state.settings.lock().await;
+                        signal_worker_state.enabled.load(Ordering::Relaxed)
+                            && match kind {
+                                PendingSignalKind::Daily => {
+                                    settings.strategies.iter().any(|strategy| {
+                                        !strategy.is_live_insight() && !strategy.is_dated_carry()
+                                    })
+                                }
+                                PendingSignalKind::Live => {
+                                    settings.signal_strategies_enabled
+                                        || settings
+                                            .strategies
+                                            .iter()
+                                            .any(|strategy| !strategy.is_dated_carry())
+                                }
+                            }
+                    };
+                    if enabled {
+                        let worker = match kind {
+                            PendingSignalKind::Daily => "Daily strategy",
+                            PendingSignalKind::Live => "Live insight",
+                        };
+                        let state = signal_worker_state.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(error) = run_cycle(&state, dashboard).await {
+                                crate::service_log!("ERROR", "{worker} cycle failed: {}", error.1);
+                            }
+                        });
+                    }
+                } else {
+                    drop(permit);
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut daily_notification => {},
+                    _ = &mut live_notification => {},
+                }
+            }
+        }
+    });
+
+    let position_worker_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(5));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if position_worker_state.enabled.load(Ordering::Relaxed) {
+                if let Err(error) = run_position_maintenance(&position_worker_state).await {
+                    crate::service_log!(
+                        "ERROR",
+                        "Auto trader position maintenance failed: {}",
+                        error.1
+                    );
+                }
+            }
+        }
+    });
+
+    let hedge_worker_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if hedge_worker_state.enabled.load(Ordering::Relaxed) {
+                if let Err(error) = run_hedge_evaluation(&hedge_worker_state).await {
+                    crate::service_log!(
+                        "ERROR",
+                        "Auto trader hedge evaluation failed: {}",
+                        error.1
+                    );
+                }
+            }
+        }
+    });
+    let socket_api = AutoTraderSocketApi {
+        state: state.clone(),
+    };
+    let router = Router::new()
+        .route("/positions/auto-trader/audit", get(get_auto_trader_audit))
+        .route("/positions/auto-trader/execution-audit", get(get_auto_trader_audit))
+        .route("/positions/auto-trader/funnel", get(get_auto_trader_funnel))
+        .route("/positions/auto-trader", get(get_status).put(set_enabled))
+        .route(
+            "/positions/auto-trader/entry-pause",
+            axum::routing::put(set_entries_paused),
+        )
+        .route(
+            "/positions/auto-trader/dated-carry",
+            get(get_dated_carry)
+                .put(update_dated_carry)
+                .post(close_dated_carry),
+        )
+        .route(
+            "/positions/auto-trader/parameters",
+            get(get_decision_parameters),
+        )
+        .route(
+            "/positions/auto-trader/parameters/v1",
+            get(get_compact_decision_parameters),
+        )
+        .route(
+            "/positions/auto-trader/parameters/scout-variants",
+            get(get_scout_parameter_variants),
+        )
+        .route(
+            "/internal/strategy/daily-scan-parameters",
+            get(get_daily_strategy_parameters),
+        )
+        .route(
+            "/internal/scout-execution-assignment",
+            axum::routing::post(post_scout_execution_assignment),
+        )
+        .route(
+            "/internal/strategy/daily-diagnostics",
+            axum::routing::post(update_daily_strategy_diagnostics),
+        )
+        .route(
+            "/positions/auto-trader/settings",
+            axum::routing::put(update_settings),
+        )
+        .route("/positions/auto-trader/activity", get(get_activity))
+        .route("/internal/monitoring-metrics", get(get_monitoring_metrics))
+        .route(
+            "/internal/strategy/open-position-counts",
+            get(get_strategy_open_position_counts),
+        )
+        .route(
+            "/positions/auto-trader/learning-summary",
+            get(get_learning_summary),
+        )
+        .route(
+            "/internal/learning-feedback-queues",
+            get(get_learning_feedback_queue_status),
+        )
+        .with_state(state);
+    (router, socket_api)
+}
+
+async fn post_scout_execution_assignment(
+    State(state): State<AutoTraderState>,
+    Json(assignment): Json<ScoutExecutionAssignment>,
+) -> Result<Json<ScoutExecutionAssignmentReceipt>, (StatusCode, String)> {
+    submit_scout_execution_assignment(&state, assignment)
+        .await
+        .map(Json)
+}
+
+/// Bind the production assignment handler to an injected durable state for
+/// composed offline integration tests. Production continues to register the
+/// same handler on its full service router above.
+#[cfg(test)]
+pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router {
+    Router::new()
+        .route(
+            "/internal/scout-execution-assignment",
+            axum::routing::post(post_scout_execution_assignment),
+        )
+        .with_state(state)
+}
+
+async fn get_learning_summary(
+    State(state): State<AutoTraderState>,
+) -> axum::Json<serde_json::Value> {
+    let settings = state.settings.lock().await;
+    let mut summaries = BTreeMap::<String, (usize, usize, usize, usize, f64)>::new();
+    for profile in settings.learned_profiles.values() {
+        let totals = summaries.entry(profile.strategy.clone()).or_default();
+        totals.0 = totals.0.saturating_add(profile.learning_samples);
+        totals.1 = totals.1.saturating_add(profile.positive_samples);
+        if let Some(evidence) = settings
+            .learned_walk_forward_evidence
+            .get(&profile.profile_id)
+        {
+            totals.2 = totals.2.saturating_add(evidence.sample_count);
+            totals.3 = totals.3.saturating_add(
+                (evidence.positive_net_rate.unwrap_or_default() * evidence.sample_count as f64)
+                    .round() as usize,
+            );
+            totals.4 += evidence.average_net_return_percent.unwrap_or_default()
+                * evidence.sample_count as f64;
+        }
+    }
+    axum::Json(serde_json::Value::Array(
+        summaries
+            .into_iter()
+            .map(|(strategy, (samples, positive, scout_samples, scout_positive, scout_net))| {
+                serde_json::json!({
+                    "strategy": strategy,
+                    "learning_samples": samples,
+                    "positive_rate": (samples > 0).then_some(positive as f64 / samples as f64),
+                    "scout_outcome_samples": scout_samples,
+                    "scout_positive_rate": (scout_samples > 0).then_some(scout_positive as f64 / scout_samples as f64),
+                    "scout_average_net_return_percent": (scout_samples > 0).then_some(scout_net / scout_samples as f64),
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn get_learning_feedback_queue_status(
+    State(state): State<AutoTraderState>,
+) -> axum::Json<serde_json::Value> {
+    let settings = state.settings.lock().await;
+    let now_ms = current_time_ms();
+    let ages = |class: &str| {
+        settings
+            .feedback_outbox
+            .iter()
+            .filter_map(|event| {
+                let event_class = match event {
+                    FeedbackEvent::ScoutOutcome { .. } => "scout_outcome",
+                    FeedbackEvent::TradeOutcome { .. } => "trade_outcome",
+                };
+                if class != "trade_and_scout" && class != event_class { return None; }
+                let observed_at = match event {
+                    FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
+                    | FeedbackEvent::TradeOutcome { observed_at_ms, .. } => *observed_at_ms,
+                };
+                Some(now_ms.saturating_sub(observed_at))
+            })
+            .max()
+    };
+    let execution_oldest_age_ms = settings
+        .execution_feedback_outbox
+        .iter()
+        .map(|event| now_ms.saturating_sub(event.observed_at_ms))
+        .max();
+    axum::Json(serde_json::json!({
+        "feedback_capacity": FEEDBACK_OUTBOX_CAPACITY,
+        "feedback_depth": settings.feedback_outbox.len(),
+        "trade_and_scout_depth": settings.feedback_outbox.len(),
+        "trade_and_scout_oldest_age_ms": ages("trade_and_scout"),
+        "trade_outcome_depth": settings.feedback_outbox.iter().filter(|event| matches!(event, FeedbackEvent::TradeOutcome { .. })).count(),
+        "trade_outcome_oldest_age_ms": ages("trade_outcome"),
+        "scout_outcome_depth": settings.feedback_outbox.iter().filter(|event| matches!(event, FeedbackEvent::ScoutOutcome { .. })).count(),
+        "scout_outcome_oldest_age_ms": ages("scout_outcome"),
+        "execution_depth": settings.execution_feedback_outbox.len(),
+        "execution_oldest_age_ms": execution_oldest_age_ms,
+        "profile_registration_depth": settings.profile_registration_outbox.len(),
+        "profile_registration_oldest_age_ms": settings.profile_registration_outbox.iter().filter_map(|item| settings.profile_registration_enqueued_at_ms.get(&item.profile.profile_id)).map(|queued_at| now_ms.saturating_sub(*queued_at)).max(),
+        "profile_registration_missing_enqueue_time_count": settings.profile_registration_outbox.iter().filter(|item| !settings.profile_registration_enqueued_at_ms.contains_key(&item.profile.profile_id)).count(),
+        "lifecycle": settings.learning_feedback_stats.clone(),
+    }))
+}
+
+enum FeedbackDeliveryResult {
+    Acknowledged,
+    Rejected { status: u16, reason: String },
+    TransientError { reason: String },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FeedbackDeliveryOutcome {
+    Acknowledged,
+    PermanentRejection { status: u16, reason: String },
+    Retained,
+}
+
+fn is_permanent_learning_rejection(status: u16) -> bool {
+    matches!(status, 400 | 413 | 422)
+}
+
+fn bounded_feedback_reason(reason: String) -> String {
+    reason.chars().take(512).collect()
+}
+
+fn apply_feedback_delivery_stats(
+    stats: &mut LearningFeedbackQueueStats,
+    result: FeedbackDeliveryResult,
+    now_ms: u64,
+) {
+    match result {
+        FeedbackDeliveryResult::Acknowledged => {
+            stats.acknowledged = stats.acknowledged.saturating_add(1);
+        }
+        FeedbackDeliveryResult::Rejected { status, reason } => {
+            stats.rejected = stats.rejected.saturating_add(1);
+            stats.latest_reason = Some(bounded_feedback_reason(format!("HTTP {status}: {reason}")));
+            stats.latest_reason_at_ms = Some(now_ms);
+        }
+        FeedbackDeliveryResult::TransientError { reason } => {
+            stats.transient_errors = stats.transient_errors.saturating_add(1);
+            stats.latest_reason = Some(bounded_feedback_reason(reason));
+            stats.latest_reason_at_ms = Some(now_ms);
+        }
+    }
+}
+
+async fn record_feedback_attempt(state: &AutoTraderState, class: &str) {
+    let mut settings = state.settings.lock().await;
+    let stats = settings
+        .learning_feedback_stats
+        .entry(class.to_owned())
+        .or_default();
+    stats.attempts = stats.attempts.saturating_add(1);
+    stats.last_attempt_at_ms = Some(current_time_ms());
+    drop(settings);
+    request_feedback_stats_persist_if_due(state);
+}
+
+async fn record_feedback_delivery(
+    state: &AutoTraderState,
+    class: &str,
+    result: FeedbackDeliveryResult,
+) {
+    let mut settings = state.settings.lock().await;
+    let stats = settings
+        .learning_feedback_stats
+        .entry(class.to_owned())
+        .or_default();
+    apply_feedback_delivery_stats(stats, result, current_time_ms());
+    drop(settings);
+    request_feedback_stats_persist_if_due(state);
+}
+
+async fn record_feedback_terminal_drop(
+    state: &AutoTraderState,
+    class: &str,
+    reason: &str,
+    drop_kind: FeedbackTerminalDropKind,
+) {
+    let mut settings = state.settings.lock().await;
+    let stats = settings
+        .learning_feedback_stats
+        .entry(class.to_owned())
+        .or_default();
+    apply_feedback_terminal_drop_stats(stats, reason, drop_kind, current_time_ms());
+    drop(settings);
+    request_feedback_stats_persist_if_due(state);
+}
+
+const LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+
+fn feedback_stats_checkpoint_is_due(
+    last_requested: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if last_requested
+        .is_some_and(|last| now.duration_since(last) < LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL)
+    {
+        return false;
+    }
+    *last_requested = Some(now);
+    true
+}
+
+fn request_feedback_stats_persist_if_due(state: &AutoTraderState) {
+    let now = std::time::Instant::now();
+    let due = {
+        let mut last_requested = state
+            .learning_feedback_stats_last_checkpoint_requested_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        feedback_stats_checkpoint_is_due(&mut last_requested, now)
+    };
+    if due {
+        let _ = request_settings_persist(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FeedbackTerminalDropKind {
+    EvictedOldest,
+    OutcomeCapacity,
+    PermanentRejection,
+}
+
+fn apply_feedback_terminal_drop_stats(
+    stats: &mut LearningFeedbackQueueStats,
+    reason: &str,
+    drop_kind: FeedbackTerminalDropKind,
+    now_ms: u64,
+) {
+    stats.terminal_drops = stats.terminal_drops.saturating_add(1);
+    match drop_kind {
+        FeedbackTerminalDropKind::EvictedOldest => {
+            stats.evicted_oldest = stats.evicted_oldest.saturating_add(1);
+        }
+        FeedbackTerminalDropKind::OutcomeCapacity => {
+            stats.outcome_capacity_rejections = stats.outcome_capacity_rejections.saturating_add(1);
+        }
+        FeedbackTerminalDropKind::PermanentRejection => {
+            stats.permanent_rejections = stats.permanent_rejections.saturating_add(1);
+        }
+    }
+    stats.latest_reason = Some(bounded_feedback_reason(reason.to_owned()));
+    stats.latest_reason_at_ms = Some(now_ms);
+}
+
+async fn deliver_learning_payload(
+    state: &AutoTraderState,
+    class: &str,
+    path: &str,
+    payload: serde_json::Value,
+) -> FeedbackDeliveryOutcome {
+    record_feedback_attempt(state, class).await;
+    match crate::service_rpc::learning_request(
+        strategy::ScoutWorkerHttpMethod::Post,
+        path,
+        Some(payload),
+    )
+    .await
+    {
+        Ok(response) if (200..300).contains(&response.status) => {
+            record_feedback_delivery(state, class, FeedbackDeliveryResult::Acknowledged).await;
+            FeedbackDeliveryOutcome::Acknowledged
+        }
+        Ok(response) => {
+            let status = response.status;
+            let reason = response.body.to_string();
+            record_feedback_delivery(
+                state,
+                class,
+                FeedbackDeliveryResult::Rejected {
+                    status,
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            crate::service_log!(
+                "WARN",
+                "Learning rejected {class} with status {status}: {reason}"
+            );
+            if is_permanent_learning_rejection(status) {
+                FeedbackDeliveryOutcome::PermanentRejection { status, reason }
+            } else {
+                FeedbackDeliveryOutcome::Retained
+            }
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            record_feedback_delivery(
+                state,
+                class,
+                FeedbackDeliveryResult::TransientError {
+                    reason: reason.clone(),
+                },
+            )
+            .await;
+            crate::service_log!("WARN", "Learning delivery for {class} failed: {reason}");
+            FeedbackDeliveryOutcome::Retained
+        }
+    }
+}
+
+fn feedback_event_id(event: &FeedbackEvent) -> &str {
+    match event {
+        FeedbackEvent::ScoutOutcome { event_id, .. }
+        | FeedbackEvent::TradeOutcome { event_id, .. } => event_id,
+    }
+}
+
+fn feedback_event_ids_after_committed_startup_snapshot(
+    settings: &Settings,
+    snapshot_committed: bool,
+) -> BTreeSet<String> {
+    if !snapshot_committed {
+        return BTreeSet::new();
+    }
+    settings
+        .feedback_outbox
+        .iter()
+        .map(feedback_event_id)
+        .filter(|event_id| !event_id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn ensure_feedback_event_durable(
+    state: &AutoTraderState,
+    event_id: &str,
+) -> Result<bool, (StatusCode, String)> {
+    if state
+        .durable_feedback_event_ids
+        .lock()
+        .await
+        .contains(event_id)
+    {
+        return Ok(false);
+    }
+    request_settings_persist(state)?;
+    persist_settings_snapshot_durable(state).await?;
+    state
+        .durable_feedback_event_ids
+        .lock()
+        .await
+        .insert(event_id.to_owned());
+    Ok(true)
+}
+
+#[cfg(test)]
+mod durable_feedback_event_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_diagnostic_checkpoints_are_limited_to_one_per_minute() {
+        let start = std::time::Instant::now();
+        let mut last_requested = None;
+        assert!(feedback_stats_checkpoint_is_due(&mut last_requested, start));
+        assert!(!feedback_stats_checkpoint_is_due(
+            &mut last_requested,
+            start + Duration::from_secs(59)
+        ));
+        assert!(feedback_stats_checkpoint_is_due(
+            &mut last_requested,
+            start + Duration::from_secs(60)
+        ));
     }
 
     #[tokio::test]
-    async fn decision_worker_batches_512_queued_events_without_loss_or_duplicate_identity() {
-        const EVENT_COUNT: usize = 512;
-        const MAX_EXPECTED_BATCHES: usize = 4;
-
-        let _environment = service_endpoint_environment_lock();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let responder = RecordingBatchInsights {
-            requests: Arc::clone(&requests),
+    async fn canonical_feedback_is_committed_once_before_first_delivery() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-durable-feedback-{}-{nonce}.sqlite",
+            std::process::id(),
+        ));
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = path.clone();
+        let event = FeedbackEvent::TradeOutcome {
+            event_id: "trade:durable-before-send".into(),
+            schema_version: Some(1),
+            trade_id: Some("trade-v1".into()),
+            opportunity_id: Some("opportunity-v1".into()),
+            episode_id: Some("episode-v1".into()),
+            profile_hash: None,
+            profile_version: Some(4),
+            execution_mode: Some("paper".into()),
+            entry_policy: Some("strict".into()),
+            source: Some("auto_trader_entry_reservation".into()),
+            observed_at_ms: 2,
+            learning_context: None,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "derived-profile".into(),
+            entry_profile_id: Some("entry-profile".into()),
+            parameters: BTreeMap::new(),
+            specs: vec![],
+            scout: false,
+            realized_pnl_usd: 1.0,
+            net_return_percent: 1.0,
+            threshold_observations: vec![],
+            replay_context: None,
         };
-        let server = RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(address.to_string()))
-            .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
-            .serve();
-        let server_task = tokio::spawn(server);
-        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.settings.lock().await.feedback_outbox.push(event);
 
-        let queue = AuditQueue::new(
-            DECISION_AUDIT_QUEUE_CAPACITY,
-            DECISION_AUDIT_QUEUE_MAX_BYTES,
-        );
-        let health = Arc::new(AtomicU64::new(3));
-        let payloads = (0..EVENT_COUNT)
-            .map(|index| {
-                serde_json::json!({
-                    "decision_id": format!("decision:v1:burst-{index}"),
-                    "stage": "decision",
-                    "timestamp": 1_800_000_000_000_u64 + index as u64,
-                    "symbol": format!("S{index}-USDT"),
-                    "decision": {"status": "held"}
-                })
-            })
-            .collect::<Vec<_>>();
-        for payload in &payloads {
-            assert_eq!(queue.enqueue(payload.clone()), AuditEnqueueResult::Queued);
-        }
-        assert_eq!(queue.depth(), EVENT_COUNT);
-
-        let expected_ids = payloads
-            .iter()
-            .map(|payload| payload["decision_id"].as_str().unwrap().to_owned())
-            .collect::<std::collections::HashSet<_>>();
-        let started_at = std::time::Instant::now();
-        let worker = spawn_decision_audit_worker(queue.clone(), Arc::clone(&health));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while queue.depth() != 0 || queue.in_flight_depth() != 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("all queued and in-flight decisions drain after durable acknowledgements");
-        let elapsed = started_at.elapsed();
-
-        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
-        assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
-        assert_eq!(health.load(Ordering::Relaxed) & 1, 1);
-        assert_eq!(queue.estimated_bytes(), 0);
-
-        let requests = requests.lock().unwrap().clone();
         assert!(
-            requests.len() <= MAX_EXPECTED_BATCHES,
-            "512 decisions should require at most 16 batched RPCs; got {}",
-            requests.len()
+            ensure_feedback_event_durable(&state, "trade:durable-before-send")
+                .await
+                .unwrap()
         );
-        let mut actual_ids = Vec::with_capacity(EVENT_COUNT);
-        for request in &requests {
-            assert_eq!(request.method, "POST");
-            assert_eq!(request.path, "/signals/auto-trader-audit/batch");
-            let events = request.body.as_ref().unwrap().as_array().unwrap();
-            assert!(!events.is_empty());
-            assert!(events.len() <= 128);
-            actual_ids.extend(
-                events
-                    .iter()
-                    .map(|event| event["decision_id"].as_str().unwrap().to_owned()),
-            );
-        }
-        assert_eq!(actual_ids.len(), EVENT_COUNT);
-        let unique_ids = actual_ids.iter().cloned().collect::<std::collections::HashSet<_>>();
-        assert_eq!(unique_ids.len(), EVENT_COUNT, "no decision identity is sent twice");
-        assert_eq!(unique_ids, expected_ids, "every queued identity is sent once");
-        println!(
-            "decision audit burst: events={EVENT_COUNT}, requests={}, serial_baseline={EVENT_COUNT}, elapsed_ms={}",
-            requests.len(),
-            elapsed.as_millis()
+        assert!(
+            !ensure_feedback_event_durable(&state, "trade:durable-before-send")
+                .await
+                .unwrap()
         );
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, true)
+            .contains("trade:durable-before-send"));
+        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, false).is_empty());
+        let Some(FeedbackEvent::TradeOutcome {
+            trade_id,
+            opportunity_id,
+            episode_id,
+            profile_version,
+            entry_profile_id,
+            ..
+        }) = restored.feedback_outbox.first()
+        else {
+            panic!("canonical feedback was not committed before delivery")
+        };
+        assert_eq!(trade_id.as_deref(), Some("trade-v1"));
+        assert_eq!(opportunity_id.as_deref(), Some("opportunity-v1"));
+        assert_eq!(episode_id.as_deref(), Some("episode-v1"));
+        assert_eq!(*profile_version, Some(4));
+        assert_eq!(entry_profile_id.as_deref(), Some("entry-profile"));
 
-        worker.abort();
-        server_task.abort();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

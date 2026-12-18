@@ -14,7 +14,7 @@ import {
   type AutoTraderUiSnapshot,
 } from '../auto_trader_stream';
 import { sharedGet } from '../shared_get';
-import { insightsFetch } from '../insights_rsocket';
+
 import { paperExchangeFetch } from '../paper_exchange_api';
 import { autoTraderRpc } from '../auto_trader_rsocket';
 
@@ -3616,8 +3616,9 @@ export class AutoTraderOutcomesModel {
     try {
       for (let offset = 0; offset < missing.length; offset += 100) {
         const batch = missing.slice(offset, offset + 100);
-        const auditResponse = await insightsFetch(
-          '/signals/auto-trader-execution-audit?decision_ids=' +
+        const auditResponse = await autoTraderRpc(
+          'GET',
+          '/positions/auto-trader/execution-audit?execution=true&decision_ids=' +
             encodeURIComponent(batch.join(',')),
         ).catch(() => undefined);
         if (!auditResponse?.ok) continue;
@@ -3660,17 +3661,20 @@ export class AutoTraderOutcomesModel {
     try {
       const [executionResponse, gateResponse, strategyEvaluationResponse] =
         await Promise.all([
-          insightsFetch('/signals/auto-trader-execution-audit?limit=500').catch(
-            () => undefined,
-          ),
+          autoTraderRpc(
+            'GET',
+            '/positions/auto-trader/execution-audit?execution=true&limit=500',
+          ).catch(() => undefined),
           Date.now() - this.gateAuditCache.refreshedAt >= 30_000
-            ? insightsFetch(
-                '/signals/auto-trader-audit?stage=decision&limit=1000',
+            ? autoTraderRpc(
+                'GET',
+                '/positions/auto-trader/audit?stage=decision&limit=1000',
               ).catch(() => undefined)
             : Promise.resolve(undefined),
           Date.now() - this.strategyEvaluationAuditCache.refreshedAt >= 30_000
-            ? insightsFetch(
-                '/signals/auto-trader-audit?stage=strategy%3Aevaluation&limit=1000',
+            ? autoTraderRpc(
+                'GET',
+                '/positions/auto-trader/audit?stage=strategy%3Aevaluation&limit=1000',
               ).catch(() => undefined)
             : Promise.resolve(undefined),
         ]);
@@ -3761,8 +3765,9 @@ export class AutoTraderOutcomesModel {
         sharedGet(url),
         this.auditCursor == null
           ? Promise.resolve(undefined)
-          : insightsFetch(
-              '/signals/auto-trader-execution-audit?cursor=' +
+          : autoTraderRpc(
+              'GET',
+              '/positions/auto-trader/execution-audit?execution=true&cursor=' +
                 this.auditCursor +
                 '&limit=500',
             ).catch(() => undefined),
@@ -3874,8 +3879,9 @@ export class AutoTraderOutcomesModel {
     if (cursor == null || this.state$.value.loadingOlderAudit) return;
     this.state$.next({ ...this.state$.value, loadingOlderAudit: true });
     try {
-      const response = await insightsFetch(
-        `/signals/auto-trader-execution-audit?cursor=${cursor}&limit=500`,
+      const response = await autoTraderRpc(
+        'GET',
+        `/positions/auto-trader/execution-audit?execution=true&cursor=${cursor}&limit=500`,
       );
       if (!response.ok)
         throw new Error('Could not load older execution history');

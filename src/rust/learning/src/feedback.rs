@@ -29,125 +29,6 @@ pub(super) async fn accept_feedback(
             format!("Learning feedback event exceeds the {limit_kib} KiB limit"),
         ));
     }
-    if let FeedbackEvent::MissedOpportunityCandidate {
-        event_id,
-        observed_at_ms,
-        symbol,
-        strategy,
-        profile_id,
-        parameters,
-        direction,
-        strength,
-        score,
-        learning_context,
-    } = &event
-    {
-        let invalid_field = if event_id.trim().is_empty() || event_id.len() > 256 {
-            Some("event_id")
-        } else if symbol.trim().is_empty() || symbol.len() > 64 {
-            Some("symbol")
-        } else if strategy.is_empty() || strategy.len() > 64 || !strategy.starts_with("live-") {
-            Some("strategy")
-        } else if profile_id.trim().is_empty() || profile_id.len() > 128 {
-            Some("profile_id")
-        } else if parameters.len() > 64 {
-            Some("parameters.count")
-        } else if parameters.keys().any(|key| key.len() > 128) {
-            Some("parameters.key_length")
-        } else if parameters.values().any(|value| !value.is_finite()) {
-            Some("parameters.value")
-        } else if !matches!(direction.as_str(), "bullish" | "bearish") {
-            Some("direction")
-        } else if !strength.is_finite() {
-            Some("strength")
-        } else if !score.is_finite() {
-            Some("score")
-        } else if learning_context.len() > 256 {
-            Some("learning_context")
-        } else {
-            None
-        };
-        if let Some(invalid_field) = invalid_field {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("invalid missed-opportunity candidate: {invalid_field}"),
-            ));
-        }
-        let mut state = service.state.lock().await;
-        if has_seen_feedback_id(&state, &service.path, event_id)? {
-            return Ok(Json(FeedbackResult {
-                accepted: true,
-                duplicate: true,
-                profile: None,
-            }));
-        }
-        // Keep the in-memory idempotency state aligned with the durable
-        // commit. If SQLite rejects this write, a retry in this process must
-        // be able to apply the event again.
-        let before_feedback = state.clone();
-        const MAX_MISSED_OPPORTUNITY_JOBS: usize = 10_000;
-        if state.missed_opportunity_jobs.len() >= MAX_MISSED_OPPORTUNITY_JOBS {
-            let terminal = state
-                .missed_opportunity_jobs
-                .values()
-                .find(|job| {
-                    matches!(
-                        job.status,
-                        StrategyReplayStatus::Completed
-                            | StrategyReplayStatus::Failed
-                            | StrategyReplayStatus::Unsupported
-                    )
-                })
-                .map(|job| job.event_id.clone());
-            if let Some(terminal) = terminal {
-                state.missed_opportunity_jobs.remove(&terminal);
-            }
-        }
-        if state.missed_opportunity_jobs.len() >= MAX_MISSED_OPPORTUNITY_JOBS {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Learning missed-opportunity queue is full".into(),
-            ));
-        }
-        state.missed_opportunity_jobs.insert(
-            event_id.clone(),
-            MissedOpportunityJob {
-                event_id: event_id.clone(),
-                observed_at_ms: *observed_at_ms,
-                symbol: symbol.clone(),
-                strategy: strategy.clone(),
-                profile_id: profile_id.clone(),
-                parameters: parameters.clone(),
-                direction: direction.clone(),
-                strength: *strength,
-                score: *score,
-                learning_context: learning_context.clone(),
-                status: StrategyReplayStatus::Pending,
-                reason: None,
-                horizons: BTreeMap::new(),
-                history_cursor: None,
-                pages_scanned: 0,
-                coverage_start_ms: None,
-                coverage_through_ms: None,
-                corrupt_records: 0,
-                archived_days_unscanned: 0,
-                archived_days_unavailable: 0,
-                cadence_gap_detected: false,
-                cadence_gap_at_ms: None,
-                reference_price: None,
-            },
-        );
-        finalize_feedback(&mut state, &event, event_id);
-        if let Err(error) = persist(&service.path, &state) {
-            *state = before_feedback;
-            return Err(error);
-        }
-        return Ok(Json(FeedbackResult {
-            accepted: true,
-            duplicate: false,
-            profile: None,
-        }));
-    }
     let (event_id, symbol, strategy, parameters, profile_id) = event_parts(&event);
     validate_feedback_identity(event_id, symbol, strategy, &profile_id, parameters)?;
     if matches!(
@@ -1137,7 +1018,6 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
             baseline_parameters.clone(),
         ),
         FeedbackEvent::TradeOutcome { .. } => (Vec::new(), BTreeMap::new()),
-        FeedbackEvent::MissedOpportunityCandidate { .. } => (Vec::new(), BTreeMap::new()),
     };
     let assignment_receipt = path_free_assignment_receipt(event);
     LearningOutcome {
@@ -1198,14 +1078,12 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
             FeedbackEvent::ScoutOutcome { .. } => LearningOutcomeSource::Scout,
             FeedbackEvent::TradeOutcome { scout: true, .. } => LearningOutcomeSource::Scout,
             FeedbackEvent::TradeOutcome { scout: false, .. } => LearningOutcomeSource::Trade,
-            FeedbackEvent::MissedOpportunityCandidate { .. } => LearningOutcomeSource::Trade,
         },
         realized_pnl_usd: match event {
             FeedbackEvent::TradeOutcome {
                 realized_pnl_usd, ..
             } => Some(*realized_pnl_usd),
             FeedbackEvent::ScoutOutcome { .. } => None,
-            FeedbackEvent::MissedOpportunityCandidate { .. } => None,
         },
         tested_parameter_keys,
         baseline_parameters,
@@ -1221,7 +1099,7 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
                 .as_ref()
                 .and_then(|context| context.lineage.clone()),
             FeedbackEvent::ScoutOutcome { .. }
-            | FeedbackEvent::MissedOpportunityCandidate { .. } => None,
+             => None,
         },
         structure_attribution: match event {
             FeedbackEvent::ScoutOutcome {
@@ -1232,7 +1110,6 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
                 .as_ref()
                 .and_then(|context| context.lineage.as_ref())
                 .and_then(|lineage| lineage.structure_attribution.clone()),
-            FeedbackEvent::MissedOpportunityCandidate { .. } => None,
         },
         executable_arm_evidence: match event {
             FeedbackEvent::ScoutOutcome {
@@ -1243,7 +1120,6 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
                 .as_ref()
                 .and_then(|context| context.lineage.as_ref())
                 .and_then(|lineage| lineage.executable_arm_evidence.clone()),
-            FeedbackEvent::MissedOpportunityCandidate { .. } => None,
         },
         assignment_receipt,
     }
@@ -1440,10 +1316,7 @@ fn evidence_gain_scope(
     event: &FeedbackEvent,
 ) -> (Option<String>, Option<String>, Option<u32>) {
     let (symbol, strategy) = match event {
-        FeedbackEvent::MissedOpportunityCandidate {
-            symbol, strategy, ..
-        }
-        | FeedbackEvent::ScoutOutcome {
+        FeedbackEvent::ScoutOutcome {
             symbol, strategy, ..
         }
         | FeedbackEvent::TradeOutcome {
@@ -2319,19 +2192,6 @@ fn record_evidence_gain_event(
             false,
             false,
         ),
-        FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => (
-            event_id.clone(),
-            Some(event_id.clone()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            "unknown",
-            "unknown",
-            false,
-            false,
-        ),
     };
     let sample_count_increased = before
         .sample_count
@@ -3051,7 +2911,6 @@ pub(super) fn event_specs(event: &FeedbackEvent) -> &[ParameterSpec] {
         FeedbackEvent::ScoutOutcome { specs, .. } | FeedbackEvent::TradeOutcome { specs, .. } => {
             specs
         }
-        FeedbackEvent::MissedOpportunityCandidate { .. } => &[],
     }
 }
 
@@ -3064,7 +2923,6 @@ pub(super) fn event_was_profitable(event: &FeedbackEvent) -> bool {
         FeedbackEvent::TradeOutcome {
             realized_pnl_usd, ..
         } => *realized_pnl_usd > 0.0,
-        FeedbackEvent::MissedOpportunityCandidate { .. } => false,
     }
 }
 
@@ -3076,7 +2934,6 @@ pub(super) fn event_net_return_percent(event: &FeedbackEvent) -> f64 {
         | FeedbackEvent::TradeOutcome {
             net_return_percent, ..
         } => *net_return_percent,
-        FeedbackEvent::MissedOpportunityCandidate { .. } => 0.0,
     }
 }
 
@@ -3106,7 +2963,6 @@ pub(super) fn event_context(event: &FeedbackEvent) -> Option<String> {
             let context = context.split_once(":P")?.0;
             (context.split(':').count() >= 3).then(|| format!("{scout_prefix}{context}:trade"))
         }
-        FeedbackEvent::MissedOpportunityCandidate { .. } => None,
     }
 }
 
@@ -3173,7 +3029,6 @@ pub fn update_profile(
             realized_pnl_usd,
             ..
         } => (profile_id, strategy, symbol, parameters, *realized_pnl_usd),
-        FeedbackEvent::MissedOpportunityCandidate { .. } => return None,
     };
     if event_profile != &profile.profile_id
         || strategy != &profile.strategy
@@ -3259,24 +3114,6 @@ pub(crate) mod tests {
             .remove("source_insight_event_id");
         let restored_legacy: LearningOutcome = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored_legacy.source_insight_event_id, None);
-    }
-
-    fn producer_shaped_missed_opportunity() -> FeedbackEvent {
-        let symbol = "BTC-USDT";
-        let strategy = "live-momentum";
-        let parameters = BTreeMap::from([("minimum_momentum".into(), 0.002)]);
-        FeedbackEvent::MissedOpportunityCandidate {
-            event_id: "missed:BTC-USDT:live-momentum:1000".into(),
-            observed_at_ms: 1_000,
-            symbol: symbol.into(),
-            strategy: strategy.into(),
-            profile_id: strategy::profile_id(symbol, strategy, &parameters),
-            parameters,
-            direction: "bullish".into(),
-            strength: 0.61,
-            score: 0.31,
-            learning_context: "long:trend:BTC-USDT:live-momentum".into(),
-        }
     }
 
     fn versioned_exploratory_trade(
@@ -4400,168 +4237,6 @@ pub(crate) mod tests {
         });
         let event: FeedbackEvent = serde_json::from_value(legacy).unwrap();
         assert!(validate_trade_replay_context(&event).is_ok());
-    }
-
-    #[tokio::test]
-    async fn missed_opportunity_feedback_is_attributed_deduplicated_and_durable() {
-        let path = std::env::temp_dir().join(format!(
-            "learning-missed-{}-{}.sqlite",
-            std::process::id(),
-            now_ms()
-        ));
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: path.clone(),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let event = producer_shaped_missed_opportunity();
-        let accepted = accept_feedback(State(service.clone()), Json(event.clone()))
-            .await
-            .unwrap();
-        assert!(accepted.0.accepted);
-        let duplicate = accept_feedback(State(service.clone()), Json(event))
-            .await
-            .unwrap();
-        assert!(duplicate.0.duplicate);
-        let state = service.state.lock().await;
-        let job = state
-            .missed_opportunity_jobs
-            .get("missed:BTC-USDT:live-momentum:1000")
-            .unwrap();
-        assert_eq!(job.strategy, "live-momentum");
-        assert_eq!(
-            job.profile_id,
-            strategy::profile_id("BTC-USDT", "live-momentum", &job.parameters)
-        );
-        assert_eq!(job.parameters["minimum_momentum"], 0.002);
-        assert!(
-            load_state(&path)
-                .unwrap()
-                .missed_opportunity_jobs
-                .contains_key(&job.event_id)
-        );
-        drop(state);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-    }
-
-    #[tokio::test]
-    async fn missed_opportunity_validation_reports_the_invalid_field() {
-        let invalid_events: [(&str, fn(&mut FeedbackEvent)); 10] = [
-            ("event_id", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { event_id, .. } = event {
-                    event_id.clear();
-                }
-            }),
-            ("strategy", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { strategy, .. } = event {
-                    *strategy = "scout-probe".into();
-                }
-            }),
-            ("profile_id", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { profile_id, .. } = event {
-                    profile_id.clear();
-                }
-            }),
-            ("parameters.count", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { parameters, .. } = event {
-                    for index in 0..65 {
-                        parameters.insert(format!("p{index}"), 0.1);
-                    }
-                }
-            }),
-            ("parameters.key_length", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { parameters, .. } = event {
-                    parameters.insert("x".repeat(129), 0.1);
-                }
-            }),
-            ("parameters.value", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { parameters, .. } = event {
-                    parameters.insert("minimum_momentum".into(), f64::NAN);
-                }
-            }),
-            ("direction", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { direction, .. } = event {
-                    *direction = "sideways".into();
-                }
-            }),
-            ("strength", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { strength, .. } = event {
-                    *strength = f64::INFINITY;
-                }
-            }),
-            ("score", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate { score, .. } = event {
-                    *score = f64::NAN;
-                }
-            }),
-            ("learning_context", |event: &mut FeedbackEvent| {
-                if let FeedbackEvent::MissedOpportunityCandidate {
-                    learning_context, ..
-                } = event
-                {
-                    *learning_context = "x".repeat(257);
-                }
-            }),
-        ];
-        for (field, mutate) in invalid_events {
-            let service = ServiceState {
-                state: Arc::new(Mutex::new(LearningState::default())),
-                path: std::env::temp_dir().join(format!(
-                    "learning-invalid-{field}-{}.sqlite",
-                    std::process::id()
-                )),
-                state_updates: Arc::new(tokio::sync::Notify::new()),
-            };
-            let mut event = producer_shaped_missed_opportunity();
-            mutate(&mut event);
-            let error = accept_feedback(State(service), Json(event))
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(error.0, StatusCode::BAD_REQUEST, "field {field}");
-            assert!(error.1.contains(field), "field {field}: {}", error.1);
-        }
-
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: std::env::temp_dir().join(format!(
-                "learning-invalid-symbol-{}.sqlite",
-                std::process::id()
-            )),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let mut invalid_symbol = producer_shaped_missed_opportunity();
-        if let FeedbackEvent::MissedOpportunityCandidate { symbol, .. } = &mut invalid_symbol {
-            *symbol = "NOT-ALLOWED".into();
-        }
-        let error = accept_feedback(State(service), Json(invalid_symbol))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(error.1.contains("symbol"));
-
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: std::env::temp_dir()
-                .join(format!("learning-oversized-{}.sqlite", std::process::id())),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let mut oversized = producer_shaped_missed_opportunity();
-        if let FeedbackEvent::MissedOpportunityCandidate {
-            learning_context, ..
-        } = &mut oversized
-        {
-            *learning_context = "x".repeat(17 * 1024);
-        }
-        let error = accept_feedback(State(service), Json(oversized))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(error.1.contains("16 KiB"));
     }
 
     #[tokio::test]

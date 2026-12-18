@@ -29,7 +29,6 @@ const DAILY_STRATEGIES: [&str; 11] = [
     "risk-adjusted-trend-portfolio",
     "donchian-10-btc200",
 ];
-const DAILY_AUDIT_REFRESH_INTERVAL_MS: u64 = 30 * 60 * 1_000;
 // A >10x 90-day move in this fixed large-cap universe is treated as a bad
 // candle history (for example, a stale near-zero close) rather than a ranking
 // signal. This keeps corrupted reference prices from becoming the rotation gate.
@@ -1081,81 +1080,15 @@ fn insight_profile_parameters(
         .collect()
 }
 
-fn daily_strategy_evaluation_audit(
-    base_signal: &serde_json::Value,
-    decision_id: &str,
-    timestamp_ms: u64,
-) -> anyhow::Result<serde_json::Value> {
-    let symbol = base_signal
-        .get("symbol")
-        .and_then(serde_json::Value::as_str)
-        .context("daily strategy base signal is missing symbol")?;
-    let strategy = base_signal
-        .get("strategy")
-        .and_then(serde_json::Value::as_str)
-        .context("daily strategy base signal is missing strategy")?;
-    let decision = base_signal
-        .get("strategy_decision")
-        .cloned()
-        .context("daily strategy base signal is missing decision")?;
-    Ok(serde_json::json!({
-        "record_schema_version": 1,
-        "decision_id": decision_id,
-        "stage": "strategy:evaluation",
-        "timestamp": timestamp_ms,
-        "symbol": symbol,
-        "strategy": strategy,
-        "strategy_decision": decision,
-        "status": "signal-published",
-    }))
-}
-
-#[cfg(test)]
-mod daily_strategy_evaluation_audit_tests {
-    use super::daily_strategy_evaluation_audit;
-
-    #[test]
-    fn evaluation_audit_uses_strategy_from_the_base_signal_not_its_id() {
-        let base_signal = serde_json::json!({
-            "symbol": "LINK-USDT",
-            "strategy": "live-momentum",
-            "strategy_decision": {"primary_passed": true}
-        });
-        let audit = daily_strategy_evaluation_audit(
-            &base_signal,
-            "risk-adjusted-monthly-momentum:LINK-USDT:1795900000000",
-            1_795_900_000_001,
-        )
-        .unwrap();
-
-        assert_eq!(audit["stage"], "strategy:evaluation");
-        assert_eq!(audit["decision_id"], "risk-adjusted-monthly-momentum:LINK-USDT:1795900000000");
-        assert_eq!(audit["symbol"], "LINK-USDT");
-        assert_eq!(audit["strategy"], "live-momentum");
-        assert_eq!(audit["strategy_decision"], base_signal["strategy_decision"]);
-        assert_eq!(audit["timestamp"], 1_795_900_000_001_u64);
-    }
-
-    #[test]
-    fn evaluation_audit_does_not_guess_missing_strategy() {
-        let base_signal = serde_json::json!({
-            "symbol": "LINK-USDT",
-            "strategy_decision": {"primary_passed": true}
-        });
-        assert!(daily_strategy_evaluation_audit(&base_signal, "id-with-strategy", 1).is_err());
-    }
-}
-
 fn insight_daily_batch(
     strategies: &[String],
     profiles: &serde_json::Value,
     candles: &BTreeMap<String, Vec<InsightDailyBar>>,
     now: u64,
     remote_scout_variants: Option<&BTreeMap<(String, String), Vec<(String, f64, BTreeMap<String, f64>, BTreeMap<String, f64>)>>>,
-) -> anyhow::Result<(serde_json::Value, Vec<serde_json::Value>)> {
+) -> anyhow::Result<serde_json::Value> {
     let mut signals = Vec::<serde_json::Value>::new();
     let mut diagnostics = Vec::<serde_json::Value>::new();
-    let mut audits = Vec::<serde_json::Value>::new();
     for strategy in strategies
         .iter()
         .filter(|name| DAILY_STRATEGIES.contains(&name.as_str()))
@@ -1392,10 +1325,6 @@ fn insight_daily_batch(
                 "secondary_passed": secondary_passed,
                 "trend_return_windows": if trend_return_windows.is_empty() { None } else { Some(trend_return_windows) },
             }));
-            let audit_key = format!(
-                "{strategy}:{symbol}:{}",
-                bars.last().map_or(0, |bar| bar.close_time_ms)
-            );
             let base_signal = serde_json::json!({
                 "symbol": symbol, "direction": "bullish", "strength": 1.0,
                 "timestamp": now, "stale": false, "score": 1.0,
@@ -1406,7 +1335,6 @@ fn insight_daily_batch(
                     format!("btc-above-sma{}", regime.window_days)
                 } else { format!("btc-below-sma{}", regime.window_days) }),
             });
-            audits.push(daily_strategy_evaluation_audit(&base_signal, &audit_key, now)?);
             signals.push(base_signal.clone());
             let local_probes;
             let probes = if let Some(remote) = remote_scout_variants {
@@ -1591,11 +1519,10 @@ fn insight_daily_batch(
         },
         "diagnostics": diagnostics,
     });
-    Ok((batch, audits))
+    Ok(batch)
 }
 
 async fn poll_daily_strategy_signals(
-    store: SignalStore,
     strategy_signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
     legacy_strategy_signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
     strategy_maintenance_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
@@ -1605,12 +1532,11 @@ async fn poll_daily_strategy_signals(
         .unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
     let learning = std::env::var("LEARNING_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:10010".into());
-    let mut audited = std::collections::BTreeMap::<String, u64>::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticker.tick().await;
-        let result: anyhow::Result<(serde_json::Value, Vec<serde_json::Value>, String)> = async {
+        let result: anyhow::Result<(serde_json::Value, String)> = async {
             let (status, parameters) = tokio::try_join!(
                 auto_trader_rpc(&auto, format!("insights-daily:{}", now_ms()), strategy::ScoutWorkerHttpMethod::Get, "/positions/auto-trader", serde_json::Value::Null),
                 auto_trader_rpc(&auto, format!("insights-daily:{}", now_ms()), strategy::ScoutWorkerHttpMethod::Get, "/internal/strategy/daily-scan-parameters", serde_json::Value::Null),
@@ -1663,7 +1589,7 @@ async fn poll_daily_strategy_signals(
             // computation, not the earlier time before the remote probe read.
             // The exact closed-candle timestamps remain in the source evidence.
             let batch_as_of = now_ms();
-            let (batch, audits) = insight_daily_batch(
+            let batch = insight_daily_batch(
                 &strategies,
                 &parameters["strategy_profiles"],
                 &candles,
@@ -1676,9 +1602,9 @@ async fn poll_daily_strategy_signals(
                 .max()
                 .unwrap_or_default();
             let sweep_signature = format!("{candle_anchor}:{}", strategies.join(","));
-            Ok((batch, audits, sweep_signature))
+            Ok((batch, sweep_signature))
         }.await;
-        let (batch, audits, sweep_signature) = match result {
+        let (batch, sweep_signature) = match result {
             Ok(value) => value,
             Err(error) => {
                 crate::service_log!("WARN", "Insights daily strategy scan failed: {error}");
@@ -1744,42 +1670,8 @@ async fn poll_daily_strategy_signals(
                 );
             }
         }
-        for audit in audits {
-            let Some(key) = audit.get("decision_id").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            let key = key.to_owned();
-            let timestamp = audit
-                .get("timestamp")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(now_ms);
-            let last_audited_at = audited.get(&key).copied();
-            if !daily_audit_refresh_due(last_audited_at, timestamp) {
-                continue;
-            }
-            match store.save_auto_trader_audit(audit).await {
-                Ok(()) => {
-                    audited.insert(key, timestamp);
-                }
-                Err(error) => {
-                    crate::service_log!("WARN", "Insights daily strategy audit failed: {error}")
-                }
-            }
-        }
-        let now = now_ms();
-        audited.retain(|key, _| {
-            key.rsplit(':')
-                .next()
-                .and_then(|value| value.parse::<u64>().ok())
-                .is_some_and(|time| now.saturating_sub(time) <= 30 * 86_400_000)
-        });
-    }
-}
 
-fn daily_audit_refresh_due(last_audited_at: Option<u64>, now_ms: u64) -> bool {
-    last_audited_at.is_none_or(|last| {
-        now_ms.saturating_sub(last) >= DAILY_AUDIT_REFRESH_INTERVAL_MS
-    })
+    }
 }
 
 fn append_learning_strategies(
@@ -1799,20 +1691,6 @@ fn append_learning_strategies(
 #[cfg(test)]
 mod daily_strategy_configuration_tests {
     use super::*;
-
-    #[test]
-    fn daily_evaluation_audits_refresh_before_the_ui_window_expires() {
-        assert!(daily_audit_refresh_due(None, 1_000_000));
-        assert!(!daily_audit_refresh_due(
-            Some(1_000_000),
-            1_000_000 + DAILY_AUDIT_REFRESH_INTERVAL_MS - 1,
-        ));
-        assert!(daily_audit_refresh_due(
-            Some(1_000_000),
-            1_000_000 + DAILY_AUDIT_REFRESH_INTERVAL_MS,
-        ));
-        assert!(!daily_audit_refresh_due(Some(2_000_000), 1_000_000));
-    }
 
     #[test]
     fn learning_route_failure_keeps_autotrader_strategies_for_daily_scan() {
@@ -1971,7 +1849,7 @@ mod daily_strategy_metric_tests {
             })
             .collect::<BTreeMap<_, _>>();
         let now = 400 * day_ms;
-        let (batch, _) = insight_daily_batch(
+        let batch = insight_daily_batch(
             &[
                 "donchian-55-btc200".to_owned(),
                 "risk-adjusted-monthly-momentum".to_owned(),
@@ -2032,7 +1910,7 @@ mod daily_strategy_metric_tests {
             ]
         }]);
 
-        let (batch, _) = insight_daily_batch(
+        let batch = insight_daily_batch(
             &["trend-50-200".to_owned()],
             &profiles,
             &candles,
@@ -2099,7 +1977,7 @@ mod donchian_20_btc200_tests {
             "parameters": [{"key":"breakout_lookback_days", "value":20.0,
                 "min":5.0, "max":60.0, "step":1.0}]
         }]);
-        let (batch, audits) = insight_daily_batch(
+        let batch = insight_daily_batch(
             &["donchian-20-btc200".into()],
             &probe_profiles,
             &candles,
@@ -2117,8 +1995,7 @@ mod donchian_20_btc200_tests {
         assert!(batch["snapshot"]["active_strategy_symbols"].as_array().unwrap().is_empty());
         assert!(generated.iter().any(|signal| signal["strategy"] == "donchian-20-btc200"
             && signal["symbol"] == "ETH-USDT"));
-        assert!(audits.iter().any(|audit| audit["status"] == "signal-published"
-            && audit["symbol"] == "ETH-USDT"));
+
     }
 
     #[test]

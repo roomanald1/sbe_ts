@@ -346,7 +346,6 @@ async fn carry_publish(
 }
 
 async fn run_dated_carry_signal_worker(
-    store: SignalStore,
     signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
     legacy_signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
     latest: Arc<dashmap::DashMap<String, bytes::Bytes>>,
@@ -356,7 +355,6 @@ async fn run_dated_carry_signal_worker(
         .build().unwrap_or_else(|_| reqwest::Client::new());
     let base = String::new();
     let mut sent_settlements = BTreeSet::new();
-    let mut audited_entries = BTreeSet::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(300));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -372,22 +370,6 @@ async fn run_dated_carry_signal_worker(
                     crate::service_log!("WARN", "Dated carry scan status delivery failed: {error}");
                 }
                 for signal in signals {
-                    let future = signal["candidate"]["future_symbol"].as_str().unwrap_or("");
-                    let spot = signal["candidate"]["spot_symbol"].as_str().unwrap_or("");
-                    let eligible = signal["candidate"]["eligible"].as_bool().unwrap_or(false);
-                    let audit_key = format!("{future}:{eligible}");
-                    if !future.is_empty() && audited_entries.insert(audit_key.clone()) {
-                        let audit = serde_json::json!({
-                            "decision_id": format!("dated-carry:{audit_key}"),
-                            "stage": "dated_carry_signal_entry",
-                            "timestamp": now_ms(),
-                            "symbol": spot,
-                            "signal": signal,
-                        });
-                        if let Err(error) = store.save_auto_trader_audit(audit).await {
-                            crate::service_log!("WARN", "Dated carry signal audit failed: {error}");
-                        }
-                    }
                     if let Err(error) = carry_publish(&signal_events, &legacy_signal_events, &latest, &signal).await {
                         crate::service_log!("WARN", "Dated carry entry signal delivery failed: {error}");
                     }
@@ -438,16 +420,6 @@ async fn run_dated_carry_signal_worker(
             }
             match carry_publish(&signal_events, &legacy_signal_events, &latest, &signal).await {
                 Ok(()) => {
-                    let audit = serde_json::json!({
-                        "decision_id": format!("dated-carry:{future}"),
-                        "stage": "dated_carry_signal_settlement",
-                        "timestamp": now_ms(),
-                        "symbol": spot,
-                        "signal": signal,
-                    });
-                    if let Err(error) = store.save_auto_trader_audit(audit).await {
-                        crate::service_log!("WARN", "Dated carry settlement audit failed: {error}");
-                    }
                     sent_settlements.insert(future);
                 }
                 Err(error) => crate::service_log!("WARN", "Dated carry settlement signal delivery failed: {error}"),

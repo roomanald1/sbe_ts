@@ -286,6 +286,7 @@ impl SignalStore {
             .send(WriteRequest { operation, ack })
             .await
             .map_err(|_| anyhow::anyhow!("signal database writer stopped"))?;
+        self.record_write_queue_depth();
         result
             .await
             .map_err(|_| anyhow::anyhow!("signal database writer dropped acknowledgement"))?
@@ -381,34 +382,62 @@ mod evaluation_write_tests {
 mod structure_identity_checkpoint_tests {
     use super::*;
 
-    fn test_audit_database_path(signal_path: &PathBuf) -> PathBuf {
-        let stem = signal_path
-            .file_stem()
-            .expect("test signal database has a file stem")
-            .to_string_lossy();
-        signal_path.with_file_name(format!("{stem}-audit.sqlite"))
-    }
-
     fn test_store(path: PathBuf) -> SignalStore {
         let connection = SignalStore::open_database_at(&path).unwrap();
         let (writer, receiver) = mpsc::channel(16);
-        tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
-        let audit_path = test_audit_database_path(&path);
-        let audit_connection = SignalStore::open_audit_database_at(&audit_path).unwrap();
-        let (audit_writer, audit_receiver) = mpsc::channel(2);
-        tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
+        let writer_memory = Arc::new(SignalWriterMemoryStats::default());
+        tokio::task::spawn_blocking({
+            let writer_memory = Arc::clone(&writer_memory);
+            move || run_database_writer_with_stats(connection, receiver, writer_memory)
+        });
         SignalStore {
             path,
-            audit_path,
             writer,
-            audit_writer: audit_writer.into(),
+            writer_memory,
             best_cache: Arc::new(Mutex::new(None)),
-            execution_quality_cache: Arc::new(Mutex::new(None)),
-            decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
-            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
             ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
+    }
+
+    #[tokio::test]
+    async fn signal_writer_drains_source_records_and_reports_compression_byte_metrics() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-writer-memory-{unique}.sqlite"));
+        let store = test_store(path.clone());
+        store
+            .append_records(vec![StoredSignalRecord::ExternalMarket(
+                ExternalMarketFeatures {
+                    underlying: "BTC".into(),
+                    timestamp: 1_000,
+                    swap_instrument: "BTC-PERP".into(),
+                    funding_rate: Some(0.001),
+                    next_funding_rate: None,
+                    open_interest_contracts: Some(10.0),
+                    open_interest_currency: None,
+                    open_interest_change_percent: None,
+                    mark_price: Some(100.0),
+                    index_price: Some(100.0),
+                    perp_basis_bps: None,
+                    options_atm_iv: None,
+                    options_25d_skew: None,
+                    options_expiry_timestamp: None,
+                },
+            )])
+            .await
+            .unwrap();
+
+        let metrics = store.memory_diagnostics();
+        assert_eq!(metrics["signalWriter"]["records"], 1);
+        assert_eq!(metrics["signalWriter"]["maxBatchRecords"], 1);
+        assert!(metrics["signalWriter"]["serializedBytes"].as_u64().unwrap() > 0);
+        assert!(metrics["signalWriter"]["compressedBytes"].as_u64().unwrap() > 0);
+        assert_eq!(store.read_recent_records(5, 1).await.unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn checkpoint() -> StructureIdentityCheckpoint {
@@ -481,14 +510,10 @@ mod structure_identity_checkpoint_tests {
         drop(receiver);
         let store = SignalStore {
             path: PathBuf::from("unused.sqlite"),
-            audit_path: PathBuf::from("unused-audit.sqlite"),
             writer,
-            audit_writer: mpsc::channel(1).0.into(),
+            writer_memory: Arc::new(SignalWriterMemoryStats::default()),
             best_cache: Arc::new(Mutex::new(None)),
-            execution_quality_cache: Arc::new(Mutex::new(None)),
-            decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
-            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
             ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         };
         assert!(
@@ -561,7 +586,6 @@ mod structure_identity_checkpoint_tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-        let _ = std::fs::remove_file(audit_database_path(&path));
     }
 
     #[tokio::test]
@@ -573,16 +597,6 @@ mod structure_identity_checkpoint_tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!("insights-structure-reset-{unique}.sqlite"));
-        let audit_path = test_audit_database_path(&path);
-        let audit_connection = SignalStore::open_audit_database_at(&audit_path).unwrap();
-        audit_connection
-            .execute(
-                "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload)
-                 VALUES ('preserved', 'test', 1, 'BTC-USDT', X'01')",
-                [],
-            )
-            .unwrap();
-        drop(audit_connection);
         let store = test_store(path.clone());
         let candle = StructureClosedCandleCheckpoint {
             symbol: "BTC-USDT".into(),
@@ -688,15 +702,7 @@ mod structure_identity_checkpoint_tests {
         assert_eq!(signal_count, 1);
         assert_eq!(tail_count, 0);
         assert_eq!(model_count, 0);
-        let audit_connection = Connection::open(&store.audit_path).unwrap();
-        let audit_count: i64 = audit_connection
-            .query_row(
-                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='preserved'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(audit_count, 1);
+
 
         store
             .persist_structure_checkpoint(&identity, Some(&candle), None)
@@ -711,21 +717,12 @@ mod structure_identity_checkpoint_tests {
             .query_row("SELECT COUNT(*) FROM signal_records", [], |row| row.get(0))
             .unwrap();
         assert_eq!(signal_count, 1);
-        let audit_connection = Connection::open(&store.audit_path).unwrap();
-        let audit_count: i64 = audit_connection
-            .query_row(
-                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='preserved'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(audit_count, 1);
+
 
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-        let _ = std::fs::remove_file(audit_database_path(&path));
     }
 
     #[tokio::test]
@@ -847,11 +844,15 @@ mod structure_identity_checkpoint_tests {
             if (62..=64).contains(&cursor) {
                 model.update_with_source_lineage(
                     candle,
-                    vec![SourceRecordIdentity {
-                        producer_namespace: "feed.okx.trade".into(),
-                        source_epoch: "storage-restart-1".into(),
-                        record_id: format!("trade-episode-{cursor}"),
-                    }],
+                    vec![SourceRecordIdentity::new(
+
+                            "feed.okx.trade",
+
+                            "storage-restart-1",
+
+                            format!("trade-episode-{cursor}"),
+
+                        )],
                     true,
                 );
             } else {
@@ -877,11 +878,15 @@ mod structure_identity_checkpoint_tests {
             };
             let source_records = if cursor == 65 {
                 (0..64)
-                    .map(|index| SourceRecordIdentity {
-                        producer_namespace: "n".repeat(128),
-                        source_epoch: "e".repeat(128),
-                        record_id: format!("{index:04}{}", "r".repeat(124)),
-                    })
+                    .map(|index| SourceRecordIdentity::new(
+
+                            "n".repeat(128),
+
+                            "e".repeat(128),
+
+                            format!("{index:04}{}", "r".repeat(124)),
+
+                        ))
                     .collect()
             } else {
                 Vec::new()

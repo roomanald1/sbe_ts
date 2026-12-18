@@ -48,12 +48,6 @@ pub(super) async fn context_thresholds(
         persist(&service.path, &state)?;
     }
     let learning = state.context_learning.clone();
-    let missed_opportunity_bands = state
-        .missed_opportunity_bands
-        .iter()
-        .take(2_000)
-        .cloned()
-        .collect::<Vec<_>>();
     drop(state);
     let context_inputs = if request.contexts.is_empty() {
         let mut contexts = BTreeMap::new();
@@ -85,7 +79,7 @@ pub(super) async fn context_thresholds(
                 input.context.clone(),
                 ContextThresholds {
                     strength_floor: context_strength_floor(&stats),
-                    exploration_score_floor: context_score_floor(&stats, &missed_opportunity_bands),
+                    exploration_score_floor: context_learned_score_floor(&stats),
                     learning_samples: trade_stats.samples,
                     positive_rate: (trade_stats.samples > 0)
                         .then_some(trade_stats.positive as f64 / trade_stats.samples as f64),
@@ -97,10 +91,7 @@ pub(super) async fn context_thresholds(
             )
         })
         .collect();
-    Ok(Json(ContextThresholdResponse {
-        thresholds,
-        missed_opportunity_bands,
-    }))
+    Ok(Json(ContextThresholdResponse { thresholds }))
 }
 
 #[derive(Clone, Default)]
@@ -164,14 +155,6 @@ fn context_strength_floor(stats: &AggregatedContextStats) -> f64 {
     }
 }
 
-fn context_score_floor(
-    stats: &AggregatedContextStats,
-    bands: &[ContextMissedOpportunityBand],
-) -> f64 {
-    let (short, long) = opportunity_score_thresholds(bands);
-    context_score_floor_with_opportunity_thresholds(stats, short, long)
-}
-
 fn context_learned_score_floor(stats: &AggregatedContextStats) -> f64 {
     const DEFAULT_FLOOR: f64 = 0.30;
     let win_rate = (stats.positive as f64 + 1.0) / (stats.samples as f64 + 2.0);
@@ -186,79 +169,10 @@ fn context_learned_score_floor(stats: &AggregatedContextStats) -> f64 {
     }
 }
 
-fn opportunity_score_thresholds(
-    bands: &[ContextMissedOpportunityBand],
-) -> (Option<f64>, Option<f64>) {
-    let short = bands
-        .iter()
-        .filter(|band| {
-            band.gate == "score"
-                && band.horizon_seconds == 300
-                && band.threshold >= 0.20
-                && band.stop_target_sample_count >= 20
-                && band
-                    .stop_target_average_net_return_percent
-                    .is_some_and(|value| value > 0.0)
-                && band
-                    .stop_target_positive_net_rate
-                    .is_some_and(|value| value >= 0.55)
-        })
-        .map(|band| band.threshold)
-        .min_by(f64::total_cmp);
-    let long = bands
-        .iter()
-        .filter(|band| {
-            band.gate == "score"
-                && matches!(band.horizon_seconds, 900 | 3_600)
-                && band.threshold >= 0.20
-                && band.sample_count >= 20
-                && band
-                    .average_net_return_percent
-                    .is_some_and(|value| value > 0.0)
-                && band.positive_net_rate.is_some_and(|value| value >= 0.55)
-                && band.stop_target_sample_count >= 20
-                && band
-                    .stop_target_average_net_return_percent
-                    .is_some_and(|value| value > 0.0)
-                && band
-                    .stop_target_positive_net_rate
-                    .is_some_and(|value| value >= 0.55)
-                && band.time_to_profit_sample_count >= 20
-                && band.time_to_profit_rate.is_some_and(|value| value >= 0.50)
-                && band
-                    .average_time_to_profit_seconds
-                    .is_some_and(|value| value > 300.0 && value <= band.horizon_seconds as f64)
-        })
-        .map(|band| band.threshold)
-        .min_by(f64::total_cmp);
-    (short, long)
-}
-
-fn context_score_floor_with_opportunity_thresholds(
-    stats: &AggregatedContextStats,
-    short_threshold: Option<f64>,
-    long_threshold: Option<f64>,
-) -> f64 {
-    let learned_floor = context_learned_score_floor(stats);
-    let short_floor = short_threshold
-        .filter(|threshold| *threshold < learned_floor)
-        .unwrap_or(learned_floor);
-    let long_floor = long_threshold
-        .filter(|threshold| *threshold < learned_floor)
-        .unwrap_or(learned_floor);
-    short_floor.min(long_floor)
-}
-
 pub(super) fn snapshot_context_thresholds(
     state: &LearningState,
     now: u64,
 ) -> BTreeMap<String, ContextThresholds> {
-    let bands = state
-        .missed_opportunity_bands
-        .iter()
-        .take(2_000)
-        .cloned()
-        .collect::<Vec<_>>();
     let mut trade_stats = BTreeMap::<String, AggregatedContextStats>::new();
     let mut entry_stats = BTreeMap::<String, AggregatedContextStats>::new();
     let mut scout_stats = BTreeMap::<String, AggregatedContextStats>::new();
@@ -296,13 +210,6 @@ pub(super) fn snapshot_context_thresholds(
         .keys()
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    contexts.extend(
-        bands
-            .iter()
-            .filter_map(|band| band.market_context.clone())
-            .filter(|context| !context.is_empty()),
-    );
-    let (short_band_threshold, long_band_threshold) = opportunity_score_thresholds(&bands);
     contexts
         .into_iter()
         .map(|context| {
@@ -313,11 +220,7 @@ pub(super) fn snapshot_context_thresholds(
                 context.clone(),
                 ContextThresholds {
                     strength_floor: context_strength_floor(&entry),
-                    exploration_score_floor: context_score_floor_with_opportunity_thresholds(
-                        &entry,
-                        short_band_threshold,
-                        long_band_threshold,
-                    ),
+                    exploration_score_floor: context_learned_score_floor(&entry),
                     learning_samples: trade.samples,
                     positive_rate: (trade.samples > 0)
                         .then_some(trade.positive as f64 / trade.samples as f64),
@@ -409,61 +312,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_thresholds_use_learning_owned_bands_for_each_context() {
-        let service = service("shared-bands");
-        let _ = std::fs::remove_file(&service.path);
-        service.state.lock().await.missed_opportunity_bands = vec![ContextMissedOpportunityBand {
-            gate: "score".into(),
-            threshold: 0.25,
-            horizon_seconds: 300,
-            sample_count: 0,
-            average_net_return_percent: None,
-            positive_net_rate: None,
-            time_to_profit_sample_count: 0,
-            time_to_profit_rate: None,
-            average_time_to_profit_seconds: None,
-            stop_target_sample_count: 20,
-            stop_target_average_net_return_percent: Some(1.0),
-            stop_target_positive_net_rate: Some(0.6),
-            symbol: None,
-            direction: None,
-            strategy: None,
-            profile_id: None,
-            market_context: None,
-            complete: false,
-            gross_directional_markout_percent: None,
-            event_id: None,
-            observed_at_ms: 0,
-        }];
-        let request = ContextThresholdRequest {
-            learning: BTreeMap::new(),
-            contexts: vec![
-                ContextThresholdInput {
-                    context: "trend:btc".into(),
-                },
-                ContextThresholdInput {
-                    context: "trend:eth".into(),
-                },
-            ],
-        };
-
-        let Json(response) = context_thresholds(State(service.clone()), Json(request))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            response.thresholds["trend:btc"].exploration_score_floor,
-            0.25
-        );
-        assert_eq!(
-            response.thresholds["trend:eth"].exploration_score_floor,
-            0.25
-        );
-        assert_eq!(response.missed_opportunity_bands.len(), 1);
-        let _ = std::fs::remove_file(&service.path);
-    }
-
-    #[tokio::test]
     async fn context_thresholds_reject_non_finite_stats_and_empty_contexts() {
         let service = service("invalid");
         let invalid_stats = ContextThresholdRequest {
@@ -485,43 +333,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn long_horizon_missed_opportunity_requires_all_return_and_timing_evidence() {
-        let stats = AggregatedContextStats {
-            samples: 30,
-            positive: 2,
-            realized_pnl: -10.0,
-        };
-        let acceptable = ContextMissedOpportunityBand {
-            gate: "score".into(),
-            horizon_seconds: 900,
-            threshold: 0.25,
-            sample_count: 24,
-            average_net_return_percent: Some(0.4),
-            positive_net_rate: Some(0.6),
-            stop_target_sample_count: 24,
-            stop_target_average_net_return_percent: Some(0.2),
-            stop_target_positive_net_rate: Some(0.6),
-            time_to_profit_sample_count: 24,
-            time_to_profit_rate: Some(0.6),
-            average_time_to_profit_seconds: Some(600.0),
-            symbol: None,
-            direction: None,
-            strategy: None,
-            profile_id: None,
-            market_context: None,
-            complete: false,
-            gross_directional_markout_percent: None,
-            event_id: None,
-            observed_at_ms: 0,
-        };
-        assert_eq!(context_score_floor(&stats, &[acceptable.clone()]), 0.25);
-
-        let mut too_slow = acceptable;
-        too_slow.average_time_to_profit_seconds = Some(901.0);
-        assert_eq!(context_score_floor(&stats, &[too_slow]), 0.60);
     }
 
     #[test]
@@ -571,44 +382,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_score_floor_uses_learned_and_missed_opportunity_evidence() {
-        let losing = AggregatedContextStats {
-            samples: 30,
-            positive: 0,
-            realized_pnl: -1.0,
-        };
-        assert_eq!(
-            context_score_floor(&AggregatedContextStats::default(), &[]),
-            0.30
-        );
-        assert_eq!(context_score_floor(&losing, &[]), 0.60);
-        let band = ContextMissedOpportunityBand {
-            gate: "score".into(),
-            threshold: 0.25,
-            horizon_seconds: 300,
-            sample_count: 0,
-            average_net_return_percent: None,
-            positive_net_rate: None,
-            time_to_profit_sample_count: 0,
-            time_to_profit_rate: None,
-            average_time_to_profit_seconds: None,
-            stop_target_sample_count: 20,
-            stop_target_average_net_return_percent: Some(1.0),
-            stop_target_positive_net_rate: Some(0.6),
-            symbol: None,
-            direction: None,
-            strategy: None,
-            profile_id: None,
-            market_context: None,
-            complete: false,
-            gross_directional_markout_percent: None,
-            event_id: None,
-            observed_at_ms: 0,
-        };
-        assert_eq!(
-            context_score_floor(&AggregatedContextStats::default(), &[band]),
-            0.25
-        );
-    }
+
 }

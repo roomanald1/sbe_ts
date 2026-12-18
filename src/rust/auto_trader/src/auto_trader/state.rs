@@ -41,7 +41,6 @@ struct AutoTraderState {
     state_updates: broadcast::Sender<()>,
     live_profile_updates: broadcast::Sender<()>,
     settings_persist_timings_ms: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
-    latest_missed_opportunity_bands: Arc<Mutex<Arc<Vec<MissedOpportunityGateBand>>>>,
     latest_execution_parameters: Arc<Mutex<Option<LatestExecutionParameters>>>,
     /// Last bounded, candidate-specific capital split shown to status callers.
     /// This is an in-memory diagnostic snapshot, never part of durable settings.
@@ -182,13 +181,18 @@ fn bound_latest_strategy_signals(
 
 const DECISION_AUDIT_QUEUE_CAPACITY: usize = 16_384;
 const EXECUTION_AUDIT_QUEUE_CAPACITY: usize = 4_096;
-// The audit path is asynchronous and must absorb short Insights writer stalls.
+// The audit path is asynchronous and must absorb short persistence-writer stalls.
 // At the observed ~29 decisions/s and roughly 10 KiB per queued decision, the
 // former 8 MiB budget filled in under half a minute. Keep this explicitly
 // bounded while allowing roughly 100 seconds of that measured burst rate.
 const DECISION_AUDIT_QUEUE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const EXECUTION_AUDIT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const AUDIT_LOSS_HISTORY_CAPACITY: usize = 65_536;
+const ROUTINE_AUDIT_AGGREGATE_MAX_KEYS: usize = 2_048;
+const ROUTINE_AUDIT_AGGREGATE_MAX_IDENTITIES: usize = 16_384;
+const ROUTINE_AUDIT_AGGREGATE_BUCKET_MS: u64 = 60_000;
+const ROUTINE_AUDIT_AGGREGATE_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const AUDIT_RECENT_EVENT_IDS_CAPACITY: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AuditLossKind {
@@ -230,6 +234,29 @@ struct QueuedAudit {
     estimated_bytes: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct RoutineAuditAggregateKey {
+    bucket_start_ms: u64,
+    symbol: String,
+    strategy: String,
+    phase: String,
+}
+
+#[derive(Default)]
+struct RoutineAuditAggregate {
+    evaluation_count: u64,
+    unique_opportunity_ids: std::collections::BTreeSet<String>,
+    missing_identity_count: u64,
+    identity_overflow_count: u64,
+}
+
+#[derive(Default)]
+struct RoutineAuditAggregateContents {
+    aggregates: std::collections::BTreeMap<RoutineAuditAggregateKey, RoutineAuditAggregate>,
+    identity_count: usize,
+    dropped_by_bucket: std::collections::BTreeMap<u64, u64>,
+}
+
 #[derive(Default)]
 struct AuditQueueContents {
     messages: std::collections::VecDeque<QueuedAudit>,
@@ -238,6 +265,8 @@ struct AuditQueueContents {
     in_flight_bytes: usize,
     losses: std::collections::VecDeque<AuditLossEvent>,
     history_truncated_through_ms: Option<u64>,
+    recent_event_ids: std::collections::BTreeSet<String>,
+    recent_event_id_order: std::collections::VecDeque<String>,
 }
 
 #[derive(Clone)]
@@ -249,12 +278,22 @@ struct AuditQueue {
     queue_started_at_ms: u64,
     coalesced: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    routine_diagnostics: Arc<std::sync::Mutex<RoutineAuditAggregateContents>>,
+}
+
+fn bounded_audit_dimension(value: Option<&str>) -> String {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 64 && !value.chars().any(char::is_control))
+        .map(str::to_owned)
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AuditEnqueueResult {
     Queued,
     Coalesced,
+    Deduplicated,
     EvictedOld,
     Dropped,
 }
@@ -273,11 +312,149 @@ impl AuditQueue {
             queue_started_at_ms,
             coalesced: Arc::new(AtomicU64::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
+            routine_diagnostics: Arc::new(std::sync::Mutex::new(RoutineAuditAggregateContents::default())),
         }
     }
 
     fn enqueue(&self, payload: serde_json::Value) -> AuditEnqueueResult {
         self.enqueue_with_timestamp(payload, None)
+    }
+
+    /// Keep routine no-signal observations out of the durable event queue.
+    /// Counts and canonical identity sketches are bounded in memory and are
+    /// exposed as volatile diagnostics; no identity or feature payload is
+    /// written to SQLite for these events.
+    fn aggregate_routine_evaluation(&self, payload: &serde_json::Value) {
+        let timestamp_ms = payload
+            .get("timestamp")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(current_epoch_ms);
+        let bucket_start_ms = timestamp_ms / ROUTINE_AUDIT_AGGREGATE_BUCKET_MS
+            * ROUTINE_AUDIT_AGGREGATE_BUCKET_MS;
+        let key = RoutineAuditAggregateKey {
+            bucket_start_ms,
+            symbol: bounded_audit_dimension(payload.get("symbol").and_then(serde_json::Value::as_str)),
+            strategy: bounded_audit_dimension(payload.get("strategy").and_then(serde_json::Value::as_str)),
+            phase: bounded_audit_dimension(payload.get("rejection_phase").and_then(serde_json::Value::as_str)),
+        };
+        let opportunity = payload
+            .get("canonical_decision_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| {
+                payload.get("canonical_decision_identity_version").and_then(serde_json::Value::as_u64) == Some(1)
+                    && id.len() <= 256
+                    && id.starts_with("strategy-insight:v1:")
+                    && !id.chars().any(char::is_control)
+            });
+        let mut contents = self.routine_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(oldest_bucket) = bucket_start_ms.checked_sub(ROUTINE_AUDIT_AGGREGATE_RETENTION_MS) {
+            let expired = contents.aggregates.keys()
+                .take_while(|key| key.bucket_start_ms < oldest_bucket)
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in expired {
+                if let Some(aggregate) = contents.aggregates.remove(&key) {
+                    contents.identity_count = contents.identity_count
+                        .saturating_sub(aggregate.unique_opportunity_ids.len());
+                }
+            }
+            contents.dropped_by_bucket.retain(|bucket, _| *bucket >= oldest_bucket);
+        }
+        if !contents.aggregates.contains_key(&key)
+            && contents.aggregates.len() >= ROUTINE_AUDIT_AGGREGATE_MAX_KEYS
+        {
+            let dropped = contents.dropped_by_bucket.entry(bucket_start_ms).or_default();
+            *dropped = dropped.saturating_add(1);
+            return;
+        }
+        let new_identity = match opportunity {
+            Some(id) if contents.aggregates.get(&key).is_some_and(|aggregate| aggregate.unique_opportunity_ids.contains(id)) => None,
+            Some(id) if contents.identity_count < ROUTINE_AUDIT_AGGREGATE_MAX_IDENTITIES => {
+                contents.identity_count += 1;
+                Some(id.to_owned())
+            }
+            _ => None,
+        };
+        let identity_missing = opportunity.is_none();
+        let identity_overflow = opportunity.is_some()
+            && new_identity.is_none()
+            && !contents.aggregates.get(&key).is_some_and(|aggregate| {
+                opportunity.is_some_and(|id| aggregate.unique_opportunity_ids.contains(id))
+            });
+        let aggregate = contents.aggregates.entry(key).or_default();
+        aggregate.evaluation_count = aggregate.evaluation_count.saturating_add(1);
+        if identity_missing {
+            aggregate.missing_identity_count = aggregate.missing_identity_count.saturating_add(1);
+        } else if identity_overflow {
+            aggregate.identity_overflow_count = aggregate.identity_overflow_count.saturating_add(1);
+        }
+        if let Some(id) = new_identity {
+            aggregate.unique_opportunity_ids.insert(id);
+        }
+    }
+
+    fn routine_diagnostic_windows(&self, now_ms: u64) -> Vec<serde_json::Value> {
+        const WINDOWS: [(&str, u64); 3] = [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
+        let contents = self.routine_diagnostics.lock().unwrap_or_else(|error| error.into_inner());
+        WINDOWS.iter().map(|(name, duration)| {
+            let start_ms = now_ms.saturating_sub(*duration);
+            let mut evaluation_count = 0_u64;
+            let mut missing_identity_count = 0_u64;
+            let mut identity_overflow_count = 0_u64;
+            let mut unique_opportunities = std::collections::BTreeSet::<String>::new();
+            let mut groups = std::collections::BTreeMap::<(u64, String, String, String), (u64, u64, u64, std::collections::BTreeSet<String>)>::new();
+            for (key, aggregate) in &contents.aggregates {
+                if key.bucket_start_ms < start_ms || key.bucket_start_ms > now_ms { continue; }
+                evaluation_count = evaluation_count.saturating_add(aggregate.evaluation_count);
+                missing_identity_count = missing_identity_count.saturating_add(aggregate.missing_identity_count);
+                identity_overflow_count = identity_overflow_count.saturating_add(aggregate.identity_overflow_count);
+                let group = groups.entry((key.bucket_start_ms, key.symbol.clone(), key.strategy.clone(), key.phase.clone())).or_default();
+                group.0 = group.0.saturating_add(aggregate.evaluation_count);
+                group.1 = group.1.saturating_add(aggregate.missing_identity_count);
+                group.2 = group.2.saturating_add(aggregate.identity_overflow_count);
+                for id in &aggregate.unique_opportunity_ids {
+                    unique_opportunities.insert(id.clone());
+                    group.3.insert(id.clone());
+                }
+            }
+            let dropped_aggregate_count = contents.dropped_by_bucket.iter()
+                .filter(|(bucket, _)| **bucket >= start_ms && **bucket <= now_ms)
+                .map(|(_, count)| *count).fold(0_u64, u64::saturating_add);
+            let identity_complete = missing_identity_count == 0 && identity_overflow_count == 0 && dropped_aggregate_count == 0;
+            let unique_count = unique_opportunities.len() as u64;
+            let groups = groups.into_iter().map(|((bucket_start_ms, symbol, strategy, phase), (evaluations, missing, overflow, identities))| {
+                serde_json::json!({
+                    "bucketStartMs":bucket_start_ms,"symbol":symbol,"strategy":strategy,"phase":phase,
+                    "evaluationCount":evaluations,
+                    "uniqueOpportunities":identities.len() as u64,
+                    "repeatedEvaluations":if missing == 0 && overflow == 0 { Some(evaluations.saturating_sub(identities.len() as u64)) } else { None },
+                    "missingOpportunityIdentityCount":missing,
+                    "identityOverflowCount":overflow,
+                })
+            }).collect::<Vec<_>>();
+            let window_covered = self.queue_started_at_ms <= start_ms;
+            let observation_complete = window_covered && identity_complete;
+            serde_json::json!({
+                "window":name,"windowStartMs":start_ms,"windowEndMs":now_ms,
+                "coverageStartMs":self.queue_started_at_ms,
+                "source":"auto_trader.audit.memory",
+                "durability":"transient",
+                "completeness":{
+                    "status":if window_covered && dropped_aggregate_count == 0 && identity_complete { "complete" } else { "partial" },
+                    "missingOpportunityIdentityCount":missing_identity_count,
+                    "identityOverflowCount":identity_overflow_count,
+                    "droppedAggregateCount":dropped_aggregate_count,
+                    "historyDurable":false,
+                },
+                "metrics":{
+                    "routineEvaluations":evaluation_count,
+                    "durableRowsSuppressed":evaluation_count.saturating_add(dropped_aggregate_count),
+                    "uniqueOpportunities":if observation_complete || unique_count > 0 { Some(unique_count) } else { None },
+                    "repeatedEvaluations":if observation_complete { Some(evaluation_count.saturating_sub(unique_count)) } else { None },
+                },
+                "groups":groups,
+            })
+        }).collect()
     }
 
     fn enqueue_at(&self, payload: serde_json::Value, timestamp_ms: u64) -> AuditEnqueueResult {
@@ -289,6 +466,11 @@ impl AuditQueue {
         payload: serde_json::Value,
         timestamp_ms: Option<u64>,
     ) -> AuditEnqueueResult {
+        let durable_event_id = payload
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control))
+            .map(str::to_owned);
         let replaceable = is_replaceable_audit(&payload);
         let replaceable_identity = replaceable
             .then(|| {
@@ -303,6 +485,12 @@ impl AuditQueue {
             .messages
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+
+        if durable_event_id.as_ref().is_some_and(|event_id| messages.recent_event_ids.contains(event_id)) {
+            // An idempotent retry whose canonical event is already queued or
+            // recently persisted needs no second queue or SQLite write.
+            return AuditEnqueueResult::Deduplicated;
+        }
 
         if estimated_bytes > self.max_bytes {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -381,6 +569,15 @@ impl AuditQueue {
             payload,
             estimated_bytes,
         });
+        if let Some(event_id) = durable_event_id {
+            messages.recent_event_ids.insert(event_id.clone());
+            messages.recent_event_id_order.push_back(event_id);
+            while messages.recent_event_id_order.len() > AUDIT_RECENT_EVENT_IDS_CAPACITY {
+                if let Some(expired) = messages.recent_event_id_order.pop_front() {
+                    messages.recent_event_ids.remove(&expired);
+                }
+            }
+        }
         self.notify.notify_one();
         result
     }
@@ -568,6 +765,7 @@ fn record_audit_loss(
 
 fn decision_audit_queue_loss_watermark_payload(
     watermark: AuditQueueLossWatermark,
+    execution_watermark: AuditQueueLossWatermark,
     observed_at_ms: u64,
 ) -> serde_json::Value {
     let decision_id = format!(
@@ -583,6 +781,7 @@ fn decision_audit_queue_loss_watermark_payload(
         "symbol": "AUTO-TRADER",
         "strategy": "decision-audit-queue",
         "decision_audit_loss_watermark": watermark,
+        "execution_audit_loss_watermark": execution_watermark,
     })
 }
 
@@ -697,6 +896,85 @@ mod audit_queue_tests {
         assert_eq!(queue.enqueue(second), AuditEnqueueResult::Queued);
         assert_eq!(queue.depth(), 2);
         assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn recent_canonical_event_retries_do_not_reenter_the_durable_queue() {
+        let queue = AuditQueue::new(8, 2_048);
+        let mut event = audit("entry_fill", "filled", "BTC", 100, "fill");
+        event["event_id"] = serde_json::json!("entry-fill:v1:pm-fill:v1:epoch:1");
+        assert_eq!(queue.enqueue(event.clone()), AuditEnqueueResult::Queued);
+        assert_eq!(queue.enqueue(event), AuditEnqueueResult::Deduplicated);
+        assert_eq!(queue.depth(), 1);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn routine_no_signal_diagnostics_aggregate_before_durable_queue_admission() {
+        const EVALUATIONS: usize = 1_000;
+        let now_ms = 10 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(8, 2_048, now_ms - 60 * 60 * 1_000);
+        let evaluation = serde_json::json!({
+            "decision_id":"timestamp-derived-id",
+            "canonical_decision_id":"strategy-insight:v1:opportunity-1",
+            "canonical_decision_identity_version":1,
+            "stage":"strategy_rejection",
+            "rejection_phase":"neutral_probe",
+            "timestamp":now_ms - 1_000,
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "status":"rejected",
+        });
+        let raw_event_bytes = serde_json::to_vec(&evaluation).unwrap().len();
+        for _ in 0..EVALUATIONS {
+            queue.aggregate_routine_evaluation(&evaluation);
+        }
+        let window = queue.routine_diagnostic_windows(now_ms).remove(0);
+        let retained_aggregate_bytes = serde_json::to_vec(&window).unwrap().len();
+        assert_eq!(queue.depth(), 0, "routine rows must not enter durable queue");
+        assert_eq!(window["metrics"]["routineEvaluations"], EVALUATIONS);
+        assert_eq!(window["metrics"]["durableRowsSuppressed"], EVALUATIONS);
+        assert_eq!(window["metrics"]["uniqueOpportunities"], 1);
+        assert_eq!(window["metrics"]["repeatedEvaluations"], EVALUATIONS - 1);
+        assert_eq!(window["groups"][0]["evaluationCount"], EVALUATIONS);
+        assert_eq!(window["groups"][0]["uniqueOpportunities"], 1);
+        assert_eq!(window["groups"][0]["repeatedEvaluations"], EVALUATIONS - 1);
+        assert!(retained_aggregate_bytes < raw_event_bytes * EVALUATIONS);
+        assert_eq!(window["durability"], "transient");
+        println!(
+            "routine audit fixture: {} individual rows / {} payload bytes -> 0 durable rows / 0 retained audit payload bytes; {} transient aggregate bytes",
+            EVALUATIONS,
+            raw_event_bytes * EVALUATIONS,
+            retained_aggregate_bytes,
+        );
+    }
+
+    #[test]
+    fn routine_aggregate_missing_identity_is_partial_and_never_guessed() {
+        let now_ms = 10 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(8, 2_048, now_ms - 2 * 60 * 60 * 1_000);
+        queue.aggregate_routine_evaluation(&serde_json::json!({
+            "stage":"strategy_rejection","rejection_phase":"neutral_probe",
+            "timestamp":now_ms - 1_000,"symbol":"BTC-USDT","strategy":"live-momentum",
+        }));
+        let window = queue.routine_diagnostic_windows(now_ms).remove(0);
+        assert_eq!(window["metrics"]["routineEvaluations"], 1);
+        assert_eq!(window["metrics"]["uniqueOpportunities"], serde_json::Value::Null);
+        assert_eq!(window["metrics"]["repeatedEvaluations"], serde_json::Value::Null);
+        assert_eq!(window["completeness"]["missingOpportunityIdentityCount"], 1);
+        assert_eq!(window["completeness"]["status"], "partial");
+    }
+
+    #[test]
+    fn routine_aggregate_uncovered_empty_window_is_unknown_not_zero() {
+        let now_ms = 10 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(8, 2_048, now_ms - 30 * 60 * 1_000);
+        let window = queue.routine_diagnostic_windows(now_ms).remove(0);
+        assert_eq!(window["completeness"]["status"], "partial");
+        assert_eq!(window["metrics"]["routineEvaluations"], 0);
+        assert_eq!(window["metrics"]["uniqueOpportunities"], serde_json::Value::Null);
+        assert_eq!(window["metrics"]["repeatedEvaluations"], serde_json::Value::Null);
     }
 
     #[test]
@@ -832,17 +1110,19 @@ mod audit_queue_tests {
         let now_ms = 10 * 24 * 60 * 60 * 1_000;
         let queue = AuditQueue::new_at(8, 512, 1);
         let watermark = queue.loss_watermark(now_ms);
-        let payload = decision_audit_queue_loss_watermark_payload(watermark, now_ms);
+        let payload = decision_audit_queue_loss_watermark_payload(
+            watermark,
+            queue.loss_watermark(now_ms),
+            now_ms,
+        );
         assert_eq!(payload["stage"], "decision_queue_loss_watermark");
         assert_eq!(payload["timestamp"], now_ms);
         assert_eq!(
             payload["decision_id"],
             format!("decision-queue-loss-watermark:1:{now_ms}")
         );
-        assert_eq!(
-            payload["decision_audit_loss_watermark"]["one_hour"]["complete"],
-            true
-        );
+        assert_eq!(payload["decision_audit_loss_watermark"]["one_hour"]["complete"], true);
+        assert_eq!(payload["execution_audit_loss_watermark"]["one_hour"]["complete"], true);
         assert!(payload.get("opportunity_id").is_none());
         assert!(payload.get("strategy_decision").is_none());
     }
@@ -1583,7 +1863,6 @@ mod pending_signal_queue_tests {
                 candle_reversals: Vec::new(),
                 continuations: Vec::new(),
             }],
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,
@@ -1816,7 +2095,6 @@ mod pending_signal_queue_tests {
             "old-symbol".into(),
             Dashboard {
                 best: vec![strategy_signal("OLD-USDT", 79_999)],
-                missed_opportunity_bands: Arc::new(Vec::new()),
                 markets: Arc::new(BTreeMap::new()),
                 queued_at: None,
                 queue_wait_ms: None,
@@ -1830,7 +2108,6 @@ mod pending_signal_queue_tests {
             "fresh-symbol".into(),
             Dashboard {
                 best: vec![strategy_signal("FRESH-USDT", 80_000)],
-                missed_opportunity_bands: Arc::new(Vec::new()),
                 markets: Arc::new(BTreeMap::new()),
                 queued_at: None,
                 queue_wait_ms: None,

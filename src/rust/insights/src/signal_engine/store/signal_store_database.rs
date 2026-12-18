@@ -9,91 +9,17 @@ impl SignalStore {
             .unwrap_or(std::env::current_dir()?.join("signals.sqlite"));
         let connection = Self::open_database_at(&path)?;
         let (writer, receiver) = mpsc::channel(4096);
-        tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
-        let audit_path = audit_database_path(&path);
-        let audit_connection = Self::open_audit_database_at(&audit_path)?;
-        migrate_legacy_audit_tables(&path, &audit_path)?;
-        let (audit_writer, audit_receiver) = mpsc::channel(4096);
-        tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
-        let audit_writer = Arc::new(audit_writer);
-        let daily_retention_writer = Arc::downgrade(&audit_writer);
-        tokio::spawn(async move {
-            loop {
-                let Some(writer) = daily_retention_writer.upgrade() else {
-                    break;
-                };
-                let (ack, result) = oneshot::channel();
-                if writer
-                    .send(WriteRequest {
-                        operation: WriteOperation::AuditDailyRetention,
-                        ack,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                if let Err(error) = result.await.unwrap_or_else(|_| {
-                    Err("audit retention writer dropped acknowledgement".to_owned())
-                }) {
-                    eprintln!("Insights audit retention failed: {error}");
-                }
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(i64::MAX as u128) as i64;
-                let day_ms = 86_400_000_i64;
-                let next_midnight = (now.div_euclid(day_ms) + 1) * day_ms;
-                tokio::time::sleep(Duration::from_millis(
-                    next_midnight.saturating_sub(now).max(1) as u64,
-                ))
-                .await;
-            }
-        });
-        let audit_maintenance_writer = Arc::downgrade(&audit_writer);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            let mut maintenance_ticks = 0_u64;
-            loop {
-                interval.tick().await;
-                let Some(audit_maintenance_writer) = audit_maintenance_writer.upgrade() else {
-                    break;
-                };
-                let mut operations = vec![WriteOperation::StrategyRejectionRetention];
-                if maintenance_ticks % 2 == 1 {
-                    operations.push(WriteOperation::AuditMaintenance);
-                }
-                maintenance_ticks = maintenance_ticks.wrapping_add(1);
-                for operation in operations {
-                    let (ack, result) = oneshot::channel();
-                    if audit_maintenance_writer
-                        .send(WriteRequest { operation, ack })
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    match result.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => eprintln!("Insights audit maintenance failed: {error}"),
-                        Err(_) => return,
-                    }
-                }
-            }
+        let writer_memory = Arc::new(SignalWriterMemoryStats::default());
+        tokio::task::spawn_blocking({
+            let writer_memory = Arc::clone(&writer_memory);
+            move || run_database_writer_with_stats(connection, receiver, writer_memory)
         });
         Ok(Self {
             path,
-            audit_path,
             writer,
-            audit_writer,
+            writer_memory,
             best_cache: Arc::new(Mutex::new(None)),
-            execution_quality_cache: Arc::new(Mutex::new(None)),
-            decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
-            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
             ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
@@ -135,165 +61,6 @@ impl SignalStore {
         connection.execute_batch("DROP TABLE IF EXISTS scout_compact_checkpoints;")?;
         retire_historical_quote_path_storage(&mut connection)?;
         Ok(connection)
-    }
-
-    fn open_audit_database_at(path: &PathBuf) -> Result<Connection> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let connection = Connection::open(path)?;
-        connection.busy_timeout(Duration::from_secs(30))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS auto_trader_audit (decision_id TEXT NOT NULL, stage TEXT NOT NULL, timestamp INTEGER NOT NULL, symbol TEXT, payload BLOB NOT NULL, PRIMARY KEY(decision_id, stage)); CREATE INDEX IF NOT EXISTS auto_trader_audit_timestamp ON auto_trader_audit(timestamp); CREATE INDEX IF NOT EXISTS auto_trader_audit_stage_timestamp ON auto_trader_audit(stage, timestamp DESC); CREATE TABLE IF NOT EXISTS auto_trader_audit_daily_summary (day_start_ms INTEGER NOT NULL, stage TEXT NOT NULL, symbol TEXT NOT NULL, record_count INTEGER NOT NULL, PRIMARY KEY(day_start_ms, stage, symbol)); CREATE TABLE IF NOT EXISTS insights_migrations (migration TEXT PRIMARY KEY, completed_at_ms INTEGER NOT NULL);")?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS auto_trader_funnel_minute_summary (
-               minute_start_ms INTEGER NOT NULL,
-               stage_family TEXT NOT NULL,
-               symbol TEXT NOT NULL,
-               symbol_available INTEGER NOT NULL,
-               strategy TEXT NOT NULL,
-               strategy_available INTEGER NOT NULL,
-               reason_code TEXT NOT NULL,
-               record_count INTEGER NOT NULL,
-               detail_available_count INTEGER NOT NULL,
-               detail_unavailable_count INTEGER NOT NULL,
-               detail_truncated_count INTEGER NOT NULL,
-               opportunity_identity_available_count INTEGER NOT NULL DEFAULT 0,
-               PRIMARY KEY(minute_start_ms, stage_family, symbol_available, symbol,
-                           strategy_available, strategy, reason_code)
-             );
-             CREATE INDEX IF NOT EXISTS auto_trader_funnel_summary_minute
-               ON auto_trader_funnel_minute_summary(minute_start_ms, stage_family);
-             CREATE TABLE IF NOT EXISTS auto_trader_funnel_event_detail (
-               decision_id TEXT NOT NULL,
-               source_stage TEXT NOT NULL,
-               timestamp_ms INTEGER NOT NULL,
-               minute_start_ms INTEGER NOT NULL,
-               stage_family TEXT NOT NULL,
-               symbol TEXT NOT NULL,
-               symbol_available INTEGER NOT NULL,
-               strategy TEXT NOT NULL,
-               strategy_available INTEGER NOT NULL,
-               reason_code TEXT NOT NULL,
-               detail_json TEXT NOT NULL,
-               detail_truncated INTEGER NOT NULL,
-               opportunity_id TEXT,
-               opportunity_identity_version INTEGER,
-               PRIMARY KEY(decision_id, source_stage)
-             );
-             CREATE INDEX IF NOT EXISTS auto_trader_funnel_detail_time
-               ON auto_trader_funnel_event_detail(timestamp_ms DESC, decision_id DESC, source_stage DESC);
-             CREATE INDEX IF NOT EXISTS auto_trader_funnel_detail_group
-               ON auto_trader_funnel_event_detail(stage_family, timestamp_ms DESC,
-                                                  symbol_available, symbol,
-                                                  strategy_available, strategy, reason_code);
-             CREATE TABLE IF NOT EXISTS auto_trader_funnel_opportunity_minute (
-               minute_start_ms INTEGER NOT NULL,
-               stage_family TEXT NOT NULL,
-               symbol TEXT NOT NULL,
-               symbol_available INTEGER NOT NULL,
-               strategy TEXT NOT NULL,
-               strategy_available INTEGER NOT NULL,
-               reason_code TEXT NOT NULL,
-               opportunity_id TEXT NOT NULL,
-               opportunity_identity_version INTEGER NOT NULL,
-               source_event_count INTEGER NOT NULL,
-               PRIMARY KEY(minute_start_ms, stage_family, symbol_available, symbol,
-                           strategy_available, strategy, reason_code,
-                           opportunity_id, opportunity_identity_version)
-             );
-             CREATE INDEX IF NOT EXISTS auto_trader_funnel_opportunity_minute_group
-               ON auto_trader_funnel_opportunity_minute(
-                 minute_start_ms, stage_family, symbol_available, symbol,
-                 strategy_available, strategy, reason_code, opportunity_id
-               );
-             CREATE TABLE IF NOT EXISTS auto_trader_funnel_metadata (
-               id INTEGER PRIMARY KEY CHECK(id = 1),
-               complete_from_ms INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS auto_trader_funnel_opportunity_metadata (
-               id INTEGER PRIMARY KEY CHECK(id = 1),
-               complete_from_ms INTEGER NOT NULL
-             );",
-        )?;
-        ensure_audit_database_column(
-            &connection,
-            "auto_trader_funnel_minute_summary",
-            "opportunity_identity_available_count",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        ensure_audit_database_column(
-            &connection,
-            "auto_trader_funnel_event_detail",
-            "opportunity_id",
-            "TEXT",
-        )?;
-        ensure_audit_database_column(
-            &connection,
-            "auto_trader_funnel_event_detail",
-            "opportunity_identity_version",
-            "INTEGER",
-        )?;
-        let initialized_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as i64;
-        let latest_existing_audit_ms: Option<i64> =
-            connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
-                row.get(0)
-            })?;
-        let complete_from_ms = latest_existing_audit_ms
-            .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
-            .unwrap_or_default()
-            .max(autotrader_funnel_ceiling_minute(initialized_at_ms));
-        connection.execute(
-            "INSERT OR IGNORE INTO auto_trader_funnel_metadata(id, complete_from_ms) VALUES (1, ?1)",
-            [complete_from_ms],
-        )?;
-        connection.execute(
-            "INSERT OR IGNORE INTO auto_trader_funnel_opportunity_metadata(id, complete_from_ms) VALUES (1, ?1)",
-            [complete_from_ms],
-        )?;
-        let transaction = connection.unchecked_transaction()?;
-        let rejection_cutoff_ms = initialized_at_ms.saturating_sub(
-            i64::try_from(STRATEGY_REJECTION_AUDIT_RETENTION_MS).unwrap_or(i64::MAX),
-        );
-        transaction.execute(
-            "DELETE FROM auto_trader_audit WHERE stage = 'strategy_rejection' AND timestamp < ?1",
-            [rejection_cutoff_ms],
-        )?;
-        prune_auto_trader_funnel_storage(&transaction, initialized_at_ms)?;
-        transaction.commit()?;
-        Ok(connection)
-    }
-
-    async fn send_audit_write(&self, operation: WriteOperation) -> Result<()> {
-        let event_count = match &operation {
-            WriteOperation::AuditBatch(records) => Some(records.len()),
-            WriteOperation::Audit { .. } => Some(1),
-            _ => None,
-        };
-        let started = Instant::now();
-        let (ack, result) = oneshot::channel();
-        self.audit_writer
-            .send(WriteRequest { operation, ack })
-            .await
-            .map_err(|_| anyhow::anyhow!("audit database writer stopped"))?;
-        if let Some(events) = event_count {
-            self.historical_audit_reads.audit_batch_enqueued(events);
-        }
-        let result = result
-            .await
-            .map_err(|_| anyhow::anyhow!("audit database writer dropped acknowledgement"))?
-            .map_err(|error| anyhow::anyhow!(error));
-        if let Some(events) = event_count {
-            self.historical_audit_reads.audit_batch_acknowledged(
-                events,
-                started.elapsed(),
-                result.is_ok(),
-            );
-        }
-        result
     }
 
     fn open_database_path(path: &PathBuf) -> Result<Connection> {
@@ -506,6 +273,7 @@ impl SignalStore {
         );
         records.sort_by_key(record_timestamp);
         let records = Arc::new(records);
+        self.writer_memory.record_calibration_cache(&records);
         *cache = Some((Instant::now(), Arc::clone(&records)));
         Ok(records)
     }
@@ -544,127 +312,6 @@ fn retire_historical_quote_path_storage(connection: &mut Connection) -> Result<(
         )?;
     }
     transaction.commit()?;
-    Ok(())
-}
-
-fn audit_database_path(signal_path: &PathBuf) -> PathBuf {
-    signal_path.with_file_name("auto_trader_audit.sqlite")
-}
-
-fn migrate_legacy_audit_tables(signal_path: &PathBuf, audit_path: &PathBuf) -> Result<()> {
-    let legacy = Connection::open(signal_path)?;
-    legacy.busy_timeout(Duration::from_secs(30))?;
-    let has_audit: bool = legacy.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_audit {
-        return Ok(());
-    }
-    let has_summary: bool = legacy.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_daily_summary')",
-        [],
-        |row| row.get(0),
-    )?;
-    let audit = Connection::open(audit_path)?;
-    audit.busy_timeout(Duration::from_secs(30))?;
-    audit.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS auto_trader_audit (decision_id TEXT NOT NULL, stage TEXT NOT NULL, timestamp INTEGER NOT NULL, symbol TEXT, payload BLOB NOT NULL, PRIMARY KEY(decision_id, stage)); CREATE INDEX IF NOT EXISTS auto_trader_audit_timestamp ON auto_trader_audit(timestamp); CREATE INDEX IF NOT EXISTS auto_trader_audit_stage_timestamp ON auto_trader_audit(stage, timestamp DESC); CREATE TABLE IF NOT EXISTS auto_trader_audit_daily_summary (day_start_ms INTEGER NOT NULL, stage TEXT NOT NULL, symbol TEXT NOT NULL, record_count INTEGER NOT NULL, PRIMARY KEY(day_start_ms, stage, symbol)); CREATE TABLE IF NOT EXISTS insights_migrations (migration TEXT PRIMARY KEY, completed_at_ms INTEGER NOT NULL);")?;
-    let migration_complete: bool = audit.query_row(
-        "SELECT EXISTS(SELECT 1 FROM insights_migrations WHERE migration = 'split_auto_trader_audit_v1')",
-        [],
-        |row| row.get(0),
-    )?;
-    if migration_complete {
-        return Ok(());
-    }
-    let already_populated: bool = audit.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auto_trader_audit LIMIT 1) OR EXISTS(SELECT 1 FROM auto_trader_audit_daily_summary LIMIT 1)",
-        [],
-        |row| row.get(0),
-    )?;
-    if already_populated {
-        audit.execute(
-            "INSERT OR IGNORE INTO insights_migrations(migration, completed_at_ms) VALUES ('split_auto_trader_audit_v1', ?1)",
-            [std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64],
-        )?;
-        return Ok(());
-    }
-    audit.execute(
-        "ATTACH DATABASE ?1 AS legacy",
-        [signal_path.to_string_lossy().as_ref()],
-    )?;
-    let transaction = audit.unchecked_transaction()?;
-    transaction.execute_batch("INSERT OR IGNORE INTO main.auto_trader_audit(rowid, decision_id, stage, timestamp, symbol, payload) SELECT rowid, decision_id, stage, timestamp, symbol, payload FROM legacy.auto_trader_audit;")?;
-    if has_summary {
-        transaction.execute_batch("INSERT OR IGNORE INTO main.auto_trader_audit_daily_summary SELECT * FROM legacy.auto_trader_audit_daily_summary;")?;
-    }
-    transaction.execute(
-        "INSERT OR IGNORE INTO insights_migrations(migration, completed_at_ms) VALUES ('split_auto_trader_audit_v1', ?1)",
-        [std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis().min(i64::MAX as u128) as i64],
-    )?;
-    transaction.commit()?;
-    audit.execute("DETACH DATABASE legacy", [])?;
-    advance_auto_trader_funnel_complete_from(&audit)?;
-    advance_auto_trader_funnel_opportunity_complete_from(&audit)?;
-    Ok(())
-}
-
-fn advance_auto_trader_funnel_complete_from(connection: &Connection) -> Result<()> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    let latest_audit_ms: Option<i64> =
-        connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
-            row.get(0)
-        })?;
-    let latest_complete_ms = latest_audit_ms
-        .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
-        .unwrap_or_default();
-    connection.execute(
-        "UPDATE auto_trader_funnel_metadata SET complete_from_ms = MAX(complete_from_ms, ?1) WHERE id = 1",
-        [latest_complete_ms.max(autotrader_funnel_ceiling_minute(now_ms))],
-    )?;
-    Ok(())
-}
-
-fn advance_auto_trader_funnel_opportunity_complete_from(connection: &Connection) -> Result<()> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    let latest_audit_ms: Option<i64> =
-        connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
-            row.get(0)
-        })?;
-    let latest_complete_ms = latest_audit_ms
-        .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
-        .unwrap_or_default();
-    connection.execute(
-        "UPDATE auto_trader_funnel_opportunity_metadata SET complete_from_ms = MAX(complete_from_ms, ?1) WHERE id = 1",
-        [latest_complete_ms.max(autotrader_funnel_ceiling_minute(now_ms))],
-    )?;
-    Ok(())
-}
-
-fn ensure_audit_database_column(
-    connection: &Connection,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<()> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !columns.iter().any(|existing| existing == column) {
-        connection.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-        ))?;
-    }
     Ok(())
 }
 

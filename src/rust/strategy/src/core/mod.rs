@@ -10,8 +10,8 @@ pub mod feedback;
 pub mod profiles;
 
 pub use context::{
-    ContextLearningStat, ContextMissedOpportunityBand, ContextThresholdInput,
-    ContextThresholdRequest, ContextThresholdResponse, ContextThresholds,
+    ContextLearningStat, ContextThresholdInput, ContextThresholdRequest, ContextThresholdResponse,
+    ContextThresholds,
 };
 pub use contracts::{StrategyContract, StrategyDecision, StrategyId, StrategyParameterKey};
 pub use dated_carry::{

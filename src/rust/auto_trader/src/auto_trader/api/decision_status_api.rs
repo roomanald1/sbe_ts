@@ -92,19 +92,6 @@ mod strategy_open_position_count_tests {
     }
 }
 
-async fn get_missed_opportunity_bands(
-    State(state): State<AutoTraderState>,
-) -> Json<Vec<MissedOpportunityGateBand>> {
-    Json(
-        state
-            .latest_missed_opportunity_bands
-            .lock()
-            .await
-            .as_ref()
-            .clone(),
-    )
-}
-
 async fn update_daily_strategy_diagnostics(
     State(state): State<AutoTraderState>,
     Json(update): Json<DailyStrategyDiagnosticsUpdate>,
@@ -870,7 +857,6 @@ async fn get_decision_parameters(
                 .collect::<Vec<_>>(),
         )
     };
-    let bands = state.latest_missed_opportunity_bands.lock().await.clone();
     let floor_scale = risk_floor_scale(risk_appetite);
     let contexts: Vec<ContextDecisionParameters> = thresholds
         .into_iter()
@@ -881,17 +867,9 @@ async fn get_decision_parameters(
             positive_rate: thresholds.positive_rate,
             scout_learning_samples: thresholds.scout_outcome_samples,
             scout_positive_rate: thresholds.scout_outcome_positive_rate,
-            strength_floor: (adaptive_missed_opportunity_floor(
-                thresholds.strength_floor,
-                MissedOpportunityGate::Strength,
-                &bands,
-            ) * floor_scale)
+            strength_floor: (thresholds.strength_floor * floor_scale)
                 .clamp(0.0, 1.0),
-            exploration_score_floor: (adaptive_missed_opportunity_floor(
-                thresholds.exploration_score_floor,
-                MissedOpportunityGate::Score,
-                &bands,
-            ) * floor_scale)
+            exploration_score_floor: (thresholds.exploration_score_floor * floor_scale)
                 .max(0.0),
         })
         .collect();
@@ -1142,7 +1120,6 @@ async fn get_compact_decision_parameters(
                 .collect::<Vec<_>>(),
         )
     };
-    let bands = state.latest_missed_opportunity_bands.lock().await.clone();
     let floor_scale = risk_floor_scale(risk_appetite);
     let contexts: Vec<ContextDecisionParameters> = thresholds
         .into_iter()
@@ -1153,17 +1130,9 @@ async fn get_compact_decision_parameters(
             positive_rate: thresholds.positive_rate,
             scout_learning_samples: thresholds.scout_outcome_samples,
             scout_positive_rate: thresholds.scout_outcome_positive_rate,
-            strength_floor: (adaptive_missed_opportunity_floor(
-                thresholds.strength_floor,
-                MissedOpportunityGate::Strength,
-                &bands,
-            ) * floor_scale)
+            strength_floor: (thresholds.strength_floor * floor_scale)
                 .clamp(0.0, 1.0),
-            exploration_score_floor: (adaptive_missed_opportunity_floor(
-                thresholds.exploration_score_floor,
-                MissedOpportunityGate::Score,
-                &bands,
-            ) * floor_scale)
+            exploration_score_floor: (thresholds.exploration_score_floor * floor_scale)
                 .max(0.0),
         })
         .collect();
@@ -1280,7 +1249,6 @@ async fn get_daily_strategy_parameters(
 #[cfg(test)]
 fn build_context_decision_parameters(
     learning: &BTreeMap<String, LearningStats>,
-    bands: &[MissedOpportunityGateBand],
     risk_appetite: f64,
 ) -> Vec<ContextDecisionParameters> {
     let floor_scale = risk_floor_scale(risk_appetite);
@@ -1297,15 +1265,10 @@ fn build_context_decision_parameters(
                 (stats.samples > 0).then_some(stats.positive as f64 / stats.samples as f64);
             let scout_positive_rate = (scout_stats.samples > 0)
                 .then_some(scout_stats.positive as f64 / scout_stats.samples as f64);
-            let strength_floor = (adaptive_missed_opportunity_floor(
-                adaptive_strength_floor(learning, &context),
-                MissedOpportunityGate::Strength,
-                bands,
-            ) * floor_scale)
-                .clamp(0.0, 1.0);
+            let strength_floor =
+                (adaptive_strength_floor(learning, &context) * floor_scale).clamp(0.0, 1.0);
             let exploration_score_floor =
-                (adaptive_exploration_score_floor(learning, &context, bands) * floor_scale)
-                    .max(0.0);
+                (adaptive_exploration_score_floor(learning, &context) * floor_scale).max(0.0);
             ContextDecisionParameters {
                 exploration_allowed: !is_mixed_market_context(&context),
                 context,

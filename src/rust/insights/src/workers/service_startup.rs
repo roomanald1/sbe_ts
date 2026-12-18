@@ -88,14 +88,12 @@ async fn main() -> anyhow::Result<()> {
         false,
     ));
     tokio::spawn(poll_daily_strategy_signals(
-        signal_store.clone(),
         signal_runtime.strategy_maintenance_events.clone(),
         signal_runtime.legacy_strategy_signal_events.clone(),
         signal_runtime.strategy_signal_events.clone(),
         Arc::clone(&latest_daily_strategy_update),
     ));
     tokio::spawn(run_dated_carry_signal_worker(
-        signal_store.clone(),
         signal_runtime.strategy_maintenance_events.clone(),
         signal_runtime.legacy_strategy_signal_events.clone(),
         Arc::clone(&latest_strategy_signal_updates),

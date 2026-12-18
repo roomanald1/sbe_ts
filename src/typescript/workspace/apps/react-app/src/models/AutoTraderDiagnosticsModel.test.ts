@@ -1,6 +1,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
+import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
 import {
   setLearningRpcRequesterForTests,
   setScoutWorkerRpcRequesterForTests,
@@ -24,7 +25,6 @@ import {
   parseStrategyRejectionAuditRecords,
   parseScoutDecisionFunnel,
   parsePersistedAutoTraderFunnelSnapshot,
-  parsePersistedAutoTraderFunnelDetailPage,
   parsePersistedDecisionAuditLossWatermarkPage,
   parseLearningEvidenceGainWindow,
   STRATEGY_REJECTION_AUDIT_LIMIT,
@@ -34,6 +34,7 @@ import {
 } from './AutoTraderDiagnosticsModel';
 
 afterEach(() => {
+  setAutoTraderRpcRequesterForTests();
   setLearningRpcRequesterForTests();
   setScoutWorkerRpcRequesterForTests();
 });
@@ -324,152 +325,73 @@ function scoutFunnelEnvelope(data: ReturnType<typeof scoutFunnelPayload>) {
 }
 
 function persistedFunnelPayload() {
-  const group = (overrides: Record<string, unknown> = {}) => {
-    const fields = {
-      stageFamily: 'strategy_rejection',
-      symbol: null,
-      strategy: null,
-      reasonCode: null,
-      count: 2,
-      ...overrides,
-    };
-    const count = fields.count as number;
-    const stageFamily = fields.stageFamily as string;
-    const unavailable =
-      stageFamily === 'strategy_evaluation' ||
-      stageFamily === 'other' ||
-      count === 0;
-    return {
-      ...fields,
-      knownDistinctOpportunityCount: unavailable ? null : count === 0 ? 0 : 1,
-      opportunityIdentityStatus: unavailable
-        ? 'unavailable'
-        : count === 0
-          ? 'complete'
-          : 'partial',
-      opportunityIdentityAvailableEventCount: unavailable ? 0 : 1,
-      opportunityIdentityUnavailableEventCount: unavailable ? count : count - 1,
-    };
-  };
-  const window = (name: '1h' | '24h' | '7d') => ({
+  const window = (
+    name: '1h' | '24h' | '7d',
+    status: 'complete' | 'partial' | 'unknown',
+  ) => ({
     window: name,
     windowStartMs: 1_799_996_400_000,
     windowEndMs: 1_800_000_000_000,
-    captureStatus: 'stored_source_records_complete',
-    opportunityIdentityCaptureStatus: 'partial',
-    stageCounts: [
-      group(),
-      group({ stageFamily: 'entry', count: 0 }),
-      group({ stageFamily: 'strategy_evaluation', count: 88 }),
-    ],
-    symbolCounts: [
-      group({ symbol: 'XRP-USDT', strategy: null, reasonCode: null }),
-    ],
-    strategyCounts: [
-      group({ symbol: null, strategy: 'risk-adjusted-trend-portfolio' }),
-    ],
-    symbolStrategyCounts: [
-      group({ symbol: 'XRP-USDT', strategy: 'risk-adjusted-trend-portfolio' }),
-    ],
-    reasonCounts: [group({ reasonCode: 'btc_trend_gate' })],
-    truncated: false,
-    omittedGroupsByDimension: {},
+    completeness: {
+      status,
+      missingOpportunityIdentityCount: status === 'unknown' ? null : 2,
+      queueLossCount: status === 'unknown' ? null : 0,
+    },
+    metrics: {
+      uniqueOpportunities: status === 'unknown' ? null : 3,
+      evaluatedDecisions: 5,
+      orderAttempts: status === 'partial' ? null : 2,
+      acceptedOrders: 1,
+      actualFills: 1,
+      partiallyFilledOrders: 1,
+      strategyRejections: 1,
+      orderRejections: 1,
+    },
   });
-  return {
-    schemaVersion: 1,
-    source: 'insights.auto_trader_audit',
-    captureStatus: 'per_window',
-    upstreamCompleteness: 'unknown',
-    completeFromMs: 1_799_000_000_000,
-    retainedFromMs: 1_799_000_000_000,
-    opportunityIdentityCompleteFromMs: 1_799_500_000_000,
-    opportunityIdentityRetainedFromMs: 1_799_500_000_000,
-    asOfMs: 1_800_000_000_000,
-    stageDefinitions: [
-      {
-        stageFamily: 'strategy_evaluation',
-        population: 'Persisted strategy evaluation audit records',
-        sourceStagePattern: 'strategy:evaluation',
-        supported: true,
-        definition:
-          'Distinct strategy evaluation records, separate from decisions and rejections.',
-      },
-      {
-        stageFamily: 'strategy_rejection',
-        population: 'Persisted strategy rejection audit records',
-        sourceStagePattern: 'strategy_rejection',
-        supported: true,
-        definition: 'One source audit record per strategy rejection.',
-      },
-      {
-        stageFamily: 'entry',
-        population: 'Persisted entry audit records',
-        sourceStagePattern: 'entry',
-        supported: true,
-        definition: 'One source audit record per entry stage.',
-      },
-      {
-        stageFamily: 'other',
-        population: 'Other persisted stages',
-        sourceStagePattern: 'unknown',
-        supported: false,
-        definition: 'Unsupported source stage family.',
-      },
-    ],
-    windows: [window('1h'), window('24h'), window('7d')],
-  };
-}
-
-function persistedFunnelDetailPayload(overrides: Record<string, unknown> = {}) {
-  return {
-    schemaVersion: 1,
-    source: 'insights.auto_trader_audit',
-    captureStatus: 'stored_source_records_complete',
-    upstreamCompleteness: 'unknown',
-    completeFromMs: 1_799_000_000_000,
-    retainedFromMs: 1_799_000_000_000,
-    opportunityIdentityCompleteFromMs: 1_799_500_000_000,
-    opportunityIdentityRetainedFromMs: 1_799_500_000_000,
-    opportunityIdentityCaptureStatus: 'partial',
-    window: '24h',
+  const routine = (name: '1h' | '24h' | '7d') => ({
+    window: name,
     windowStartMs: 1_799_996_400_000,
     windowEndMs: 1_800_000_000_000,
-    totalCount: 1,
-    detailAvailableCount: 1,
-    detailUnavailableCount: 0,
-    detailTruncatedCount: 0,
-    records: [
+    coverageStartMs: 1_799_990_000_000,
+    source: 'auto_trader.audit.memory',
+    durability: 'transient',
+    completeness: {
+      status: 'partial',
+      missingOpportunityIdentityCount: 1,
+      identityOverflowCount: 0,
+      droppedAggregateCount: 0,
+      historyDurable: false,
+    },
+    metrics: {
+      routineEvaluations: 12,
+      durableRowsSuppressed: 12,
+      uniqueOpportunities: 3,
+      repeatedEvaluations: null,
+    },
+    groups: [
       {
-        decisionId: 'decision-7',
-        sourceStage: 'strategy_rejection',
-        stageFamily: 'strategy_rejection',
-        timestampMs: 1_799_999_900_000,
-        symbol: 'XRP-USDT',
-        strategy: 'risk-adjusted-trend-portfolio',
-        opportunityId: 'strategy-insight:v1:event-7',
-        opportunityIdentityVersion: 1,
-        reasonCode: 'btc_trend_gate',
-        detail: {
-          status: 'rejected',
-          reason: 'BTC close did not meet the required SMA200 threshold.',
-          gates: [
-            {
-              gateId: 'btc_trend_gate',
-              observed: 59_923.1,
-              operator: '>',
-              required: 71_871,
-              unit: 'USD',
-              status: 'failed',
-            },
-          ],
-        },
-        detailTruncated: false,
+        bucketStartMs: 1_799_999_940_000,
+        symbol: 'BTC-USDT',
+        strategy: 'live-momentum',
+        phase: 'neutral_probe',
+        evaluationCount: 12,
+        uniqueOpportunities: 3,
+        repeatedEvaluations: null,
+        missingOpportunityIdentityCount: 1,
+        identityOverflowCount: 0,
       },
     ],
-    returnedCount: 1,
-    nextCursor: null,
-    truncated: false,
-    ...overrides,
+  });
+  return {
+    schemaVersion: 2,
+    source: 'auto_trader.audit',
+    asOfMs: 1_800_000_000_000,
+    windows: [
+      window('1h', 'unknown'),
+      window('24h', 'partial'),
+      window('7d', 'complete'),
+    ],
+    routineDiagnostics: [routine('1h'), routine('24h'), routine('7d')],
   };
 }
 
@@ -696,7 +618,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response('{}'),
       async () => new Response('{}'),
-      async () => new Response('{}'),
       async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () =>
         fail
@@ -728,90 +649,31 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('parses persisted audit windows without converting incomplete or unsupported populations to zero', () => {
+  it('parses canonical funnel populations without conflating zero and unknown', () => {
     const payload = persistedFunnelPayload();
-    payload.windows[0]!.captureStatus = 'unavailable';
-    payload.windows[0]!.stageCounts = [];
-    payload.windows[1]!.stageCounts[1]!.count = 0;
-    payload.windows[2]!.captureStatus = 'partial';
-    payload.windows[2]!.truncated = true;
-    payload.windows[2]!.omittedGroupsByDimension = { symbol: 3 };
-
     const parsed = parsePersistedAutoTraderFunnelSnapshot(payload);
     assert.ok(parsed);
-    assert.equal(parsed.upstreamCompleteness, 'unknown');
-    assert.equal(parsed.opportunityIdentityCompleteFromMs, 1_799_500_000_000);
-    assert.equal(parsed.opportunityIdentityRetainedFromMs, 1_799_500_000_000);
-    assert.equal(
-      parsed.windows.find((window) => window.window === '1h')?.captureStatus,
-      'unavailable',
+    const oneHour = parsed.windows.find((row) => row.window === '1h');
+    assert.equal(oneHour?.completeness.status, 'unknown');
+    assert.equal(oneHour?.metrics.uniqueOpportunities, null);
+    assert.equal(oneHour?.completeness.queueLossCount, null);
+    const day = parsed.windows.find((row) => row.window === '24h');
+    assert.equal(day?.completeness.status, 'partial');
+    assert.equal(day?.metrics.orderAttempts, null);
+    assert.equal(day?.metrics.actualFills, 1);
+    const week = parsed.windows.find((row) => row.window === '7d');
+    assert.equal(week?.completeness.status, 'complete');
+    assert.equal(week?.metrics.orderAttempts, 2);
+    assert.equal(week?.completeness.queueLossCount, 0);
+    const routine = parsed.routineDiagnostics?.find(
+      (row) => row.window === '24h',
     );
+    assert.equal(routine?.durability, 'transient');
+    assert.equal(routine?.metrics.routineEvaluations, 12);
+    assert.equal(routine?.metrics.uniqueOpportunities, 3);
+    assert.equal(routine?.metrics.repeatedEvaluations, null);
     assert.equal(
-      parsed.windows.find((window) => window.window === '1h')?.stageCounts
-        .length,
-      0,
-    );
-    assert.equal(
-      parsed.windows.find((window) => window.window === '24h')?.stageCounts[1]
-        ?.count,
-      0,
-    );
-    assert.equal(
-      parsed.stageDefinitions.find((row) => row.stageFamily === 'other')
-        ?.supported,
-      false,
-    );
-    assert.equal(
-      parsed.stageDefinitions.find(
-        (row) => row.stageFamily === 'strategy_evaluation',
-      )?.sourceStagePattern,
-      'strategy:evaluation',
-    );
-    const evaluation = parsed.windows
-      .find((row) => row.window === '24h')
-      ?.stageCounts.find((row) => row.stageFamily === 'strategy_evaluation');
-    assert.equal(evaluation?.knownDistinctOpportunityCount, null);
-    assert.equal(evaluation?.opportunityIdentityStatus, 'unavailable');
-    assert.equal(evaluation?.opportunityIdentityUnavailableEventCount, 88);
-    assert.equal(
-      parsed.windows.find((row) => row.window === '24h')
-        ?.opportunityIdentityCaptureStatus,
-      'partial',
-    );
-    assert.equal(
-      parsed.windows.find((row) => row.window === '24h')
-        ?.decisionAuditLossWatermark.status,
-      'unavailable',
-    );
-    const rejection = parsed.windows
-      .find((row) => row.window === '24h')
-      ?.stageCounts.find((row) => row.stageFamily === 'strategy_rejection');
-    assert.equal(rejection?.knownDistinctOpportunityCount, 1);
-    assert.equal(rejection?.opportunityIdentityStatus, 'partial');
-    assert.equal(rejection?.opportunityIdentityAvailableEventCount, 1);
-    assert.equal(rejection?.opportunityIdentityUnavailableEventCount, 1);
-    assert.equal(
-      parsed.windows
-        .find((row) => row.window === '24h')
-        ?.stageCounts.find((row) => row.stageFamily === 'strategy_evaluation')
-        ?.count,
-      88,
-    );
-    assert.equal(
-      parsed.windows.find((window) => window.window === '7d')?.truncated,
-      true,
-    );
-    assert.equal(
-      parsed.windows.find((window) => window.window === '7d')
-        ?.omittedGroupsByDimension.symbol,
-      3,
-    );
-
-    assert.equal(
-      parsePersistedAutoTraderFunnelSnapshot({
-        ...payload,
-        upstreamCompleteness: 'complete',
-      }),
+      parsePersistedAutoTraderFunnelSnapshot({ ...payload, schemaVersion: 1 }),
       null,
     );
     assert.equal(
@@ -824,87 +686,49 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(
       parsePersistedAutoTraderFunnelSnapshot({
         ...payload,
-        opportunityIdentityCompleteFromMs: undefined,
+        windows: [
+          {
+            ...payload.windows[0],
+            metrics: { ...payload.windows[0]!.metrics, acceptedOrders: -1 },
+          },
+          ...payload.windows.slice(1),
+        ],
       }),
       null,
     );
-    const exactPayload = persistedFunnelPayload();
-    const exactWindow = exactPayload.windows[1]!;
-    exactWindow.opportunityIdentityCaptureStatus =
-      'stored_source_records_complete';
-    const exactRejections = exactWindow.stageCounts[0]!;
-    exactRejections.knownDistinctOpportunityCount = 1;
-    exactRejections.opportunityIdentityStatus = 'complete';
-    exactRejections.opportunityIdentityAvailableEventCount = 2;
-    exactRejections.opportunityIdentityUnavailableEventCount = 0;
-    const exactParsed = parsePersistedAutoTraderFunnelSnapshot(exactPayload);
-    assert.equal(
-      exactParsed?.windows.find((item) => item.window === '24h')?.stageCounts[0]
-        ?.opportunityIdentityStatus,
-      'complete',
-    );
   });
 
-  it('parses stored decision-queue loss watermarks separately from stage counts', () => {
+  it('keeps opportunities, multiple decisions, order outcomes, fills and queue loss as separate metrics', () => {
     const payload = persistedFunnelPayload();
-    (payload.windows[0] as Record<string, unknown>).decisionAuditLossWatermark =
-      {
-        status: 'complete',
-        sourceTimestampMs: 1_800_000_000_000,
-        sampleAgeMs: 0,
-        staleAfterMs: 900_000,
-        observedAtMs: 1_800_000_000_000,
-        queueStartedAtMs: 1_700_000_000_000,
-        sourceWindowDurationMs: 3_600_000,
-        sourceWindowStartMs: 1_799_996_400_000,
-        sourceWindowCoverageStartMs: 1_799_996_400_000,
-        sourceWindowEndMs: 1_800_000_000_000,
-        droppedEvents: 3,
-        coalescedDecisions: 2,
-        sourceWindowComplete: true,
-        retainedLossEvents: 5,
-        retainedLossHistoryCapacity: 65_536,
-        retainedLossHistoryTruncatedThroughMs: null,
-        sourceWindowHistoryTruncatedThroughMs: null,
-      };
+    payload.windows[1]!.metrics = {
+      uniqueOpportunities: 2,
+      evaluatedDecisions: 4,
+      orderAttempts: 3,
+      acceptedOrders: 1,
+      actualFills: 2,
+      partiallyFilledOrders: 1,
+      strategyRejections: 1,
+      orderRejections: 1,
+    };
+    payload.windows[1]!.completeness = {
+      status: 'partial',
+      missingOpportunityIdentityCount: 1,
+      queueLossCount: 3,
+    };
     const parsed = parsePersistedAutoTraderFunnelSnapshot(payload);
-    assert.ok(parsed);
-    const window = parsed.windows.find((row) => row.window === '1h');
-    assert.equal(window?.decisionAuditLossWatermark.status, 'complete');
-    assert.equal(window?.decisionAuditLossWatermark.droppedEvents, 3);
-    assert.equal(window?.decisionAuditLossWatermark.coalescedDecisions, 2);
-    assert.equal(window?.stageCounts.length, 3);
-  });
-
-  it('parses bounded event detail with exact observed and required gate values', () => {
-    const parsed = parsePersistedAutoTraderFunnelDetailPage(
-      persistedFunnelDetailPayload(),
-    );
-    assert.ok(parsed);
-    assert.equal(parsed.totalCount, 1);
-    assert.equal(parsed.upstreamCompleteness, 'unknown');
-    assert.equal(parsed.opportunityIdentityCaptureStatus, 'partial');
-    assert.equal(parsed.opportunityIdentityCompleteFromMs, 1_799_500_000_000);
-    assert.equal(
-      parsed.records[0]?.opportunityId,
-      'strategy-insight:v1:event-7',
-    );
-    assert.equal(parsed.records[0]?.opportunityIdentityVersion, 1);
-    assert.deepEqual(parsed.records[0]?.detail.gates[0], {
-      gateId: 'btc_trend_gate',
-      observed: 59_923.1,
-      operator: '>',
-      required: 71_871,
-      unit: 'USD',
-      status: 'failed',
+    const day = parsed?.windows.find((row) => row.window === '24h');
+    assert.deepEqual(day?.metrics, {
+      uniqueOpportunities: 2,
+      evaluatedDecisions: 4,
+      orderAttempts: 3,
+      acceptedOrders: 1,
+      actualFills: 2,
+      partiallyFilledOrders: 1,
+      strategyRejections: 1,
+      orderRejections: 1,
     });
-    assert.equal(
-      parsePersistedAutoTraderFunnelDetailPage({
-        ...persistedFunnelDetailPayload(),
-        records: [{ decisionId: 'missing detail contract' }],
-      }),
-      null,
-    );
+    assert.equal(day?.completeness.missingOpportunityIdentityCount, 1);
+    assert.equal(day?.completeness.queueLossCount, 3);
   });
 
   it('parses retained-window evidence-gain coverage separately from page summaries', () => {
@@ -993,31 +817,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       parseLearningEvidenceGainWindow(
         evidenceGainsResponse({ retained_window_summary_complete: false }),
       ),
-      null,
-    );
-  });
-
-  it('parses strategy evaluation details as their own source family', () => {
-    const payload = persistedFunnelDetailPayload();
-    payload.records[0]!.sourceStage = 'strategy:evaluation';
-    payload.records[0]!.stageFamily = 'strategy_evaluation';
-    payload.records[0]!.reasonCode = 'evaluation_completed';
-    Object.assign(payload.records[0]!, {
-      opportunityId: null,
-      opportunityIdentityVersion: null,
-    });
-    payload.opportunityIdentityCaptureStatus = 'unavailable';
-    const parsed = parsePersistedAutoTraderFunnelDetailPage(payload);
-    assert.equal(parsed?.records[0]?.stageFamily, 'strategy_evaluation');
-    assert.equal(parsed?.records[0]?.sourceStage, 'strategy:evaluation');
-    assert.equal(parsed?.records[0]?.opportunityId, null);
-    assert.equal(parsed?.opportunityIdentityCaptureStatus, 'unavailable');
-    const mismatchedIdentity = persistedFunnelDetailPayload();
-    Object.assign(mismatchedIdentity.records[0]!, {
-      opportunityIdentityVersion: null,
-    });
-    assert.equal(
-      parsePersistedAutoTraderFunnelDetailPage(mismatchedIdentity),
       null,
     );
   });
@@ -1115,7 +914,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response('{}'),
       async () => new Response('{}'),
-      async () => new Response('{}'),
       async (path) => {
         requests.push(path);
         if (responseMode === 'failure')
@@ -1199,7 +997,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response('{}'),
       async () => new Response('{}'),
-      async () => new Response('{}'),
       async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () => {
         if (fail) return new Response('', { status: 503 });
@@ -1267,7 +1064,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       () => {},
       scoutSource.source,
       async () => new Response(JSON.stringify({ items: [] })),
-      async () => new Response('{}'),
       async () => new Response('{}'),
       async () => new Response('{}'),
       undefined,
@@ -1411,7 +1207,6 @@ describe('AutoTraderDiagnosticsModel', () => {
         );
       },
       async () => new Response('{}'),
-      async () => new Response('{}'),
       async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () => new Response(JSON.stringify({ items: [] })),
     );
@@ -1448,23 +1243,15 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('loads separate persisted audit windows and pages exact selected group details', async () => {
+  it('loads canonical AutoTrader audit summary windows and retains stale data on refresh failure', async () => {
     const source = diagnosticsSourceFixture();
     const scoutSource = diagnosticsScoutSourceFixture();
-    const intervalCallbacks: Array<() => void> = [];
-    const detailUrls: string[] = [];
     let summaryMode: 'ok' | 'error' = 'ok';
     let summaryAsOf = 1_800_000_000_000;
-    let detailPageCount = 0;
     const model = new AutoTraderDiagnosticsModel(
       source.source,
       () => 1_800_000_000_500,
-      (callback) => {
-        intervalCallbacks.push(callback);
-        return intervalCallbacks.length as unknown as ReturnType<
-          typeof setInterval
-        >;
-      },
+      () => 1 as unknown as ReturnType<typeof setInterval>,
       () => {},
       scoutSource.source,
       async () => new Response(JSON.stringify({ items: [] })),
@@ -1475,36 +1262,6 @@ describe('AutoTraderDiagnosticsModel', () => {
         const payload = persistedFunnelPayload();
         payload.asOfMs = summaryAsOf;
         return new Response(JSON.stringify(payload));
-      },
-      async (path) => {
-        detailUrls.push(path);
-        detailPageCount++;
-        if (path.includes('stage_family=strategy_evaluation')) {
-          const evaluation = persistedFunnelDetailPayload();
-          evaluation.records[0]!.decisionId = 'evaluation-88';
-          evaluation.records[0]!.sourceStage = 'strategy:evaluation';
-          evaluation.records[0]!.stageFamily = 'strategy_evaluation';
-          evaluation.records[0]!.reasonCode = 'evaluation_completed';
-          return new Response(JSON.stringify(evaluation));
-        }
-        const cursor =
-          detailPageCount === 1
-            ? {
-                timestampMs: 1_799_999_900_000,
-                decisionId: 'decision-7',
-                sourceStage: 'strategy_rejection',
-              }
-            : null;
-        const base = persistedFunnelDetailPayload({
-          returnedCount: 1,
-          nextCursor: cursor,
-          truncated: cursor !== null,
-        });
-        if (detailPageCount === 2) {
-          base.records[0]!.decisionId = 'decision-6';
-          base.records[0]!.timestampMs = 1_799_999_800_000;
-        }
-        return new Response(JSON.stringify(base));
       },
       async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () => new Response(JSON.stringify({ items: [] })),
@@ -1520,60 +1277,8 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(
       model.state$.value.persistedAutoTraderFunnel.data?.windows.find(
         (window) => window.window === '24h',
-      )?.stageCounts[0]?.count,
-      2,
-    );
-
-    model.selectPersistedFunnelGroup({
-      stageFamily: 'strategy_rejection',
-      symbol: 'XRP-USDT',
-      strategy: 'risk-adjusted-trend-portfolio',
-      label: 'strategy_rejection · XRP-USDT / risk-adjusted-trend-portfolio',
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records.length,
-      1,
-    );
-    assert.deepEqual(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records[0]
-        ?.detail.gates[0],
-      {
-        gateId: 'btc_trend_gate',
-        observed: 59_923.1,
-        operator: '>',
-        required: 71_871,
-        unit: 'USD',
-        status: 'failed',
-      },
-    );
-    assert.match(detailUrls[0] ?? '', /window=24h/);
-    assert.match(detailUrls[0] ?? '', /stage_family=strategy_rejection/);
-    assert.match(detailUrls[0] ?? '', /symbol=XRP-USDT/);
-    assert.match(detailUrls[0] ?? '', /strategy=risk-adjusted-trend-portfolio/);
-
-    model.loadMorePersistedFunnelDetails();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records.length,
-      2,
-    );
-    assert.match(detailUrls[1] ?? '', /before_timestamp_ms=1799999900000/);
-    assert.match(detailUrls[1] ?? '', /before_decision_id=decision-7/);
-    assert.match(detailUrls[1] ?? '', /before_stage=strategy_rejection/);
-
-    model.selectPersistedFunnelStage('strategy_evaluation');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.match(detailUrls[2] ?? '', /stage_family=strategy_evaluation/);
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records[0]
-        ?.sourceStage,
-      'strategy:evaluation',
-    );
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records[0]
-        ?.stageFamily,
-      'strategy_evaluation',
+      )?.metrics.evaluatedDecisions,
+      5,
     );
 
     summaryMode = 'error';
@@ -1603,124 +1308,38 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('refreshes selected detail from page one when its summary window advances and cancels stale requests across lifecycle cleanup', async () => {
+  it('fetches the default canonical funnel from AutoTrader, not Insights', async () => {
     const source = diagnosticsSourceFixture();
     const scoutSource = diagnosticsScoutSourceFixture();
-    const detailUrls: string[] = [];
-    const cancelledTimers: Array<ReturnType<typeof setInterval>> = [];
-    let summaryVersion = 0;
-    let detailVersion = 0;
-    let deferNextDetail = false;
-    let resolveDeferredDetail: ((response: Response) => void) | undefined;
-    const updatedDetail = () => {
-      const payload = persistedFunnelDetailPayload();
-      payload.records[0]!.timestampMs = 1_800_000_050_000;
-      payload.records[0]!.strategy = 'risk-adjusted-trend-portfolio';
-      return payload;
-    };
+    const paths: string[] = [];
+    setAutoTraderRpcRequesterForTests(async (_method, path) => {
+      paths.push(path);
+      if (path === '/positions/auto-trader/funnel')
+        return new Response(JSON.stringify(persistedFunnelPayload()));
+      return new Response(JSON.stringify({ items: [] }));
+    });
     const model = new AutoTraderDiagnosticsModel(
       source.source,
-      () => 1_800_000_060_000,
-      (callback) => callback as unknown as ReturnType<typeof setInterval>,
-      (timer) => cancelledTimers.push(timer),
+      Date.now,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
       scoutSource.source,
       async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response('{}'),
-      async () => {
-        const payload = persistedFunnelPayload();
-        payload.asOfMs += summaryVersion * 60_000;
-        for (const window of payload.windows)
-          window.windowEndMs += summaryVersion * 60_000;
-        return new Response(JSON.stringify(payload));
-      },
-      async (path) => {
-        detailUrls.push(path);
-        detailVersion++;
-        if (deferNextDetail) {
-          deferNextDetail = false;
-          return await new Promise<Response>((resolve) => {
-            resolveDeferredDetail = resolve;
-          });
-        }
-        const payload =
-          detailVersion === 1
-            ? persistedFunnelDetailPayload({
-                nextCursor: {
-                  timestampMs: 1_799_999_900_000,
-                  decisionId: 'decision-7',
-                  sourceStage: 'strategy_rejection',
-                },
-                truncated: true,
-              })
-            : updatedDetail();
-        if (detailVersion === 1)
-          Object.assign(payload.records[0]!, { strategy: null });
-        return new Response(JSON.stringify(payload));
-      },
+      undefined,
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
-    model.setFunnelTimeRange('24h');
+    model.setFunnelTimeRange('1h');
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const selection = {
-      stageFamily: 'strategy_rejection',
-      symbol: 'XRP-USDT',
-      strategy: 'risk-adjusted-trend-portfolio',
-      label: 'strategy_rejection · XRP-USDT / risk-adjusted-trend-portfolio',
-    };
-    model.selectPersistedFunnelGroup(selection);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(paths.includes('/positions/auto-trader/funnel'));
+    assert.ok(paths.every((path) => !path.toLowerCase().includes('insights')));
     assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.records[0]
-        ?.strategy,
-      null,
+      model.state$.value.persistedAutoTraderFunnel.status,
+      'available',
     );
-    assert.ok(
-      model.state$.value.persistedAutoTraderFunnel.detailPage?.nextCursor,
-    );
-
-    summaryVersion = 1;
-    deferNextDetail = true;
-    await model.refreshPersistedAutoTraderFunnel();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailStatus,
-      'loading',
-    );
-    assert.equal(model.state$.value.persistedAutoTraderFunnel.detailPage, null);
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.selectedDetail,
-      selection,
-    );
-    assert.doesNotMatch(detailUrls[1] ?? '', /before_timestamp_ms=/);
-
     model.stop();
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailStatus,
-      'idle',
-    );
-    assert.equal(model.state$.value.persistedAutoTraderFunnel.detailPage, null);
-    resolveDeferredDetail?.(new Response(JSON.stringify(updatedDetail())));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(model.state$.value.persistedAutoTraderFunnel.detailPage, null);
-
-    model.start();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const refreshed = model.state$.value.persistedAutoTraderFunnel;
-    assert.equal(refreshed.detailStatus, 'available');
-    assert.equal(refreshed.selectedDetail, selection);
-    assert.equal(refreshed.detailPage?.records[0]?.decisionId, 'decision-7');
-    assert.equal(
-      refreshed.detailPage?.records[0]?.timestampMs,
-      1_800_000_050_000,
-    );
-    assert.equal(
-      refreshed.detailPage?.records[0]?.strategy,
-      'risk-adjusted-trend-portfolio',
-    );
-    assert.doesNotMatch(detailUrls.at(-1) ?? '', /before_timestamp_ms=/);
-    model.stop();
-    assert.equal(cancelledTimers.length, 12);
   });
 
   it('keeps unavailable persisted summary distinct from a supported zero count', async () => {
@@ -1744,37 +1363,6 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(persisted.status, 'unavailable');
     assert.equal(persisted.data, null);
     assert.equal(persisted.error, 'HTTP 404');
-    model.stop();
-  });
-
-  it('keeps a missing detail route unavailable instead of returning an empty record set', async () => {
-    const source = diagnosticsSourceFixture();
-    const scoutSource = diagnosticsScoutSourceFixture();
-    const model = new AutoTraderDiagnosticsModel(
-      source.source,
-      Date.now,
-      () => 1 as unknown as ReturnType<typeof setInterval>,
-      () => {},
-      scoutSource.source,
-      async () => new Response(JSON.stringify({ items: [] })),
-      async () => new Response('{}'),
-      async () => new Response(JSON.stringify(persistedFunnelPayload())),
-      async () => new Response('not found', { status: 404 }),
-    );
-    model.start();
-    model.setFunnelTimeRange('24h');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    model.selectPersistedFunnelStage('strategy_rejection');
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailStatus,
-      'unavailable',
-    );
-    assert.equal(model.state$.value.persistedAutoTraderFunnel.detailPage, null);
-    assert.equal(
-      model.state$.value.persistedAutoTraderFunnel.detailError,
-      'HTTP 404',
-    );
     model.stop();
   });
 
@@ -1808,7 +1396,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       },
       undefined,
       undefined,
-      async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
@@ -1842,7 +1429,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       () => {},
       scoutFixture.source,
       async () => {
-        fetchedUrl = `/signals/auto-trader-audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`;
+        fetchedUrl = `/positions/auto-trader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`;
         return new Response(
           JSON.stringify({
             items: [
@@ -2331,7 +1918,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
       undefined,
       undefined,
-      undefined,
       async () => new Response(JSON.stringify(evidenceGainsResponse())),
       async () => new Response(JSON.stringify({ items: [] })),
     );
@@ -2476,7 +2062,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
   });
 
-  it('keeps downstream sources separate and labels stale or truncated snapshots', () => {
+  it('keeps AutoTrader activity and Position Management separate when refresh is stale', () => {
     const base = new AutoTraderModel().state$.value;
     const nowMs = 1_800_000_000_000;
     const runtime = projectDownstreamRuntime(
@@ -2484,26 +2070,6 @@ describe('AutoTraderDiagnosticsModel', () => {
         ...base,
         loading: false,
         error: 'latest AutoTrader refresh failed',
-        decisionQuality: {
-          ...base.decisionQuality,
-          decision_samples: 8,
-          filled_entry_samples: 3,
-          unresolved_trade_samples: 2,
-          unpriced_closed_trade_samples: 1,
-          completed_trade_samples: 2,
-          history_truncated: true,
-        },
-        executionQuality: {
-          ...base.executionQuality,
-          order_samples: 5,
-          filled_order_samples: 3,
-          partial_fill_samples: 1,
-          unfilled_order_samples: 1,
-          measured_fill_samples: 2,
-          response_latency_samples: 3,
-          history_truncated: true,
-          last_updated_at: nowMs - 120_000,
-        },
         openPositionSymbols: ['BTC-USDT', 'BTC-USDT'],
         ledgerOpenPositionSymbols: ['BTC-USDT', 'ETH-USDT'],
         closedTradeWins: 2,
@@ -2513,14 +2079,6 @@ describe('AutoTraderDiagnosticsModel', () => {
       nowMs,
     );
 
-    assert.equal(runtime.insightsDecisionQuality.available, true);
-    assert.equal(runtime.insightsDecisionQuality.truncation, 'truncated');
-    assert.equal(
-      runtime.insightsDecisionQuality.freshness.includes('not provided'),
-      true,
-    );
-    assert.equal(runtime.insightsExecutionQuality.truncation, 'truncated');
-    assert.equal(runtime.insightsExecutionQuality.freshness, 'As of 2m ago');
     assert.equal(runtime.autoTraderActivity.status, 'stale');
     assert.match(
       runtime.autoTraderActivity.freshness,
@@ -2534,11 +2092,6 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
     assert.equal(runtime.positionManagement.status, 'stale');
     assert.equal(runtime.positionManagement.openSymbolCount, null);
-    assert.equal(runtime.scoutDecisionQuality.available, false);
-    assert.match(
-      runtime.scoutDecisionQuality.unavailableReason ?? '',
-      /not reused/,
-    );
   });
 
   it('projects only typed Scout outcomes and Learning status populations', () => {
@@ -2599,7 +2152,6 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(runtime.learningScoutStatus.winRate, 0.57);
     assert.equal(runtime.learningScoutStatus.realizedPnlUsd, 1.25);
     assert.match(runtime.learningScoutStatus.freshness, /no as-of timestamp/i);
-    assert.equal(runtime.scoutDecisionQuality.completedTradeSamples, null);
   });
 
   it('keeps untyped and zero-default Scout sources unavailable and marks failed outcomes stale', () => {

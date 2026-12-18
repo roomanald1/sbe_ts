@@ -150,6 +150,26 @@ async fn submit_and_record_selected_order(
         .as_ref()
         .and_then(|decision| decision.get("live_worker_event_id"))
         .and_then(serde_json::Value::as_str);
+    // Persist the attempt before crossing the AutoTrader -> Position
+    // Management boundary. Retries retain the persisted client order ID and
+    // therefore deduplicate to the same canonical attempt.
+    let client_order_id = persisted_request.body.get("client_order_id").and_then(serde_json::Value::as_str);
+    if let Some(client_order_id) = client_order_id {
+        let mut attempt = signal_audit_payload(
+            signal,
+            "order_attempt",
+            timestamp,
+            "submitting",
+            None,
+            Some(exploratory),
+            counterfactual_stop_loss_percent,
+            counterfactual_take_profit_percent,
+        );
+        attempt["event_id"] = serde_json::json!(format!("order-attempt:v1:{client_order_id}"));
+        attempt["client_order_id"] = serde_json::json!(client_order_id);
+        attempt["order_quantity"] = serde_json::json!(quantity);
+        queue_auto_trader_audit(state, attempt);
+    }
     let response = match submit_persisted_entry_request(
         state,
         &persisted_request,
@@ -160,6 +180,23 @@ async fn submit_and_record_selected_order(
     {
         Ok(response) => response,
         Err(error) => {
+            if matches!(error.disposition, SubmissionFailureDisposition::DefinitiveRejection) {
+                if let Some(client_order_id) = client_order_id {
+                    let mut rejection = signal_audit_payload(
+                        signal,
+                        "order_rejection",
+                        timestamp,
+                        "rejected",
+                        Some(&error.reason),
+                        Some(exploratory),
+                        counterfactual_stop_loss_percent,
+                        counterfactual_take_profit_percent,
+                    );
+                    rejection["event_id"] = serde_json::json!(format!("order-rejection:v1:{client_order_id}"));
+                    rejection["client_order_id"] = serde_json::json!(client_order_id);
+                    queue_auto_trader_audit(state, rejection);
+                }
+            }
             let mut settings = state.settings.lock().await;
             let mut terminal_rejection_applied = false;
             if let Some(order) = settings

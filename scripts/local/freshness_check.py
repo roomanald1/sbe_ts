@@ -97,6 +97,12 @@ def fingerprint():
         "rev-parse", "HEAD"
     ).decode().strip()
 
+    tracked_names = set(
+        git("ls-files", "-z", "--cached")
+        .decode(errors="surrogateescape")
+        .split("\0")
+    )
+
     names_before = git(
         "ls-files", "-z", "--cached",
         "--others", "--exclude-standard"
@@ -125,6 +131,17 @@ def fingerprint():
             continue
 
         if not p.is_file():
+            # Encode a tracked deletion explicitly. Its tombstone digest makes
+            # the deletion part of the source fingerprint and causes ordinary
+            # old/new comparison and bundle verification to observe it.
+            if name in tracked_names and not p.exists():
+                files[name] = {
+                    "sha256": digest(b"deleted-tracked-path:v1"),
+                    "bytes": 0,
+                    "category": category(name),
+                    "state": "deleted"
+                }
+                continue
             skipped.append({
                 "path": name,
                 "reason": "missing"

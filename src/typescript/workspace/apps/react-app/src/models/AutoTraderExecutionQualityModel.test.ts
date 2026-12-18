@@ -1,10 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
-import type {
-  AutoTraderExecutionQuality,
-  AutoTraderModel,
-} from './AutoTraderModel';
+import type { AutoTraderModel } from './AutoTraderModel';
 import {
   AutoTraderExecutionQualityModel,
   buildExecutionOrderRows,
@@ -43,20 +40,9 @@ function order(
   };
 }
 
-const emptyQuality: AutoTraderExecutionQuality = {
-  order_samples: 0,
-  filled_order_samples: 0,
-  partial_fill_samples: 0,
-  unfilled_order_samples: 0,
-  measured_fill_samples: 0,
-  response_latency_samples: 0,
-  history_truncated: false,
-};
-
 function sourceFixture(orders: ExecutionOrderEvidence[] = []) {
   const state$ = new BehaviorSubject({
     orders,
-    executionQuality: emptyQuality,
     loading: false,
   });
   let starts = 0;
@@ -128,15 +114,16 @@ describe('AutoTraderExecutionQualityModel', () => {
     assert.equal(decisionPriceDistanceLabel(null), 'Unavailable');
   });
 
-  it('caps rows, reports omitted records and preserves aggregate denominators', () => {
+  it('caps returned rows while keeping aggregate metrics unavailable', () => {
     const orders = Array.from({ length: 125 }, (_, index) =>
       order({ timestamp: index, execution_order_id: `execution-${index}` }),
     );
-    const snapshot = buildExecutionQualitySnapshot(orders, emptyQuality, false);
+    const snapshot = buildExecutionQualitySnapshot(orders, false);
     assert.equal(snapshot.availableOrderCount, 125);
     assert.equal(snapshot.displayedOrderCount, 100);
     assert.equal(snapshot.rows[0].order.timestamp, 124);
-    assert.equal(snapshot.summary.order_samples, 0);
+    assert.equal(snapshot.summary.status, 'unavailable');
+    assert.equal(snapshot.summary.orderSamples, null);
   });
 
   it('derives strategy/outcome summaries only from returned evidence records', () => {
@@ -158,7 +145,7 @@ describe('AutoTraderExecutionQualityModel', () => {
         fees_paid: undefined,
       }),
     ];
-    const snapshot = buildExecutionQualitySnapshot(orders, emptyQuality, false);
+    const snapshot = buildExecutionQualitySnapshot(orders, false);
     assert.equal(snapshot.displayedOrderCount, 3);
     assert.equal(snapshot.outcomeCounts.passive_expiry, 1);
     assert.equal(snapshot.outcomeCounts.filled, 1);
@@ -204,12 +191,7 @@ describe('AutoTraderExecutionQualityModel', () => {
         has_more_orders: false,
       },
     );
-    const snapshot = buildExecutionQualitySnapshot(
-      orders,
-      emptyQuality,
-      false,
-      evidence,
-    );
+    const snapshot = buildExecutionQualitySnapshot(orders, false, evidence);
     assert.equal(snapshot.strategyRows[0].orderCount, 2);
     assert.equal(snapshot.strategyRows[0].terminalAgeSamples, 1);
     assert.equal(snapshot.strategyRows[0].averageTerminalLifetimeMs, 2_000);
@@ -412,8 +394,7 @@ describe('AutoTraderExecutionQualityModel', () => {
     const legacy = parseExecutionPathData({ orders: [] }, { orders: [] });
     assert.equal(legacy.historyContractAvailable, false);
     assert.equal(
-      buildExecutionQualitySnapshot([], emptyQuality, false, legacy)
-        .pathEvidenceStatus,
+      buildExecutionQualitySnapshot([], false, legacy).pathEvidenceStatus,
       'partial',
     );
     const truncated = parseExecutionPathData(
@@ -425,8 +406,7 @@ describe('AutoTraderExecutionQualityModel', () => {
       },
     );
     assert.equal(
-      buildExecutionQualitySnapshot([], emptyQuality, false, truncated)
-        .pathEvidenceStatus,
+      buildExecutionQualitySnapshot([], false, truncated).pathEvidenceStatus,
       'partial',
     );
     const moreOrdersOnly = parseExecutionPathData(
@@ -438,15 +418,14 @@ describe('AutoTraderExecutionQualityModel', () => {
       },
     );
     assert.equal(
-      buildExecutionQualitySnapshot([], emptyQuality, false, moreOrdersOnly)
+      buildExecutionQualitySnapshot([], false, moreOrdersOnly)
         .pathEvidenceStatus,
       'available',
     );
     assert.equal(moreOrdersOnly.historyHasMoreOrders, true);
     const missing = parseExecutionPathData(null, null);
     assert.equal(
-      buildExecutionQualitySnapshot([], emptyQuality, false, missing)
-        .pathEvidenceStatus,
+      buildExecutionQualitySnapshot([], false, missing).pathEvidenceStatus,
       'unavailable',
     );
   });

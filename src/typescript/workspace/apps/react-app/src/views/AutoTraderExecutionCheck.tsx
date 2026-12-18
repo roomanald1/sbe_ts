@@ -38,6 +38,12 @@ function duration(milliseconds: number | null): string {
   return `${(milliseconds / 60_000).toFixed(1)} min`;
 }
 
+function compactPercent(value: number | null): string {
+  return value === null || !Number.isFinite(value)
+    ? 'Unavailable'
+    : value.toFixed(1) + '%';
+}
+
 const outcomeFilters: Array<{ value: ExecutionOutcome | ''; label: string }> = [
   { value: '', label: 'All outcomes' },
   { value: 'filled', label: 'Filled' },
@@ -232,14 +238,9 @@ export function ExecutionQualityPanel({
   const currentTime = nowMs ?? state.nowMs;
   const summary = state.summary;
   const freshness = executionFreshnessLabel(
-    summary.last_updated_at,
+    summary.lastUpdatedAtMs ?? undefined,
     currentTime,
   );
-  const fillCount = summary.filled_order_samples + summary.partial_fill_samples;
-  const fillRate =
-    summary.order_samples > 0
-      ? (fillCount / summary.order_samples) * 100
-      : null;
   const observedOutcomes = [
     {
       id: 'filled',
@@ -311,10 +312,6 @@ export function ExecutionQualityPanel({
       ? duration(Math.max(terminal.terminalAtMs! - row.order.timestamp, 0))
       : 'Unavailable';
   };
-  const compactPercent = (value: number | null) =>
-    value === null || !Number.isFinite(value)
-      ? 'Unavailable'
-      : value.toFixed(1) + '%';
   const sortHeader = (field: ExecutionOrderSortField, label: string) => (
     <SortableHeader
       key={field}
@@ -352,62 +349,37 @@ export function ExecutionQualityPanel({
         metrics={[
           {
             label: 'Submitted',
-            value: summary.order_samples.toLocaleString(),
-            detail: summary.history_truncated
-              ? 'History truncated'
-              : 'Aggregate sample',
+            value: 'Unavailable',
+            detail: 'No authoritative aggregate summary is connected',
           },
           {
             label: 'Filled',
-            value:
-              summary.filled_order_samples.toLocaleString() +
-              (summary.partial_fill_samples > 0
-                ? ' + ' +
-                  summary.partial_fill_samples.toLocaleString() +
-                  ' partial'
-                : ''),
-            detail: summary.order_samples
-              ? 'of ' + summary.order_samples.toLocaleString() + ' orders'
-              : 'No denominator',
+            value: 'Unavailable',
+            detail: 'Not interpreted as zero activity',
           },
           {
             label: 'Fill rate',
-            value: compactPercent(fillRate),
-            tone:
-              fillRate === null
-                ? 'neutral'
-                : fillRate > 0
-                  ? 'positive'
-                  : 'warning',
-            detail:
-              fillRate === null ? 'Unavailable' : 'includes partial fills',
+            value: 'Unavailable',
+            tone: 'neutral',
+            detail: 'Aggregate coverage unavailable',
           },
           {
             label: 'Avg fee',
-            value:
-              typeof summary.average_fee_bps === 'number' &&
-              Number.isFinite(summary.average_fee_bps)
-                ? summary.average_fee_bps.toFixed(2) + ' bps'
-                : 'Unavailable',
-            detail:
-              summary.measured_fill_samples.toLocaleString() +
-              ' measured fills',
+            value: 'Unavailable',
+            detail: 'Raw per-order fee evidence remains below',
           },
           {
             label: 'All-in cost',
-            value:
-              typeof summary.average_all_in_cost_bps === 'number' &&
-              Number.isFinite(summary.average_all_in_cost_bps)
-                ? summary.average_all_in_cost_bps.toFixed(2) + ' bps'
-                : 'Unavailable',
-            detail:
-              typeof summary.average_all_in_cost_bps === 'number'
-                ? summary.measured_fill_samples.toLocaleString() +
-                  ' measured fills'
-                : 'No complete cost evidence',
+            value: 'Unavailable',
+            detail: 'No complete aggregate cost evidence is connected',
           },
         ]}
       />
+      <p role="status">
+        Aggregate execution metrics are unavailable, not zero. The raw order,
+        fill, fee and selected-order evidence below remains independently
+        available.
+      </p>
 
       <div
         className="execution-quality-outcome-bar"

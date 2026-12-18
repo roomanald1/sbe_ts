@@ -11,7 +11,6 @@ fn candidate_entry_diagnostic(
 ) -> String {
     let review = review_candidate_entry(
         candidate,
-        dashboard,
         learning_thresholds,
         risk_appetite,
     );
@@ -45,7 +44,6 @@ fn candidate_entry_audit_value(
 ) -> serde_json::Value {
     let review = review_candidate_entry(
         candidate,
-        dashboard,
         learning_thresholds,
         risk_appetite,
     );
@@ -147,7 +145,7 @@ mod candidate_diagnostic_tests {
         let candidate = candidate(0.0, 0.0);
         let dashboard = Dashboard {
             best: Vec::new(),
-            missed_opportunity_bands: Arc::new(Vec::new()), markets: Arc::new(BTreeMap::new()),
+            markets: Arc::new(BTreeMap::new()),
             queued_at: None, queue_wait_ms: None,
         };
         let diagnostic = candidate_entry_diagnostic(&candidate, &dashboard, &EMPTY_CONTEXT_THRESHOLDS, 50.0, 1_000);
@@ -163,7 +161,7 @@ mod candidate_diagnostic_tests {
     fn supported_candidate_passes_strict_checks_and_audit_omits_rejections() {
         let candidate = candidate(0.9, 0.9);
         let dashboard = dashboard_with_evidence();
-        let failures = candidate_entry_failures(&candidate, &review_candidate_entry(&candidate, &dashboard, &EMPTY_CONTEXT_THRESHOLDS, 50.0));
+        let failures = candidate_entry_failures(&candidate, &review_candidate_entry(&candidate, &EMPTY_CONTEXT_THRESHOLDS, 50.0));
         assert!(failures.is_empty(), "{failures:?}");
         let audit = candidate_entry_audit_value(&candidate, &dashboard, &EMPTY_CONTEXT_THRESHOLDS, 50.0, "strict", 1_000);
         assert_eq!(audit["checks"]["strategy_walk_forward_evidence_present"], false);

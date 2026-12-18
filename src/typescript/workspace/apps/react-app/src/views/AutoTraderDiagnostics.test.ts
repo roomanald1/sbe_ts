@@ -8,7 +8,6 @@ import { autoTraderScoutModel } from '../models/AutoTraderScoutModel';
 import type {
   FunnelCycle,
   PersistedAutoTraderFunnelState,
-  PersistedOpportunityIdentityStatus,
   ScoutDecisionFunnelState,
   LearningEvidenceGainState,
   PersistedDecisionAuditLossWatermarkState,
@@ -408,187 +407,70 @@ function scoutFunnelState(empty = false): ScoutDecisionFunnelState {
 function persistedFunnelState(
   status: PersistedAutoTraderFunnelState['status'] = 'available',
 ): PersistedAutoTraderFunnelState {
-  const definition = (stageFamily: string, supported = true) => ({
-    stageFamily,
-    population: `${stageFamily} persisted audit rows`,
-    sourceStagePattern: stageFamily,
-    supported,
-    definition: `One stored source audit row for ${stageFamily}.`,
-  });
-  const count = (
-    stageFamily: string,
-    values: Partial<{
-      symbol: string | null;
-      strategy: string | null;
-      reasonCode: string | null;
-      count: number;
-    }> = {},
-  ) => {
-    const count = values.count ?? 2;
-    const identityUnavailable =
-      stageFamily === 'strategy_evaluation' ||
-      stageFamily === 'other' ||
-      count === 0;
-    return {
-      stageFamily,
-      symbol: values.symbol ?? null,
-      strategy: values.strategy ?? null,
-      reasonCode: values.reasonCode ?? null,
-      count,
-      knownDistinctOpportunityCount: identityUnavailable ? null : 1,
-      opportunityIdentityStatus: (identityUnavailable
-        ? 'unavailable'
-        : 'partial') as PersistedOpportunityIdentityStatus,
-      opportunityIdentityAvailableEventCount: identityUnavailable ? 0 : 1,
-      opportunityIdentityUnavailableEventCount: identityUnavailable
-        ? count
-        : count - 1,
-    };
-  };
   const window = (name: '1h' | '24h' | '7d') => ({
     window: name,
     windowStartMs: 1_799_996_400_000,
     windowEndMs: 1_800_000_000_000,
-    captureStatus: 'stored_source_records_complete' as const,
-    opportunityIdentityCaptureStatus: 'partial' as const,
-    stageCounts: [
-      count('strategy_rejection'),
-      count('entry', { count: 0 }),
-      count('strategy_evaluation', { count: 88 }),
-    ],
-    symbolCounts: [count('strategy_rejection', { symbol: 'XRP-USDT' })],
-    strategyCounts: [
-      count('strategy_rejection', {
-        strategy: 'risk-adjusted-trend-portfolio',
-      }),
-    ],
-    symbolStrategyCounts: [
-      count('strategy_rejection', {
-        symbol: 'XRP-USDT',
-        strategy: 'risk-adjusted-trend-portfolio',
-      }),
-    ],
-    reasonCounts: [
-      count('strategy_rejection', { reasonCode: 'btc_trend_gate' }),
-    ],
-    truncated: true,
-    omittedGroupsByDimension: { symbol: 2 },
-    decisionAuditLossWatermark: {
-      status: 'complete' as const,
-      sourceTimestampMs: 1_800_000_000_000,
-      sampleAgeMs: 0,
-      staleAfterMs: 900_000,
-      observedAtMs: 1_800_000_000_000,
-      queueStartedAtMs: 1_700_000_000_000,
-      sourceWindowDurationMs:
-        name === '24h'
-          ? 24 * 60 * 60 * 1_000
-          : name === '7d'
-            ? 7 * 24 * 60 * 60 * 1_000
-            : 60 * 60 * 1_000,
-      sourceWindowStartMs:
-        1_800_000_000_000 -
-        (name === '24h'
-          ? 24 * 60 * 60 * 1_000
-          : name === '7d'
-            ? 7 * 24 * 60 * 60 * 1_000
-            : 60 * 60 * 1_000),
-      sourceWindowCoverageStartMs:
-        1_800_000_000_000 -
-        (name === '24h'
-          ? 24 * 60 * 60 * 1_000
-          : name === '7d'
-            ? 7 * 24 * 60 * 60 * 1_000
-            : 60 * 60 * 1_000),
-      sourceWindowEndMs: 1_800_000_000_000,
-      droppedEvents: 3,
-      coalescedDecisions: 2,
-      sourceWindowComplete: true,
-      retainedLossEvents: 5,
-      retainedLossHistoryCapacity: 65_536,
-      retainedLossHistoryTruncatedThroughMs: null,
-      sourceWindowHistoryTruncatedThroughMs: null,
+    completeness: {
+      status: 'partial' as const,
+      missingOpportunityIdentityCount: 1,
+      queueLossCount: 2,
+    },
+    metrics: {
+      uniqueOpportunities: 2,
+      evaluatedDecisions: 4,
+      orderAttempts: 3,
+      acceptedOrders: 2,
+      actualFills: 1,
+      partiallyFilledOrders: 1,
+      strategyRejections: 2,
+      orderRejections: 1,
     },
   });
-  const data = {
-    schemaVersion: 1 as const,
-    source: 'insights.auto_trader_audit' as const,
-    captureStatus: 'per_window' as const,
-    upstreamCompleteness: 'unknown' as const,
-    completeFromMs: 1_799_000_000_000,
-    retainedFromMs: 1_799_000_000_000,
-    opportunityIdentityCompleteFromMs: 1_799_500_000_000,
-    opportunityIdentityRetainedFromMs: 1_799_500_000_000,
-    asOfMs: 1_800_000_000_000,
-    stageDefinitions: [
-      definition('strategy_rejection'),
-      definition('entry'),
-      definition('strategy_evaluation'),
-      definition('other', false),
-    ],
-    windows: [window('1h'), window('24h'), window('7d')],
-  };
-  const page = {
-    schemaVersion: 1 as const,
-    source: 'insights.auto_trader_audit' as const,
-    captureStatus: 'stored_source_records_complete' as const,
-    upstreamCompleteness: 'unknown' as const,
-    completeFromMs: 1_799_000_000_000,
-    retainedFromMs: 1_799_000_000_000,
-    opportunityIdentityCompleteFromMs: 1_799_500_000_000,
-    opportunityIdentityRetainedFromMs: 1_799_500_000_000,
-    opportunityIdentityCaptureStatus: 'partial' as const,
-    window: '24h' as const,
+  const routine = (name: '1h' | '24h' | '7d') => ({
+    window: name,
     windowStartMs: 1_799_996_400_000,
     windowEndMs: 1_800_000_000_000,
-    totalCount: 1,
-    detailAvailableCount: 1,
-    detailUnavailableCount: 0,
-    detailTruncatedCount: 0,
-    records: [
+    coverageStartMs: 1_799_990_000_000,
+    source: 'auto_trader.audit.memory' as const,
+    durability: 'transient' as const,
+    completeness: {
+      status: 'partial' as const,
+      missingOpportunityIdentityCount: 1,
+      identityOverflowCount: 0,
+      droppedAggregateCount: 0,
+      historyDurable: false as const,
+    },
+    metrics: {
+      routineEvaluations: 12,
+      durableRowsSuppressed: 12,
+      uniqueOpportunities: 3,
+      repeatedEvaluations: null,
+    },
+    groups: [
       {
-        decisionId: 'decision-7',
-        sourceStage: 'strategy_rejection',
-        stageFamily: 'strategy_rejection',
-        timestampMs: 1_799_999_900_000,
-        symbol: 'XRP-USDT',
-        strategy: 'risk-adjusted-trend-portfolio',
-        opportunityId: 'strategy-insight:v1:event-7',
-        opportunityIdentityVersion: 1,
-        reasonCode: 'btc_trend_gate',
-        detail: {
-          status: 'rejected',
-          reason: 'BTC close below SMA200',
-          gates: [
-            {
-              gateId: 'btc_trend_gate',
-              observed: 59_923.1,
-              operator: '>',
-              required: 71_871,
-              unit: 'USD',
-              status: 'failed',
-            },
-          ],
-        },
-        detailTruncated: false,
+        bucketStartMs: 1_799_999_940_000,
+        symbol: 'BTC-USDT',
+        strategy: 'live-momentum',
+        phase: 'neutral_probe',
+        evaluationCount: 12,
+        uniqueOpportunities: 3,
+        repeatedEvaluations: null,
+        missingOpportunityIdentityCount: 1,
+        identityOverflowCount: 0,
       },
     ],
-    returnedCount: 1,
-    nextCursor: null,
-    truncated: false,
-  };
+  });
   return {
     status,
-    data,
-    fetchedAtMs: status === 'available' ? 1_800_000_000_000 : null,
-    selectedDetail: {
-      stageFamily: 'strategy_rejection',
-      symbol: 'XRP-USDT',
-      strategy: 'risk-adjusted-trend-portfolio',
-      label: 'strategy_rejection · XRP-USDT / risk-adjusted-trend-portfolio',
+    data: {
+      schemaVersion: 2,
+      source: 'auto_trader.audit',
+      asOfMs: 1_800_000_000_000,
+      windows: [window('1h'), window('24h'), window('7d')],
+      routineDiagnostics: [routine('1h'), routine('24h'), routine('7d')],
     },
-    detailStatus: 'available',
-    detailPage: page,
+    fetchedAtMs: status === 'available' ? 1_800_000_000_000 : null,
   };
 }
 
@@ -642,11 +524,11 @@ describe('DecisionFunnelPanel', () => {
     const persistedMarkup = render('auto_trader', '24h');
     assert.match(
       persistedMarkup,
-      /Persisted Insights provides symbol and strategy groups only; exchange, profile\/version, direction, horizon and policy filters are unavailable from this source/,
+      /AutoTrader reports canonical funnel populations and evidence completeness; unrelated cycle filters do not apply to this source/,
     );
     assert.match(
       persistedMarkup,
-      /Stage families are independent and may be non-monotonic; the producer defines no shared denominator/,
+      /AutoTrader funnel counts use canonical opportunity, decision and execution identities/,
     );
     const scoutMarkup = render('scout', 'latest');
     assert.match(
@@ -705,10 +587,8 @@ describe('DecisionFunnelPanel', () => {
     const persistedWindow = persisted.data!.windows.find(
       (window) => window.window === '24h',
     )!;
-    persistedWindow.captureStatus = 'partial';
-    persistedWindow.stageCounts = [
-      { ...persistedWindow.stageCounts[0]!, count: 0 },
-    ];
+    persistedWindow.completeness.status = 'partial';
+    persistedWindow.metrics.acceptedOrders = 0;
     const persistedMarkup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         cycles: [],
@@ -716,10 +596,13 @@ describe('DecisionFunnelPanel', () => {
         persistedAutoTraderFunnel: persisted,
       }),
     );
-    assert.match(persistedMarkup, /Stale persisted Insights summary/);
-    assert.match(persistedMarkup, /Stored-source coverage[\s\S]*?Partial/);
-    assert.match(persistedMarkup, /strategy_rejection[\s\S]*?<td>0<\/td>/);
-    assert.match(persistedMarkup, /No stored row · partial window/);
+    assert.match(persistedMarkup, /Showing retained AutoTrader counts from/);
+    assert.match(persistedMarkup, /Capture is incomplete/);
+    assert.match(
+      persistedMarkup,
+      /Accepted orders[\s\S]*?<td>0 observed · incomplete<\/td>/,
+    );
+    assert.match(persistedMarkup, /\d+ observed · incomplete/);
 
     const scout = scoutFunnelState();
     scout.status = 'stale';
@@ -817,10 +700,11 @@ describe('DecisionFunnelPanel', () => {
     );
   });
 
-  it('renders persisted audit windows and exact detail separately from the latest cycle', () => {
+  it('renders separate canonical AutoTrader funnel populations and incomplete-data evidence', () => {
+    const state = persistedFunnelState();
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
-        cycles: [cycle([])],
+        cycles: [],
         viewState: {
           tab: 'funnel',
           dimension: 'pair',
@@ -834,64 +718,44 @@ describe('DecisionFunnelPanel', () => {
           cycleFilter: 'all',
           selectedStage: null,
         },
-        persistedAutoTraderFunnel: persistedFunnelState(),
-        persistedDecisionAuditLossWatermark:
-          persistedDecisionLossWatermarkState(true),
+        persistedAutoTraderFunnel: state,
       }),
     );
-    assert.match(markup, /Insights audit event populations by stage family/);
-    assert.match(markup, /Upstream completeness is Unknown/);
-    assert.match(markup, /Complete for stored Insights source rows/);
-    assert.match(markup, /Insights stored watermark · 24h/);
-    assert.match(markup, /Exact for the reported source window/);
-    assert.match(markup, /Total source omissions[\s\S]*?5/);
-    assert.match(markup, /strategy_rejection persisted audit rows/);
-    assert.match(markup, /Known distinct opportunities/);
-    assert.match(markup, /At least 1 known · lower bound/);
+    assert.match(markup, /AutoTrader causal funnel/);
+    assert.match(markup, /Unique opportunities[\s\S]*?2 observed · incomplete/);
+    assert.match(markup, /Evaluated decisions[\s\S]*?4 observed · incomplete/);
+    assert.match(markup, /Order attempts[\s\S]*?3 observed · incomplete/);
+    assert.match(markup, /Accepted orders[\s\S]*?2 observed · incomplete/);
+    assert.match(markup, /Actual fills[\s\S]*?1 observed · incomplete/);
     assert.match(
       markup,
-      /strategy_evaluation persisted audit rows[\s\S]*?88<\/td><td>Unavailable · identity not supported<small>0 identified · 88 unidentified event rows/,
+      /Partially filled orders[\s\S]*?1 observed · incomplete/,
     );
+    assert.match(markup, /Strategy rejections[\s\S]*?2 observed · incomplete/);
+    assert.match(markup, /Order rejections[\s\S]*?1 observed · incomplete/);
     assert.match(
       markup,
-      /<th scope="row">entry<\/th><td>entry persisted audit rows · One stored source audit row for entry\.<\/td><td>entry<\/td><td>0<\/td><td>Unavailable · identity not supported/,
+      /Missing opportunity identity[\s\S]*?1 observed · incomplete/,
     );
-    assert.match(markup, /Unsupported/);
-    assert.match(markup, /XRP-USDT · risk-adjusted-trend-portfolio/);
-    assert.match(markup, /btc_trend_gate/);
-    assert.match(markup, /decision-7/);
-    assert.match(markup, /strategy-insight:v1:event-7 · v1/);
-    assert.match(
-      markup,
-      /Loaded detail rows do not establish an affected-opportunity total/,
-    );
-    assert.match(markup, /59923\.1 &gt; 71871 USD · failed/);
-    assert.match(markup, /Group results are capped\. Omitted groups: symbol 2/);
-    assert.doesNotMatch(markup, /Latest cycle decision funnel/);
+    assert.match(markup, /Audit queue loss[\s\S]*?2 observed · incomplete/);
+    assert.match(markup, /Routine no-signal diagnostics · 24h/);
+    assert.match(markup, /Routine evaluations[\s\S]*?12 · partial coverage/);
+    assert.match(markup, /Durable rows suppressed at producer[\s\S]*?12/);
+    assert.match(markup, /Repeated evaluations[\s\S]*?Unknown/);
+    assert.match(markup, /transient in-memory aggregates/);
+    assert.match(markup, /no missing stage is inferred/);
     assert.doesNotMatch(markup, /Conversion/);
   });
 
-  it('keeps strategy evaluation opportunity identity unavailable in detail rows', () => {
+  it('renders unknown metrics as unknown and known complete zero distinctly', () => {
     const state = persistedFunnelState();
-    state.selectedDetail = {
-      stageFamily: 'strategy_evaluation',
-      label: 'strategy_evaluation audit records',
-    };
-    state.detailPage = {
-      ...state.detailPage!,
-      opportunityIdentityCaptureStatus: 'unavailable',
-      records: [
-        {
-          ...state.detailPage!.records[0]!,
-          decisionId: 'evaluation-88',
-          sourceStage: 'strategy:evaluation',
-          stageFamily: 'strategy_evaluation',
-          opportunityId: null,
-          opportunityIdentityVersion: null,
-          reasonCode: 'evaluation_completed',
-        },
-      ],
-    };
+    const window = state.data!.windows.find((row) => row.window === '24h')!;
+    window.completeness.status = 'unknown';
+    window.completeness.queueLossCount = null;
+    window.completeness.missingOpportunityIdentityCount = null;
+    window.metrics.uniqueOpportunities = null;
+    window.metrics.orderAttempts = null;
+    window.metrics.acceptedOrders = 0;
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         cycles: [],
@@ -911,48 +775,11 @@ describe('DecisionFunnelPanel', () => {
         persistedAutoTraderFunnel: state,
       }),
     );
-    assert.match(
-      markup,
-      /Opportunity identity unavailable outside stored-source coverage/,
-    );
-    assert.match(markup, /evaluation-88/);
-    assert.match(markup, /Unavailable<\/td>/);
-    assert.doesNotMatch(markup, /evaluation-88[\s\S]*strategy-insight:v1/);
-  });
-
-  it('labels complete distinct opportunity counts exact only for stored rows', () => {
-    const state = persistedFunnelState();
-    const selectedWindow = state.data!.windows.find(
-      (item) => item.window === '24h',
-    )!;
-    selectedWindow.opportunityIdentityCaptureStatus =
-      'stored_source_records_complete';
-    const rejection = selectedWindow.stageCounts[0]!;
-    rejection.knownDistinctOpportunityCount = 1;
-    rejection.opportunityIdentityStatus = 'complete';
-    rejection.opportunityIdentityAvailableEventCount = 2;
-    rejection.opportunityIdentityUnavailableEventCount = 0;
-    const markup = renderToStaticMarkup(
-      createElement(DecisionFunnelPanel, {
-        cycles: [],
-        viewState: {
-          tab: 'funnel',
-          dimension: 'strategy',
-          eligibilityMode: 'strictEligibility',
-          sourceMode: 'auto_trader',
-          timeRange: '24h',
-          symbolFilter: '',
-          strategyFilter: '',
-          profileIdFilter: '',
-          policyFilter: 'all',
-          cycleFilter: 'all',
-          selectedStage: null,
-        },
-        persistedAutoTraderFunnel: state,
-      }),
-    );
-    assert.match(markup, /1 · exact for stored rows/);
-    assert.match(markup, /2 identified · 0 unidentified event rows/);
+    assert.match(markup, /Capture completeness is unknown/);
+    assert.match(markup, /Unique opportunities[\s\S]*?<td>Unknown<\/td>/);
+    assert.match(markup, /Order attempts[\s\S]*?<td>Unknown<\/td>/);
+    assert.match(markup, /Accepted orders[\s\S]*?<td>0<\/td>/);
+    assert.match(markup, /Audit queue loss[\s\S]*?<td>Unknown<\/td>/);
   });
 
   it('does not render zero counts when a persisted source is unavailable', () => {
@@ -979,10 +806,7 @@ describe('DecisionFunnelPanel', () => {
         },
       }),
     );
-    assert.match(
-      markup,
-      /Persisted Insights audit summary unavailable · HTTP 404/,
-    );
+    assert.match(markup, /AutoTrader funnel unavailable · HTTP 404/);
     assert.match(markup, /Counts are unavailable, not zero/);
     assert.doesNotMatch(markup, /Stored records[\s\S]*?>0</);
     assert.doesNotMatch(markup, /No entry-cycle report is available/);
@@ -1129,7 +953,7 @@ describe('DecisionFunnelPanel', () => {
           persistedDecisionLossWatermarkState(true),
       }),
     );
-    assert.match(completeMarkup, /Insights stored watermark · 1h/);
+    assert.match(completeMarkup, /AutoTrader stored watermark · 1h/);
     assert.match(completeMarkup, /Exact for the reported source window/);
     assert.match(completeMarkup, /Total source omissions[\s\S]*?5/);
     assert.match(completeMarkup, /does not establish complete market-event/);
@@ -1541,12 +1365,10 @@ describe('DecisionFunnelPanel', () => {
         },
       }),
     );
-    assert.match(
-      markup,
-      /Persisted Insights audit event populations by stage family/,
-    );
-    assert.match(markup, /24h stored audit events/);
-    assert.match(markup, /strategy_rejection persisted audit rows/);
+    assert.match(markup, /AutoTrader causal funnel/);
+    assert.match(markup, /Unique opportunities/);
+    assert.match(markup, /Order attempts/);
+    assert.match(markup, /Audit queue loss/);
     assert.doesNotMatch(markup, /Latest cycle decision funnel/);
     assert.doesNotMatch(markup, /Per-cycle reports in selected range/);
     assert.doesNotMatch(
@@ -1601,30 +1423,13 @@ describe('DecisionFunnelPanel', () => {
     );
   });
 
-  it('renders downstream source populations separately and keeps Scout quality distinct', () => {
+  it('renders non-Insights downstream populations and keeps Scout outcomes distinct', () => {
     const base = new AutoTraderModel().state$.value;
     const nowMs = 1_800_000_000_000;
     const downstreamRuntime = projectDownstreamRuntime(
       {
         ...base,
         loading: false,
-        decisionQuality: {
-          ...base.decisionQuality,
-          decision_samples: 8,
-          completed_trade_samples: 2,
-          history_truncated: true,
-          scout_filled_entry_samples: 0,
-          scout_completed_trade_samples: 0,
-        },
-        executionQuality: {
-          ...base.executionQuality,
-          order_samples: 5,
-          filled_order_samples: 3,
-          measured_fill_samples: 2,
-          response_latency_samples: 2,
-          history_truncated: true,
-          last_updated_at: nowMs - 120_000,
-        },
         openPositionSymbols: ['BTC-USDT'],
         ledgerOpenPositionSymbols: ['BTC-USDT'],
         closedTradeWins: 1,
@@ -1660,20 +1465,20 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
 
-    assert.match(autoTraderHtml, /Insights · AutoTrader decision quality/);
-    assert.match(autoTraderHtml, /Insights · execution quality/);
+    assert.doesNotMatch(
+      autoTraderHtml,
+      /Insights · (?:AutoTrader decision|execution) quality/,
+    );
     assert.match(autoTraderHtml, /AutoTrader activity/);
     assert.match(autoTraderHtml, /Position Management/);
-    assert.match(autoTraderHtml, /History truncation[\s\S]*?truncated/);
     assert.match(autoTraderHtml, /Market events[\s\S]*?Unavailable/);
     assert.match(autoTraderHtml, /Raw signals[\s\S]*?2/);
     assert.match(autoTraderHtml, /Strategy evaluations[\s\S]*?Unavailable/);
-    assert.match(autoTraderHtml, /As of 2m ago/);
     assert.doesNotMatch(autoTraderHtml, /conversion rate|reconciled Learning/i);
     assert.match(scoutHtml, /Scout durable source unavailable/);
     assert.doesNotMatch(
       scoutHtml,
-      /AutoTrader activity|Position Management|Insights · execution quality|Learning samples|Strategy outcomes · all/,
+      /AutoTrader activity|Position Management|Insights · (?:AutoTrader decision|execution) quality|Learning samples|Strategy outcomes · all/,
     );
   });
 
@@ -1810,7 +1615,7 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Row cap \/ coverage[\s\S]*?Unknown/);
     assert.match(markup, /AutoTrader activity · returned order rows/);
     assert.match(markup, /Not reconciled to this cycle count/);
-    assert.match(markup, /Insights · execution quality/);
+    assert.doesNotMatch(markup, /Insights · execution quality/);
     assert.match(markup, /Matching activity order rows · fully filled/);
     assert.match(markup, /AVAX-USDT[\s\S]*live-order-flow/);
     assert.match(markup, /2027-01-15T06:00:00.000Z/);

@@ -228,16 +228,7 @@ fn select_cycle_signal<'a>(
                 .get(&context)
                 .map(|thresholds| thresholds.strength_floor)
                 .unwrap_or(MIN_STRENGTH);
-            let floor = (adaptive_missed_opportunity_floor_for_signal(
-                learned_floor,
-                MissedOpportunityGate::Strength,
-                &dashboard.missed_opportunity_bands,
-                &signal.symbol,
-                &signal.direction,
-                signal.strategy.as_deref(),
-                context.split(':').nth(1).unwrap_or(&context),
-            ) * risk_floor_scale(risk_appetite))
-            .clamp(0.0, 1.0);
+            let floor = (learned_floor * risk_floor_scale(risk_appetite)).clamp(0.0, 1.0);
             let mixed_exploration = is_mixed_market_context(&context)
                 && validated_strategy_evidence(signal)
                 && signal.strength >= MIXED_EXPLORATION_STRENGTH * risk_floor_scale(risk_appetite);
@@ -318,19 +309,12 @@ fn select_cycle_signal<'a>(
                     }
                 && signal.score.is_finite()
                 && signal.score.abs()
-                    >= (adaptive_missed_opportunity_floor_for_signal(
-                        learning_thresholds
-                            .get(&context)
-                            .map(|thresholds| thresholds.exploration_score_floor)
-                            .unwrap_or(MIN_EXPLORATION_SCORE),
-                        MissedOpportunityGate::Score,
-                        &dashboard.missed_opportunity_bands,
-                        &signal.symbol,
-                        &signal.direction,
-                        signal.strategy.as_deref(),
-                        context.split(':').nth(1).unwrap_or(&context),
-                    ) * risk_floor_scale(risk_appetite))
-                    .max(0.0)
+                    >= (learning_thresholds
+                        .get(&context)
+                        .map(|thresholds| thresholds.exploration_score_floor)
+                        .unwrap_or(MIN_EXPLORATION_SCORE)
+                        * risk_floor_scale(risk_appetite))
+                        .max(0.0)
                 && (!is_mixed_market_context(&context)
                     || validated_strategy_evidence(signal)
                     || (signal.strategy_candidate
@@ -427,7 +411,6 @@ mod signal_selection_behavior_tests {
     fn dashboard() -> Dashboard {
         Dashboard {
             best: Vec::new(),
-            missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
             queued_at: None,
             queue_wait_ms: None,

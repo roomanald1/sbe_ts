@@ -4765,8 +4765,8 @@ fn inside_bar_episode(
     Some(FakeyOpportunityEpisode {
         schema_version: 1,
         lifecycle_family: "inside_bar_breakout_attempt:v1".to_owned(),
-        producer_namespace: producer?,
-        source_epoch: epoch?,
+        producer_namespace: producer?.to_string().into(),
+        source_epoch: epoch?.to_string().into(),
         causal_episode_id: format!("inside-bar-attempt:v1:{hex}"),
         created_at_ms,
         source_records: records,
@@ -4805,8 +4805,8 @@ fn fakey_episode_is_valid(episode: &FakeyOpportunityEpisode) -> bool {
         digest.update((role.records.len() as u64).to_be_bytes());
         for record in &role.records {
             if !record.is_valid()
-                || record.producer_namespace != episode.producer_namespace
-                || record.source_epoch != episode.source_epoch
+                || record.producer_namespace.as_ref() != episode.producer_namespace
+                || record.source_epoch.as_ref() != episode.source_epoch
                 || records.contains(record)
             {
                 return false;
@@ -7186,11 +7186,11 @@ mod tests {
             candle_ohlc(2, 97.0, 102.0, 94.0, 101.0, true),
         ];
         let lineage = |index: usize| {
-            vec![SourceRecordIdentity {
-                producer_namespace: "feed.okx.trade".into(),
-                source_epoch: "session-17".into(),
-                record_id: format!("trade-{index}"),
-            }]
+            vec![SourceRecordIdentity::new(
+                "feed.okx.trade",
+                "session-17",
+                format!("trade-{index}"),
+            )]
         };
         let mut model = MarketStructureModel::new(Config::default());
         for (index, candle) in candles.into_iter().enumerate() {
@@ -7221,11 +7221,11 @@ mod tests {
         for (index, candle) in candles.into_iter().enumerate() {
             independent.update_with_source_lineage(
                 candle,
-                vec![SourceRecordIdentity {
-                    producer_namespace: "feed.okx.trade:ETH-USDT".into(),
-                    source_epoch: "session-17".into(),
-                    record_id: format!("trade-{index}"),
-                }],
+                vec![SourceRecordIdentity::new(
+                    "feed.okx.trade:ETH-USDT",
+                    "session-17",
+                    format!("trade-{index}"),
+                )],
                 true,
             );
         }
@@ -7282,11 +7282,8 @@ mod tests {
                 .is_none()
         );
 
-        let repeated = SourceRecordIdentity {
-            producer_namespace: "feed.okx.trade".into(),
-            source_epoch: "session-17".into(),
-            record_id: "one-shared-record".into(),
-        };
+        let repeated =
+            SourceRecordIdentity::new("feed.okx.trade", "session-17", "one-shared-record");
         let mut shared_only = MarketStructureModel::new(Config::default());
         for candle in candles {
             shared_only.update_with_source_lineage(candle, vec![repeated.clone()], true);

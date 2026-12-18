@@ -161,6 +161,19 @@ async fn queue_metrics(State(runtime): State<Arc<SignalRuntime>>) -> Json<Vec<se
         "depth": ingress_capacity.saturating_sub(runtime.signal_event_sender.capacity()),
         "capacity": ingress_capacity,
     }));
+    let research_capacity = runtime.research_record_sender.max_capacity();
+    metrics.push(serde_json::json!({
+        "queue": "insights_research_records",
+        "depth": research_capacity.saturating_sub(runtime.research_record_sender.capacity()),
+        "capacity": research_capacity,
+        "droppedRecords": crate::latency::dropped_research_records(),
+    }));
+    metrics.push(serde_json::json!({
+        "queue": "insights_runtime_state",
+        "activeSymbols": runtime.active_symbols.len(),
+        "engines": runtime.engines.len(),
+        "memory": runtime.signal_store.as_ref().map(SignalStore::memory_diagnostics),
+    }));
     if let Ok(shards) = runtime.signal_event_shards.read() {
         metrics.extend(shards.iter().enumerate().map(|(index, sender)| {
             let capacity = sender.max_capacity();

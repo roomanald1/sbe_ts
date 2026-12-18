@@ -5,8 +5,6 @@ use strategy::{SignalComponents, StrategyMarketSignal as Signal};
 struct Dashboard {
     best: Vec<Signal>,
     #[serde(default)]
-    missed_opportunity_bands: Arc<Vec<MissedOpportunityGateBand>>,
-    #[serde(default)]
     markets: Arc<BTreeMap<String, serde_json::Value>>,
     #[serde(skip)]
     queued_at: Option<Instant>,
@@ -25,49 +23,6 @@ fn is_stablecoin_pair(symbol: &str) -> bool {
     STABLECOINS.contains(&base.to_ascii_uppercase().as_str())
         && STABLECOINS.contains(&quote.to_ascii_uppercase().as_str())
 }
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum MissedOpportunityGate {
-    Score,
-    Strength,
-    #[serde(other)]
-    Other,
-}
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MissedOpportunityGateBand {
-    gate: MissedOpportunityGate,
-    threshold: f64,
-    #[serde(default)]
-    symbol: Option<String>,
-    #[serde(default)]
-    direction: Option<String>,
-    #[serde(default)]
-    strategy: Option<String>,
-    #[serde(default)]
-    market_context: Option<String>,
-    #[serde(default)]
-    horizon_seconds: u64,
-    #[serde(default)]
-    sample_count: usize,
-    #[serde(default)]
-    average_net_return_percent: Option<f64>,
-    #[serde(default)]
-    positive_net_rate: Option<f64>,
-    #[serde(default)]
-    time_to_profit_sample_count: usize,
-    #[serde(default)]
-    time_to_profit_rate: Option<f64>,
-    #[serde(default)]
-    average_time_to_profit_seconds: Option<f64>,
-    #[serde(default)]
-    stop_target_sample_count: usize,
-    #[serde(default)]
-    stop_target_average_net_return_percent: Option<f64>,
-    #[serde(default)]
-    stop_target_positive_net_rate: Option<f64>,
-}
-
 #[derive(Clone, Copy)]
 struct DeepBookAssessment {
     available_within_band: f64,

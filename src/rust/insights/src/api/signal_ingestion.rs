@@ -2833,6 +2833,33 @@ mod signal_ingestion_tests {
         )
     }
 
+    #[tokio::test]
+    async fn queue_metrics_report_research_queue_and_live_symbol_engine_counts() {
+        let (runtime, _research_records) = benchmark_runtime();
+        runtime
+            .active_symbols
+            .insert("BTC-USDT".to_owned(), AtomicU64::new(1));
+        runtime.engines.insert(
+            "BTC-USDT".to_owned(),
+            Arc::new(Mutex::new(SignalEngine::default())),
+        );
+
+        let metrics = crate::queue_metrics(axum::extract::State(runtime)).await.0;
+        let research = metrics
+            .iter()
+            .find(|metric| metric["queue"] == "insights_research_records")
+            .expect("research queue metrics present");
+        assert_eq!(research["capacity"], 256);
+        assert_eq!(research["depth"], 0);
+        assert!(research["droppedRecords"].is_number());
+        let state = metrics
+            .iter()
+            .find(|metric| metric["queue"] == "insights_runtime_state")
+            .expect("runtime state metrics present");
+        assert_eq!(state["activeSymbols"], 1);
+        assert_eq!(state["engines"], 1);
+    }
+
     fn exact_percentile(sorted_ns: &[u128], percentile_basis_points: usize) -> u128 {
         let rank = sorted_ns
             .len()

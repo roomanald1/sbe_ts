@@ -206,15 +206,16 @@ fn decode_trade_source_record(
         return None;
     }
     let source_epoch = format!("{epoch_high:016x}{epoch_low:016x}");
-    let identity = insights::signals::SourceRecordIdentity {
-        producer_namespace: format!("okx:trades:{symbol}"),
-        source_epoch,
-        record_id: format!("feed-record-{record_sequence:020}"),
-    };
+    let identity = insights::signals::SourceRecordIdentity::new(
+            format!("okx:trades:{symbol}"),
+            source_epoch,
+            format!("feed-record-{record_sequence:020}"),
+
+        );
     (identity.is_valid()
-        && identity.producer_namespace == format!("okx:trades:{symbol}")
+        && identity.producer_namespace.as_ref() == format!("okx:trades:{symbol}")
         && valid_process_source_epoch(&identity.source_epoch)
-        && identity.record_id == format!("feed-record-{record_sequence:020}"))
+        && identity.record_id.as_ref() == format!("feed-record-{record_sequence:020}"))
     .then_some(identity)
 }
 
@@ -534,9 +535,9 @@ mod signal_feed_worker_tests {
             SignalFeedEvent::Trade {
                 source_record: Some(identity),
                 ..
-            } if identity.producer_namespace == "okx:trades:BTC-USDT"
-                && identity.source_epoch == expected_epoch
-                && identity.record_id == "feed-record-00000000000000000007"
+            } if identity.producer_namespace.as_ref() == "okx:trades:BTC-USDT"
+                && identity.source_epoch.as_ref() == expected_epoch
+                && identity.record_id.as_ref() == "feed-record-00000000000000000007"
         ));
 
         let decoded = decode_signal_event(&sourced_trade).unwrap();

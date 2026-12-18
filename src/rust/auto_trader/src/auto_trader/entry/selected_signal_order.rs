@@ -1395,7 +1395,6 @@ async fn submit_scout_execution_assignment(
     }
     let dashboard = Dashboard {
         best: vec![signal.clone()],
-        missed_opportunity_bands: Arc::new(Vec::new()),
         markets: Arc::new(BTreeMap::new()),
         queued_at: None,
         queue_wait_ms: None,
