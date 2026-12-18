@@ -112,7 +112,8 @@ else:
         completed = sum(
             i.get("status") == "closed" for i in children
         )
-        print(f"Children: {completed}/{len(children)} complete\n")
+        if children:
+            print(f"Children: {completed}/{len(children)} complete\\n")
         for issue in children:
             title = issue.get("title", "")
             short = title.split(": ", 1)[-1]
@@ -139,31 +140,85 @@ else:
         if len(active) > 12:
             print(f"  ... {len(active)-12} more in progress")
 
-print("\nWORKING TREE")
+print("\nGIT WORKTREES")
 print("-" * 62)
-raw = run("git", "status", "--porcelain=v1", "-uall")
-groups = Counter()
-for line in raw.splitlines():
-    if len(line) < 4:
-        continue
-    path = line[3:]
-    if " -> " in path:
-        path = path.split(" -> ")[-1]
-    groups[subsystem(path)] += 1
 
-if groups:
-    for name in (
-        "Learning", "Insights", "AutoTrader",
-        "React", "Tooling", "Other"
-    ):
-        if groups[name]:
-            print(f"{name:<14} {groups[name]} changed files")
-else:
-    print("Clean or Git unavailable")
+raw_worktrees = run("git", "worktree", "list", "--porcelain")
+worktrees = []
 
-commit = run("git", "log", "-1", "--format=%h %ar %s").strip()
-if commit:
-    print(f"Last commit: {commit}")
+for block in raw_worktrees.strip().split("\n\n"):
+    entry = {}
+    for line in block.splitlines():
+        if line.startswith("worktree "):
+            entry["path"] = line[9:]
+        elif line.startswith("branch "):
+            entry["branch"] = line[7:].removeprefix("refs/heads/")
+        elif line.startswith("HEAD "):
+            entry["head"] = line[5:13]
+        elif line == "detached":
+            entry["branch"] = "(detached)"
+    if "path" in entry:
+        worktrees.append(entry)
+
+for wt in worktrees:
+    path = wt["path"]
+    changes = run(
+        "git", "-C", path, "status",
+        "--porcelain=v1", "-uall"
+    )
+    changed = [
+        line for line in changes.splitlines()
+        if len(line) >= 4
+    ]
+    counts = Counter(subsystem(line[3:]) for line in changed)
+
+    print(f"\n{path}")
+    print(f"  Branch: {wt.get('branch', '?')}")
+    print(f"  HEAD: {wt.get('head', '?')}")
+    print(f"  Changed files: {len(changed)}")
+
+    if changed:
+        from datetime import timezone
+
+        latest_change = None
+        latest_path = None
+
+        for line in changed:
+            rel = line[3:].split(" -> ")[-1]
+            file = Path(path) / rel
+
+            try:
+                mtime = file.stat().st_mtime
+            except OSError:
+                continue
+
+            if latest_change is None or mtime > latest_change:
+                latest_change = mtime
+                latest_path = rel
+
+        if latest_change is not None:
+            age = max(
+                0,
+                (datetime.now().timestamp() - latest_change) / 60
+            )
+            print(f"  Latest file change: {age:.1f} min ago")
+            print(f"  Latest changed file: {latest_path}")
+
+    if counts:
+        print("  Areas: " + ", ".join(
+            f"{name}={count}"
+            for name, count in sorted(counts.items())
+        ))
+
+    latest = run(
+        "git", "-C", path, "log",
+        "-1", "--format=%h %ar %s"
+    ).strip()
+    if latest:
+        print(f"  Last commit: {latest}")
+
+if not worktrees:
+    print("No Git worktrees discovered")
 
 print("\nAGENT PROCESSES")
 print("-" * 62)
@@ -195,4 +250,8 @@ PY
 python3 scripts/agent-activity.py
 
 echo
-python3 -u scripts/agent-progress.py --task sbe_ts-tcc0.8.2
+if [[ -n "$FILTER" ]]; then
+  TASK="$FILTER"
+  [[ "${TASK,,}" == "sim-05" ]] && TASK="sbe_ts-tcc0.8"
+  python3 -u scripts/agent-progress.py --task "$TASK"
+fi

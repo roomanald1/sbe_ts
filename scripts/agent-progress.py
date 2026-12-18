@@ -722,7 +722,7 @@ def agent_activity():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--task", default="sbe_ts-tcc0.8.2"
+        "--task", required=True
     )
     args = parser.parse_args()
 
@@ -737,7 +737,12 @@ def main():
     if task_has_updates:
         heading("REPOSITORY-WIDE ACTIVITY (NOT TASK-ATTRIBUTED)")
         git_summary()
-        recent_tests()
+        if args.task.startswith("sbe_ts-tcc0.8.2"):
+            recent_tests()
+        else:
+            heading("TEST EVIDENCE")
+            print("No task-attributed test results available.")
+            print("Historical SIM-05.2 logs excluded.")
         agent_activity()
     else:
         heading("TASK ACTIVITY")
