@@ -4103,6 +4103,8 @@
 }
 
 .learning-evidence-widget .operator-tabs {
+  /* Keep the grid row large enough for its tab hit targets in short widgets. */
+  min-height: 34px;
   gap: 13px;
 }
 
