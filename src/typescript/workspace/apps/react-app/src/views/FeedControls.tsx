@@ -24,6 +24,24 @@ type FeedControlsProps = {
 };
 
 const EMPTY_CANDLE_ANALYSES: CandlestickAnalysis[] = [];
+const DASHBOARD_VIEW_MODE_KEY = 'market-dashboard-view-mode';
+const DASHBOARD_SELECTED_WIDGET_KEY = 'market-dashboard-selected-widget';
+
+function loadSingleWidgetView(): boolean {
+  try {
+    return window.localStorage.getItem(DASHBOARD_VIEW_MODE_KEY) === 'single';
+  } catch {
+    return false;
+  }
+}
+
+function loadSelectedWidgetId(): string {
+  try {
+    return window.localStorage.getItem(DASHBOARD_SELECTED_WIDGET_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
 
 export function FeedControls({
   connection,
@@ -33,6 +51,10 @@ export function FeedControls({
     x: number;
     y: number;
   } | null>(null);
+  const [singleWidgetView, setSingleWidgetView] =
+    useState(loadSingleWidgetView);
+  const [selectedWidgetId, setSelectedWidgetId] =
+    useState(loadSelectedWidgetId);
   const dropPreviewRef = useRef<HTMLDivElement>(null);
   const layout = useDashboardLayout('', WORKSPACE_LAYOUT_CONFIG);
   const {
@@ -63,6 +85,9 @@ export function FeedControls({
   } = layout;
 
   const activeLayout = savedLayouts.find((item) => item.id === activeLayoutId);
+  const selectedWidget =
+    dashboardWidgets.find((widget) => widget.id === selectedWidgetId) ??
+    dashboardWidgets[0];
   const candlestickAnalyses = (activeLayout?.candlestickAnalyses ??
     EMPTY_CANDLE_ANALYSES) as CandlestickAnalysis[];
   const updateCandlestickWidgetConfig = (
@@ -77,6 +102,27 @@ export function FeedControls({
   };
   const updateCandlestickAnalyses = (analyses: CandlestickAnalysis[]) => {
     updateActiveLayoutMetadata('candlestickAnalyses', analyses);
+  };
+
+  const toggleViewMode = () => {
+    const next = !singleWidgetView;
+    setSingleWidgetView(next);
+    try {
+      window.localStorage.setItem(
+        DASHBOARD_VIEW_MODE_KEY,
+        next ? 'single' : 'grid',
+      );
+    } catch {
+      /* Browser storage is optional. */
+    }
+  };
+  const chooseWidget = (id: string) => {
+    setSelectedWidgetId(id);
+    try {
+      window.localStorage.setItem(DASHBOARD_SELECTED_WIDGET_KEY, id);
+    } catch {
+      /* Browser storage is optional. */
+    }
   };
 
   const renderWidget = (
@@ -150,11 +196,14 @@ export function FeedControls({
           addWidget(type);
           setWidgetStoreOpen(false);
         }}
+        singleWidgetView={singleWidgetView}
+        onToggleViewMode={toggleViewMode}
       />
 
       <div
-        className="market-dashboard"
+        className={`market-dashboard${singleWidgetView ? ' dashboard-single-view' : ''}`}
         onContextMenu={(event) => {
+          if (singleWidgetView) return;
           const target = event.target as HTMLElement;
           if (
             target.closest(
@@ -296,17 +345,53 @@ export function FeedControls({
             ))}
           </div>
         )}
-        {dashboardWidgets.map((widget) => (
-          <Fragment key={widget.id}>
-            {renderWidget(
-              widget,
-              true,
-              displayWidgetLayout.find((item) => item.id === widget.id) ??
+        {singleWidgetView ? (
+          <>
+            <nav className="dashboard-view-menu" aria-label="Dashboard views">
+              {dashboardWidgets.map((widget) => {
+                const label =
+                  WIDGET_LABELS[widget.type] ??
+                  `Unavailable widget · ${widget.type}`;
+                return (
+                  <button
+                    type="button"
+                    key={widget.id}
+                    className="dashboard-view-menu-item"
+                    aria-current={selectedWidget?.id === widget.id ? 'page' : undefined}
+                    title={label}
+                    onClick={() => chooseWidget(widget.id)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </nav>
+            <section className="dashboard-single-content" aria-label="Selected dashboard widget">
+              {selectedWidget ? (
+                <div className="dashboard-widget-content" key={selectedWidget.id}>
+                  {renderWidget(selectedWidget, false)}
+                </div>
+              ) : (
+                <div className="dashboard-empty-state">
+                  <strong>Your dashboard is empty</strong>
+                  <span>Open Widgets to add a panel.</span>
+                </div>
+              )}
+            </section>
+          </>
+        ) : (
+          dashboardWidgets.map((widget) => (
+            <Fragment key={widget.id}>
+              {renderWidget(
                 widget,
-            )}
-          </Fragment>
-        ))}
-        {resizePreview && (
+                true,
+                displayWidgetLayout.find((item) => item.id === widget.id) ??
+                  widget,
+              )}
+            </Fragment>
+          ))
+        )}
+        {!singleWidgetView && resizePreview && (
           <div
             className="dashboard-resize-preview"
             aria-hidden="true"

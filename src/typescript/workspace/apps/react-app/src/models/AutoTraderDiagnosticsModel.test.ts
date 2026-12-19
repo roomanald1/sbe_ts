@@ -1469,9 +1469,16 @@ describe('AutoTraderDiagnosticsModel', () => {
       model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
       selected.recordKey,
     );
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'checks');
+    model.setStrategyRejectionAuditTab('timeline');
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+    model.selectStrategyRejectionAuditRecord('another-record');
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'checks');
+    model.setStrategyRejectionAuditTab('evidence');
     model.closeStrategyRejectionAudit();
     assert.equal(model.state$.value.strategyRejectionAuditExpanded, false);
     assert.equal(model.state$.value.selectedStrategyRejectionAuditRecord, null);
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'checks');
     model.stop();
   });
 

@@ -5,6 +5,18 @@ pub(crate) fn deserialize_record(kind: i64, payload: &[u8]) -> Result<StoredSign
     if kind == 4 {
         return deserialize_research_features_record(payload);
     }
+    if kind == 5 {
+        if let Some(payload) = payload.strip_prefix(b"EMv2") {
+            return Ok(StoredSignalRecord::ExternalMarket(serde_json::from_slice(
+                payload,
+            )?));
+        }
+        let legacy: LegacyExternalMarketRecord = bincode::deserialize(payload)?;
+        let LegacyExternalMarketRecord::ExternalMarket(features) = legacy else {
+            anyhow::bail!("legacy external-market payload decoded as a different record kind");
+        };
+        return Ok(StoredSignalRecord::ExternalMarket(features.into()));
+    }
     if kind == 2 && payload.starts_with(b"SEv2") {
         let mut value: serde_json::Value = serde_json::from_slice(&payload[4..])?;
         let object = value
@@ -27,6 +39,72 @@ pub(crate) fn deserialize_record(kind: i64, payload: &[u8]) -> Result<StoredSign
         strip_legacy_evaluation_extrema(&mut record);
     }
     Ok(record)
+}
+
+#[derive(Deserialize)]
+struct LegacyExternalMarketFeatures {
+    underlying: String,
+    timestamp: u64,
+    swap_instrument: String,
+    funding_rate: Option<f64>,
+    next_funding_rate: Option<f64>,
+    open_interest_contracts: Option<f64>,
+    open_interest_currency: Option<f64>,
+    open_interest_change_percent: Option<f64>,
+    mark_price: Option<f64>,
+    index_price: Option<f64>,
+    perp_basis_bps: Option<f64>,
+    options_atm_iv: Option<f64>,
+    options_25d_skew: Option<f64>,
+    options_expiry_timestamp: Option<u64>,
+}
+
+impl From<LegacyExternalMarketFeatures> for ExternalMarketFeatures {
+    fn from(features: LegacyExternalMarketFeatures) -> Self {
+        Self {
+            underlying: features.underlying,
+            timestamp: features.timestamp,
+            source_venue: String::new(),
+            swap_instrument: features.swap_instrument,
+            funding_rate: features.funding_rate,
+            predicted_funding_rate: features.funding_rate,
+            funding_rate_unit: None,
+            next_funding_rate: features.next_funding_rate,
+            settlement_funding_rate: None,
+            funding_settlement_state: None,
+            funding_source_timestamp_ms: None,
+            funding_settlement_timestamp_ms: None,
+            open_interest_contracts: features.open_interest_contracts,
+            open_interest_currency: features.open_interest_currency,
+            open_interest_contract_unit: None,
+            open_interest_currency_unit: None,
+            open_interest_change_percent: features.open_interest_change_percent,
+            open_interest_source_timestamp_ms: None,
+            mark_price: features.mark_price,
+            mark_price_source_timestamp_ms: None,
+            index_price: features.index_price,
+            index_price_source_timestamp_ms: None,
+            perp_basis_bps: features.perp_basis_bps,
+            price_quote_currency: None,
+            options_atm_iv: features.options_atm_iv,
+            options_25d_skew: features.options_25d_skew,
+            options_expiry_timestamp: features.options_expiry_timestamp,
+        }
+    }
+}
+
+/// Only variant ordering and the legacy external-market payload layout matter
+/// when reading old kind-5 records. Other variants cannot be selected here.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+enum LegacyExternalMarketRecord {
+    Snapshot(()),
+    Outcome(()),
+    Evaluation(()),
+    BookSnapshot(()),
+    ResearchFeatures(()),
+    ExternalMarket(LegacyExternalMarketFeatures),
+    RetiredKindSix,
 }
 
 fn strip_legacy_evaluation_extrema(record: &mut StoredSignalRecord) {
@@ -677,6 +755,11 @@ fn compress_record_measured(record: &StoredSignalRecord) -> Result<(Vec<u8>, u64
         encoder.write_all(b"SEv2")?;
         encoder.write_all(&payload)?;
         payload.len().saturating_add(4) as u64
+    } else if let StoredSignalRecord::ExternalMarket(features) = record {
+        let payload = serde_json::to_vec(features)?;
+        encoder.write_all(b"EMv2")?;
+        encoder.write_all(&payload)?;
+        payload.len().saturating_add(4) as u64
     } else {
         let payload = bincode::serialize(record)?;
         let bytes = payload.len() as u64;
@@ -711,6 +794,114 @@ fn record_timestamp(record: &StoredSignalRecord) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(serde::Serialize)]
+    struct LegacyExternalMarketFeaturesFixture {
+        underlying: String,
+        timestamp: u64,
+        swap_instrument: String,
+        funding_rate: Option<f64>,
+        next_funding_rate: Option<f64>,
+        open_interest_contracts: Option<f64>,
+        open_interest_currency: Option<f64>,
+        open_interest_change_percent: Option<f64>,
+        mark_price: Option<f64>,
+        index_price: Option<f64>,
+        perp_basis_bps: Option<f64>,
+        options_atm_iv: Option<f64>,
+        options_25d_skew: Option<f64>,
+        options_expiry_timestamp: Option<u64>,
+    }
+
+    #[derive(serde::Serialize)]
+    enum LegacyExternalMarketRecordFixture {
+        Snapshot(()),
+        Outcome(()),
+        Evaluation(()),
+        BookSnapshot(()),
+        ResearchFeatures(()),
+        ExternalMarket(LegacyExternalMarketFeaturesFixture),
+        RetiredKindSix,
+    }
+
+    #[test]
+    fn external_market_codec_reads_legacy_bincode_and_writes_versioned_provenance() {
+        let legacy = LegacyExternalMarketRecordFixture::ExternalMarket(
+            LegacyExternalMarketFeaturesFixture {
+                underlying: "BTC".to_owned(),
+                timestamp: 10,
+                swap_instrument: "BTC-USDT-SWAP".to_owned(),
+                funding_rate: Some(0.001),
+                next_funding_rate: None,
+                open_interest_contracts: Some(4.0),
+                open_interest_currency: Some(0.2),
+                open_interest_change_percent: None,
+                mark_price: Some(20.0),
+                index_price: Some(19.0),
+                perp_basis_bps: None,
+                options_atm_iv: None,
+                options_25d_skew: None,
+                options_expiry_timestamp: None,
+            },
+        );
+        let legacy_payload = bincode::serialize(&legacy).unwrap();
+        let StoredSignalRecord::ExternalMarket(decoded_legacy) =
+            deserialize_record(5, &legacy_payload).unwrap()
+        else {
+            panic!("legacy external-market row decoded as another record kind");
+        };
+        assert_eq!(decoded_legacy.funding_rate, Some(0.001));
+        assert_eq!(decoded_legacy.open_interest_contracts, Some(4.0));
+        assert!(decoded_legacy.funding_source_timestamp_ms.is_none());
+
+        let current = StoredSignalRecord::ExternalMarket(ExternalMarketFeatures {
+            underlying: "BTC".to_owned(),
+            timestamp: 20,
+            source_venue: "OKX".to_owned(),
+            swap_instrument: "BTC-USDT-SWAP".to_owned(),
+            funding_rate: Some(0.002),
+            predicted_funding_rate: Some(0.002),
+            funding_rate_unit: Some("fraction".to_owned()),
+            next_funding_rate: None,
+            settlement_funding_rate: Some(0.001),
+            funding_settlement_state: Some("settled".to_owned()),
+            funding_source_timestamp_ms: Some(19),
+            funding_settlement_timestamp_ms: Some(30),
+            open_interest_contracts: Some(5.0),
+            open_interest_currency: Some(0.25),
+            open_interest_contract_unit: Some("contract".to_owned()),
+            open_interest_currency_unit: Some("BTC".to_owned()),
+            open_interest_change_percent: Some(25.0),
+            open_interest_source_timestamp_ms: Some(18),
+            mark_price: Some(21.0),
+            mark_price_source_timestamp_ms: Some(17),
+            index_price: Some(20.0),
+            index_price_source_timestamp_ms: Some(16),
+            perp_basis_bps: Some(500.0),
+            price_quote_currency: Some("USDT".to_owned()),
+            options_atm_iv: None,
+            options_25d_skew: None,
+            options_expiry_timestamp: None,
+        });
+        let (compressed, _) = compress_record_measured(&current).unwrap();
+        let mut payload = Vec::new();
+        MultiGzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut payload)
+            .unwrap();
+        assert!(payload.starts_with(b"EMv2"));
+        let StoredSignalRecord::ExternalMarket(decoded_current) =
+            deserialize_record(5, &payload).unwrap()
+        else {
+            panic!("versioned external-market row decoded as another record kind");
+        };
+        assert_eq!(decoded_current.predicted_funding_rate, Some(0.002));
+        assert_eq!(decoded_current.settlement_funding_rate, Some(0.001));
+        assert_eq!(decoded_current.funding_source_timestamp_ms, Some(19));
+        assert_eq!(
+            decoded_current.open_interest_currency_unit.as_deref(),
+            Some("BTC")
+        );
+    }
 
     fn research_features(setup_candidates: Vec<ResearchSetupCandidate>) -> SignalResearchFeatures {
         SignalResearchFeatures {

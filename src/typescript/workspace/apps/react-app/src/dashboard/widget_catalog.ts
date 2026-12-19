@@ -35,24 +35,6 @@ export const DASHBOARD_WIDGET_TYPES = [
 
 export type DashboardWidgetType = (typeof DASHBOARD_WIDGET_TYPES)[number];
 
-// Keep this list aligned with the concrete cases in DashboardWidgetContent.
-// Legacy widget IDs remain loadable for saved layouts, but are not advertised
-// by the Add Widget menu until they have a real renderer.
-export const RENDERABLE_DASHBOARD_WIDGET_TYPES = [
-  'news',
-  'candlestick-chart',
-  'portfolio-reconciliation',
-  'auto-trader',
-  'auto-trader-diagnostics',
-  'capital-allocation',
-  'orders-positions',
-  'learning-evidence',
-  'auto-trader-strategy-performance',
-  'auto-trader-excursions',
-  'auto-trader-execution-check',
-  'auto-trader-scout-positions',
-] as const satisfies readonly DashboardWidgetType[];
-
 export const DASHBOARD_WIDGET_GROUPS: {
   label: string;
   types: readonly DashboardWidgetType[];
@@ -66,7 +48,7 @@ export const DASHBOARD_WIDGET_GROUPS: {
     types: ['portfolio-reconciliation'],
   },
   {
-    label: 'Auto Trader',
+    label: 'AutoTrader',
     types: [
       'auto-trader',
       'orders-positions',
@@ -75,23 +57,16 @@ export const DASHBOARD_WIDGET_GROUPS: {
       'auto-trader-excursions',
     ],
   },
-  {
-    label: 'Strategy',
-    types: ['auto-trader-strategy-performance'],
-  },
-  {
-    label: 'Decision Funnel',
-    types: ['auto-trader-diagnostics'],
-  },
-  {
-    label: 'Learning',
-    types: ['learning-evidence'],
-  },
-  {
-    label: 'Scout',
-    types: ['auto-trader-scout-positions'],
-  },
+  { label: 'Strategy', types: ['auto-trader-strategy-performance'] },
+  { label: 'Decision Funnel', types: ['auto-trader-diagnostics'] },
+  { label: 'Learning', types: ['learning-evidence'] },
+  { label: 'Scout', types: ['auto-trader-scout-positions'] },
 ];
+
+/** Widgets exposed by the current Add Widget menu and backed by a renderer. */
+export const RENDERABLE_DASHBOARD_WIDGET_TYPES = [
+  ...DASHBOARD_WIDGET_GROUPS.flatMap((group) => group.types),
+] as const satisfies readonly DashboardWidgetType[];
 
 export const DEFAULT_WIDGET_TYPES: readonly DashboardWidgetType[] = [
   'portfolio-reconciliation',

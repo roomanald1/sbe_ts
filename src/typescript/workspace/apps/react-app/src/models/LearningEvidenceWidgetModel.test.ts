@@ -271,4 +271,19 @@ describe('LearningEvidenceWidgetModel', () => {
     first.stop();
     second.stop();
   });
+
+  it('owns transient Learning confirmation state and clears it on disposal', () => {
+    const fixture = sourceModelFixture();
+    const model = new LearningEvidenceWidgetModel(() => fixture.model);
+    model.start();
+    model.setPendingControlChange({ learningEnabled: true });
+    assert.deepEqual(model.state$.value.pendingControlChange, {
+      learningEnabled: true,
+    });
+    model.setPendingControlChange(null);
+    assert.equal(model.state$.value.pendingControlChange, null);
+    model.setPendingControlChange({ observationOnly: false });
+    model.stop();
+    assert.equal(model.state$.value.pendingControlChange, null);
+  });
 });

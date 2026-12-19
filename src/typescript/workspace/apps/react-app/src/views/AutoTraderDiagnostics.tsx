@@ -39,6 +39,7 @@ import {
   type CandidateFunnelRecord,
   type StrategyRejectionAuditRecord,
   type StrategyRejectionAuditState,
+  type StrategyRejectionAuditTab,
   type ScoutDecisionFunnelState,
   type ScoutDecisionFunnelData,
   type ActivityOrderFilter,
@@ -1206,6 +1207,14 @@ function PersistedAutoTraderFunnelContent({
     ['Accepted orders', metrics?.acceptedOrders],
     ['Actual fills', metrics?.actualFills],
   ] as const;
+  const knownPrimaryCounts = primaryMetrics
+    .map(([, count]) => count)
+    .filter(
+      (count): count is number =>
+        typeof count === 'number' && Number.isFinite(count),
+    );
+  const maxPrimaryCount = Math.max(0, ...knownPrimaryCounts);
+  const noDecisionsReported = metrics?.evaluatedDecisions === 0;
   const detailLabels = [
     ...primaryMetrics,
     ['Partially filled orders', metrics?.partiallyFilledOrders],
@@ -1253,6 +1262,44 @@ function PersistedAutoTraderFunnelContent({
               value: formatCount(count),
             }))}
           />
+          {noDecisionsReported && (
+            <p className="decision-funnel-zero-warning" role="alert">
+              No evaluated decisions were recorded in this window. This is not a
+              healthy or successful funnel state.
+            </p>
+          )}
+          <div
+            className="decision-funnel-stage-bars"
+            role="img"
+            aria-label={`${windowName} reported funnel populations shown as independent count bars; bars do not represent conversion`}
+          >
+            <strong>Reported activity by population</strong>
+            {primaryMetrics.map(([label, count]) => {
+              const known = typeof count === 'number' && Number.isFinite(count);
+              const width =
+                known && maxPrimaryCount > 0
+                  ? `${Math.max(0, Math.min(100, (count / maxPrimaryCount) * 100))}%`
+                  : '0%';
+              return (
+                <div className="decision-funnel-stage-bar" key={label}>
+                  <span>{label}</span>
+                  <span className="decision-funnel-stage-bar__track">
+                    <span
+                      className="decision-funnel-stage-bar__fill"
+                      style={{ width }}
+                    />
+                  </span>
+                  <strong>{known ? formatCount(count) : 'Unknown'}</strong>
+                </div>
+              );
+            })}
+            <small>
+              Independent source populations; bars are not conversion rates.
+              {window.completeness.status !== 'complete'
+                ? ' Coverage is incomplete or unknown.'
+                : ''}
+            </small>
+          </div>
           <p className="decision-funnel-caveat">
             Rejections are separate populations: strategy{' '}
             {formatCount(metrics?.strategyRejections)} · order{' '}
@@ -1526,9 +1573,11 @@ function DecisionFunnelPanelContent({
   strategyRejectionAuditExpanded = false,
   strategyRejectionAuditVisibleLimit = STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
   selectedStrategyRejectionAuditRecord = null,
+  strategyRejectionAuditTab = 'checks',
   onToggleStrategyRejectionAudit,
   onLoadMoreStrategyRejectionAudit,
   onSelectStrategyRejectionAuditRecord,
+  onSetStrategyRejectionAuditTab,
   onCloseStrategyRejectionAudit,
   scoutDecisionFunnel,
   onSetScoutFunnelDetailSource,
@@ -1580,9 +1629,11 @@ function DecisionFunnelPanelContent({
   strategyRejectionAuditExpanded?: boolean;
   strategyRejectionAuditVisibleLimit?: number;
   selectedStrategyRejectionAuditRecord?: StrategyRejectionAuditRecord | null;
+  strategyRejectionAuditTab?: StrategyRejectionAuditTab;
   onToggleStrategyRejectionAudit?: () => void;
   onLoadMoreStrategyRejectionAudit?: () => void;
   onSelectStrategyRejectionAuditRecord?: (recordKey: string) => void;
+  onSetStrategyRejectionAuditTab?: (tab: StrategyRejectionAuditTab) => void;
   onCloseStrategyRejectionAudit?: () => void;
   scoutDecisionFunnel?: ScoutDecisionFunnelState;
   onSetScoutFunnelDetailSource?: (
@@ -3007,9 +3058,11 @@ function DecisionFunnelPanelContent({
                     expanded={strategyRejectionAuditExpanded}
                     visibleLimit={strategyRejectionAuditVisibleLimit}
                     selectedRecord={selectedStrategyRejectionAuditRecord}
+                    selectedTab={strategyRejectionAuditTab}
                     onToggle={onToggleStrategyRejectionAudit}
                     onLoadMore={onLoadMoreStrategyRejectionAudit}
                     onSelectRecord={onSelectStrategyRejectionAuditRecord}
+                    onSelectTab={onSetStrategyRejectionAuditTab}
                     onClose={onCloseStrategyRejectionAudit}
                   />
                 )}
@@ -3335,18 +3388,22 @@ function StrategyRejectionAuditPanel({
   expanded,
   visibleLimit,
   selectedRecord,
+  selectedTab = 'checks',
   onToggle,
   onLoadMore,
   onSelectRecord,
+  onSelectTab,
   onClose = () => {},
 }: {
   audit?: StrategyRejectionAuditState;
   expanded: boolean;
   visibleLimit: number;
   selectedRecord: StrategyRejectionAuditRecord | null;
+  selectedTab?: StrategyRejectionAuditTab;
   onToggle?: () => void;
   onLoadMore?: () => void;
   onSelectRecord?: (recordKey: string) => void;
+  onSelectTab?: (tab: StrategyRejectionAuditTab) => void;
   onClose?: () => void;
 }) {
   const records = audit?.records ?? [];
@@ -3414,7 +3471,9 @@ function StrategyRejectionAuditPanel({
             records={records}
             visibleRecords={visibleRecords}
             selectedRecord={selectedRecord}
+            selectedTab={selectedTab}
             onSelectRecord={onSelectRecord}
+            onSelectTab={onSelectTab}
             onLoadMore={onLoadMore}
             onBackToRecords={() =>
               selectedRecord && onSelectRecord?.(selectedRecord.recordKey)
@@ -3431,7 +3490,9 @@ function StrategyRejectionAuditDialog({
   records,
   visibleRecords,
   selectedRecord,
+  selectedTab,
   onSelectRecord,
+  onSelectTab,
   onLoadMore,
   onBackToRecords,
   onClose,
@@ -3440,7 +3501,9 @@ function StrategyRejectionAuditDialog({
   records: StrategyRejectionAuditRecord[];
   visibleRecords: StrategyRejectionAuditRecord[];
   selectedRecord: StrategyRejectionAuditRecord | null;
+  selectedTab: StrategyRejectionAuditTab;
   onSelectRecord?: (recordKey: string) => void;
+  onSelectTab?: (tab: StrategyRejectionAuditTab) => void;
   onLoadMore?: () => void;
   onBackToRecords: () => void;
   onClose: () => void;
@@ -3516,22 +3579,110 @@ function StrategyRejectionAuditDialog({
               Exact stored audit ID:{' '}
               <code>{selectedRecord.decisionId ?? 'Unavailable'}</code>
             </p>
-            <TradeCandleInspector
-              sourceLabel="Decision rejection audit"
-              timestampLabel="Stored audit timestamp"
-              timeViewLabel="Audit-time"
-              outcome={{
-                rowId: selectedRecord.recordKey,
-                decisionId: selectedRecord.decisionId,
-                symbol: selectedRecord.symbol ?? '',
-                decisionAt: selectedRecord.timestampMs,
-              }}
+            <OperatorTabBar
+              label="Decision rejection inspector views"
+              tabs={[
+                { id: 'checks', label: 'Checks' },
+                { id: 'timeline', label: 'Timeline' },
+                { id: 'market', label: 'Market' },
+                { id: 'evidence', label: 'Evidence' },
+              ]}
+              selectedId={selectedTab}
+              onSelect={(id) => onSelectTab?.(id as StrategyRejectionAuditTab)}
             />
-            <h3>Observed, required and checks</h3>
-            {selectedRecord.entryGate ? (
-              <pre>{JSON.stringify(selectedRecord.entryGate, null, 2)}</pre>
-            ) : (
-              <p role="status">Gate measurements unavailable in this record.</p>
+            {selectedTab === 'checks' && (
+              <section aria-label="Recorded rejection checks">
+                <h3>Observed, required and checks</h3>
+                {selectedRecord.entryGate ? (
+                  <pre>{JSON.stringify(selectedRecord.entryGate, null, 2)}</pre>
+                ) : (
+                  <p role="status">
+                    Gate measurements unavailable in this record.
+                  </p>
+                )}
+              </section>
+            )}
+            {selectedTab === 'timeline' && (
+              <section aria-label="Recorded decision timeline">
+                <h3>Recorded timeline evidence</h3>
+                <ol>
+                  <li>
+                    {selectedRecord.timestampMs === null
+                      ? 'Timestamp unavailable'
+                      : new Date(selectedRecord.timestampMs).toISOString()}
+                    {' · '}
+                    Strategy rejection recorded
+                    {selectedRecord.reason ? ' · ' + selectedRecord.reason : ''}
+                  </li>
+                </ol>
+                <p role="status">
+                  This source records the rejection event only. Signal,
+                  intermediate gate, order, fill and position events are not
+                  included and are not inferred.
+                </p>
+              </section>
+            )}
+            {selectedTab === 'market' && (
+              <section aria-label="Decision market context">
+                {selectedRecord.symbol &&
+                selectedRecord.timestampMs !== null ? (
+                  <TradeCandleInspector
+                    sourceLabel="Decision rejection audit"
+                    timestampLabel="Stored audit timestamp"
+                    timeViewLabel="Audit-time"
+                    outcome={{
+                      rowId: selectedRecord.recordKey,
+                      decisionId: selectedRecord.decisionId,
+                      symbol: selectedRecord.symbol,
+                      decisionAt: selectedRecord.timestampMs,
+                    }}
+                  />
+                ) : (
+                  <p role="status">
+                    Market candles unavailable: the stored rejection has no
+                    symbol or timestamp anchor.
+                  </p>
+                )}
+              </section>
+            )}
+            {selectedTab === 'evidence' && (
+              <section aria-label="Decision evidence provenance">
+                <h3>Stored evidence and coverage</h3>
+                <dl>
+                  <dt>Source</dt>
+                  <dd>AutoTrader durable strategy-rejection audit</dd>
+                  <dt>Stored audit ID</dt>
+                  <dd>{selectedRecord.decisionId ?? 'Unavailable'}</dd>
+                  <dt>Symbol</dt>
+                  <dd>{selectedRecord.symbol ?? 'Unavailable'}</dd>
+                  <dt>Strategy</dt>
+                  <dd>{selectedRecord.strategy ?? 'Unavailable'}</dd>
+                  <dt>Event timestamp</dt>
+                  <dd>
+                    {selectedRecord.timestampMs === null
+                      ? 'Unavailable'
+                      : new Date(selectedRecord.timestampMs).toISOString()}
+                  </dd>
+                  <dt>Gate evidence</dt>
+                  <dd>
+                    {selectedRecord.entryGate
+                      ? 'Recorded'
+                      : 'Unavailable · no entry-gate payload on this record'}
+                  </dd>
+                  <dt>Retention</dt>
+                  <dd>
+                    1 hour
+                    {audit.capped
+                      ? ' · response limit reached; older records may be omitted'
+                      : ''}
+                  </dd>
+                </dl>
+                <p role="status">
+                  This record does not provide profile/configuration version,
+                  audit acknowledgement, linked order/fill/fee/position IDs or
+                  raw-evidence URL. Those fields are unavailable, not inferred.
+                </p>
+              </section>
             )}
             <button type="button" onClick={onBackToRecords}>
               Back to rejection records
@@ -4045,6 +4196,8 @@ export function AutoTraderDiagnostics() {
         model.loadMoreStrategyRejectionAudit(),
       onSelectStrategyRejectionAuditRecord: (recordKey: string) =>
         model.selectStrategyRejectionAuditRecord(recordKey),
+      onSetStrategyRejectionAuditTab: (tab: StrategyRejectionAuditTab) =>
+        model.setStrategyRejectionAuditTab(tab),
       onCloseStrategyRejectionAudit: () => model.closeStrategyRejectionAudit(),
       onSetScoutFunnelDetailSource: (
         source: NonNullable<DecisionFunnelViewState['scoutDetailSource']>,
@@ -4271,6 +4424,7 @@ export function AutoTraderDiagnostics() {
           selectedStrategyRejectionAuditRecord={
             state.selectedStrategyRejectionAuditRecord
           }
+          strategyRejectionAuditTab={state.strategyRejectionAuditTab}
           scoutDecisionFunnel={state.scoutDecisionFunnel}
         />
         <details className="auto-trader-diagnostics-block">

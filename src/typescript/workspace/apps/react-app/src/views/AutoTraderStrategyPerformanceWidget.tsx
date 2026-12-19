@@ -43,6 +43,7 @@ import {
 } from '../models/AutoTraderModel';
 import { scoutableStrategies } from './AutoTraderStrategyParameters';
 import { strategyLabel } from './AutoTraderOrderGrid';
+import '../styles/strategy_performance_drilldown.css';
 
 ModuleRegistry.registerModules([ClientSideRowModelModule]);
 const theme = themeQuartz.withParams({
@@ -380,6 +381,51 @@ export function AutoTraderStrategyPerformanceWidget({
   const auditPerformanceByStrategy = useMemo(
     () => projectAuditPerformanceByStrategy(closedRows, allStrategies),
     [closedRows],
+  );
+  const selectedStrategy = viewState.selectedStrategy;
+  const selectedStrategyRows = useMemo(
+    () =>
+      selectedStrategy
+        ? closedRows.filter((row) => row.strategy === selectedStrategy)
+        : [],
+    [closedRows, selectedStrategy],
+  );
+  const selectedStrategyMetrics = auditPerformanceByStrategy.find(
+    (row) => row.strategy === selectedStrategy,
+  )?.metrics;
+  const tradePageSize = 25;
+  const tradePageCount = Math.max(
+    1,
+    Math.ceil(selectedStrategyRows.length / tradePageSize),
+  );
+  const tradePage = Math.min(viewState.tradeLedgerPage, tradePageCount - 1);
+  const visibleTradeRows = selectedStrategyRows.slice(
+    tradePage * tradePageSize,
+    (tradePage + 1) * tradePageSize,
+  );
+  const reportedFees = selectedStrategyRows.flatMap((row) =>
+    typeof row.feesUsd === 'number' && Number.isFinite(row.feesUsd)
+      ? [row.feesUsd]
+      : [],
+  );
+  const reportedFeesUsd =
+    reportedFees.length > 0
+      ? reportedFees.reduce((total, fee) => total + fee, 0)
+      : null;
+  const datedNetOutcomeRows = selectedStrategyRows
+    .filter(
+      (row) =>
+        typeof row.closedAt === 'number' &&
+        Number.isFinite(row.closedAt) &&
+        typeof row.netPnlUsd === 'number' &&
+        Number.isFinite(row.netPnlUsd),
+    )
+    .slice()
+    .sort((a, b) => a.closedAt! - b.closedAt!)
+    .slice(-12);
+  const maxAbsNetOutcome = Math.max(
+    0,
+    ...datedNetOutcomeRows.map((row) => Math.abs(row.netPnlUsd!)),
   );
   const coverageHeatmap = useMemo(
     () => projectStrategyCoverageHeatmap(coverageRows),
@@ -1556,6 +1602,7 @@ export function AutoTraderStrategyPerformanceWidget({
                   <th scope="col">Payoff</th>
                   <th scope="col">Avg R</th>
                   <th scope="col">Effective N</th>
+                  <th scope="col">Explore</th>
                 </tr>
               </thead>
               <tbody>
@@ -1601,12 +1648,21 @@ export function AutoTraderStrategyPerformanceWidget({
                           : `${metrics.averageR > 0 ? '+' : ''}${metrics.averageR.toFixed(2)}R`}
                       </td>
                       <td>Unavailable</td>
+                      <td>
+                        <button
+                          type="button"
+                          onClick={() => model.openStrategyDetail(strategy)}
+                          aria-label={`View ${strategyLabel(strategy as Strategy)} strategy details`}
+                        >
+                          Details
+                        </button>
+                      </td>
                     </tr>
                   ),
                 )}
                 {coverageByStrategy.length === 0 && (
                   <tr>
-                    <td colSpan={8}>No closed audit outcome rows.</td>
+                    <td colSpan={9}>No closed audit outcome rows.</td>
                   </tr>
                 )}
               </tbody>
@@ -1623,6 +1679,11 @@ export function AutoTraderStrategyPerformanceWidget({
                 ? 'are included in All returned rows.'
                 : 'are omitted from the bounded range.'}{' '}
               Outcome snapshot completeness is not provided.
+            </p>
+            <p className="auto-trader-strategy-winrate-note">
+              Strategy detail and closed-trade rows open from the catalogue.
+              Outcomes remain descriptive AutoTrader audit evidence; this
+              catalogue is not an independent financial reconciliation.
             </p>
             <div className="v35-strategy-performance__visuals">
               <section aria-label="Winner and loser analysis">
@@ -1758,6 +1819,251 @@ export function AutoTraderStrategyPerformanceWidget({
             </CompactTable>
           </div>
         ))}
+      {(viewState.view === 'detail' || viewState.view === 'trades') && (
+        <section
+          className="v35-strategy-performance__drilldown"
+          aria-label={
+            viewState.view === 'detail'
+              ? 'Selected strategy detail'
+              : 'Selected strategy closed trades'
+          }
+        >
+          <nav aria-label="Strategy navigation">
+            <button type="button" onClick={() => model.returnToCatalogue()}>
+              Strategy catalogue
+            </button>
+            {viewState.view === 'trades' && (
+              <button
+                type="button"
+                onClick={() => model.returnToStrategyDetail()}
+              >
+                Strategy detail
+              </button>
+            )}
+            <span aria-current="page">
+              {viewState.view === 'detail' ? 'Strategy detail' : 'Trade ledger'}
+            </span>
+          </nav>
+          <h2>
+            {selectedStrategy
+              ? strategyLabel(selectedStrategy as Strategy)
+              : 'Strategy unavailable'}
+          </h2>
+          {!selectedStrategy ? (
+            <p role="status">
+              Strategy selection is unavailable. Return to the catalogue and
+              choose a strategy.
+            </p>
+          ) : viewState.view === 'detail' ? (
+            <>
+              <OperatorMetricStrip
+                label="Selected strategy closed-trade evidence"
+                metrics={[
+                  {
+                    label: 'Closed rows',
+                    value: selectedStrategyRows.length.toLocaleString(),
+                    detail:
+                      'Returned closed AutoTrader outcome rows in the selected period.',
+                  },
+                  {
+                    label: 'Audit net P&L',
+                    value:
+                      selectedStrategyMetrics?.netPnlUsd == null
+                        ? 'Unavailable'
+                        : signedUsd(selectedStrategyMetrics.netPnlUsd),
+                    detail:
+                      STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.closedAuditRows,
+                  },
+                  {
+                    label: 'Win rate',
+                    value:
+                      selectedStrategyMetrics?.winRate == null
+                        ? 'Unavailable'
+                        : `${(selectedStrategyMetrics.winRate * 100).toFixed(1)}%`,
+                    detail: 'Closed, finite, non-breakeven outcomes only.',
+                  },
+                  {
+                    label: 'Reported fees',
+                    value:
+                      reportedFeesUsd == null
+                        ? 'Unavailable'
+                        : signedUsd(-reportedFeesUsd),
+                    detail: `Sum of ${reportedFees.length} closed outcome row(s) reporting USD fees; descriptive, not independently reconciled.`,
+                  },
+                  {
+                    label: 'Profit factor',
+                    value:
+                      selectedStrategyMetrics?.profitFactor == null
+                        ? 'Unavailable'
+                        : selectedStrategyMetrics.profitFactor.toFixed(2),
+                    detail:
+                      'Unavailable when the returned cohort lacks the evidence needed to calculate it.',
+                  },
+                ]}
+              />
+              <div className="v35-strategy-performance__detail-grid">
+                <section aria-label="Recent closed outcome net P&L">
+                  <h3>Recent closed-outcome net P&amp;L</h3>
+                  {datedNetOutcomeRows.length ? (
+                    <>
+                      <div
+                        className="strategy-outcome-bars"
+                        role="img"
+                        aria-label={`Net P&L per returned closed outcome for ${selectedStrategy}; descriptive rows, not a complete reconciled time series`}
+                      >
+                        {datedNetOutcomeRows.map((row) => (
+                          <div className="strategy-outcome-bar" key={row.rowId}>
+                            <span>
+                              {row.symbol} ·{' '}
+                              {new Date(row.closedAt!).toLocaleDateString()}
+                            </span>
+                            <span className="strategy-outcome-bar__track">
+                              <span
+                                className={
+                                  'strategy-outcome-bar__fill' +
+                                  (row.netPnlUsd! < 0 ? ' is-negative' : '')
+                                }
+                                style={{
+                                  width:
+                                    maxAbsNetOutcome > 0
+                                      ? `${Math.max(2, (Math.abs(row.netPnlUsd!) / maxAbsNetOutcome) * 100)}%`
+                                      : '0%',
+                                }}
+                              />
+                            </span>
+                            <strong>{signedUsd(row.netPnlUsd!)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                      <p>
+                        Returned rows with close timestamps and reported net USD
+                        P&amp;L only · descriptive, not a complete or
+                        independently reconciled history.
+                      </p>
+                    </>
+                  ) : (
+                    <p>
+                      No dated closed outcomes with reported net USD P&amp;L are
+                      available for this strategy and period.
+                    </p>
+                  )}
+                </section>
+                <section aria-label="Strategy comparison limits">
+                  <h3>Evidence limits</h3>
+                  <p>
+                    These are returned AutoTrader outcome rows, not an
+                    independent canonical fill-and-fee reconciliation. Effective
+                    sample size, drawdown and strategy ranking remain
+                    unavailable.
+                  </p>
+                </section>
+              </div>
+              <button
+                type="button"
+                onClick={() => model.openStrategyTrades()}
+                disabled={selectedStrategyRows.length === 0}
+              >
+                View {selectedStrategyRows.length.toLocaleString()} closed trade
+                rows
+              </button>
+            </>
+          ) : (
+            <>
+              <p role="status">
+                Showing{' '}
+                {selectedStrategyRows.length === 0
+                  ? 0
+                  : tradePage * tradePageSize + 1}
+                –
+                {Math.min(
+                  (tradePage + 1) * tradePageSize,
+                  selectedStrategyRows.length,
+                )}{' '}
+                of {selectedStrategyRows.length.toLocaleString()} returned
+                closed outcome rows for the selected period. Row values are
+                descriptive source data, not independent reconciliation.
+              </p>
+              <CompactTable label="Selected strategy closed trade ledger">
+                <thead>
+                  <tr>
+                    <th scope="col">Closed</th>
+                    <th scope="col">Trade / decision</th>
+                    <th scope="col">Symbol</th>
+                    <th scope="col">Side</th>
+                    <th scope="col">Profile</th>
+                    <th scope="col">Fees USD</th>
+                    <th scope="col">Net P&amp;L USD</th>
+                    <th scope="col">Reconciliation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleTradeRows.map((row) => (
+                    <tr key={row.rowId}>
+                      <td>
+                        {typeof row.closedAt === 'number' &&
+                        Number.isFinite(row.closedAt)
+                          ? new Date(row.closedAt).toLocaleString()
+                          : 'Unavailable'}
+                      </td>
+                      <td>{row.tradeId ?? row.decisionId ?? 'Unavailable'}</td>
+                      <td>{row.symbol || 'Unavailable'}</td>
+                      <td>{row.side || 'Unavailable'}</td>
+                      <td>
+                        {row.entryProfileId
+                          ? `${row.entryProfileId}${row.entryProfileVersion == null ? '' : ` · v${row.entryProfileVersion}`}`
+                          : 'Unavailable'}
+                      </td>
+                      <td>
+                        {typeof row.feesUsd === 'number' &&
+                        Number.isFinite(row.feesUsd)
+                          ? signedUsd(-row.feesUsd)
+                          : 'Unavailable'}
+                      </td>
+                      <td>
+                        {typeof row.netPnlUsd === 'number' &&
+                        Number.isFinite(row.netPnlUsd)
+                          ? signedUsd(row.netPnlUsd)
+                          : 'Unavailable'}
+                      </td>
+                      <td>
+                        {row.independentReconciliation?.status ??
+                          'Unavailable · not supplied'}
+                      </td>
+                    </tr>
+                  ))}
+                  {visibleTradeRows.length === 0 && (
+                    <tr>
+                      <td colSpan={8}>
+                        No closed trade rows are available for this strategy and
+                        period.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </CompactTable>
+              <div className="v35-strategy-performance__pagination">
+                <button
+                  type="button"
+                  disabled={tradePage <= 0}
+                  onClick={() => model.setTradeLedgerPage(tradePage - 1)}
+                >
+                  Previous
+                </button>
+                <span>
+                  Page {tradePage + 1} of {tradePageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={tradePage >= tradePageCount - 1}
+                  onClick={() => model.setTradeLedgerPage(tradePage + 1)}
+                >
+                  Next
+                </button>
+              </div>
+            </>
+          )}
+        </section>
+      )}
       {viewState.view === 'exit-policies' && (
         <div className="v35-strategy-performance__exit-policies">
           <CompactTable label="Strategy profile exit parameters and validation provenance">
@@ -1808,7 +2114,7 @@ export function AutoTraderStrategyPerformanceWidget({
           </CompactTable>
         </div>
       )}
-      <details className="v35-strategy-performance__diagnostics">
+      <details className="v35-strategy-performance__diagnostics" hidden>
         <summary>Entry, status and Learning diagnostics</summary>
         <div className="auto-trader-strategy-winrate-heading">
           <strong className="auto-trader-strategy-winrate-title">

@@ -1,4 +1,4 @@
-/* Compact charcoal/slate visual language shared by the v35 operator widgets. */
+/* Compact navy/blue visual language shared by the operator dashboard widgets. */
 .operator-panel {
   --operator-surface: var(--panel);
   --operator-surface-raised: var(--surface-raised);
@@ -161,7 +161,8 @@
   min-width: 0;
   padding: 7px 8px;
   background: var(--operator-surface-raised);
-  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--operator-border) 82%, transparent);
+  border-radius: 8px;
 }
 
 .operator-metric__label,
@@ -279,18 +280,19 @@
 .operator-tabs__item {
   min-height: 34px;
   padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: 5px;
   color: var(--operator-muted);
   background: transparent;
-  border: 0;
-  border-bottom: 2px solid transparent;
   cursor: pointer;
   font: inherit;
   white-space: nowrap;
 }
 
 .operator-tabs__item[aria-pressed='true'] {
-  color: var(--operator-text);
-  border-bottom-color: var(--operator-muted);
+  color: var(--blue-bright);
+  background: var(--blue-wash);
+  border-color: color-mix(in srgb, var(--blue) 42%, var(--operator-border));
 }
 
 .operator-tabs__item:disabled {
@@ -299,7 +301,7 @@
 }
 
 .operator-tabs__item:focus-visible {
-  outline: 2px solid var(--operator-muted);
+  outline: 2px solid var(--blue);
   outline-offset: -2px;
 }
 

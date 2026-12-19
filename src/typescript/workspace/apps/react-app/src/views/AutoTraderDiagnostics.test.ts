@@ -777,6 +777,12 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Actual fills[\s\S]*?1 observed · incomplete/);
     assert.match(
       markup,
+      /reported funnel populations shown as independent count bars/,
+    );
+    assert.match(markup, /Reported activity by population/);
+    assert.match(markup, /bars are not conversion rates/);
+    assert.match(
+      markup,
       /Partially filled orders[\s\S]*?1 observed · incomplete/,
     );
     assert.match(markup, /Strategy rejections[\s\S]*?2 observed · incomplete/);
@@ -805,6 +811,7 @@ describe('DecisionFunnelPanel', () => {
     window.metrics.uniqueOpportunities = null;
     window.metrics.orderAttempts = null;
     window.metrics.acceptedOrders = 0;
+    window.metrics.evaluatedDecisions = 0;
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         cycles: [],
@@ -828,6 +835,8 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Unique opportunities[\s\S]*?<td>Unknown<\/td>/);
     assert.match(markup, /Order attempts[\s\S]*?<td>Unknown<\/td>/);
     assert.match(markup, /Accepted orders[\s\S]*?<td>0<\/td>/);
+    assert.match(markup, /No evaluated decisions were recorded in this window/);
+    assert.match(markup, /not a healthy or successful funnel state/);
     assert.match(markup, /Audit queue loss[\s\S]*?<td>Unknown<\/td>/);
   });
 
@@ -1233,6 +1242,13 @@ describe('DecisionFunnelPanel', () => {
       /aria-label="Durable strategy rejection audit details"/,
     );
     assert.match(
+      selectedMarkup,
+      /aria-label="Decision rejection inspector views"/,
+    );
+    assert.match(selectedMarkup, /Timeline/);
+    assert.match(selectedMarkup, /Market/);
+    assert.match(selectedMarkup, /Evidence/);
+    assert.match(
       markup,
       /aria-label="Inspect audit record durable-decision-000000-id"/,
     );
@@ -1252,6 +1268,71 @@ describe('DecisionFunnelPanel', () => {
       /aria-label="Durable strategy rejection records retained for one hour"/,
     );
     assert.match(markup, /not a cycle-stage total or funnel denominator/);
+  });
+
+  it('keeps rejection timeline evidence to the recorded event and lazily gates market context', () => {
+    const record = {
+      recordKey: '0:decision-1:',
+      decisionId: 'decision-1',
+      timestampMs: null,
+      symbol: null,
+      strategy: 'trend-50-200',
+      reason: 'BTC trend gate rejected',
+      entryGate: null,
+    };
+    const audit = {
+      status: 'available' as const,
+      fetchedAtMs: 1_800_000_000_000,
+      capped: false,
+      records: [record],
+    };
+    const timeline = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        strategyRejectionAudit: audit,
+        strategyRejectionAuditExpanded: true,
+        selectedStrategyRejectionAuditRecord: record,
+        strategyRejectionAuditTab: 'timeline',
+      }),
+    );
+    assert.match(timeline, /Recorded timeline evidence/);
+    assert.match(
+      timeline,
+      /Timestamp unavailable · Strategy rejection recorded/,
+    );
+    assert.match(
+      timeline,
+      /Signal, intermediate gate, order, fill and position events are not included and are not inferred/,
+    );
+    assert.doesNotMatch(timeline, /Candlestick chart/);
+
+    const market = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        strategyRejectionAudit: audit,
+        strategyRejectionAuditExpanded: true,
+        selectedStrategyRejectionAuditRecord: record,
+        strategyRejectionAuditTab: 'market',
+      }),
+    );
+    assert.match(
+      market,
+      /Market candles unavailable: the stored rejection has no symbol or timestamp anchor/,
+    );
+    assert.doesNotMatch(market, /Candlestick chart/);
+
+    const evidence = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        strategyRejectionAudit: audit,
+        strategyRejectionAuditExpanded: true,
+        selectedStrategyRejectionAuditRecord: record,
+        strategyRejectionAuditTab: 'evidence',
+      }),
+    );
+    assert.match(evidence, /AutoTrader durable strategy-rejection audit/);
+    assert.match(evidence, /configuration version/);
+    assert.match(evidence, /unavailable, not inferred/);
   });
 
   it('renders source-separated Scout populations, group totals, explicit unavailable stages and records', () => {

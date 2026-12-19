@@ -75,6 +75,10 @@ export type LearningEvidenceGapReason = {
   reason: string;
   cohortRows: number;
 };
+export type LearningControlChange = {
+  learningEnabled?: boolean;
+  observationOnly?: boolean;
+};
 export type LearningEvidenceWidgetState = {
   view: LearningEvidenceWidgetView;
   tab: LearningEvidenceTab;
@@ -92,6 +96,7 @@ export type LearningEvidenceWidgetState = {
   lastRefreshAttemptAt: number | null;
   dataStatus: 'inactive' | 'loading' | 'available' | 'partial' | 'unavailable';
   stale: boolean;
+  pendingControlChange: LearningControlChange | null;
 };
 
 const KNOWN_REQUEST_STATES = new Set([
@@ -301,6 +306,7 @@ export class LearningEvidenceWidgetModel {
   private refreshing = false;
   private refreshError: string | null = null;
   private lastRefreshAttemptAt: number | null = null;
+  private pendingControlChange: LearningControlChange | null = null;
 
   constructor(
     createSourceModel: () => AutoTraderLearningWidgetModel = () =>
@@ -336,6 +342,7 @@ export class LearningEvidenceWidgetModel {
     this.sourceModel = this.createSourceModel();
     this.sourceState = this.sourceModel.state$.value;
     this.refreshing = false;
+    this.pendingControlChange = null;
     this.state$.next(this.project());
   }
 
@@ -349,6 +356,11 @@ export class LearningEvidenceWidgetModel {
       symbol: filters.symbol ?? this.filters.symbol,
       strategy: filters.strategy ?? this.filters.strategy,
     };
+    this.state$.next(this.project());
+  }
+
+  setPendingControlChange(change: LearningControlChange | null) {
+    this.pendingControlChange = change;
     this.state$.next(this.project());
   }
 
@@ -475,6 +487,7 @@ export class LearningEvidenceWidgetModel {
         view.cohorts?.some((cohort) => cohort.freshness === 'stale') ||
           this.sourceState.decisionCoverage.stalled,
       ),
+      pendingControlChange: this.pendingControlChange,
     };
   }
 }

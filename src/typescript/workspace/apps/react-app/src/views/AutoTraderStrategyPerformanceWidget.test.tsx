@@ -105,4 +105,16 @@ describe('Strategy Performance dashboard title', () => {
     assert.match(html, /source-backed initial risk denominator/);
     assert.match(html, /closed audit rows/);
   });
+
+  it('provides catalogue actions to inspect a strategy without fabricating outcomes', () => {
+    const html = renderToStaticMarkup(
+      createElement(StrategyPerformanceWidget, {
+        widgetId: 'strategy-performance-catalogue-drilldown',
+      }),
+    );
+
+    assert.match(html, /Strategy financial performance evidence/);
+    assert.match(html, /View .* strategy details/);
+    assert.match(html, /Effective N/);
+  });
 });

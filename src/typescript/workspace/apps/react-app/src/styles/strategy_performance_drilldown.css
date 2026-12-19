@@ -1,0 +1,119 @@
+.v35-strategy-performance__drilldown {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.v35-strategy-performance__drilldown > nav,
+.v35-strategy-performance__pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.v35-strategy-performance__drilldown > nav [aria-current='page'] {
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.v35-strategy-performance__drilldown button {
+  min-height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 4px 9px;
+  color: var(--ink);
+  background: var(--surface-inset);
+  cursor: pointer;
+}
+
+.v35-strategy-performance__drilldown button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.v35-strategy-performance__drilldown h2,
+.v35-strategy-performance__drilldown h3,
+.v35-strategy-performance__drilldown p {
+  margin: 0;
+}
+
+.v35-strategy-performance__detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.v35-strategy-performance__detail-grid > section {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-raised);
+}
+
+.v35-strategy-performance__detail-grid p {
+  margin-top: 6px;
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.v35-strategy-performance__pagination {
+  justify-content: flex-end;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+@media (max-width: 640px) {
+  .v35-strategy-performance__detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.strategy-outcome-bars {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.7rem 0;
+}
+
+.strategy-outcome-bar {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(6rem, 2fr) minmax(6rem, auto);
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.strategy-outcome-bar__track {
+  display: block;
+  height: 0.5rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-control-raised);
+}
+
+.strategy-outcome-bar__fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--green);
+}
+
+.strategy-outcome-bar__fill.is-negative {
+  background: var(--coral);
+}
+
+.strategy-outcome-bar > strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 560px) {
+  .strategy-outcome-bar {
+    grid-template-columns: minmax(6rem, 1fr) minmax(3rem, 1fr) minmax(
+        5rem,
+        auto
+      );
+    gap: 0.4rem;
+  }
+}

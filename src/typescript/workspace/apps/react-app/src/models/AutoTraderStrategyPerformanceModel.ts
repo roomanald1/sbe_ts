@@ -113,7 +113,9 @@ export type StrategyPerformanceView =
   | 'performance'
   | 'heatmap'
   | 'history'
-  | 'exit-policies';
+  | 'exit-policies'
+  | 'detail'
+  | 'trades';
 export type StrategyPerformanceSource = 'autotrader' | 'scouts';
 export type StrategyPerformanceTimeRange =
   | '7d'
@@ -634,6 +636,8 @@ export type AutoTraderStrategyPerformanceState = {
   gridColumnStateJson: string | null;
   view: StrategyPerformanceView;
   sourceView: StrategyPerformanceSource;
+  selectedStrategy: string | null;
+  tradeLedgerPage: number;
   performanceTimeRange: StrategyPerformanceTimeRange;
   performanceCustomRange: StrategyPerformanceCustomRange;
   performanceWindowEndMs: number;
@@ -709,6 +713,8 @@ export class AutoTraderStrategyPerformanceModel {
       gridColumnStateJson: this.readGridState(),
       view: 'performance',
       sourceView: 'autotrader',
+      selectedStrategy: null,
+      tradeLedgerPage: 0,
       performanceTimeRange: '7d',
       performanceCustomRange: { from: '', through: '' },
       performanceWindowEndMs,
@@ -798,6 +804,43 @@ export class AutoTraderStrategyPerformanceModel {
   setView(view: StrategyPerformanceView): void {
     if (this.disposed || this.state$.value.view === view) return;
     this.patch({ view });
+  }
+
+  openStrategyDetail(strategy: string): void {
+    if (this.disposed || !strategy.trim()) return;
+    this.patch({
+      selectedStrategy: strategy,
+      sourceView: 'autotrader',
+      view: 'detail',
+      tradeLedgerPage: 0,
+    });
+  }
+
+  openStrategyTrades(): void {
+    const selectedStrategy = this.state$.value.selectedStrategy;
+    if (this.disposed || !selectedStrategy) return;
+    this.patch({ view: 'trades', tradeLedgerPage: 0 });
+  }
+
+  returnToStrategyDetail(): void {
+    if (this.disposed) return;
+    this.patch({
+      view: this.state$.value.selectedStrategy ? 'detail' : 'performance',
+    });
+  }
+
+  returnToCatalogue(): void {
+    if (this.disposed) return;
+    this.patch({
+      view: 'performance',
+      selectedStrategy: null,
+      tradeLedgerPage: 0,
+    });
+  }
+
+  setTradeLedgerPage(page: number): void {
+    if (this.disposed || !Number.isInteger(page) || page < 0) return;
+    this.patch({ tradeLedgerPage: page });
   }
 
   setSourceView(sourceView: StrategyPerformanceSource): void {

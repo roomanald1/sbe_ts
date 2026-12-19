@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 struct FeedDailyCandle {
+    source_record_id: Option<String>,
+    revision_of: Option<String>,
     open_time_ms: u64,
     open: f64,
     high: f64,
@@ -23,6 +25,7 @@ struct FeedDailyCandleResponse {
     source: String,
     interval: String,
     fetched_at_ms: u64,
+    source_epoch: Option<String>,
     candles: BTreeMap<String, Vec<FeedDailyCandle>>,
 }
 
@@ -113,15 +116,53 @@ pub async fn daily_candles(symbols: &str) -> Result<BTreeMap<String, Vec<crate::
             );
             previous_close_time = Some(bar.close_time_ms);
             let _trade_count = bar.trade_count;
+            let source_record_identity = envelope
+                .source_epoch
+                .as_deref()
+                .zip(bar.source_record_id.as_deref())
+                .filter(|(epoch, record_id)| {
+                    valid_identity_component(epoch) && valid_identity_component(record_id)
+                })
+                .map(|(epoch, record_id)| {
+                    crate::SourceRecordIdentity::new(
+                        "feed.binance_spot.daily_candle",
+                        epoch,
+                        record_id,
+                    )
+                });
+            let revision_of = envelope
+                .source_epoch
+                .as_deref()
+                .zip(bar.revision_of.as_deref())
+                .filter(|(epoch, record_id)| {
+                    valid_identity_component(epoch) && valid_identity_component(record_id)
+                })
+                .map(|(epoch, record_id)| {
+                    crate::SourceRecordIdentity::new(
+                        "feed.binance_spot.daily_candle",
+                        epoch,
+                        record_id,
+                    )
+                });
             daily_bars.push(crate::InsightDailyBar {
                 close_time_ms: bar.close_time_ms,
                 high: bar.high,
                 close: bar.close,
+                source_record_identity,
+                revision_of,
+                available_at_ms: Some(envelope.fetched_at_ms),
             });
         }
         output.insert(symbol, daily_bars);
     }
     Ok(output)
+}
+
+fn valid_identity_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.is_ascii()
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn now_ms() -> u64 {

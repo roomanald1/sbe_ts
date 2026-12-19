@@ -92,6 +92,10 @@ export class AutoTraderPageModel {
     return this.trader.setEnabled(enabled);
   }
 
+  setEntriesPaused(paused: boolean) {
+    return this.trader.setEntriesPaused(paused);
+  }
+
   toggleSettings() {
     this.patch({
       settingsOpen: !this.state$.value.settingsOpen,

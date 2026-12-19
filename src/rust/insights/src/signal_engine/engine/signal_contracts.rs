@@ -953,16 +953,44 @@ pub enum ResearchSetupDetails {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalMarketFeatures {
     pub underlying: String,
+    /// Local retrieval/availability time for this sampled feature record.
     pub timestamp: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_venue: String,
     pub swap_instrument: String,
+    /// Backward-compatible alias for OKX `fundingRate` (predicted upcoming settlement rate).
     pub funding_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_funding_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_rate_unit: Option<String>,
     pub next_funding_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_funding_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_settlement_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_source_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_settlement_timestamp_ms: Option<u64>,
     pub open_interest_contracts: Option<f64>,
     pub open_interest_currency: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_contract_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_currency_unit: Option<String>,
     pub open_interest_change_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_source_timestamp_ms: Option<u64>,
     pub mark_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_price_source_timestamp_ms: Option<u64>,
     pub index_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_price_source_timestamp_ms: Option<u64>,
     pub perp_basis_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_quote_currency: Option<String>,
     pub options_atm_iv: Option<f64>,
     pub options_25d_skew: Option<f64>,
     pub options_expiry_timestamp: Option<u64>,

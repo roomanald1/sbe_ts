@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AutoTraderScoutOptions } from './AutoTraderStrategyParameters';
 import type {
   AutoTraderModel,
   AutoTraderState,
+  AutoTraderLearningControlChange,
   Strategy,
 } from '../models/AutoTraderModel';
 import { money, timestamp } from './AutoTraderOrderGrid';
@@ -169,6 +171,8 @@ export function AutoTraderSettingsDialog({
   model,
   onClose,
 }: SettingsDialogProps) {
+  const [pendingLearningChange, setPendingLearningChange] =
+    useState<AutoTraderLearningControlChange | null>(null);
   return createPortal(
     <div
       className="app-popup-backdrop auto-trader-popup-backdrop"
@@ -196,58 +200,116 @@ export function AutoTraderSettingsDialog({
         <div className="auto-trader-limits">
           <fieldset className="auto-trader-strategy-options">
             <legend>LEARNING &amp; SCOUT CONTROL</legend>
-            <label>
-              <input
-                type="checkbox"
-                checked={state.learningEnabled}
-                disabled={state.busy}
-                onChange={(event) =>
-                  model.setLearningControl(
-                    event.target.checked,
-                    state.learningObservationOnly,
-                    state.promotionApprovalMode,
-                  )
-                }
-              />
-              Enable Learning and exploratory Scouts
-            </label>
-            <label>
-              <input
-                type="checkbox"
-                checked={state.learningObservationOnly}
-                disabled={state.busy}
-                onChange={(event) =>
-                  model.setLearningControl(
-                    state.learningEnabled,
-                    event.target.checked,
-                    state.promotionApprovalMode,
-                  )
-                }
-              />
-              Observation only (do not adopt policy changes)
-            </label>
-            <label>
-              PROMOTION APPROVAL
-              <select
-                value={state.promotionApprovalMode}
-                disabled={state.busy}
-                onChange={(event) =>
-                  model.setLearningControl(
-                    state.learningEnabled,
-                    state.learningObservationOnly,
-                    event.target.value as 'manual' | 'automatic',
-                  )
-                }
-              >
-                <option value="manual">Manual</option>
-                <option value="automatic">Automatic</option>
-              </select>
-            </label>
+            {!state.learningControlAvailable ? (
+              <p role="status">
+                Learning and Scout control state unavailable; settings are
+                disabled until the backend reports all control fields.
+              </p>
+            ) : (
+              <>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={state.learningEnabled}
+                    disabled={state.busy}
+                    onChange={(event) =>
+                      setPendingLearningChange({
+                        learningEnabled: event.target.checked,
+                      })
+                    }
+                  />
+                  Enable Learning and exploratory Scouts
+                </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={state.learningObservationOnly}
+                    disabled={state.busy}
+                    onChange={(event) =>
+                      setPendingLearningChange({
+                        observationOnly: event.target.checked,
+                      })
+                    }
+                  />
+                  Observation only (do not adopt policy changes)
+                </label>
+                <label>
+                  PROMOTION APPROVAL
+                  <select
+                    value={state.promotionApprovalMode}
+                    disabled={state.busy}
+                    onChange={(event) =>
+                      setPendingLearningChange({
+                        promotionApprovalMode: event.target.value as
+                          | 'manual'
+                          | 'automatic',
+                      })
+                    }
+                  >
+                    <option value="manual">Manual</option>
+                    <option value="automatic">Automatic</option>
+                  </select>
+                </label>
+              </>
+            )}
             <small>
               Turning Learning off pauses exploratory Scout entries and Learning
               feedback; strict approved strategies and open-position exits
               remain active.
             </small>
+            {pendingLearningChange && (
+              <div
+                className="learning-control-confirmation"
+                role="dialog"
+                aria-label="Confirm Learning settings change"
+              >
+                <strong>
+                  {pendingLearningChange.learningEnabled !== undefined
+                    ? pendingLearningChange.learningEnabled
+                      ? 'Enable Learning and exploratory Scouts?'
+                      : 'Disable Learning and exploratory Scouts?'
+                    : pendingLearningChange.observationOnly !== undefined
+                      ? pendingLearningChange.observationOnly
+                        ? 'Return to observation-only mode?'
+                        : 'Allow active policy application?'
+                      : pendingLearningChange.promotionApprovalMode ===
+                          'automatic'
+                        ? 'Enable automatic promotion?'
+                        : 'Require manual promotion approval?'}
+                </strong>
+                <p>
+                  {pendingLearningChange.promotionApprovalMode === 'automatic'
+                    ? 'Automatic promotion is a safety-sensitive change. Confirm only if explicitly intended; the current value remains in effect until confirmed.'
+                    : pendingLearningChange.observationOnly === false
+                      ? `Active policy application can affect which learned settings are applied. Confirm only if explicitly intended. ${state.promotionApprovalMode === 'automatic' ? 'Current automatic promotion approval remains enabled and is not changed.' : 'Manual promotion approval remains selected.'}`
+                      : `The current backend-reported value remains in effect until you confirm this change. ${state.promotionApprovalMode === 'automatic' ? 'Current automatic promotion approval remains enabled and is not changed by this action.' : 'Manual promotion approval remains selected.'} Paper-only execution is unchanged.`}
+                </p>
+                <button
+                  type="button"
+                  disabled={state.busy}
+                  onClick={() => {
+                    void model.setLearningControl(
+                      pendingLearningChange.learningEnabled ??
+                        state.learningEnabled,
+                      pendingLearningChange.observationOnly ??
+                        state.learningObservationOnly,
+                      pendingLearningChange.promotionApprovalMode ??
+                        state.promotionApprovalMode,
+                    );
+                    setPendingLearningChange(null);
+                  }}
+                >
+                  Confirm change
+                </button>
+                <button
+                  type="button"
+                  disabled={state.busy}
+                  onClick={() => setPendingLearningChange(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
           </fieldset>
           <fieldset
             className="auto-trader-strategy-options"

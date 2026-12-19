@@ -400,6 +400,33 @@ mod structure_identity_checkpoint_tests {
         }
     }
 
+    #[test]
+    fn legacy_external_market_records_default_new_provenance_fields() {
+        let legacy = serde_json::json!({
+            "underlying": "BTC",
+            "timestamp": 1000,
+            "swap_instrument": "BTC-USDT-SWAP",
+            "funding_rate": 0.001,
+            "next_funding_rate": null,
+            "open_interest_contracts": 10.0,
+            "open_interest_currency": 0.25,
+            "open_interest_change_percent": null,
+            "mark_price": 40000.0,
+            "index_price": 39999.0,
+            "perp_basis_bps": 0.25,
+            "options_atm_iv": null,
+            "options_25d_skew": null,
+            "options_expiry_timestamp": null
+        });
+        let decoded: ExternalMarketFeatures = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.funding_rate, Some(0.001));
+        assert!(decoded.predicted_funding_rate.is_none());
+        assert!(decoded.funding_source_timestamp_ms.is_none());
+        assert!(decoded.open_interest_source_timestamp_ms.is_none());
+        assert!(decoded.mark_price_source_timestamp_ms.is_none());
+        assert!(decoded.index_price_source_timestamp_ms.is_none());
+    }
+
     #[tokio::test]
     async fn signal_writer_drains_source_records_and_reports_compression_byte_metrics() {
         let unique = SystemTime::now()
@@ -413,15 +440,28 @@ mod structure_identity_checkpoint_tests {
                 ExternalMarketFeatures {
                     underlying: "BTC".into(),
                     timestamp: 1_000,
+                    source_venue: String::new(),
                     swap_instrument: "BTC-PERP".into(),
                     funding_rate: Some(0.001),
+                    predicted_funding_rate: None,
+                    funding_rate_unit: None,
                     next_funding_rate: None,
+                    settlement_funding_rate: None,
+                    funding_settlement_state: None,
+                    funding_source_timestamp_ms: None,
+                    funding_settlement_timestamp_ms: None,
                     open_interest_contracts: Some(10.0),
                     open_interest_currency: None,
+                    open_interest_contract_unit: None,
+                    open_interest_currency_unit: None,
                     open_interest_change_percent: None,
+                    open_interest_source_timestamp_ms: None,
                     mark_price: Some(100.0),
+                    mark_price_source_timestamp_ms: None,
                     index_price: Some(100.0),
+                    index_price_source_timestamp_ms: None,
                     perp_basis_bps: None,
+                    price_quote_currency: None,
                     options_atm_iv: None,
                     options_25d_skew: None,
                     options_expiry_timestamp: None,
