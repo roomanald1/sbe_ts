@@ -1382,6 +1382,10 @@ describe('DecisionFunnelPanel', () => {
       markup,
       /Coordinator coverage: 2 of 3 workers responded · 1 failed · 1 source-incomplete/,
     );
+    assert.match(
+      markup,
+      /evaluatedOutcomes \(bounded row or candidate cap reached\)/,
+    );
     assert.match(markup, /Scout worker request failures/);
     assert.match(markup, /scout-timeout[\s\S]*?worker timeout/);
     assert.match(markup, /risk-adjusted-monthly-momentum/);
@@ -1433,6 +1437,42 @@ describe('DecisionFunnelPanel', () => {
       /Scout · explicitly attributed only|Strategy outcomes · all/,
     );
     assert.match(markup, /BTC-USDT · trend-50-200/);
+
+    const bounded = scoutFunnelState();
+    const boundedData = bounded.data!.byStrategy['trend-50-200'].data!;
+    bounded.data!.coverage.incompleteStrategies = [
+      {
+        strategy: 'trend-50-200',
+        populations: ['planner', 'simulatedInstances'],
+      },
+    ];
+    boundedData.populations.planner.complete = false;
+    boundedData.populations.planner.truncated = true;
+    boundedData.populations.planner.oversizedRows = 2;
+    boundedData.populations.simulatedInstances.complete = false;
+    boundedData.populations.simulatedInstances.truncated = true;
+    boundedData.populations.simulatedInstances.byteBudgetExhausted = true;
+    const boundedMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        scoutDecisionFunnel: bounded,
+        viewState: {
+          tab: 'funnel',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'scout',
+          timeRange: 'latest',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+      }),
+    );
+    assert.match(boundedMarkup, /2 oversized rows skipped/);
+    assert.match(boundedMarkup, /payload byte budget exhausted/);
   });
 
   it('distinguishes a genuine zero Scout query from an unavailable source', () => {

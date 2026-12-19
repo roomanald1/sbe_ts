@@ -483,10 +483,44 @@ function ScoutDecisionFunnelContent({
   const coverage = fanout.coverage;
   const incompleteNote = coverage.incompleteStrategies.length
     ? coverage.incompleteStrategies
-        .map(
-          ({ strategy, populations }) =>
-            `${strategy}: incomplete ${populations.join(', ')}`,
-        )
+        .map(({ strategy, populations }) => {
+          const data = fanout.byStrategy[strategy]?.data;
+          const populationDetails = populations.map((name) => {
+            const population =
+              name === 'planner'
+                ? data?.populations.planner
+                : name === 'simulatedInstances'
+                  ? data?.populations.simulatedInstances
+                  : name === 'evaluatedOutcomes'
+                    ? data?.populations.evaluatedOutcomes
+                    : undefined;
+            if (!population) return name;
+            const reasons: string[] = [];
+            if (population.truncated) {
+              if (
+                !population.byteBudgetExhausted &&
+                population.oversizedRows === 0
+              ) {
+                reasons.push('bounded row or candidate cap reached');
+              }
+              if (population.byteBudgetExhausted) {
+                reasons.push('payload byte budget exhausted');
+              }
+              if (population.oversizedRows > 0) {
+                reasons.push(
+                  `${count(population.oversizedRows)} oversized rows skipped`,
+                );
+              }
+            }
+            if (population.malformedRecords > 0) {
+              reasons.push(
+                `${count(population.malformedRecords)} malformed records`,
+              );
+            }
+            return reasons.length ? `${name} (${reasons.join('; ')})` : name;
+          });
+          return `${strategy}: incomplete ${populationDetails.join(', ')}`;
+        })
         .join(' · ')
     : 'No responding worker was marked source-incomplete.';
   return (
