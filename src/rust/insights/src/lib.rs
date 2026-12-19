@@ -2,6 +2,8 @@
 pub mod latency;
 #[path = "observability/logging.rs"]
 pub mod logging;
+pub mod market_feature_cache;
+pub mod market_feature_contract;
 pub mod market_structure;
 pub(crate) mod signal_archive;
 #[path = "signal_engine/mod.rs"]

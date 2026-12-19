@@ -16,6 +16,8 @@ type Props = {
   widgetStoreOpen: boolean;
   onWidgetStoreToggle: () => void;
   onAddWidget: (type: DashboardWidgetType) => void;
+  singleWidgetView: boolean;
+  onToggleViewMode: () => void;
 };
 
 export function DashboardToolbar(props: Props) {
@@ -30,10 +32,25 @@ export function DashboardToolbar(props: Props) {
     widgetStoreOpen,
     onWidgetStoreToggle,
     onAddWidget,
+    singleWidgetView,
+    onToggleViewMode,
   } = props;
   return (
     <nav className="feed-controls" aria-label="Main navigation">
       <div className="workspace-controls">
+        <button
+          className="workspace-save-button dashboard-view-toggle"
+          type="button"
+          aria-label={
+            singleWidgetView
+              ? 'Switch to resizable dashboard view'
+              : 'Switch to single-widget view'
+          }
+          aria-pressed={singleWidgetView}
+          onClick={onToggleViewMode}
+        >
+          {singleWidgetView ? 'Resizable grid' : 'Single widget'}
+        </button>
         <label className="workspace-selector">
           <span>WORKSPACE</span>
           <select

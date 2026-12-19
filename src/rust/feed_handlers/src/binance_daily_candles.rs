@@ -1,9 +1,13 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    process,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -17,6 +21,8 @@ const HISTORICAL_LIMIT_MAX: usize = 1000;
 const MAX_RANGE_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 const SYMBOL_LIMIT: usize = 16;
 const CACHE_ENTRY_LIMIT: usize = 16;
+const RECORD_IDENTITY_LIMIT: usize = CACHE_ENTRY_LIMIT * HISTORICAL_LIMIT_MAX;
+static NEXT_DAILY_RECORD_ID: AtomicU64 = AtomicU64::new(1);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const QUERY_CONCURRENCY: usize = 16;
 const HTTP_CONCURRENCY: usize = 8;
@@ -113,6 +119,10 @@ pub struct DailyCandleRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DailyCandle {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_record_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_of: Option<String>,
     pub open_time_ms: u64,
     pub open: f64,
     pub high: f64,
@@ -135,6 +145,8 @@ pub struct DailyCandleResponse {
     pub end_time_ms: Option<u64>,
     pub older_cursor_open_time_ms: Option<u64>,
     pub fetched_at_ms: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_epoch: String,
     pub candles: std::collections::BTreeMap<String, Vec<DailyCandle>>,
 }
 
@@ -144,16 +156,28 @@ struct CachedResponse {
     response: DailyCandleResponse,
 }
 
+#[derive(Clone)]
+struct RecordIdentityState {
+    candle: DailyCandle,
+    record_id: String,
+}
+
 pub struct DailyCandleService {
     base_url: String,
     client: reqwest::Client,
     cache: Mutex<HashMap<String, Arc<AsyncMutex<Option<CachedResponse>>>>>,
     query_limiter: Semaphore,
     http_limiter: Semaphore,
+    source_epoch: String,
+    record_identities: Mutex<HashMap<(String, String, u64), RecordIdentityState>>,
 }
 
 impl DailyCandleService {
     pub fn new(base_url: impl Into<String>) -> Result<Self> {
+        Self::new_with_epoch(base_url, process_source_epoch()?)
+    }
+
+    fn new_with_epoch(base_url: impl Into<String>, source_epoch: String) -> Result<Self> {
         Ok(Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             client: reqwest::Client::builder()
@@ -162,6 +186,8 @@ impl DailyCandleService {
             cache: Mutex::new(HashMap::new()),
             query_limiter: Semaphore::new(QUERY_CONCURRENCY),
             http_limiter: Semaphore::new(HTTP_CONCURRENCY),
+            source_epoch,
+            record_identities: Mutex::new(HashMap::new()),
         })
     }
 
@@ -189,7 +215,7 @@ impl DailyCandleService {
                 return Ok(entry.response.clone());
             }
         }
-        let response = match self.fetch_daily_candles(&request, symbols).await {
+        let mut response = match self.fetch_daily_candles(&request, symbols).await {
             Ok(response) => response,
             Err(error) => {
                 drop(cached);
@@ -206,12 +232,63 @@ impl DailyCandleService {
                 return Err(error);
             }
         };
+        self.assign_source_identities(&mut response)?;
         *cached = Some(CachedResponse {
             cached_at: Instant::now(),
             last_used: Instant::now(),
             response: response.clone(),
         });
         Ok(response)
+    }
+
+    fn assign_source_identities(&self, response: &mut DailyCandleResponse) -> Result<()> {
+        let mut identities = self
+            .record_identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (symbol, candles) in &mut response.candles {
+            for candle in candles {
+                let key = (
+                    response.interval.clone(),
+                    symbol.clone(),
+                    candle.open_time_ms,
+                );
+                let previous = identities.get(&key);
+                if let Some(previous) = previous.filter(|previous| previous.candle == *candle) {
+                    candle.source_record_id = previous.record_id.clone();
+                    candle.revision_of = None;
+                    continue;
+                }
+                let revision_of = previous.map(|previous| previous.record_id.clone());
+                let record_id = NEXT_DAILY_RECORD_ID
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        current.checked_add(1)
+                    })
+                    .map_err(|_| anyhow::anyhow!("daily candle source record sequence exhausted"))?
+                    .to_string();
+                candle.source_record_id = record_id.clone();
+                candle.revision_of = revision_of;
+                let mut source_candle = candle.clone();
+                source_candle.source_record_id.clear();
+                source_candle.revision_of = None;
+                identities.insert(
+                    key,
+                    RecordIdentityState {
+                        candle: source_candle,
+                        record_id,
+                    },
+                );
+            }
+        }
+        while identities.len() > RECORD_IDENTITY_LIMIT {
+            if let Some(key) = identities.keys().next().cloned() {
+                identities.remove(&key);
+            } else {
+                break;
+            }
+        }
+        response.source_epoch = self.source_epoch.clone();
+        Ok(())
     }
 
     fn cache_slot(&self, key: &str) -> Arc<AsyncMutex<Option<CachedResponse>>> {
@@ -294,6 +371,27 @@ impl DailyCandleService {
 }
 
 static SERVICE: OnceLock<Arc<DailyCandleService>> = OnceLock::new();
+
+fn process_source_epoch() -> Result<String> {
+    static PROCESS_SOURCE_EPOCH: OnceLock<Result<String, String>> = OnceLock::new();
+    PROCESS_SOURCE_EPOCH
+        .get_or_init(|| {
+            static SERVICE_INSTANCE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+            let instance = SERVICE_INSTANCE_SEQUENCE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    current.checked_add(1)
+                })
+                .map_err(|_| "daily candle source epoch sequence exhausted".to_owned())?;
+            let started_at_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| format!("system clock precedes Unix epoch: {error}"))?
+                .as_nanos();
+            Ok(format!("{}-{started_at_ns}-{instance}", process::id()))
+        })
+        .as_ref()
+        .map(String::clone)
+        .map_err(|error| anyhow::Error::msg(error.clone()))
+}
 
 fn symbol_map() -> [(&'static str, &'static str); SYMBOL_LIMIT] {
     [
@@ -416,6 +514,8 @@ fn parse_candle_responses(
         for row in rows {
             ensure!(row.len() >= 11, "malformed Binance daily kline row");
             let candle = DailyCandle {
+                source_record_id: String::new(),
+                revision_of: None,
                 open_time_ms: json_u64(&row, 0)?,
                 open: json_f64_string(&row, 1)?,
                 high: json_f64_string(&row, 2)?,
@@ -503,6 +603,7 @@ fn parse_candle_responses(
             .min()
             .filter(|cursor| request.start_time_ms.is_none_or(|start| *cursor > start)),
         fetched_at_ms: now_ms,
+        source_epoch: String::new(),
         candles: candles_by_symbol,
     })
 }
@@ -530,9 +631,9 @@ fn json_f64_string(row: &[Value], index: usize) -> Result<f64> {
 mod tests {
     use super::*;
     use axum::{
+        Json, Router,
         extract::{Query, State},
         routing::get,
-        Json, Router,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -569,6 +670,78 @@ mod tests {
         .as_array()
         .unwrap()
         .clone()
+    }
+
+    fn identity_response(close: f64) -> DailyCandleResponse {
+        DailyCandleResponse {
+            schema_version: 1,
+            source: "binance_spot_rest".into(),
+            interval: "1d".into(),
+            start_time_ms: None,
+            end_time_ms: None,
+            older_cursor_open_time_ms: None,
+            fetched_at_ms: 10,
+            source_epoch: String::new(),
+            candles: [(
+                "BTCUSDT".to_owned(),
+                vec![DailyCandle {
+                    source_record_id: String::new(),
+                    revision_of: None,
+                    open_time_ms: 0,
+                    open: 1.0,
+                    high: 3.0,
+                    low: 0.5,
+                    close,
+                    base_volume: 10.0,
+                    close_time_ms: 86_399_999,
+                    quote_volume: 20.0,
+                    trade_count: 5,
+                    taker_buy_base_volume: 4.0,
+                    taker_buy_quote_volume: 8.0,
+                }],
+            )]
+            .into_iter()
+            .collect(),
+        }
+    }
+
+    #[test]
+    fn additive_metadata_deserializes_legacy_responses_and_serializes_when_present() {
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "source": "binance_spot_rest",
+            "interval": "1d",
+            "start_time_ms": null,
+            "end_time_ms": null,
+            "older_cursor_open_time_ms": null,
+            "fetched_at_ms": 10,
+            "candles": {
+                "BTCUSDT": [{
+                    "open_time_ms": 0,
+                    "open": 1.0,
+                    "high": 3.0,
+                    "low": 0.5,
+                    "close": 2.0,
+                    "base_volume": 10.0,
+                    "close_time_ms": 86_399_999,
+                    "quote_volume": 20.0,
+                    "trade_count": 5,
+                    "taker_buy_base_volume": 4.0,
+                    "taker_buy_quote_volume": 8.0
+                }]
+            }
+        });
+        let mut response: DailyCandleResponse = serde_json::from_value(legacy).unwrap();
+        assert!(response.source_epoch.is_empty());
+        assert!(response.candles["BTCUSDT"][0].source_record_id.is_empty());
+        assert!(response.candles["BTCUSDT"][0].revision_of.is_none());
+
+        response.source_epoch = "epoch-1".into();
+        response.candles.get_mut("BTCUSDT").unwrap()[0].source_record_id = "7".into();
+        let wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["source_epoch"], "epoch-1");
+        assert_eq!(wire["candles"]["BTCUSDT"][0]["source_record_id"], "7");
+        assert!(wire["candles"]["BTCUSDT"][0].get("revision_of").is_none());
     }
 
     #[test]
@@ -724,31 +897,37 @@ mod tests {
             "range start is the terminal page boundary"
         );
         assert_eq!(page.candles["BTCUSDT"][0].open_time_ms, 0);
-        assert!(parse_candle_responses(
-            vec![Ok((
-                "BTCUSDT".into(),
-                vec![kline_at(0, 3_599_999), kline_at(0, 3_599_999)]
-            ))],
-            &request
-        )
-        .is_err());
-        assert!(parse_candle_responses(
-            vec![Ok(("BTCUSDT".into(), vec![kline_at(3_600_000, 7_199_999)]))],
-            &request
-        )
-        .is_err());
-        assert!(parse_candle_responses(
-            vec![Ok((
-                "BTCUSDT".into(),
-                vec![
-                    kline_at(0, 3_599_999),
-                    kline_at(3_600_000, 7_199_999),
-                    kline_at(7_200_000, 10_799_999)
-                ]
-            ))],
-            &request
-        )
-        .is_err());
+        assert!(
+            parse_candle_responses(
+                vec![Ok((
+                    "BTCUSDT".into(),
+                    vec![kline_at(0, 3_599_999), kline_at(0, 3_599_999)]
+                ))],
+                &request
+            )
+            .is_err()
+        );
+        assert!(
+            parse_candle_responses(
+                vec![Ok(("BTCUSDT".into(), vec![kline_at(3_600_000, 7_199_999)]))],
+                &request
+            )
+            .is_err()
+        );
+        assert!(
+            parse_candle_responses(
+                vec![Ok((
+                    "BTCUSDT".into(),
+                    vec![
+                        kline_at(0, 3_599_999),
+                        kline_at(3_600_000, 7_199_999),
+                        kline_at(7_200_000, 10_799_999)
+                    ]
+                ))],
+                &request
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -780,16 +959,20 @@ mod tests {
         assert_eq!(candle.trade_count, 5);
         assert_eq!(candle.taker_buy_base_volume, 4.0);
         assert_eq!(candle.taker_buy_quote_volume, 8.0);
-        assert!(parse_candle_responses(
-            vec![Ok(("BTCUSDT".to_owned(), vec![vec![]]))],
-            &request(&["BTCUSDT"], 260)
-        )
-        .is_err());
-        assert!(parse_candle_responses(
-            vec![Err("upstream failed".to_owned())],
-            &request(&["BTCUSDT"], 260)
-        )
-        .is_err());
+        assert!(
+            parse_candle_responses(
+                vec![Ok(("BTCUSDT".to_owned(), vec![vec![]]))],
+                &request(&["BTCUSDT"], 260)
+            )
+            .is_err()
+        );
+        assert!(
+            parse_candle_responses(
+                vec![Err("upstream failed".to_owned())],
+                &request(&["BTCUSDT"], 260)
+            )
+            .is_err()
+        );
     }
 
     async fn mock_klines(
@@ -841,10 +1024,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let service = DailyCandleService::new(format!("http://{address}/klines")).unwrap();
-        assert!(service
-            .daily_candles(request(&["BTCUSDT"], 10))
-            .await
-            .is_err());
+        assert!(
+            service
+                .daily_candles(request(&["BTCUSDT"], 10))
+                .await
+                .is_err()
+        );
         server.abort();
     }
 
@@ -864,16 +1049,29 @@ mod tests {
             service.daily_candles(same.clone())
         );
         assert!(left.is_ok() && right.is_ok());
+        let initial_id = left.as_ref().unwrap().candles["BTCUSDT"][0]
+            .source_record_id
+            .clone();
+        assert!(!initial_id.is_empty());
+        assert_eq!(
+            right.as_ref().unwrap().candles["BTCUSDT"][0].source_record_id,
+            initial_id
+        );
         assert_eq!(hits.load(Ordering::Relaxed), 1);
-        service.daily_candles(same).await.unwrap();
+        let ttl_hit = service.daily_candles(same.clone()).await.unwrap();
+        assert_eq!(ttl_hit.candles["BTCUSDT"][0].source_record_id, initial_id);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
         let slot = service.cache_slot("1d:260:None:None:None:BTCUSDT");
         slot.lock().await.as_mut().unwrap().cached_at = Instant::now() - CACHE_TTL;
-        service
+        let refreshed = service
             .daily_candles(request(&["BTCUSDT"], 260))
             .await
             .unwrap();
+        assert_eq!(
+            refreshed.candles["BTCUSDT"][0].source_record_id, initial_id,
+            "identical refresh must retain source identity"
+        );
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
         for limit in 1..=CACHE_ENTRY_LIMIT + 2 {
@@ -884,5 +1082,74 @@ mod tests {
         }
         assert!(service.cache.lock().unwrap().len() <= CACHE_ENTRY_LIMIT);
         server.abort();
+    }
+
+    #[test]
+    fn candle_identity_reuses_unchanged_records_and_revises_changed_records() {
+        let service =
+            DailyCandleService::new_with_epoch("http://localhost", "epoch-a".into()).unwrap();
+        let mut first = identity_response(2.0);
+        service.assign_source_identities(&mut first).unwrap();
+        let first_id = first.candles["BTCUSDT"][0].source_record_id.clone();
+        assert_eq!(first.source_epoch, "epoch-a");
+        assert!(first.candles["BTCUSDT"][0].revision_of.is_none());
+
+        let mut identical = identity_response(2.0);
+        service.assign_source_identities(&mut identical).unwrap();
+        assert_eq!(identical.candles["BTCUSDT"][0].source_record_id, first_id);
+        assert!(identical.candles["BTCUSDT"][0].revision_of.is_none());
+
+        let mut changed = identity_response(2.5);
+        service.assign_source_identities(&mut changed).unwrap();
+        let revised = &changed.candles["BTCUSDT"][0];
+        assert_ne!(revised.source_record_id, first_id);
+        assert!(
+            revised.source_record_id.parse::<u64>().unwrap() > first_id.parse::<u64>().unwrap()
+        );
+        assert_eq!(revised.revision_of.as_deref(), Some(first_id.as_str()));
+    }
+
+    #[test]
+    fn restarted_service_gets_new_epoch_without_cross_epoch_revision_parent() {
+        let mut before_restart = identity_response(2.0);
+        DailyCandleService::new_with_epoch("http://localhost", "epoch-before".into())
+            .unwrap()
+            .assign_source_identities(&mut before_restart)
+            .unwrap();
+
+        let mut after_restart = identity_response(2.0);
+        DailyCandleService::new_with_epoch("http://localhost", "epoch-after".into())
+            .unwrap()
+            .assign_source_identities(&mut after_restart)
+            .unwrap();
+
+        assert_ne!(before_restart.source_epoch, after_restart.source_epoch);
+        assert!(after_restart.candles["BTCUSDT"][0].revision_of.is_none());
+        assert_ne!(
+            before_restart.candles["BTCUSDT"][0].source_record_id,
+            after_restart.candles["BTCUSDT"][0].source_record_id
+        );
+    }
+
+    #[test]
+    fn retained_identity_state_has_a_fixed_capacity() {
+        let service =
+            DailyCandleService::new_with_epoch("http://localhost", "epoch-bounded".into()).unwrap();
+        let mut response = identity_response(2.0);
+        let candle = response.candles["BTCUSDT"][0].clone();
+        response
+            .candles
+            .get_mut("BTCUSDT")
+            .unwrap()
+            .extend((1..=RECORD_IDENTITY_LIMIT).map(|open_time_ms| DailyCandle {
+                open_time_ms: open_time_ms as u64,
+                close_time_ms: open_time_ms as u64 + 1,
+                ..candle.clone()
+            }));
+        service.assign_source_identities(&mut response).unwrap();
+        assert_eq!(
+            service.record_identities.lock().unwrap().len(),
+            RECORD_IDENTITY_LIMIT
+        );
     }
 }

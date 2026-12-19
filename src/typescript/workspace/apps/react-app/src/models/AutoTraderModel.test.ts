@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
   AutoTraderModel,
   hasCompleteActivityClosedOutcomeCounts,
+  hasCompleteLearningControlState,
   parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
+  projectAutoTraderControlState,
   projectWorkerDecisionStatus,
 } from './AutoTraderModel';
 import {
@@ -13,6 +15,93 @@ import {
 } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
+  it('keeps master enablement independent from an unavailable entry-pause field', () => {
+    assert.deepEqual(projectAutoTraderControlState({ enabled: true }), {
+      enabled: true,
+      entriesPaused: null,
+    });
+    assert.deepEqual(
+      projectAutoTraderControlState({ enabled: false, entries_paused: true }),
+      { enabled: false, entriesPaused: true },
+    );
+  });
+
+  it('marks Learning controls unavailable unless every control value is sourced', () => {
+    assert.equal(hasCompleteLearningControlState({}), false);
+    assert.equal(
+      hasCompleteLearningControlState({
+        learning_enabled: false,
+        learning_observation_only: true,
+        promotion_approval_mode: 'manual',
+      }),
+      true,
+    );
+    assert.equal(
+      hasCompleteLearningControlState({
+        learning_enabled: true,
+        learning_observation_only: true,
+      }),
+      false,
+    );
+  });
+
+  it('uses the explicit entry-pause API without changing master enablement', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    setAutoTraderRpcRequesterForTests(async (method, path, body) => {
+      calls.push({ method, path, body });
+      return new Response('{}', { status: method === 'PUT' ? 200 : 503 });
+    });
+    try {
+      const model = new AutoTraderModel();
+      model.state$.next({
+        ...model.state$.value,
+        enabled: true,
+        entriesPaused: null,
+      });
+      model.refresh = async () => {};
+      await model.setEntriesPaused(true);
+      assert.deepEqual(calls, [
+        {
+          method: 'PUT',
+          path: '/positions/auto-trader/entry-pause',
+          body: { paused: true },
+        },
+      ]);
+      assert.equal(model.state$.value.enabled, true);
+      assert.equal(model.state$.value.entriesPaused, null);
+      model.stop();
+    } finally {
+      setAutoTraderRpcRequesterForTests();
+    }
+  });
+
+  it('sends Learning state changes only through the existing Learning control API', async () => {
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    setAutoTraderRpcRequesterForTests(async (method, path, body) => {
+      calls.push({ method, path, body });
+      return new Response('{}', { status: method === 'PUT' ? 200 : 503 });
+    });
+    try {
+      const model = new AutoTraderModel();
+      model.refresh = async () => {};
+      await model.setLearningControl(false, true, 'manual');
+      assert.deepEqual(calls, [
+        {
+          method: 'PUT',
+          path: '/positions/auto-trader/learning-control',
+          body: {
+            learning_enabled: false,
+            observation_only: true,
+            promotion_approval_mode: 'manual',
+          },
+        },
+      ]);
+      model.stop();
+    } finally {
+      setAutoTraderRpcRequesterForTests();
+    }
+  });
+
   it('does not publish identical successful worker decision status polls', async () => {
     const model = new AutoTraderModel();
     setAutoTraderRpcRequesterForTests(

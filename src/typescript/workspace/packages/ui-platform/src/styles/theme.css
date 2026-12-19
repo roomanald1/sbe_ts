@@ -1,23 +1,23 @@
 :root {
   color-scheme: dark;
-  --paper: rgb(10, 10, 10);
-  --ink: #e7e7e7;
-  --muted: #a0a6ad;
-  --line: #34373b;
-  --line-soft: #292c30;
-  --soft: #1a1b1d;
-  --panel: #0f0f0f;
-  --surface: #171819;
-  --surface-inset: #111213;
-  --surface-deep: #0d0e0f;
-  --surface-raised: #1a1a1a;
-  --surface-hover: #2b2d30;
-  --surface-control: #141516;
-  --surface-control-raised: #202224;
-  --surface-control-inset: #111113;
-  --surface-scrollbar: #55595e;
+  --paper: #0b1020;
+  --ink: #e7edf7;
+  --muted: #9eafc9;
+  --line: #2c405f;
+  --line-soft: #22334e;
+  --soft: #172239;
+  --panel: #131e33;
+  --surface: #151f33;
+  --surface-inset: #0f192c;
+  --surface-deep: #0a1020;
+  --surface-raised: #19253b;
+  --surface-hover: #223550;
+  --surface-control: #162239;
+  --surface-control-raised: #22324b;
+  --surface-control-inset: #101a2d;
+  --surface-scrollbar: #53647d;
   --shadow-dark: rgb(0 0 0 / 45%);
-  --shadow-highlight: rgba(255, 255, 255, 0.26);
+  --shadow-highlight: rgba(162, 193, 231, 0.22);
   --green: #48c49a;
   --green-dark: #75d9b4;
   --green-wash: #17342f;
@@ -28,11 +28,10 @@
   --amber: #e8b85e;
   --amber-wash: #332b1b;
   --yellow: var(--amber);
-  /* Kept as compatibility tokens for existing focus/selection styles; the
-     neutral values remove the legacy blue cast throughout the application. */
-  --blue: #aeb2b7;
-  --blue-wash: #303236;
-  --blue-bright: #191d27;
+  /* Shared navy/blue tokens match the V36 trading dashboard visual system. */
+  --blue: #6f9fd5;
+  --blue-wash: #203957;
+  --blue-bright: #c3d8f1;
   --mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
   --heading: 'Avenir Next', Avenir, 'Segoe UI', sans-serif;
 
@@ -71,7 +70,7 @@ textarea {
 
 ::selection {
   color: var(--ink);
-  background: #3a3c40;
+  background: var(--blue-wash);
 }
 
 @media (prefers-reduced-motion: reduce) {

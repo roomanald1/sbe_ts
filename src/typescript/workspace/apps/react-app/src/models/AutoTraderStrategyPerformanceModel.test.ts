@@ -609,6 +609,30 @@ test('view tab selection belongs to the model lifecycle', () => {
   model.dispose();
 });
 
+test('strategy detail and trade-ledger navigation stays isolated per widget', () => {
+  const first = createModel('drilldown-first');
+  const second = createModel('drilldown-second');
+  first.model.openStrategyDetail('live-momentum');
+  assert.equal(first.model.state$.value.view, 'detail');
+  assert.equal(first.model.state$.value.selectedStrategy, 'live-momentum');
+  assert.equal(second.model.state$.value.view, 'performance');
+  assert.equal(second.model.state$.value.selectedStrategy, null);
+
+  first.model.openStrategyTrades();
+  assert.equal(first.model.state$.value.view, 'trades');
+  first.model.setTradeLedgerPage(2);
+  assert.equal(first.model.state$.value.tradeLedgerPage, 2);
+  first.model.returnToStrategyDetail();
+  assert.equal(first.model.state$.value.view, 'detail');
+  assert.equal(first.model.state$.value.selectedStrategy, 'live-momentum');
+  first.model.returnToCatalogue();
+  assert.equal(first.model.state$.value.view, 'performance');
+  assert.equal(first.model.state$.value.selectedStrategy, null);
+  assert.equal(first.model.state$.value.tradeLedgerPage, 0);
+  first.model.dispose();
+  second.model.dispose();
+});
+
 test('performance period selection and filtered rows are per widget model', () => {
   const now = 1_800_000_000_000;
   const first = createModel('range-first', memoryStorage(), () => now);

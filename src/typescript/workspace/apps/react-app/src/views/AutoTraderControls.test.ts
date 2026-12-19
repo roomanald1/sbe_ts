@@ -101,11 +101,12 @@ describe('AutoTrader Controls & Safety', () => {
     assert.doesNotMatch(html, /\$1,000/);
   });
 
-  it('labels the active mode Paper and never presents a Go live control', () => {
+  it('keeps master control and entry-only pause distinct and paper-only', () => {
     const html = renderToStaticMarkup(createElement(AutoTraderView));
     assert.match(html, /Paper execution/);
     assert.match(html, /Connecting/);
-    assert.match(html, /Resume/);
+    assert.match(html, /Enable AutoTrader/);
+    assert.match(html, /Entry pause unavailable/);
     assert.doesNotMatch(html, />LIVE</);
     assert.doesNotMatch(html, /Go live/);
   });

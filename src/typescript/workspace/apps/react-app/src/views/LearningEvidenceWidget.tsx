@@ -10,7 +10,12 @@ import {
   type LearningEvidenceWidgetView,
   type LearningEvidenceWidgetState,
   type LearningEvidenceTab,
+  type LearningControlChange,
 } from '../models/LearningEvidenceWidgetModel';
+import {
+  sharedAutoTraderSettingsModel,
+  type AutoTraderState,
+} from '../models/AutoTraderModel';
 import { TradeCandleInspector } from './TradeCandleInspector';
 
 function numberOrUnavailable(value: number | null | undefined, digits = 0) {
@@ -42,17 +47,39 @@ function requestStatus(status: string) {
   return labels[status] ?? status.replaceAll('_', ' ');
 }
 
+function compactLearningTab(tab: LearningEvidenceTab): LearningEvidenceTab {
+  return tab === 'promotion' ? 'promotion' : 'evidence';
+}
+
 export function LearningEvidenceWidget() {
   const model = useMemo(() => new LearningEvidenceWidgetModel(), []);
+  const controlModel = sharedAutoTraderSettingsModel;
   useEffect(() => {
     model.start();
     return () => model.stop();
   }, [model]);
+  useEffect(() => {
+    controlModel.start();
+    return () => controlModel.stop();
+  }, [controlModel]);
   const state = useBehaviorSnapshot(model.state$);
+  const controlState = useBehaviorSnapshot(controlModel.state$);
   return (
     <LearningEvidenceView
       state={state}
       view={state.view}
+      controlState={controlState}
+      onRequestControlChange={(change) => {
+        model.setPendingControlChange(null);
+        void controlModel.setLearningControl(
+          change.learningEnabled ?? controlState.learningEnabled,
+          change.observationOnly ?? controlState.learningObservationOnly,
+          controlState.promotionApprovalMode,
+        );
+      }}
+      onSetPendingControlChange={(change) =>
+        model.setPendingControlChange(change)
+      }
       onSelectTab={(tab) => model.setTab(tab)}
       onSetFilters={(filters) => model.setFilters(filters)}
       onRefresh={() => void model.refresh()}
@@ -67,6 +94,9 @@ export function LearningEvidenceView({
   onSelectTab,
   onSetFilters,
   onRefresh,
+  controlState,
+  onRequestControlChange,
+  onSetPendingControlChange,
 }: {
   view: LearningEvidenceWidgetView;
   state?: LearningEvidenceWidgetState;
@@ -76,9 +106,14 @@ export function LearningEvidenceView({
     filters: Partial<LearningEvidenceWidgetState['filters']>,
   ) => void;
   onRefresh?: () => void;
+  controlState?: AutoTraderState;
+  onRequestControlChange?: (change: LearningControlChange) => void;
+  onSetPendingControlChange?: (change: LearningControlChange | null) => void;
 }) {
   const [candleCohortId, setCandleCohortId] = useState<string>();
-  const tab = state?.tab ?? tabOverride ?? 'evidence';
+  const pendingControlChange = state?.pendingControlChange ?? null;
+  const requestedTab = state?.tab ?? tabOverride ?? 'evidence';
+  const tab = compactLearningTab(requestedTab);
   const cohorts = state?.visibleCohorts ?? view.cohorts;
   const requests = state?.visibleRequests ?? view.requests;
   const scoutEvidence = state?.visibleScoutEvidence ?? view.scoutEvidence;
@@ -94,8 +129,6 @@ export function LearningEvidenceView({
     cohorts?.find((cohort) => cohort.id === candleCohortId) ?? null;
   const tabs: Array<{ id: LearningEvidenceTab; label: string }> = [
     { id: 'evidence', label: 'Evidence' },
-    { id: 'activity', label: 'Activity' },
-    { id: 'history', label: 'History' },
     { id: 'promotion', label: 'Promotion' },
   ];
   const metrics = [
@@ -103,7 +136,6 @@ export function LearningEvidenceView({
       label: 'Profiles',
       value: numberOrUnavailable(view.profilesMonitored),
     },
-    { label: 'Strict ready', value: 'Unavailable' },
     {
       label: 'Profile-linked trade samples',
       value: numberOrUnavailable(profileLinkedTradeSamples),
@@ -122,10 +154,8 @@ export function LearningEvidenceView({
           ? 'Returned cohort rows only; some coverage rows were omitted.'
           : 'Count of returned coverage cohort rows with a reported gap.',
     },
-    { label: 'Effective gain / 24h', value: 'Unavailable' },
   ];
-  const sourceDescription =
-    'Strict-ready profiles and accepted effective gains are not exposed by the current Learning contracts.';
+  const sourceDescription = 'Source-backed Learning evidence only.';
 
   return (
     <section
@@ -204,6 +234,126 @@ export function LearningEvidenceView({
           </>
         )}
       </div>
+      <section
+        className="learning-control-panel"
+        aria-label="Learning controls"
+      >
+        <div className="learning-control-heading">
+          <div>
+            <h3>Learning control</h3>
+            <p>
+              Paper research only · changing Learning state does not change
+              existing positions or their exits.
+            </p>
+          </div>
+          <span className="learning-control-badge">PAPER ONLY</span>
+        </div>
+        {!controlState?.learningControlAvailable ? (
+          <p role="status">
+            Learning control state unavailable. No default state is inferred;
+            controls stay disabled until all backend control fields are
+            reported.
+          </p>
+        ) : (
+          <>
+            <dl className="learning-control-state">
+              <div>
+                <dt>Backend-reported Learning</dt>
+                <dd>{controlState.learningEnabled ? 'Enabled' : 'Disabled'}</dd>
+              </div>
+              <div>
+                <dt>Policy application</dt>
+                <dd>
+                  {controlState.learningObservationOnly
+                    ? 'Observation only'
+                    : 'Active application'}
+                </dd>
+              </div>
+              <div>
+                <dt>Promotion approval</dt>
+                <dd>
+                  {controlState.promotionApprovalMode === 'manual'
+                    ? 'Manual'
+                    : 'Automatic · backend-reported'}
+                </dd>
+              </div>
+            </dl>
+            <p className="learning-control-limitation">
+              The API reports current settings only; requested, acknowledged,
+              and effective transitions are not separate evidence here.
+              Promotion changes remain in the existing AutoTrader settings.
+            </p>
+            {controlState.error && <p role="alert">{controlState.error}</p>}
+            <div className="learning-control-actions">
+              <button
+                type="button"
+                disabled={controlState.loading || controlState.busy}
+                onClick={() =>
+                  onSetPendingControlChange?.({
+                    learningEnabled: !controlState.learningEnabled,
+                  })
+                }
+              >
+                {controlState.learningEnabled
+                  ? 'Disable Learning'
+                  : 'Enable Learning'}
+              </button>
+              <button
+                type="button"
+                disabled={controlState.loading || controlState.busy}
+                onClick={() =>
+                  onSetPendingControlChange?.({
+                    observationOnly: !controlState.learningObservationOnly,
+                  })
+                }
+              >
+                {controlState.learningObservationOnly
+                  ? 'Review active-application change'
+                  : 'Return to observation only'}
+              </button>
+            </div>
+          </>
+        )}
+        {pendingControlChange && controlState?.learningControlAvailable && (
+          <div
+            className="learning-control-confirmation"
+            role="dialog"
+            aria-label="Confirm Learning control change"
+            aria-describedby="learning-control-confirmation-description"
+          >
+            <strong>
+              {pendingControlChange.learningEnabled !== undefined
+                ? pendingControlChange.learningEnabled
+                  ? 'Enable Learning?'
+                  : 'Disable Learning?'
+                : pendingControlChange.observationOnly
+                  ? 'Return Learning to observation only?'
+                  : 'Allow active policy application?'}
+            </strong>
+            <p id="learning-control-confirmation-description">
+              {pendingControlChange.observationOnly === false
+                ? `This permits active policy application. Confirm only if that change is intended; ${controlState.promotionApprovalMode === 'automatic' ? 'current automatic promotion approval remains enabled' : 'manual promotion approval remains selected'}, and this action does not change it.`
+                : `This updates the existing backend Learning control. It does not change execution mode or existing positions; ${controlState.promotionApprovalMode === 'automatic' ? 'current automatic promotion approval remains enabled' : 'manual promotion approval remains selected'}, and this action does not change it.`}
+            </p>
+            <button
+              type="button"
+              disabled={controlState.busy}
+              onClick={() => {
+                onRequestControlChange?.(pendingControlChange);
+              }}
+            >
+              Confirm change
+            </button>
+            <button
+              type="button"
+              disabled={controlState.busy}
+              onClick={() => onSetPendingControlChange?.(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+      </section>
 
       <OperatorMetricStrip
         label="Learning evidence summary"

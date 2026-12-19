@@ -53,6 +53,10 @@ fn json_number(value: &serde_json::Value, field: &str) -> Option<f64> {
         .filter(|number| number.is_finite())
 }
 
+fn json_timestamp_ms(value: &serde_json::Value, field: &str) -> Option<u64> {
+    value.get(field)?.as_str()?.parse::<u64>().ok()
+}
+
 async fn okx_first(
     client: &reqwest::Client,
     path: &str,
@@ -196,22 +200,60 @@ async fn poll_external_market_features(store: SignalStore) {
             let features = ExternalMarketFeatures {
                 underlying: underlying.to_owned(),
                 timestamp,
+                source_venue: "OKX".to_owned(),
                 swap_instrument: swap,
                 funding_rate: funding
                     .as_ref()
                     .and_then(|row| json_number(row, "fundingRate")),
+                predicted_funding_rate: funding
+                    .as_ref()
+                    .and_then(|row| json_number(row, "fundingRate")),
+                funding_rate_unit: funding
+                    .as_ref()
+                    .and_then(|row| json_number(row, "fundingRate"))
+                    .map(|_| "fraction".to_owned()),
                 next_funding_rate: funding
                     .as_ref()
                     .and_then(|row| json_number(row, "nextFundingRate")),
+                settlement_funding_rate: funding
+                    .as_ref()
+                    .and_then(|row| json_number(row, "settFundingRate")),
+                funding_settlement_state: funding
+                    .as_ref()
+                    .and_then(|row| row.get("settState"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                funding_source_timestamp_ms: funding
+                    .as_ref()
+                    .and_then(|row| json_timestamp_ms(row, "ts")),
+                funding_settlement_timestamp_ms: funding
+                    .as_ref()
+                    .and_then(|row| json_timestamp_ms(row, "fundingTime")),
                 open_interest_contracts,
                 open_interest_currency: oi.as_ref().and_then(|row| json_number(row, "oiCcy")),
+                open_interest_contract_unit: open_interest_contracts.map(|_| "contract".to_owned()),
+                open_interest_currency_unit: oi
+                    .as_ref()
+                    .and_then(|row| json_number(row, "oiCcy"))
+                    .map(|_| underlying.to_owned()),
                 open_interest_change_percent,
+                open_interest_source_timestamp_ms: oi
+                    .as_ref()
+                    .and_then(|row| json_timestamp_ms(row, "ts")),
                 mark_price,
+                mark_price_source_timestamp_ms: mark
+                    .as_ref()
+                    .and_then(|row| json_timestamp_ms(row, "ts")),
                 index_price,
+                index_price_source_timestamp_ms: index
+                    .as_ref()
+                    .and_then(|row| json_timestamp_ms(row, "ts")),
                 perp_basis_bps: mark_price
                     .zip(index_price)
                     .filter(|(_, index)| *index > 0.0)
                     .map(|(mark, index)| (mark / index - 1.0) * 10_000.0),
+                price_quote_currency: (mark_price.is_some() || index_price.is_some())
+                    .then(|| "USDT".to_owned()),
                 options_atm_iv: option_summary.0,
                 options_25d_skew: option_summary.1,
                 options_expiry_timestamp: option_summary.2,
@@ -239,7 +281,10 @@ mod external_market_helper_tests {
 
     #[test]
     fn json_number_accepts_only_finite_numeric_strings() {
-        assert_eq!(json_number(&serde_json::json!({"v":"1.25"}), "v"), Some(1.25));
+        assert_eq!(
+            json_number(&serde_json::json!({"v":"1.25"}), "v"),
+            Some(1.25)
+        );
         assert_eq!(json_number(&serde_json::json!({"v":"NaN"}), "v"), None);
         assert_eq!(json_number(&serde_json::json!({"v":1.25}), "v"), None);
         assert_eq!(json_number(&serde_json::json!({}), "v"), None);
@@ -260,5 +305,40 @@ mod external_market_helper_tests {
         assert!((skew.unwrap() - 0.15).abs() < 1e-12);
         assert_eq!(expiry, Some(now + 30 * 86_400_000));
     }
-}
 
+    #[test]
+    fn json_timestamp_requires_a_valid_string_millisecond_value() {
+        assert_eq!(
+            json_timestamp_ms(&serde_json::json!({"ts":"1743588686291"}), "ts"),
+            Some(1_743_588_686_291)
+        );
+        assert_eq!(json_timestamp_ms(&serde_json::json!({"ts":42}), "ts"), None);
+        assert_eq!(
+            json_timestamp_ms(&serde_json::json!({"ts":"-1"}), "ts"),
+            None
+        );
+        assert_eq!(
+            json_timestamp_ms(&serde_json::json!({"ts":"NaN"}), "ts"),
+            None
+        );
+    }
+
+    #[test]
+    fn funding_projection_distinguishes_forecast_settlement_and_source_time() {
+        let row = serde_json::json!({
+            "fundingRate":"0.001",
+            "settFundingRate":"0.0008",
+            "settState":"processing",
+            "fundingTime":"1743609600000",
+            "ts":"1743588686291"
+        });
+        assert_eq!(json_number(&row, "fundingRate"), Some(0.001));
+        assert_eq!(json_number(&row, "settFundingRate"), Some(0.0008));
+        assert_eq!(row["settState"].as_str(), Some("processing"));
+        assert_eq!(
+            json_timestamp_ms(&row, "fundingTime"),
+            Some(1_743_609_600_000)
+        );
+        assert_eq!(json_timestamp_ms(&row, "ts"), Some(1_743_588_686_291));
+    }
+}

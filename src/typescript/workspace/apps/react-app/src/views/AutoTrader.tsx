@@ -21,6 +21,9 @@ export function AutoTrader() {
     [pageModel],
   );
   const [exitPoliciesOpen, setExitPoliciesOpen] = useState(false);
+  const [pendingControl, setPendingControl] = useState<
+    'entries' | 'master' | null
+  >(null);
   useEffect(() => {
     pageModel.start();
     return () => pageModel.stop();
@@ -47,16 +50,46 @@ export function AutoTrader() {
             role="status"
           >
             <i aria-hidden="true" />
-            {state.loading ? 'Connecting' : state.enabled ? 'Active' : 'Paused'}
+            {state.loading
+              ? 'Connecting'
+              : state.enabled
+                ? 'AutoTrader master enabled'
+                : 'AutoTrader master disabled'}
           </span>
           <span className="auto-trader-paper-mode">Paper execution</span>
           <button
             className="auto-trader-control-action"
             type="button"
+            aria-haspopup="dialog"
+            aria-expanded={pendingControl === 'master'}
+            aria-controls="auto-trader-state-confirmation"
             disabled={state.loading || state.busy}
-            onClick={() => void pageModel.setEnabled(!state.enabled)}
+            onClick={() => setPendingControl('master')}
           >
-            {state.busy ? 'Working…' : state.enabled ? 'Pause' : 'Resume'}
+            {state.busy
+              ? 'Working…'
+              : state.enabled
+                ? 'Disable AutoTrader'
+                : 'Enable AutoTrader'}
+          </button>
+          <button
+            className="auto-trader-control-action"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={pendingControl === 'entries'}
+            aria-controls="auto-trader-state-confirmation"
+            disabled={
+              state.loading || state.busy || state.entriesPaused === null
+            }
+            onClick={() => setPendingControl('entries')}
+          >
+            {state.busy
+              ? 'Working…'
+              : state.entriesPaused === null
+                ? 'Entry pause unavailable'
+                : state.entriesPaused
+                  ? 'Resume entries'
+                  : 'Pause new entries'}
           </button>
           <details className="auto-trader-advanced-controls">
             <summary>Advanced</summary>
@@ -84,6 +117,59 @@ export function AutoTrader() {
             </div>
           </details>
         </div>
+        {pendingControl !== null && (
+          <div
+            className="auto-trader-state-confirmation"
+            id="auto-trader-state-confirmation"
+            role="dialog"
+            aria-label="Confirm AutoTrader state change"
+            aria-labelledby="auto-trader-state-confirmation-title"
+            aria-describedby="auto-trader-state-confirmation-description"
+          >
+            <strong id="auto-trader-state-confirmation-title">
+              {pendingControl === 'entries'
+                ? state.entriesPaused
+                  ? 'Resume new paper entries?'
+                  : 'Pause new paper entries?'
+                : state.enabled
+                  ? 'Disable the AutoTrader master control?'
+                  : 'Enable the AutoTrader master control?'}
+            </strong>
+            <p id="auto-trader-state-confirmation-description">
+              {pendingControl === 'entries'
+                ? 'This pauses new AutoTrader entries only. The master control and existing position management remain unchanged. Execution stays paper-only.'
+                : 'This changes the AutoTrader master control. Disabling the master can affect AutoTrader-owned protective-stop arming; use Pause new entries when you only intend to block new entries. Execution stays paper-only.'}
+            </p>
+            <button
+              type="button"
+              disabled={state.busy}
+              onClick={async () => {
+                if (pendingControl === 'entries') {
+                  await pageModel.setEntriesPaused(!state.entriesPaused);
+                } else {
+                  await pageModel.setEnabled(!state.enabled);
+                }
+                setPendingControl(null);
+              }}
+            >
+              Confirm{' '}
+              {pendingControl === 'entries'
+                ? state.entriesPaused
+                  ? 'resume entries'
+                  : 'pause entries'
+                : state.enabled
+                  ? 'disable master'
+                  : 'enable master'}
+            </button>
+            <button
+              type="button"
+              disabled={state.busy}
+              onClick={() => setPendingControl(null)}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
         <div className="auto-trader-settings-anchor">
           {parametersOpen && (
             <AutoTraderParametersDialog

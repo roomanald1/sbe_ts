@@ -73,7 +73,11 @@
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: linear-gradient(110deg, var(--surface), var(--surface-control) 72%);
+  background: linear-gradient(
+    110deg,
+    var(--surface),
+    var(--surface-control) 72%
+  );
 }
 .auto-trader-scout-summary {
   display: flex;
@@ -4375,5 +4379,223 @@
 
   .v35-operator-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.auto-trader-state-confirmation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 10px 0;
+  padding: 12px;
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+  background: var(--surface-inset);
+}
+
+.auto-trader-state-confirmation p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.auto-trader-state-confirmation button {
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--ink);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.auto-trader-state-confirmation button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+@media (max-width: 620px) {
+  .auto-trader-state-confirmation {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .auto-trader-state-confirmation strong,
+  .auto-trader-state-confirmation p {
+    grid-column: 1 / -1;
+  }
+}
+
+.learning-control-panel {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0 16px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-inset);
+}
+
+.learning-control-heading,
+.learning-control-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.learning-control-heading h3 {
+  margin: 0;
+}
+
+.learning-control-heading p,
+.learning-control-limitation {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.learning-control-badge {
+  padding: 4px 8px;
+  border: 1px solid var(--green);
+  border-radius: 999px;
+  color: var(--green);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.learning-control-state {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.learning-control-state > div {
+  min-width: 0;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.learning-control-state dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.learning-control-state dd {
+  margin: 4px 0 0;
+  font-weight: 700;
+}
+
+.learning-control-actions button,
+.learning-control-confirmation button {
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: var(--ink);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.learning-control-actions button:disabled,
+.learning-control-confirmation button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.learning-control-confirmation {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--amber);
+  border-radius: 6px;
+}
+
+.learning-control-confirmation p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+@media (max-width: 620px) {
+  .learning-control-state {
+    grid-template-columns: 1fr;
+  }
+
+  .learning-control-confirmation {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .learning-control-confirmation strong,
+  .learning-control-confirmation p {
+    grid-column: 1 / -1;
+  }
+}
+.decision-funnel-zero-warning {
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.8rem;
+  border-left: 3px solid var(--amber);
+  background: var(--amber-wash);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+
+.decision-funnel-stage-bars {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0.75rem 0 1rem;
+}
+
+.decision-funnel-stage-bar {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(6rem, 2fr) minmax(8rem, auto);
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.decision-funnel-stage-bar__track {
+  display: block;
+  height: 0.55rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-control-raised);
+}
+
+.decision-funnel-stage-bar__fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--blue);
+}
+
+.decision-funnel-stage-bar:nth-of-type(3) .decision-funnel-stage-bar__fill,
+.decision-funnel-stage-bar:nth-of-type(5) .decision-funnel-stage-bar__fill {
+  background: var(--green);
+}
+
+.decision-funnel-stage-bar > strong {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-funnel-stage-bars > small {
+  color: var(--vscode-descriptionForeground);
+}
+
+@media (max-width: 560px) {
+  .decision-funnel-stage-bar {
+    grid-template-columns: minmax(6rem, 1fr) minmax(3rem, 1fr) minmax(
+        6rem,
+        auto
+      );
+    gap: 0.4rem;
   }
 }

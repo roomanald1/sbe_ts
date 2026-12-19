@@ -39,6 +39,123 @@ struct InsightDailyBar {
     close_time_ms: u64,
     high: f64,
     close: f64,
+    #[serde(default)]
+    source_record_identity: Option<crate::SourceRecordIdentity>,
+    #[serde(default)]
+    revision_of: Option<crate::SourceRecordIdentity>,
+    #[serde(default)]
+    available_at_ms: Option<u64>,
+}
+
+const DAILY_FEATURE_SNAPSHOT_VERSION: u16 = 1;
+
+/// Versioned features for one symbol's completed daily history at one cutoff.
+/// Callers truncate history before construction when applying an earlier as-of boundary.
+struct InsightDailyFeatureSnapshot<'a> {
+    version: u16,
+    _symbol: &'a str,
+    as_of_close_time_ms: Option<u64>,
+    provenance: InsightDailyFeatureProvenance,
+    bars: &'a [InsightDailyBar],
+    sma_by_days: std::cell::RefCell<BTreeMap<usize, Option<f64>>>,
+    momentum_by_days: std::cell::RefCell<BTreeMap<usize, Option<f64>>>,
+    volatility_by_days: std::cell::RefCell<BTreeMap<usize, Option<f64>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InsightDailyFeatureProvenance {
+    candle_count: usize,
+    source_identity_count: usize,
+    revision_link_count: usize,
+    availability_time_count: usize,
+    latest_available_at_ms: Option<u64>,
+}
+
+impl<'a> InsightDailyFeatureSnapshot<'a> {
+    fn new(symbol: &'a str, bars: &'a [InsightDailyBar]) -> Self {
+        let provenance = InsightDailyFeatureProvenance {
+            candle_count: bars.len(),
+            source_identity_count: bars
+                .iter()
+                .filter(|bar| bar.source_record_identity.is_some())
+                .count(),
+            revision_link_count: bars.iter().filter(|bar| bar.revision_of.is_some()).count(),
+            availability_time_count: bars
+                .iter()
+                .filter(|bar| bar.available_at_ms.is_some())
+                .count(),
+            latest_available_at_ms: bars.iter().filter_map(|bar| bar.available_at_ms).max(),
+        };
+        Self {
+            version: DAILY_FEATURE_SNAPSHOT_VERSION,
+            _symbol: symbol,
+            as_of_close_time_ms: bars.last().map(|bar| bar.close_time_ms),
+            provenance,
+            bars,
+            sma_by_days: std::cell::RefCell::new(BTreeMap::new()),
+            momentum_by_days: std::cell::RefCell::new(BTreeMap::new()),
+            volatility_by_days: std::cell::RefCell::new(BTreeMap::new()),
+        }
+    }
+
+    fn sma(&self, days: usize) -> anyhow::Result<f64> {
+        debug_assert_eq!(self.version, DAILY_FEATURE_SNAPSHOT_VERSION);
+        let value = *self
+            .sma_by_days
+            .borrow_mut()
+            .entry(days)
+            .or_insert_with(|| {
+                (days > 0 && self.bars.len() >= days).then(|| {
+                    self.bars[self.bars.len() - days..]
+                        .iter()
+                        .map(|bar| bar.close)
+                        .sum::<f64>()
+                        / days as f64
+                })
+            });
+        value.ok_or_else(|| anyhow::anyhow!("Need {days} closed daily candles"))
+    }
+
+    /// Close-to-lookback return; consumers retain their existing validity policy.
+    fn momentum(&self, days: usize) -> Option<f64> {
+        debug_assert_eq!(self.version, DAILY_FEATURE_SNAPSHOT_VERSION);
+        *self
+            .momentum_by_days
+            .borrow_mut()
+            .entry(days)
+            .or_insert_with(|| {
+                let reference_index = self.bars.len().checked_sub(days.checked_add(1)?)?;
+                let close = self.bars.last()?.close;
+                Some(close / self.bars.get(reference_index)?.close - 1.0)
+            })
+    }
+
+    fn realized_daily_volatility(&self, days: usize) -> Option<f64> {
+        debug_assert_eq!(self.version, DAILY_FEATURE_SNAPSHOT_VERSION);
+        *self
+            .volatility_by_days
+            .borrow_mut()
+            .entry(days)
+            .or_insert_with(|| {
+                if days < 2 || self.bars.len() <= days {
+                    return None;
+                }
+                let returns = self.bars[self.bars.len() - days - 1..]
+                    .windows(2)
+                    .map(|pair| pair[1].close / pair[0].close - 1.0)
+                    .collect::<Vec<_>>();
+                if returns.len() != days || returns.iter().any(|value| !value.is_finite()) {
+                    return None;
+                }
+                let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+                let variance = returns
+                    .iter()
+                    .map(|value| (value - mean).powi(2))
+                    .sum::<f64>()
+                    / (returns.len() - 1) as f64;
+                (variance.is_finite() && variance > 0.0).then(|| variance.sqrt())
+            })
+    }
 }
 
 #[derive(Clone)]
@@ -59,17 +176,6 @@ struct InsightDailyEvaluation {
     btc_regime: Option<InsightBtcRegime>,
     strategy_order_size_multiplier: Option<f64>,
     monthly_anchor_close_time_ms: Option<u64>,
-}
-
-fn insight_daily_sma(bars: &[InsightDailyBar], days: usize) -> anyhow::Result<f64> {
-    if days == 0 || bars.len() < days {
-        anyhow::bail!("Need {days} closed daily candles");
-    }
-    Ok(bars[bars.len() - days..]
-        .iter()
-        .map(|bar| bar.close)
-        .sum::<f64>()
-        / days as f64)
 }
 
 fn insight_prior_high(bars: &[InsightDailyBar], days: usize) -> anyhow::Result<f64> {
@@ -122,13 +228,14 @@ fn insight_btc_regime(
         .last()
         .ok_or_else(|| anyhow::anyhow!("BTC candles empty"))?
         .close;
-    let sma = insight_daily_sma(btc, days)?;
+    let features = InsightDailyFeatureSnapshot::new("BTCUSDT", btc);
+    let sma = features.sma(days)?;
     Ok(InsightBtcRegime {
         close,
         sma,
         window_days: days,
         risk_on: close > sma,
-        source_close_time_ms: btc.last().expect("non-empty candles checked above").close_time_ms,
+        source_close_time_ms: features.as_of_close_time_ms.expect("non-empty candles checked above"),
     })
 }
 
@@ -152,23 +259,6 @@ fn insight_utc_month_id(timestamp_ms: u64) -> i64 {
     year * 12 + month - 1
 }
 
-fn insight_realized_daily_volatility(bars: &[InsightDailyBar], days: usize) -> Option<f64> {
-    if days < 2 || bars.len() <= days {
-        return None;
-    }
-    let returns = bars[bars.len() - days - 1..]
-        .windows(2)
-        .map(|pair| pair[1].close / pair[0].close - 1.0)
-        .collect::<Vec<_>>();
-    if returns.len() != days || returns.iter().any(|value| !value.is_finite()) {
-        return None;
-    }
-    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
-    let variance = returns.iter().map(|value| (value - mean).powi(2)).sum::<f64>()
-        / (returns.len() - 1) as f64;
-    (variance.is_finite() && variance > 0.0).then(|| variance.sqrt())
-}
-
 fn insight_monthly_candidate_evidence(
     candles: &BTreeMap<String, Vec<InsightDailyBar>>,
     symbol: &str,
@@ -190,17 +280,28 @@ fn insight_monthly_candidate_evidence(
         return serde_json::json!({"available": false, "reason": "No completed daily candle before this month"});
     };
     let history = &bars[..=anchor_index];
+    let features = InsightDailyFeatureSnapshot::new(pair, history);
     let anchor = history.last().map(|bar| bar.close_time_ms);
     let aligned = anchor == Some(anchor_close_time_ms);
     let enough_history = history.len() >= trend_days.max(momentum_days + 1);
     let close = history.last().map(|bar| bar.close);
-    let sma = enough_history.then(|| insight_daily_sma(history, trend_days).ok()).flatten();
+    let sma = enough_history
+        .then(|| features.sma(trend_days).ok())
+        .flatten();
     let above_sma = close.zip(sma).map(|(close, sma)| close > sma);
+    let raw_momentum = enough_history
+        .then(|| features.momentum(momentum_days))
+        .flatten();
     let momentum_reference = enough_history.then(|| history[history.len() - momentum_days - 1].close);
-    let momentum = close.zip(momentum_reference).and_then(|(close, reference)|
-        (reference.is_finite() && reference > 0.0).then_some(close / reference - 1.0));
+    let momentum = close.zip(raw_momentum).and_then(|(_, value)| {
+        momentum_reference
+            .filter(|reference| reference.is_finite() && *reference > 0.0)
+            .map(|_| value)
+    });
     let positive_momentum = momentum.map(|value| value.is_finite() && value > 0.0);
-    let volatility = enough_history.then(|| insight_realized_daily_volatility(history, volatility_days)).flatten();
+    let volatility = enough_history
+        .then(|| features.realized_daily_volatility(volatility_days))
+        .flatten();
     let volatility_available = volatility.is_some();
     let checks = serde_json::json!({
         "anchor_matches_btc": {"passed": aligned, "observed": anchor, "required": anchor_close_time_ms},
@@ -234,12 +335,12 @@ fn insight_trend_portfolio_weights(
         for &(_, pair) in &TREND_PORTFOLIO_PAIRS {
             let Some(bars) = candles.get(pair) else { continue };
             if bars.len() <= lookback_days { continue; }
-            let close = bars.last().expect("nonempty history").close;
+            let features = InsightDailyFeatureSnapshot::new(pair, bars);
             let score = [1, 2, 4, 8, 16].iter()
                 .map(|scale| (lookback_days / scale).max(2))
-                .map(|days| close / bars[bars.len() - 1 - days].close - 1.0)
+                .map(|days| features.momentum(days).expect("lookback is within available history"))
                 .sum::<f64>() / 5.0;
-            let Some(volatility) = insight_realized_daily_volatility(bars, volatility_days) else { continue };
+            let Some(volatility) = features.realized_daily_volatility(volatility_days) else { continue };
             let weight = score / volatility;
             if score.is_finite() && score > 0.0 && weight.is_finite() && weight > 0.0 {
                 raw.insert(pair.to_owned(), weight);
@@ -300,7 +401,8 @@ fn insight_risk_adjusted_monthly_selection(
         .ok_or_else(|| anyhow::anyhow!("No completed daily candle before this month"))?;
     let btc_history = &btc[..=btc_anchor_index];
     let btc_close = btc_history.last().expect("anchor index exists").close;
-    let btc_sma = insight_daily_sma(btc_history, regime_days)?;
+    let btc_features = InsightDailyFeatureSnapshot::new("BTCUSDT", btc_history);
+    let btc_sma = btc_features.sma(regime_days)?;
     let btc_anchor_time = btc_history.last().expect("anchor index exists").close_time_ms;
     let btc_regime = InsightBtcRegime {
         close: btc_close,
@@ -327,17 +429,17 @@ fn insight_risk_adjusted_monthly_selection(
         if history.last().is_none_or(|bar| bar.close_time_ms != btc_anchor_time) || history.len() < trend_days.max(momentum_days + 1) {
             continue;
         }
+        let features = InsightDailyFeatureSnapshot::new(pair, history);
         let close = history.last().expect("anchor index exists").close;
-        let own_sma100 = insight_daily_sma(history, trend_days)?;
+        let own_sma100 = features.sma(trend_days)?;
         if close <= own_sma100 {
             continue;
         }
-        let momentum_reference = history[history.len() - momentum_days - 1].close;
-        let momentum = close / momentum_reference - 1.0;
+        let Some(momentum) = features.momentum(momentum_days) else { continue };
         if !momentum.is_finite() || momentum <= 0.0 {
             continue;
         }
-        let Some(daily_volatility) = insight_realized_daily_volatility(history, volatility_days) else { continue };
+        let Some(daily_volatility) = features.realized_daily_volatility(volatility_days) else { continue };
         let score = momentum / daily_volatility;
         let annualized_volatility = daily_volatility * 365.0_f64.sqrt();
         let order_size_multiplier = (volatility_target / annualized_volatility).clamp(0.0, 1.0);
@@ -371,9 +473,10 @@ fn insight_relative_strength_ranking(
         let trend_days = insight_parameter(&parameters, "trend_sma_days", 200.0).round().max(1.0) as usize;
         if bars.len() < trend_days.max(rotation_days + 1) { return None; }
         let close = bars.last()?.close;
-        if close <= insight_daily_sma(bars, trend_days).ok()? { return None; }
+        let features = InsightDailyFeatureSnapshot::new(pair, bars);
+        if close <= features.sma(trend_days).ok()? { return None; }
         let reference = bars.get(bars.len().checked_sub(rotation_days + 1)?)?.close;
-        let return_value = close / reference - 1.0;
+        let return_value = features.momentum(rotation_days)?;
         (reference.is_finite() && reference > 0.0
             && return_value.is_finite()
             && return_value <= MAX_RELATIVE_STRENGTH_RETURN)
@@ -399,6 +502,7 @@ fn insight_evaluate_daily(
         .last()
         .ok_or_else(|| anyhow::anyhow!("{pair} candles empty"))?
         .close;
+    let features = InsightDailyFeatureSnapshot::new(pair, bars);
     let days =
         |key, default: f64| insight_parameter(params, key, default).round().max(1.0) as usize;
     match strategy {
@@ -488,7 +592,7 @@ fn insight_evaluate_daily(
             let lookback = days("breakout_lookback_days", 20.0);
             let trend_days = days("trend_sma_days", 200.0);
             let level = insight_prior_high(bars, lookback)?;
-            let trend = insight_daily_sma(bars, trend_days)?;
+            let trend = features.sma(trend_days)?;
             let passed = close > level;
             Ok(InsightDailyEvaluation {
                 primary_rule: format!("Prior {lookback}-day high"),
@@ -508,7 +612,7 @@ fn insight_evaluate_daily(
             } else {
                 days("btc_eth_sma_days", 50.0)
             };
-            let trend = insight_daily_sma(bars, trend_days)?;
+            let trend = features.sma(trend_days)?;
             let passed = close > trend;
             Ok(InsightDailyEvaluation {
                 primary_rule: format!("Own {trend_days}-day SMA"),
@@ -524,8 +628,8 @@ fn insight_evaluate_daily(
         "trend-50-200" => {
             let fast_days = days("fast_sma_days", 50.0);
             let slow_days = days("slow_sma_days", 200.0);
-            let fast = insight_daily_sma(bars, fast_days)?;
-            let slow = insight_daily_sma(bars, slow_days)?;
+            let fast = features.sma(fast_days)?;
+            let slow = features.sma(slow_days)?;
             let passed = close > fast;
             Ok(InsightDailyEvaluation {
                 primary_rule: format!("Own {fast_days}-day SMA"),
@@ -542,7 +646,7 @@ fn insight_evaluate_daily(
             let parameters = insight_profile_parameters(profiles, "BTC-USDT", strategy);
             let selection = insight_risk_adjusted_monthly_selection(candles, profiles, now)?;
             let trend_days = insight_parameter(&parameters, "trend_sma_days", 100.0).round().max(2.0) as usize;
-            let own_sma = insight_daily_sma(bars, trend_days)?;
+            let own_sma = features.sma(trend_days)?;
             let candidate = selection.candidate.as_ref();
             let own_candidate = selection.ranked_candidates.iter().find(|item| item.symbol == symbol);
             let active = candidate.is_some_and(|selected| selected.symbol == symbol);
@@ -572,11 +676,12 @@ fn insight_evaluate_daily(
                         return None;
                     }
                     let asset_close = history.last()?.close;
-                    if asset_close <= insight_daily_sma(history, trend_days).ok()? {
+                    let candidate_features = InsightDailyFeatureSnapshot::new(candidate_pair, history);
+                    if asset_close <= candidate_features.sma(trend_days).ok()? {
                         return None;
                     }
                     let reference = history[history.len() - rotation_days - 1].close;
-                    let return_value = asset_close / reference - 1.0;
+                    let return_value = candidate_features.momentum(rotation_days)?;
                     if !reference.is_finite() || reference <= 0.0
                         || !return_value.is_finite()
                         || return_value > MAX_RELATIVE_STRENGTH_RETURN
@@ -594,7 +699,7 @@ fn insight_evaluate_daily(
                 .get(bars.len().saturating_sub(rotation_days + 1))
                 .ok_or_else(|| anyhow::anyhow!("Not enough candles for rotation lookback"))?
                 .close;
-            let trend = insight_daily_sma(bars, trend_days)?;
+            let trend = features.sma(trend_days)?;
             let passed = leader == Some(symbol);
             Ok(InsightDailyEvaluation {
                 primary_rule: format!("{rotation_days}-day return vs eligible assets"),
@@ -611,7 +716,7 @@ fn insight_evaluate_daily(
             let trend_days = days("trend_sma_days", 200.0);
             let rsi_days = days("rsi_period_days", 2.0);
             let entry_max = insight_parameter(params, "rsi_entry_max", 10.0);
-            let trend = insight_daily_sma(bars, trend_days)?;
+            let trend = features.sma(trend_days)?;
             let rsi = insight_rsi(bars, rsi_days);
             // The maximum hold window belongs to exits, not delayed entries after RSI rebounds.
             let entry_passed = rsi <= entry_max;
@@ -1843,6 +1948,9 @@ mod daily_strategy_metric_tests {
                             close_time_ms: index * day_ms,
                             high: 1.0,
                             close: 1.0,
+                            source_record_identity: None,
+                            revision_of: None,
+                            available_at_ms: None,
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -1898,6 +2006,9 @@ mod daily_strategy_metric_tests {
                 close_time_ms: 1,
                 high: 1.0,
                 close: 1.0,
+                source_record_identity: None,
+                revision_of: None,
+                available_at_ms: None,
             }; 201]))
             .collect::<BTreeMap<_, _>>();
         candles.get_mut("ADAUSDT").unwrap()[200].close = 0.5;
@@ -1935,7 +2046,14 @@ mod donchian_20_btc200_tests {
     use super::*;
 
     fn bar(high: f64, close: f64) -> InsightDailyBar {
-        InsightDailyBar { close_time_ms: 0, high, close }
+        InsightDailyBar {
+            close_time_ms: 0,
+            high,
+            close,
+            source_record_identity: None,
+            revision_of: None,
+            available_at_ms: None,
+        }
     }
 
     #[test]
@@ -2128,7 +2246,14 @@ mod risk_adjusted_monthly_momentum_tests {
     use super::*;
 
     fn bar(close_time_ms: u64, close: f64) -> InsightDailyBar {
-        InsightDailyBar { close_time_ms, high: close, close }
+        InsightDailyBar {
+            close_time_ms,
+            high: close,
+            close,
+            source_record_identity: None,
+            revision_of: None,
+            available_at_ms: None,
+        }
     }
 
     fn trending_candles(anchor_ms: u64) -> BTreeMap<String, Vec<InsightDailyBar>> {
@@ -2164,11 +2289,69 @@ mod risk_adjusted_monthly_momentum_tests {
     #[test]
     fn realized_volatility_requires_non_constant_returns() {
         let flat = (0..61).map(|index| bar(index, 100.0)).collect::<Vec<_>>();
-        assert_eq!(insight_realized_daily_volatility(&flat, 60), None);
+        assert_eq!(
+            InsightDailyFeatureSnapshot::new("", &flat).realized_daily_volatility(60),
+            None
+        );
         let varying = (0..61).map(|index| {
             bar(index, if index % 2 == 0 { 100.0 } else { 101.0 })
         }).collect::<Vec<_>>();
-        assert!(insight_realized_daily_volatility(&varying, 60).unwrap() > 0.0);
+        assert!(
+            InsightDailyFeatureSnapshot::new("", &varying)
+                .realized_daily_volatility(60)
+                .unwrap()
+                > 0.0
+        );
+    }
+
+    #[test]
+    fn versioned_snapshot_matches_feature_formulas_and_memoizes_windows() {
+        let bars = [10.0, 11.0, 12.0, 13.0, 16.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, close)| bar(index as u64, close))
+            .collect::<Vec<_>>();
+        let snapshot = InsightDailyFeatureSnapshot::new("ETHUSDT", &bars);
+
+        assert_eq!(snapshot.version, DAILY_FEATURE_SNAPSHOT_VERSION);
+        assert_eq!(snapshot._symbol, "ETHUSDT");
+        assert_eq!(snapshot.as_of_close_time_ms, Some(4));
+        assert!((snapshot.sma(3).unwrap() - (12.0 + 13.0 + 16.0) / 3.0).abs() < 1e-12);
+        assert!((snapshot.momentum(2).unwrap() - (16.0 / 12.0 - 1.0)).abs() < 1e-12);
+
+        let returns = [13.0 / 12.0 - 1.0, 16.0 / 13.0 - 1.0];
+        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+        let expected_volatility = (((returns[0] - mean).powi(2) + (returns[1] - mean).powi(2))
+            / (returns.len() - 1) as f64)
+            .sqrt();
+        assert!(
+            (snapshot.realized_daily_volatility(2).unwrap() - expected_volatility).abs() < 1e-12
+        );
+        let _ = snapshot.sma(3).unwrap();
+        let _ = snapshot.momentum(2).unwrap();
+        let _ = snapshot.realized_daily_volatility(2).unwrap();
+        assert_eq!(snapshot.sma_by_days.borrow().len(), 1);
+        assert_eq!(snapshot.momentum_by_days.borrow().len(), 1);
+        assert_eq!(snapshot.volatility_by_days.borrow().len(), 1);
+    }
+
+    #[test]
+    fn snapshot_as_of_cutoff_excludes_later_candles_and_reports_missing_provenance() {
+        let bars = [10.0, 11.0, 12.0, 13.0, 1_000.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, close)| bar(index as u64, close))
+            .collect::<Vec<_>>();
+        let snapshot = InsightDailyFeatureSnapshot::new("ETHUSDT", &bars[..4]);
+
+        assert_eq!(snapshot.as_of_close_time_ms, Some(3));
+        assert_eq!(snapshot.sma(2).unwrap(), 12.5);
+        assert!((snapshot.momentum(2).unwrap() - (13.0 / 11.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(snapshot.provenance.candle_count, 4);
+        assert_eq!(snapshot.provenance.source_identity_count, 0);
+        assert_eq!(snapshot.provenance.revision_link_count, 0);
+        assert_eq!(snapshot.provenance.availability_time_count, 0);
+        assert_eq!(snapshot.provenance.latest_available_at_ms, None);
     }
 
     #[test]

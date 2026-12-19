@@ -540,8 +540,16 @@ export function parseAuditQueueLossWatermark(
   };
 }
 
+export type AutoTraderLearningControlChange = {
+  learningEnabled?: boolean;
+  observationOnly?: boolean;
+  promotionApprovalMode?: 'manual' | 'automatic';
+};
+
 export type AutoTraderState = {
   enabled: boolean;
+  entriesPaused: boolean | null;
+  learningControlAvailable: boolean;
   learningEnabled: boolean;
   learningObservationOnly: boolean;
   promotionApprovalMode: 'manual' | 'automatic';
@@ -644,6 +652,7 @@ export type AutoTraderState = {
 
 type TraderStatus = {
   enabled: boolean;
+  entries_paused?: boolean;
   learning_enabled?: boolean;
   learning_observation_only?: boolean;
   promotion_approval_mode?: 'manual' | 'automatic';
@@ -713,6 +722,30 @@ type WorkerDecisionStatus = Pick<
   | 'entry_diagnostic_history'
   | 'entry_diagnostic_history_retention'
 >;
+
+export function projectAutoTraderControlState(
+  status: Pick<TraderStatus, 'enabled' | 'entries_paused'>,
+): Pick<AutoTraderState, 'enabled' | 'entriesPaused'> {
+  return {
+    enabled: status.enabled,
+    entriesPaused:
+      typeof status.entries_paused === 'boolean' ? status.entries_paused : null,
+  };
+}
+
+export function hasCompleteLearningControlState(
+  status: Pick<
+    TraderStatus,
+    'learning_enabled' | 'learning_observation_only' | 'promotion_approval_mode'
+  >,
+): boolean {
+  return (
+    typeof status.learning_enabled === 'boolean' &&
+    typeof status.learning_observation_only === 'boolean' &&
+    (status.promotion_approval_mode === 'manual' ||
+      status.promotion_approval_mode === 'automatic')
+  );
+}
 
 /** Project the lightweight status poll into the diagnostic state it owns. */
 export function projectWorkerDecisionStatus(
@@ -825,6 +858,8 @@ export function hasCompleteActivityClosedOutcomeCounts(
 export class AutoTraderModel {
   readonly state$ = new BehaviorSubject<AutoTraderState>({
     enabled: false,
+    entriesPaused: null,
+    learningControlAvailable: false,
     learningEnabled: false,
     learningObservationOnly: true,
     promotionApprovalMode: 'manual',
@@ -1270,7 +1305,8 @@ export class AutoTraderModel {
       ).length;
       this.state$.next({
         ...this.state$.value,
-        enabled: status.enabled,
+        ...projectAutoTraderControlState(status),
+        learningControlAvailable: hasCompleteLearningControlState(status),
         learningEnabled: status.learning_enabled ?? false,
         learningObservationOnly: status.learning_observation_only ?? true,
         promotionApprovalMode: status.promotion_approval_mode ?? 'manual',
@@ -1694,6 +1730,29 @@ export class AutoTraderModel {
         ...this.state$.value,
         busy: false,
         error: 'Could not change Auto Trader state.',
+      });
+    }
+  }
+
+  async setEntriesPaused(paused: boolean) {
+    this.state$.next({ ...this.state$.value, busy: true, error: undefined });
+    try {
+      const response = await autoTraderFetch(
+        '/positions/auto-trader/entry-pause',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ paused }),
+        },
+      );
+      if (!response.ok) throw new Error();
+      await this.refresh();
+      this.state$.next({ ...this.state$.value, busy: false });
+    } catch {
+      this.state$.next({
+        ...this.state$.value,
+        busy: false,
+        error: 'Could not change AutoTrader entry-pause state.',
       });
     }
   }

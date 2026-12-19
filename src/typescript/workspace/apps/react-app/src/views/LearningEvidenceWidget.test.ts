@@ -9,7 +9,10 @@ import {
   type EvidenceRequestsResponse,
 } from '../models/AutoTraderLearningWidgetModel';
 import type { LearningSummary } from '../models/AutoTraderOutcomesModel';
-import { projectLearningEvidenceWidget } from '../models/LearningEvidenceWidgetModel';
+import {
+  LearningEvidenceWidgetModel,
+  projectLearningEvidenceWidget,
+} from '../models/LearningEvidenceWidgetModel';
 
 let viteServer: ViteDevServer;
 let LearningEvidenceView: typeof import('./LearningEvidenceWidget').LearningEvidenceView;
@@ -247,7 +250,7 @@ describe('LearningEvidenceView', () => {
     assert.doesNotMatch(markup, /<svg/);
   });
 
-  it('renders authoritative request state totals alongside bounded details', () => {
+  it('keeps legacy activity requests out of the compact Learning widget', () => {
     const view = populatedEvidenceView();
     view.requestTotal = 105;
     view.omittedRequests = 104;
@@ -258,11 +261,11 @@ describe('LearningEvidenceView', () => {
     const html = renderToStaticMarkup(
       createElement(LearningEvidenceView, { view, tab: 'activity' }),
     );
-    assert.match(html, /105 total · 104 omitted/);
-    assert.match(html, /Queued/);
-    assert.match(html, />104</);
-    assert.match(html, /Dispatched; worker completion not reported/);
-    assert.match(html, />1</);
+    assert.match(html, /Evidence requests[\s\S]*?105/);
+    assert.match(html, /Omitted requests[\s\S]*?104/);
+    assert.match(html, /Evidence coverage by profile/);
+    assert.doesNotMatch(html, /Learning request activity/);
+    assert.doesNotMatch(html, /Dispatched; worker completion not reported/);
   });
 
   it('renders duplicate identical coverage cohorts without React key collisions or dropping rows', () => {
@@ -313,7 +316,7 @@ describe('LearningEvidenceView', () => {
     assert.doesNotMatch(promotionMarkup, /Actual promotion count: 0/);
   });
 
-  it('separates evidence, activity, history and unavailable promotion views', () => {
+  it('keeps Learning compact to evidence and promotion states', () => {
     const view = populatedEvidenceView();
     assert.equal(view.profilesMonitored, 2);
     assert.equal(view.strategiesMonitored, 1);
@@ -337,21 +340,18 @@ describe('LearningEvidenceView', () => {
     const promotionMarkup = renderToStaticMarkup(
       createElement(LearningEvidenceView, { view, tab: 'promotion' }),
     );
-    assert.match(activityMarkup, /Completed; evidence acceptance is separate/);
+    assert.match(activityMarkup, /Evidence coverage by profile/);
+    assert.doesNotMatch(
+      activityMarkup,
+      /Completed; evidence acceptance is separate/,
+    );
     assert.match(evidenceMarkup, /Raw N/);
     assert.match(evidenceMarkup, /Effective N/);
     assert.match(evidenceMarkup, /Profile-linked trade samples[\s\S]*?3/);
     assert.match(evidenceMarkup, /Reported coverage gap rows[\s\S]*?1/);
-    assert.match(evidenceMarkup, /Strict ready[\s\S]*?Unavailable/);
-    assert.match(evidenceMarkup, /Effective gain \/ 24h[\s\S]*?Unavailable/);
-    assert.match(historyMarkup, /Reported outcomes/);
-    assert.match(historyMarkup, /12/);
-    assert.match(
-      historyMarkup,
-      /aria-label="Profile-linked actual trade outcome summaries"/i,
-    );
-    assert.match(historyMarkup, /not accepted independent gain/);
-    assert.doesNotMatch(historyMarkup, /99 Scout outcomes/);
+    assert.doesNotMatch(evidenceMarkup, /Strict ready/);
+    assert.doesNotMatch(evidenceMarkup, /Effective gain \/ 24h/);
+    assert.match(historyMarkup, /Evidence coverage by profile/);
     assert.match(promotionMarkup, /Promotion status unavailable/);
   });
 
@@ -369,5 +369,55 @@ describe('LearningEvidenceView', () => {
       html,
       /data-tone="positive"><dt[^>]*>Reported coverage gap rows/,
     );
+  });
+
+  it('does not display fallback Learning control defaults as backend state', () => {
+    const view = emptyEvidenceView();
+    const controlState = new AutoTraderModel().state$.value;
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, {
+        view,
+        controlState,
+      }),
+    );
+    assert.match(html, /Learning control state unavailable/);
+    assert.match(html, /No default state is inferred/);
+    assert.doesNotMatch(html, /Backend-reported Learning[\s\S]*?Disabled/);
+    assert.doesNotMatch(html, /Enable Learning/);
+  });
+
+  it('shows only complete backend Learning controls and model-owned confirmation state', () => {
+    const view = emptyEvidenceView();
+    const widgetModel = new LearningEvidenceWidgetModel();
+    const widgetState = {
+      ...widgetModel.state$.value,
+      pendingControlChange: { observationOnly: false },
+    };
+    const controlState = {
+      ...new AutoTraderModel().state$.value,
+      learningControlAvailable: true,
+      learningEnabled: true,
+      learningObservationOnly: true,
+      promotionApprovalMode: 'automatic' as const,
+      loading: false,
+    };
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, {
+        view,
+        state: widgetState,
+        controlState,
+        onSetPendingControlChange: () => undefined,
+      }),
+    );
+    assert.match(html, /Backend-reported Learning[\s\S]*?Enabled/);
+    assert.match(html, /Policy application[\s\S]*?Observation only/);
+    assert.match(
+      html,
+      /Promotion approval[\s\S]*?Automatic · backend-reported/,
+    );
+    assert.match(html, /requested, acknowledged,[\s\S]*?effective transitions/);
+    assert.match(html, /Disable Learning/);
+    assert.match(html, /current automatic promotion approval remains enabled/i);
+    assert.doesNotMatch(html, /Enable automatic promotion/);
   });
 });

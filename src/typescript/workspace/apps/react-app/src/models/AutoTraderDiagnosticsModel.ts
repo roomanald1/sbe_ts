@@ -1070,6 +1070,12 @@ export type StrategyRejectionAuditRecord = {
   entryGate: Record<string, unknown> | null;
 };
 
+export type StrategyRejectionAuditTab =
+  | 'checks'
+  | 'timeline'
+  | 'market'
+  | 'evidence';
+
 export type StrategyRejectionAuditState = {
   status: 'loading' | 'available' | 'stale' | 'unavailable';
   records: StrategyRejectionAuditRecord[];
@@ -1435,6 +1441,7 @@ export type AutoTraderDiagnosticsState = AutoTraderState & {
   strategyRejectionAuditExpanded: boolean;
   strategyRejectionAuditVisibleLimit: number;
   selectedStrategyRejectionAuditRecord: StrategyRejectionAuditRecord | null;
+  strategyRejectionAuditTab: StrategyRejectionAuditTab;
   scoutDecisionFunnel: ScoutDecisionFunnelState;
   persistedAutoTraderFunnel: PersistedAutoTraderFunnelState;
   learningEvidenceGains: LearningEvidenceGainState;
@@ -1939,6 +1946,7 @@ export class AutoTraderDiagnosticsModel {
   private strategyRejectionAuditVisibleLimit =
     STRATEGY_REJECTION_AUDIT_PAGE_SIZE;
   private selectedStrategyRejectionAuditRecordKey: string | null = null;
+  private strategyRejectionAuditTab: StrategyRejectionAuditTab = 'checks';
   private funnelView = { ...initialDecisionFunnelViewState };
   private scoutDecisionFunnel: ScoutDecisionFunnelState = {
     status: 'unavailable',
@@ -2256,6 +2264,7 @@ export class AutoTraderDiagnosticsModel {
   closeStrategyRejectionAudit() {
     this.strategyRejectionAuditExpanded = false;
     this.selectedStrategyRejectionAuditRecordKey = null;
+    this.strategyRejectionAuditTab = 'checks';
     this.state$.next(
       this.project(this.source.state$.value, this.scoutSource.state$.value),
     );
@@ -2273,10 +2282,20 @@ export class AutoTraderDiagnosticsModel {
   }
 
   selectStrategyRejectionAuditRecord(recordKey: string) {
+    if (this.selectedStrategyRejectionAuditRecordKey !== recordKey)
+      this.strategyRejectionAuditTab = 'checks';
     this.selectedStrategyRejectionAuditRecordKey =
       this.selectedStrategyRejectionAuditRecordKey === recordKey
         ? null
         : recordKey;
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  setStrategyRejectionAuditTab(tab: StrategyRejectionAuditTab) {
+    if (tab === this.strategyRejectionAuditTab) return;
+    this.strategyRejectionAuditTab = tab;
     this.state$.next(
       this.project(this.source.state$.value, this.scoutSource.state$.value),
     );
@@ -2643,6 +2662,7 @@ export class AutoTraderDiagnosticsModel {
           (record) =>
             record.recordKey === this.selectedStrategyRejectionAuditRecordKey,
         ) ?? null,
+      strategyRejectionAuditTab: this.strategyRejectionAuditTab,
       scoutDecisionFunnel: this.scoutDecisionFunnel,
       persistedAutoTraderFunnel: this.persistedAutoTraderFunnel,
       learningEvidenceGains: this.learningEvidenceGains,
