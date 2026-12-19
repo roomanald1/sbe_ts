@@ -7,7 +7,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1687
+        "line": 3182
       }
     ],
     "financially_verified": false,
@@ -21,7 +21,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1678
+        "line": 3177
       }
     ],
     "financially_verified": false,
@@ -35,7 +35,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1645
+        "line": 3160
       }
     ],
     "financially_verified": false,
@@ -49,7 +49,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1679
+        "line": 3178
       }
     ],
     "financially_verified": false,
@@ -63,15 +63,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1622
+        "line": 3133
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 563
+        "line": 633
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 590
+        "line": 660
       }
     ],
     "financially_verified": false,
@@ -85,27 +85,27 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1665
+        "line": 3176
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 365
+        "line": 419
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 405
+        "line": 459
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 426
+        "line": 480
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 567
+        "line": 637
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 594
+        "line": 664
       }
     ],
     "financially_verified": false,
@@ -119,15 +119,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1627
+        "line": 3142
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 575
+        "line": 645
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 602
+        "line": 672
       }
     ],
     "financially_verified": false,
@@ -137,39 +137,11 @@
     "service": "autotrader",
     "port": 11005,
     "method": "GET",
-    "route": "/positions/auto-trader/dated-carry/path",
+    "route": "/positions/auto-trader/learning-control",
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1670
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "autotrader",
-    "port": 11005,
-    "method": "GET",
-    "route": "/positions/auto-trader/learning-summary",
-    "sources": [
-      {
-        "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1683
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "autotrader",
-    "port": 11005,
-    "method": "GET",
-    "route": "/positions/auto-trader/missed-opportunity-bands",
-    "sources": [
-      {
-        "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1657
+        "line": 3138
       }
     ],
     "financially_verified": false,
@@ -183,15 +155,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1633
+        "line": 3148
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 571
+        "line": 641
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 598
+        "line": 668
       }
     ],
     "financially_verified": false,
@@ -205,7 +177,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1641
+        "line": 3156
       }
     ],
     "financially_verified": false,
@@ -219,21 +191,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1637
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "autotrader",
-    "port": 11005,
-    "method": "GET",
-    "route": "/positions/auto-trader/trade-price-path",
-    "sources": [
-      {
-        "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1666
+        "line": 3152
       }
     ],
     "financially_verified": false,
@@ -247,21 +205,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 167
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/auto-trader-audit",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 105
+        "line": 68
       }
     ],
     "financially_verified": false,
@@ -275,7 +219,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 38
+        "line": 35
       }
     ],
     "financially_verified": false,
@@ -286,81 +230,11 @@
     "service": "insights",
     "port": 11004,
     "method": "GET",
-    "route": "/signals/auto-trader-decision-quality",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 41
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/auto-trader-execution-audit",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 86
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/auto-trader-execution-quality",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 46
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/auto-trader-funnel",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 51
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/auto-trader-funnel-details",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 62
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
     "route": "/signals/book-snapshots",
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 137
+        "line": 38
       }
     ],
     "financially_verified": false,
@@ -374,7 +248,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 157
+        "line": 58
       }
     ],
     "financially_verified": false,
@@ -388,7 +262,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 147
+        "line": 48
       }
     ],
     "financially_verified": false,

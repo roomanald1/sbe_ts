@@ -10,8 +10,7 @@ import {
 import { classifyExecutionOutcome } from './AutoTraderExecutionQualityModel';
 import type { ExecutionOutcome } from './AutoTraderExecutionQualityModel';
 import type { LatestEntryDiagnostic } from './AutoTraderModel';
-import { autoTraderRpc } from '../auto_trader_rsocket';
-import { learningRpc, scoutWorkerRpc } from '../learning_rsocket';
+import { uiReadRpc } from '../ui_read_api';
 import {
   autoTraderScoutModel,
   type AutoTraderScoutModel,
@@ -378,6 +377,7 @@ export type LearningEvidenceGainRecord = {
 
 export type LearningEvidenceGainWindow = {
   asOfMs: number;
+  latestPersistedEventAtMs: number | null;
   recordCount: number;
   complete: boolean;
   coverageStatus: 'complete' | 'retention_overflowed';
@@ -441,6 +441,8 @@ export function parseLearningEvidenceGainWindow(
   const overflowed = row?.retention_overflowed;
   const status = row?.retained_window_summary_status;
   const scope = row?.retained_window_summary_scope;
+  const provenance = funnelRecord(row?.provenance);
+  const latestPersistedEventAtMs = provenance?.latestPersistedWindowEventAtMs;
   const summary = parseLearningEvidenceGainSummary(
     row?.retained_window_summary,
   );
@@ -448,6 +450,9 @@ export function parseLearningEvidenceGainWindow(
     !row ||
     row.schema_version !== 1 ||
     !funnelSafeNumber(row.as_of_ms) ||
+    !funnelFiniteNumberOrNull(latestPersistedEventAtMs) ||
+    (typeof latestPersistedEventAtMs === 'number' &&
+      !funnelSafeNumber(latestPersistedEventAtMs)) ||
     !funnelSafeNumber(row.summary_record_count) ||
     !funnelSafeNumber(row.total_count) ||
     !funnelSafeNumber(row.returned_count) ||
@@ -549,6 +554,7 @@ export function parseLearningEvidenceGainWindow(
   if (recentRecords.length !== row.records.length) return null;
   return {
     asOfMs: row.as_of_ms,
+    latestPersistedEventAtMs,
     recordCount: row.summary_record_count,
     complete,
     coverageStatus: status,
@@ -580,6 +586,8 @@ export function parsePersistedDecisionAuditLossWatermarkPage(
   nowMs: number,
 ): PersistedDecisionAuditLossWatermarkSnapshot | null {
   const page = funnelRecord(value);
+  if (page?.sourceStatus !== undefined && page.sourceStatus !== 'available')
+    return null;
   const items = page?.items;
   if (!Array.isArray(items)) return null;
   const row = funnelRecord(items[0]);
@@ -611,6 +619,7 @@ export function parsePersistedAutoTraderFunnelSnapshot(
   const row = funnelRecord(value);
   if (
     !row ||
+    (row.sourceStatus !== undefined && row.sourceStatus !== 'available') ||
     row.schemaVersion !== 2 ||
     row.source !== 'auto_trader.audit' ||
     !funnelSafeNumber(row.asOfMs) ||
@@ -673,8 +682,8 @@ export function parsePersistedAutoTraderFunnelSnapshot(
     });
   }
   if (
-    windows.length !== 3 ||
-    new Set(windows.map(({ window }) => window)).size !== 3
+    windows.length === 0 ||
+    new Set(windows.map(({ window }) => window)).size !== windows.length
   )
     return null;
   let routineDiagnostics: RoutineDiagnosticWindow[] | null = null;
@@ -1086,6 +1095,11 @@ export function parseStrategyRejectionAuditRecords(
   value: unknown,
 ): { records: StrategyRejectionAuditRecord[]; capped: boolean } | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  if (
+    (value as { sourceStatus?: unknown }).sourceStatus !== undefined &&
+    (value as { sourceStatus?: unknown }).sourceStatus !== 'available'
+  )
     return null;
   const items = (value as { items?: unknown }).items;
   if (!Array.isArray(items)) return null;
@@ -1960,6 +1974,7 @@ export class AutoTraderDiagnosticsModel {
   };
   private persistedFunnelRequestId = 0;
   private persistedFunnelInFlight = false;
+  private persistedFunnelRefreshPending = false;
   private persistedFunnelRunning = false;
   private persistedFunnelTimer?: ReturnType<typeof setInterval>;
   private persistedDecisionAuditLossWatermark: PersistedDecisionAuditLossWatermarkState =
@@ -1998,21 +2013,16 @@ export class AutoTraderDiagnosticsModel {
     cancelInterval: IntervalCanceller = (timer) => clearInterval(timer),
     scoutSource: ScoutSource = autoTraderScoutModel,
     fetchStrategyRejectionAudit: () => Promise<Response> = () =>
-      autoTraderRpc(
-        'GET',
-        `/positions/auto-trader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`,
+      uiReadRpc(
+        `/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`,
       ),
     fetchScoutDecisionFunnel: (path: string) => Promise<Response> = (path) =>
-      scoutWorkerRpc('GET', path),
-    fetchPersistedFunnelSummary: () => Promise<Response> = () =>
-      autoTraderRpc('GET', '/positions/auto-trader/funnel'),
+      uiReadRpc(`/scout${path}`, 20_000),
+    fetchPersistedFunnelSummary?: () => Promise<Response>,
     fetchLearningEvidenceGains: (path: string) => Promise<Response> = (path) =>
-      learningRpc('GET', path),
+      uiReadRpc(path),
     fetchPersistedDecisionAuditLossWatermark: () => Promise<Response> = () =>
-      autoTraderRpc(
-        'GET',
-        '/positions/auto-trader/audit?stage=decision_queue_loss_watermark&limit=1',
-      ),
+      uiReadRpc('/autotrader/audit?stage=decision_queue_loss_watermark&limit=1'),
   ) {
     this.source = source;
     this.now = now;
@@ -2021,7 +2031,12 @@ export class AutoTraderDiagnosticsModel {
     this.scoutSource = scoutSource;
     this.fetchStrategyRejectionAudit = fetchStrategyRejectionAudit;
     this.fetchScoutDecisionFunnel = fetchScoutDecisionFunnel;
-    this.fetchPersistedFunnelSummary = fetchPersistedFunnelSummary;
+    this.fetchPersistedFunnelSummary =
+      fetchPersistedFunnelSummary ??
+      (() =>
+        uiReadRpc(
+          `/autotrader/funnel?window=${encodeURIComponent(this.funnelView.timeRange)}`,
+        ));
     this.fetchLearningEvidenceGains = fetchLearningEvidenceGains;
     this.fetchPersistedDecisionAuditLossWatermark =
       fetchPersistedDecisionAuditLossWatermark;
@@ -2073,7 +2088,7 @@ export class AutoTraderDiagnosticsModel {
         this.funnelView.sourceMode === 'auto_trader' &&
         this.funnelView.timeRange !== 'latest'
       )
-        void this.refreshPersistedFunnelSummary();
+        void this.refreshPersistedFunnelSummary(true);
     }, 30_000);
     this.persistedDecisionAuditLossWatermarkTimer = this.scheduleInterval(
       () => void this.refreshPersistedDecisionAuditLossWatermark(),
@@ -2102,6 +2117,7 @@ export class AutoTraderDiagnosticsModel {
     this.scoutFunnelRequestId++;
     this.persistedFunnelRunning = false;
     this.persistedFunnelInFlight = false;
+    this.persistedFunnelRefreshPending = false;
     this.persistedFunnelRequestId++;
     this.persistedDecisionAuditLossWatermarkRunning = false;
     this.persistedDecisionAuditLossWatermarkInFlight = false;
@@ -2422,7 +2438,7 @@ export class AutoTraderDiagnosticsModel {
       // The retained-window summary is cursor independent. Keep recent detail
       // bounded, and never substitute the page summary for the retained one.
       const response = await this.fetchLearningEvidenceGains(
-        '/evidence-gains?limit=25',
+        '/learning/evidence-gains?limit=25',
       );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = parseLearningEvidenceGainWindow(await response.json());
@@ -2461,8 +2477,12 @@ export class AutoTraderDiagnosticsModel {
     }
   }
 
-  private async refreshPersistedFunnelSummary() {
-    if (!this.persistedFunnelRunning || this.persistedFunnelInFlight) return;
+  private async refreshPersistedFunnelSummary(skipWhenInFlight = false) {
+    if (!this.persistedFunnelRunning) return;
+    if (this.persistedFunnelInFlight) {
+      if (!skipWhenInFlight) this.persistedFunnelRefreshPending = true;
+      return;
+    }
     const requestId = ++this.persistedFunnelRequestId;
     this.persistedFunnelInFlight = true;
     const previous = this.persistedAutoTraderFunnel;
@@ -2512,6 +2532,10 @@ export class AutoTraderDiagnosticsModel {
         this.state$.next(
           this.project(this.source.state$.value, this.scoutSource.state$.value),
         );
+        if (this.persistedFunnelRefreshPending && this.persistedFunnelRunning) {
+          this.persistedFunnelRefreshPending = false;
+          void this.refreshPersistedFunnelSummary();
+        }
       }
     }
   }

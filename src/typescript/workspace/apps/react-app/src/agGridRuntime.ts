@@ -1,4 +1,5 @@
 import {
+  CellStyleModule,
   ClientSideRowModelApiModule,
   ColumnApiModule,
   ModuleRegistry,
@@ -10,6 +11,7 @@ import {
 } from 'ag-grid-community';
 
 ModuleRegistry.registerModules([
+  CellStyleModule,
   ClientSideRowModelApiModule,
   ColumnApiModule,
   NumberFilterModule,

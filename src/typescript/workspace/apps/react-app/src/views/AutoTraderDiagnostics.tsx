@@ -826,6 +826,10 @@ function LearningEvidenceGainPanel({
             {' · '}
             {count(data.recordCount)} matching retained records · as of{' '}
             {new Date(data.asOfMs).toLocaleString()}
+            {' · '}latest persisted Learning event{' '}
+            {data.latestPersistedEventAtMs === null
+              ? 'none recorded'
+              : new Date(data.latestPersistedEventAtMs).toLocaleString()}
             {state.error ? ` · refresh failed: ${state.error}` : ''}
           </p>
           <OperatorMetricStrip
@@ -1182,10 +1186,26 @@ function PersistedAutoTraderFunnelContent({
   state,
   windowName,
   onRefresh,
+  strategyRejectionAudit,
+  strategyRejectionAuditExpanded = false,
+  strategyRejectionAuditVisibleLimit = STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
+  selectedStrategyRejectionAuditRecord = null,
+  onToggleStrategyRejectionAudit,
+  onLoadMoreStrategyRejectionAudit,
+  onSelectStrategyRejectionAuditRecord,
+  onCloseStrategyRejectionAudit,
 }: {
   state: PersistedAutoTraderFunnelState;
   windowName: PersistedFunnelWindowName;
   onRefresh: () => void;
+  strategyRejectionAudit?: StrategyRejectionAuditState;
+  strategyRejectionAuditExpanded?: boolean;
+  strategyRejectionAuditVisibleLimit?: number;
+  selectedStrategyRejectionAuditRecord?: StrategyRejectionAuditRecord | null;
+  onToggleStrategyRejectionAudit?: () => void;
+  onLoadMoreStrategyRejectionAudit?: () => void;
+  onSelectStrategyRejectionAuditRecord?: (recordKey: string) => void;
+  onCloseStrategyRejectionAudit?: () => void;
 }) {
   const [routineDetailsOpen, setRoutineDetailsOpen] = useState(false);
   const window = state.data?.windows.find((row) => row.window === windowName);
@@ -1464,6 +1484,16 @@ function PersistedAutoTraderFunnelContent({
               </p>
             ) : null}
           </details>
+          <StrategyRejectionAuditPanel
+            audit={strategyRejectionAudit}
+            expanded={strategyRejectionAuditExpanded}
+            visibleLimit={strategyRejectionAuditVisibleLimit}
+            selectedRecord={selectedStrategyRejectionAuditRecord}
+            onToggle={onToggleStrategyRejectionAudit}
+            onLoadMore={onLoadMoreStrategyRejectionAudit}
+            onSelectRecord={onSelectStrategyRejectionAuditRecord}
+            onClose={onCloseStrategyRejectionAudit}
+          />
         </>
       )}
       <button type="button" onClick={onRefresh}>
@@ -2498,6 +2528,26 @@ function DecisionFunnelPanelContent({
                 state={persistedAutoTraderFunnel}
                 windowName={timeRange as PersistedFunnelWindowName}
                 onRefresh={() => onRefreshPersistedAutoTraderFunnel?.()}
+                strategyRejectionAudit={strategyRejectionAudit}
+                strategyRejectionAuditExpanded={
+                  strategyRejectionAuditExpanded
+                }
+                strategyRejectionAuditVisibleLimit={
+                  strategyRejectionAuditVisibleLimit
+                }
+                selectedStrategyRejectionAuditRecord={
+                  selectedStrategyRejectionAuditRecord
+                }
+                onToggleStrategyRejectionAudit={
+                  onToggleStrategyRejectionAudit
+                }
+                onLoadMoreStrategyRejectionAudit={
+                  onLoadMoreStrategyRejectionAudit
+                }
+                onSelectStrategyRejectionAuditRecord={
+                  onSelectStrategyRejectionAuditRecord
+                }
+                onCloseStrategyRejectionAudit={onCloseStrategyRejectionAudit}
               />
             ) : (
               <>

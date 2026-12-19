@@ -62,7 +62,7 @@ mod live_worker;
 #[cfg(feature = "service")]
 mod scout_worker;
 #[cfg(feature = "service")]
-mod scouts;
+pub mod scouts;
 #[cfg(feature = "service")]
 mod worker_metrics;
 pub use input::{

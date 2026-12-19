@@ -1,5 +1,5 @@
 import { BehaviorSubject } from 'rxjs';
-import { scoutWorkerRpc } from '../learning_rsocket';
+import { uiReadRpc } from '../ui_read_api';
 
 export type AutoTraderScoutPosition = {
   decisionId: string;
@@ -368,10 +368,10 @@ export class AutoTraderScoutModel {
     let responseData: ScoutOutcomesResponse | undefined;
     try {
       const filters = this.state$.value;
-      const localDayStart = new Date();
-      localDayStart.setHours(0, 0, 0, 0);
       const query = new URLSearchParams({
-        since_ms: String(localDayStart.getTime()),
+        // This widget reports persisted Scout outcome history, not only today's
+        // rows. The API already bounds the returned page and worker fanout.
+        since_ms: '0',
         source: filters.source,
         status: filters.status,
         page: String(filters.page),
@@ -380,10 +380,7 @@ export class AutoTraderScoutModel {
         sort_by: filters.sortBy,
         sort_direction: filters.sortDirection,
       });
-      let response = await scoutWorkerRpc(
-        'GET',
-        '/outcomes?' + query.toString(),
-      );
+      let response = await uiReadRpc('/scout/outcomes?' + query.toString(), 20_000);
       let data = (await response.json()) as ScoutOutcomesResponse;
       responseData = data;
       const selectedSummary = data.summary?.[filters.source];
@@ -413,7 +410,7 @@ export class AutoTraderScoutModel {
         // changing the selected filter or expanding the page size.
         query.set('sort_by', 'status');
         query.set('sort_direction', 'desc');
-        response = await scoutWorkerRpc('GET', '/outcomes?' + query.toString());
+        response = await uiReadRpc('/scout/outcomes?' + query.toString(), 20_000);
         data = (await response.json()) as ScoutOutcomesResponse;
         responseData = data;
       }

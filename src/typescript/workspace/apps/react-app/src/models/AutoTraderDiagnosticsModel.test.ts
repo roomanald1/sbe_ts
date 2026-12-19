@@ -2,6 +2,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
 import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
+import { setUiReadRequesterForTests } from '../ui_read_api';
 import {
   setLearningRpcRequesterForTests,
   setScoutWorkerRpcRequesterForTests,
@@ -35,6 +36,7 @@ import {
 
 afterEach(() => {
   setAutoTraderRpcRequesterForTests();
+  setUiReadRequesterForTests();
   setLearningRpcRequesterForTests();
   setScoutWorkerRpcRequesterForTests();
 });
@@ -103,6 +105,9 @@ function evidenceGainsResponse(overrides: Record<string, unknown> = {}) {
   return {
     schema_version: 1,
     as_of_ms: 1_800_000_000_000,
+    provenance: {
+      latestPersistedWindowEventAtMs: 1_799_999_000_000,
+    },
     total_count: 1,
     returned_count: 1,
     omitted_count: 0,
@@ -676,12 +681,13 @@ describe('AutoTraderDiagnosticsModel', () => {
       parsePersistedAutoTraderFunnelSnapshot({ ...payload, schemaVersion: 1 }),
       null,
     );
-    assert.equal(
-      parsePersistedAutoTraderFunnelSnapshot({
-        ...payload,
-        windows: payload.windows.slice(0, 2),
-      }),
-      null,
+    const selectedWindow = parsePersistedAutoTraderFunnelSnapshot({
+      ...payload,
+      windows: [payload.windows[1]!],
+    });
+    assert.deepEqual(
+      selectedWindow?.windows.map((row) => row.window),
+      ['24h'],
     );
     assert.equal(
       parsePersistedAutoTraderFunnelSnapshot({
@@ -735,6 +741,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     const complete = parseLearningEvidenceGainWindow(evidenceGainsResponse());
     assert.ok(complete);
     assert.equal(complete.complete, true);
+    assert.equal(complete.latestPersistedEventAtMs, 1_799_999_000_000);
     assert.equal(complete.recordCount, 1);
     assert.equal(complete.summary.independentlyAcceptedGainRecords, 1);
     assert.match(complete.scope, /not all ScoutOutcome events/);
@@ -812,6 +819,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       }),
     );
     assert.equal(partial?.complete, false);
+    assert.equal(partial?.latestPersistedEventAtMs, 1_799_999_000_000);
     assert.equal(partial?.coverageStatus, 'retention_overflowed');
     assert.equal(
       parseLearningEvidenceGainWindow(
@@ -940,7 +948,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
     assert.equal(model.state$.value.learningEvidenceGains.data?.complete, true);
-    assert.deepEqual(requests, ['/evidence-gains?limit=25']);
+    assert.deepEqual(requests, ['/learning/evidence-gains?limit=25']);
 
     responseMode = 'overflow';
     await model.refreshLearningEvidenceGains();
@@ -1044,13 +1052,18 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('reads evidence-gain records through Learning RPC rather than Scout worker fanout', async () => {
+  it('reads evidence-gain records through UI Read Service rather than Learning or Scout RPC', async () => {
     const source = diagnosticsSourceFixture();
     const scoutSource = diagnosticsScoutSourceFixture();
     const learningRequests: string[] = [];
     const scoutWorkerRequests: string[] = [];
+    const uiReadRequests: string[] = [];
     setLearningRpcRequesterForTests(async (method, path) => {
       learningRequests.push(`${method} ${path}`);
+      return new Response(JSON.stringify(evidenceGainsResponse()));
+    });
+    setUiReadRequesterForTests(async (url) => {
+      uiReadRequests.push(url);
       return new Response(JSON.stringify(evidenceGainsResponse()));
     });
     setScoutWorkerRpcRequesterForTests(async (method, path) => {
@@ -1071,8 +1084,9 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
     model.start();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.deepEqual(learningRequests, ['GET /evidence-gains?limit=25']);
+    assert.deepEqual(learningRequests, []);
     assert.deepEqual(scoutWorkerRequests, []);
+    assert.deepEqual(uiReadRequests, ['/api/ui/v1/learning/evidence-gains?limit=25']);
     assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
     model.stop();
   });
@@ -1164,6 +1178,63 @@ describe('AutoTraderDiagnosticsModel', () => {
       model.state$.value.scoutDecisionFunnel.data?.byStrategy['scout-a']?.data
         ?.populations.learningAcceptedExcludedAndEffectiveGain.available,
       false,
+    );
+    model.stop();
+  });
+
+  it('routes the default Diagnostics Scout funnel reader through UI Read Service', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const requests: string[] = [];
+    setUiReadRequesterForTests(async (url) => {
+      requests.push(url);
+      const parsed = new URL(url, 'http://ui-read.test');
+      if (parsed.pathname === '/api/ui/v1/scout/decision-funnel') {
+        return new Response(
+          JSON.stringify(
+            scoutFunnelEnvelope(
+              scoutFunnelPayload({
+                window: parsed.searchParams.get('window') as
+                  | 'latest'
+                  | '1h'
+                  | '24h'
+                  | '7d',
+                groupBy: parsed.searchParams.get('group_by') as
+                  | 'symbol'
+                  | 'strategy'
+                  | 'pair',
+                detailSource: parsed.searchParams.get('detail_source') as
+                  | 'planner_candidates'
+                  | 'instances'
+                  | 'outcomes',
+                page: Number(parsed.searchParams.get('page')),
+              }),
+            ),
+          ),
+        );
+      }
+      return new Response('{}');
+    });
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => 1_800_000_000_000,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response('{"items":[]}'),
+      undefined,
+      async () => new Response('{}'),
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response('{}'),
+    );
+    model.start();
+    model.setFunnelSourceMode('scout');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.scoutDecisionFunnel.status, 'available');
+    assert.ok(
+      requests.some((url) =>
+        url.startsWith('/api/ui/v1/scout/decision-funnel?'),
+      ),
     );
     model.stop();
   });
@@ -1308,13 +1379,13 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('fetches the default canonical funnel from AutoTrader, not Insights', async () => {
+  it('fetches the default canonical funnel from the UI Read Service, not Insights', async () => {
     const source = diagnosticsSourceFixture();
     const scoutSource = diagnosticsScoutSourceFixture();
     const paths: string[] = [];
-    setAutoTraderRpcRequesterForTests(async (_method, path) => {
+    setUiReadRequesterForTests(async (path) => {
       paths.push(path);
-      if (path === '/positions/auto-trader/funnel')
+      if (path.startsWith('/api/ui/v1/autotrader/funnel?window='))
         return new Response(JSON.stringify(persistedFunnelPayload()));
       return new Response(JSON.stringify({ items: [] }));
     });
@@ -1333,7 +1404,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.start();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(model.state$.value.funnelView.timeRange, '24h');
-    assert.ok(paths.includes('/positions/auto-trader/funnel'));
+    assert.ok(paths.includes('/api/ui/v1/autotrader/funnel?window=24h'));
     assert.ok(paths.every((path) => !path.toLowerCase().includes('insights')));
     assert.equal(
       model.state$.value.persistedAutoTraderFunnel.status,
@@ -1429,7 +1500,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       () => {},
       scoutFixture.source,
       async () => {
-        fetchedUrl = `/positions/auto-trader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`;
+        fetchedUrl = `/api/ui/v1/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`;
         return new Response(
           JSON.stringify({
             items: [

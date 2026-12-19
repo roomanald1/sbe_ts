@@ -112,6 +112,18 @@ services:
     ports: ["11005:3005", "10009:10006"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3005"], interval: 15s, timeout: 3s, retries: 5 }
+  ui-read-service:
+    build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: ui_read_service, BIN: ui_read_service, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
+    deploy: { resources: { limits: { cpus: "${UI_READ_CPU_LIMIT:-0.50}", memory: "${UI_READ_MEMORY_LIMIT:-768M}" } } }
+    environment: { UI_READ_LISTEN_ADDR: 0.0.0.0:3011, AUTO_TRADER_STATE_FILE: /data/auto_trader_state.json, PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, LEARNING_STATE_FILE: /learning/learning_state.sqlite, SCOUT_READ_ROOT: /scout/workers }
+    # SQLite WAL read-only connections still need to create/use the WAL index
+    # sidecar when PM has checkpointed and no -shm file exists. The service
+    # opens every DB with SQLITE_OPEN_READ_ONLY + query_only; this rw mount is
+    # only for SQLite coordination sidecars, never database writes.
+    volumes: ["position-management-data:/data", "learning-data:/learning:ro", "strategy-x-state:/scout:ro"]
+    ports: ["11011:3011"]
+    restart: unless-stopped
+    healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3011"], interval: 15s, timeout: 3s, retries: 5 }
   news-sentiment:
     build: { context: ../src/rust/insights, dockerfile: scripts/Dockerfile.news-sentiment }
     deploy: { resources: { limits: { memory: "${NEWS_SENTIMENT_MEMORY_LIMIT:-512M}" } } }

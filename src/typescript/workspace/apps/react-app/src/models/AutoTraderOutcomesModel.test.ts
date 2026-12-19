@@ -778,11 +778,23 @@ describe('AutoTraderOutcomesModel', () => {
       rows: [],
       status: 'unavailable',
     });
-    assert.deepEqual(parseLearningSummary([]), { rows: [], status: 'empty' });
     assert.deepEqual(
-      parseLearningSummary([
-        { strategy: 'live-momentum', learning_samples: 2 },
-      ]),
+      parseLearningSummary({ status: 'empty', summaries: [] }),
+      { rows: [], status: 'empty' },
+    );
+    assert.deepEqual(
+      parseLearningSummary({
+        status: 'unavailable',
+        summaries: [],
+        reason: 'persisted_learned_profiles_field_unavailable',
+      }),
+      { rows: [], status: 'unavailable' },
+    );
+    assert.deepEqual(
+      parseLearningSummary({
+        status: 'available',
+        summaries: [{ strategy: 'live-momentum', learning_samples: 2 }],
+      }),
       {
         rows: [{ strategy: 'live-momentum', learning_samples: 2 }],
         status: 'available',

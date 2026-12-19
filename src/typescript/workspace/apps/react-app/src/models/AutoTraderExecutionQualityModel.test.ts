@@ -520,17 +520,25 @@ describe('AutoTraderExecutionQualityModel', () => {
   it('preserves last successful path data as stale on failure and clears the error on recovery', async () => {
     const fixture = sourceFixture();
     let fail = false;
+    const requestedPaths: string[] = [];
     const model = new AutoTraderExecutionQualityModel(
       fixture.source,
       async (path) => {
+        requestedPaths.push(path);
         if (fail) throw new Error('connection lost');
-        return path.includes('/history')
-          ? response(historyPayload)
+        return path.includes('/position-management/execution-paths')
+          ? response({
+              apiVersion: 'v1',
+              status: 'available',
+              execution_paths: [],
+              historyTruncated: false,
+            })
           : response(activePayload);
       },
     );
     model.start();
     await model.refresh();
+    assert.ok(requestedPaths.includes('/api/ui/v1/position-management/execution-paths'));
     assert.equal(model.state$.value.pathEvidenceStatus, 'available');
 
     fail = true;
