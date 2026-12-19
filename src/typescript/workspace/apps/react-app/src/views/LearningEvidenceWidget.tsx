@@ -162,6 +162,12 @@ export function LearningEvidenceView({
       className="learning-evidence-widget operator-panel"
       aria-label="Learning and evidence acquisition"
     >
+      <header className="learning-evidence-widget-heading">
+        <div>
+          <h2>Learning</h2>
+          <p>Runtime controls, evidence coverage and promotion readiness</p>
+        </div>
+      </header>
       <div className="learning-evidence-toolbar">
         <span
           className={

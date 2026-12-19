@@ -17,12 +17,8 @@ function controlUsd(value: string | number, loading: boolean): string {
 /** Primary summary contains account-wide limits, never per-position exits. */
 export function AutoTraderGlobalControlsSummary({
   state,
-  onViewLearnedPolicies,
-  learnedPoliciesOpen = false,
 }: {
   state: AutoTraderState;
-  onViewLearnedPolicies: () => void;
-  learnedPoliciesOpen?: boolean;
 }) {
   const controlsLeft = [
     {
@@ -80,29 +76,6 @@ export function AutoTraderGlobalControlsSummary({
       <section role="group" aria-label="Daily risk limits">
         <OperatorKeyValueList label="Daily risk limits" rows={controlsRight} />
       </section>
-      <section role="group" aria-label="Profile-owned exit parameters">
-        <OperatorKeyValueList
-          label="Profile-owned exit parameters"
-          rows={[
-            { label: 'Exit policy', value: 'Profile-owned' },
-            {
-              label: 'Parameter source',
-              value: (
-                <button
-                  type="button"
-                  aria-expanded={learnedPoliciesOpen}
-                  aria-controls="autotrader-exit-policies"
-                  onClick={onViewLearnedPolicies}
-                >
-                  {learnedPoliciesOpen
-                    ? 'Hide learned policies'
-                    : 'View learned policies'}
-                </button>
-              ),
-            },
-          ]}
-        />
-      </section>
       <section role="group" aria-label="Audit and safety latch">
         <OperatorKeyValueList
           label="Audit and safety latch"
@@ -143,7 +116,8 @@ export function AutoTraderBootstrapFallbackSummary({
       <p>
         Global fallback values only. Per-position persisted stop and target
         thresholds are shown in Learned Exit Policies; missing position values
-        remain unavailable there.
+        remain unavailable unless returned by an authoritative position-evidence
+        source.
       </p>
       <dl>
         <div>

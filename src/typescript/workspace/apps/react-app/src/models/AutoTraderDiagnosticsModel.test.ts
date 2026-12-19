@@ -1499,7 +1499,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
-  it('loads durable rejection records separately and keeps 1h retention explicit', async () => {
+  it('loads durable rejection records through the selected timestamp window', async () => {
     const fixture = diagnosticsSourceFixture();
     const scoutFixture = diagnosticsScoutSourceFixture();
     const callbacks: Array<() => void> = [];
@@ -1513,8 +1513,8 @@ describe('AutoTraderDiagnosticsModel', () => {
       },
       () => {},
       scoutFixture.source,
-      async () => {
-        fetchedUrl = `/api/ui/v1/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`;
+      async (path) => {
+        fetchedUrl = path;
         return new Response(
           JSON.stringify({
             items: [
@@ -1538,22 +1538,34 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.start();
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.match(fetchedUrl, /stage=strategy_rejection/);
+    assert.match(fetchedUrl, /since=1799913600000/);
     assert.equal(model.state$.value.strategyRejectionAudit.status, 'available');
     assert.equal(model.state$.value.strategyRejectionAudit.records.length, 120);
     assert.equal(model.state$.value.strategyRejectionAudit.capped, false);
     assert.equal(model.state$.value.funnelHistory.length, 0);
     assert.equal(model.state$.value.strategyRejectionAuditVisibleLimit, 50);
     assert.equal(callbacks.length, 6);
-    model.toggleStrategyRejectionAudit();
-    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
-    model.loadMoreStrategyRejectionAudit();
-    assert.equal(model.state$.value.strategyRejectionAuditVisibleLimit, 100);
+    model.setFunnelTimeRange('1h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.match(fetchedUrl, /since=1799996400000/);
     const selected = model.state$.value.strategyRejectionAudit.records[0]!;
     model.selectStrategyRejectionAuditRecord(selected.recordKey);
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
     assert.equal(
       model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
       selected.recordKey,
     );
+    model.closeStrategyRejectionAudit();
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, false);
+    assert.equal(model.state$.value.selectedStrategyRejectionAuditRecord, null);
+    model.toggleStrategyRejectionAudit();
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+    model.loadMoreStrategyRejectionAudit();
+    assert.equal(model.state$.value.strategyRejectionAuditVisibleLimit, 100);
+    model.selectStrategyRejectionAuditRecord(selected.recordKey);
+    const selectedAfterToggle = model.state$.value
+      .selectedStrategyRejectionAuditRecord as { recordKey: string } | null;
+    assert.equal(selectedAfterToggle?.recordKey, selected.recordKey);
     assert.equal(model.state$.value.strategyRejectionAuditTab, 'checks');
     model.setStrategyRejectionAuditTab('timeline');
     assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
@@ -1899,6 +1911,29 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(second.state$.value.funnelView.timeRange, '24h');
     first.stop();
     second.stop();
+  });
+
+  it('preserves funnel navigation and filters when changing its time range', () => {
+    const model = new AutoTraderDiagnosticsModel();
+    model.setFunnelTab('heatmap');
+    model.setFunnelDimension('symbol');
+    model.setSymbolFilter('BTC-USDT');
+    model.setStrategyFilter('trend-50-200');
+    model.setPolicyFilter('exploratory');
+    model.setCycleFilter('cycle-7');
+
+    for (const range of ['last_cycle', '1h', '24h'] as const) {
+      model.setFunnelTimeRange(range);
+      const view = model.state$.value.funnelView;
+      assert.equal(view.timeRange, range);
+      assert.equal(view.tab, 'heatmap');
+      assert.equal(view.dimension, 'symbol');
+      assert.equal(view.symbolFilter, 'BTC-USDT');
+      assert.equal(view.strategyFilter, 'trend-50-200');
+      assert.equal(view.policyFilter, 'exploratory');
+      assert.equal(view.cycleFilter, 'cycle-7');
+    }
+    model.stop();
   });
 
   it('owns funnel navigation and filters independently per widget model', () => {

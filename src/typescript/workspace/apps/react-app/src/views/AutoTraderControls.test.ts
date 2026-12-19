@@ -48,8 +48,6 @@ describe('AutoTrader Controls & Safety', () => {
     const html = renderToStaticMarkup(
       createElement(ControlsSummary, {
         state,
-        learnedPoliciesOpen: false,
-        onViewLearnedPolicies: () => undefined,
       }),
     );
     assert.match(html, /Global risk limits/);
@@ -59,8 +57,7 @@ describe('AutoTrader Controls & Safety', () => {
     assert.match(html, /Daily loss limit[\s\S]*?\$10(?!\.\d)/);
     assert.match(html, /Max positions[\s\S]*?20/);
     assert.match(html, /Exploration[\s\S]*?2%/);
-    assert.match(html, /Exit policy[\s\S]*?Profile-owned/);
-    assert.match(html, /View learned policies/);
+    assert.doesNotMatch(html, /Learned exit polic|View learned policies/i);
     assert.match(html, /Audit[\s\S]*?OK/);
     assert.match(html, /Safety latch[\s\S]*?Clear/);
     assert.doesNotMatch(html, /stop loss|take profit/i);
@@ -81,8 +78,6 @@ describe('AutoTrader Controls & Safety', () => {
     const html = renderToStaticMarkup(
       createElement(ControlsSummary, {
         state,
-        learnedPoliciesOpen: false,
-        onViewLearnedPolicies: () => undefined,
       }),
     );
     assert.match(html, /Audit[\s\S]*?Degraded/);
@@ -93,7 +88,6 @@ describe('AutoTrader Controls & Safety', () => {
     const html = renderToStaticMarkup(
       createElement(ControlsSummary, {
         state: new AutoTraderModel().state$.value,
-        onViewLearnedPolicies: () => undefined,
       }),
     );
     assert.match(html, /Available capital[\s\S]*?Unavailable/);
@@ -109,5 +103,6 @@ describe('AutoTrader Controls & Safety', () => {
     assert.match(html, /Entry pause unavailable/);
     assert.doesNotMatch(html, />LIVE</);
     assert.doesNotMatch(html, /Go live/);
+    assert.doesNotMatch(html, /View learned policies|Learned exit policies/i);
   });
 });

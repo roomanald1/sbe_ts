@@ -4603,3 +4603,1131 @@
     gap: 0.4rem;
   }
 }
+
+/* V36 Decision Funnel: evidence-first overview, without cross-population bars. */
+.decision-funnel-window-heading,
+.decision-funnel-rejection-heading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.decision-funnel-window-heading h3,
+.decision-funnel-rejection-heading h3 {
+  margin: 0;
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.decision-funnel-window-heading h3 span,
+.decision-funnel-rejection-heading > span {
+  color: var(--vscode-descriptionForeground);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.decision-funnel-coverage-badge {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.decision-funnel-coverage-badge.is-partial {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--line));
+  color: var(--amber);
+}
+
+.decision-funnel-coverage-badge.is-unknown {
+  border-color: color-mix(in srgb, var(--coral) 45%, var(--line));
+  color: var(--coral);
+}
+
+.decision-funnel-coverage-note {
+  margin: 5px 0 14px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 13px;
+}
+
+.decision-funnel-count-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0 0 16px;
+}
+
+.decision-funnel-count-card {
+  display: flex;
+  min-width: 0;
+  min-height: 86px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.decision-funnel-count-card > span,
+.decision-funnel-rejection-counts span {
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.decision-funnel-count-card > strong {
+  overflow-wrap: anywhere;
+  font-size: clamp(21px, 2vw, 29px);
+  line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-funnel-rejection-summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--coral);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.decision-funnel-rejection-summary h4 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.decision-funnel-rejection-summary p {
+  margin: 4px 0 0;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.decision-funnel-rejection-counts {
+  display: flex;
+  gap: 24px;
+}
+
+.decision-funnel-rejection-counts > div {
+  display: grid;
+  gap: 2px;
+}
+
+.decision-funnel-rejection-counts strong {
+  font-size: 21px;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-funnel-rejection-audit {
+  margin: 10px 0 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.decision-funnel-rejection-audit .decision-funnel-rejection-coverage {
+  margin: 6px 0 10px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.decision-funnel-reason-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0 12px;
+}
+
+.decision-funnel-reason-list button {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 8px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--vscode-foreground);
+  background: var(--surface-raised);
+  text-align: left;
+  cursor: pointer;
+}
+
+.decision-funnel-reason-list button:hover {
+  border-color: var(--blue);
+  background: var(--surface-control-raised);
+}
+
+.decision-funnel-reason-list button > span {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+}
+
+.decision-funnel-reason-list button > strong {
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-funnel-reason-list button > small {
+  grid-column: 1 / -1;
+  color: var(--blue);
+  font-size: 11px;
+}
+
+.decision-funnel-technical-details {
+  margin-block: 8px;
+}
+
+.decision-funnel-technical-details > summary {
+  min-height: 38px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-raised);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  .decision-funnel-count-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .decision-funnel-count-card:last-child {
+    grid-column: 1 / -1;
+  }
+  .decision-funnel-reason-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .decision-funnel-window-heading,
+  .decision-funnel-rejection-summary {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .decision-funnel-rejection-counts {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .decision-funnel-reason-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Shared V36 widget presentation: readable hierarchy at dashboard tile sizes. */
+.auto-trader-widget-heading,
+.learning-evidence-widget-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.auto-trader-widget-heading h2,
+.learning-evidence-widget-heading h2,
+.v35-strategy-performance__heading h2,
+.scout-outcomes > .operator-panel__body > header h2 {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.25;
+}
+
+.auto-trader-widget-heading p,
+.learning-evidence-widget-heading p,
+.v35-strategy-performance__heading p,
+.scout-outcomes__subtitle {
+  margin: 4px 0 0;
+  color: var(--vscode-descriptionForeground);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.auto-trader-content {
+  display: grid;
+  align-content: start;
+  grid-auto-rows: max-content;
+  gap: 14px;
+}
+
+.auto-trader-section {
+  container-name: controls-safety;
+  container-type: inline-size;
+}
+
+.auto-trader-controls-toolbar {
+  gap: 9px;
+  padding-block: 2px 12px;
+}
+
+.auto-trader-control-state,
+.auto-trader-paper-mode,
+.auto-trader-control-action,
+.auto-trader-advanced-controls > summary {
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.auto-trader-controls-grid {
+  gap: 12px;
+}
+
+.auto-trader-controls-grid > section {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+.auto-trader-controls-grid .operator-key-value-list > div {
+  padding: 8px 0;
+}
+
+.auto-trader-controls-grid .operator-key-value-list dt {
+  font-size: 13px;
+}
+
+.auto-trader-controls-grid .operator-key-value-list dd {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.v35-strategy-performance {
+  gap: 14px;
+  font-size: 14px;
+}
+
+.v35-strategy-performance__heading {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.v35-strategy-performance__heading > div {
+  min-width: 0;
+}
+
+.v35-strategy-performance__controls {
+  justify-content: flex-start;
+  gap: 8px 14px;
+}
+
+.v35-strategy-performance__controls label {
+  font-size: 13px;
+}
+
+.v35-strategy-performance__controls select {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.v35-strategy-performance > .operator-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.v35-strategy-performance .operator-metric {
+  min-height: 82px;
+  padding: 12px 14px;
+  border-radius: 8px;
+}
+
+.v35-strategy-performance .operator-metric__label {
+  font-size: 12px;
+}
+
+.v35-strategy-performance .operator-metric__value {
+  margin-top: 5px;
+  font-size: 21px;
+}
+
+.v35-strategy-performance .operator-compact-table {
+  font-size: 13px;
+}
+
+.v35-strategy-performance .operator-compact-table th,
+.v35-strategy-performance .operator-compact-table td {
+  padding: 9px 10px;
+}
+
+.learning-evidence-widget {
+  gap: 14px;
+  padding: 14px 16px;
+  font: 14px/1.45 system-ui, sans-serif;
+}
+
+.learning-evidence-toolbar {
+  font-size: 12px;
+}
+
+.learning-evidence-toolbar button,
+.learning-evidence-filters select {
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.learning-evidence-filters label {
+  gap: 4px;
+  font-size: 11px;
+}
+
+.learning-evidence-widget .operator-metrics {
+  gap: 10px;
+  padding-bottom: 12px;
+}
+
+.learning-evidence-widget .operator-metric {
+  min-height: 76px;
+  padding: 11px 12px;
+  border-radius: 8px;
+}
+
+.learning-evidence-widget .operator-metric__label {
+  font-size: 12px;
+}
+
+.learning-evidence-widget .operator-metric__value {
+  margin-top: 4px;
+  font-size: 20px;
+}
+
+.learning-evidence-widget .operator-tabs {
+  min-height: 40px;
+  gap: 16px;
+}
+
+.learning-evidence-widget .operator-tabs__item {
+  min-height: 34px;
+  padding: 5px 8px;
+  font-size: 13px;
+}
+
+.learning-evidence-section-heading {
+  font-size: 14px;
+}
+
+.learning-evidence-section-heading span {
+  font-size: 12px;
+}
+
+.learning-evidence-widget .operator-compact-table {
+  font-size: 12px;
+}
+
+.learning-evidence-widget .operator-compact-table th,
+.learning-evidence-widget .operator-compact-table td {
+  padding: 8px 9px;
+}
+
+.learning-evidence-widget .operator-compact-table td small {
+  font-size: 11px;
+}
+
+.learning-control-panel {
+  padding: 16px;
+  border-radius: 9px;
+}
+
+.learning-control-state dt {
+  font-size: 12px;
+}
+
+.learning-control-state dd,
+.learning-control-actions button {
+  font-size: 14px;
+}
+
+.scout-outcomes {
+  container-name: scout-outcomes;
+  container-type: inline-size;
+  font-size: 14px;
+}
+
+.scout-outcomes > .operator-panel__body {
+  display: grid;
+  gap: 14px;
+}
+
+.scout-outcomes > .operator-panel__body > header {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.scout-outcomes > .operator-panel__body > header p {
+  margin: 4px 0 0;
+}
+
+.scout-outcomes .execution-quality-toolbar {
+  gap: 10px 16px;
+  align-items: end;
+}
+
+.scout-outcomes .execution-quality-toolbar label {
+  font-size: 12px;
+}
+
+.scout-outcomes .execution-quality-toolbar select {
+  min-height: 34px;
+  padding: 6px 9px;
+}
+
+.scout-outcomes .operator-metrics {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.scout-outcomes .operator-metric {
+  min-height: 78px;
+  padding: 12px 14px;
+  border-radius: 8px;
+}
+
+.scout-outcomes .operator-metric__label {
+  font-size: 12px;
+}
+
+.scout-outcomes .operator-metric__value {
+  font-size: 21px;
+}
+
+.scout-outcomes .operator-compact-table {
+  font-size: 12px;
+}
+
+.scout-outcomes .operator-compact-table th,
+.scout-outcomes .operator-compact-table td {
+  padding: 8px 9px;
+}
+
+.operator-decision-funnel {
+  container-name: decision-funnel;
+  container-type: inline-size;
+}
+
+.v35-strategy-performance {
+  container-name: strategy-performance;
+  container-type: inline-size;
+}
+
+@container controls-safety (max-width: 560px) {
+  .auto-trader-controls-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .auto-trader-widget-heading h2 {
+    font-size: 20px;
+  }
+  .auto-trader-controls-toolbar {
+    align-items: stretch;
+  }
+}
+
+@container decision-funnel (max-width: 760px) {
+  .decision-funnel-count-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .decision-funnel-count-card:last-child {
+    grid-column: 1 / -1;
+  }
+  .decision-funnel-reason-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container strategy-performance (max-width: 560px) {
+  .v35-strategy-performance__heading {
+    min-width: 0;
+    gap: 4px;
+    padding: 0;
+    border: 0;
+  }
+
+  .v35-strategy-performance__heading > div {
+    display: none;
+  }
+
+  .v35-strategy-performance__heading > .operator-status {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 10px;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .v35-strategy-performance > .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .v35-strategy-performance__heading {
+    align-items: flex-start;
+  }
+}
+
+@container scout-outcomes (max-width: 560px) {
+  .scout-outcomes .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .scout-outcomes .execution-quality-toolbar {
+    align-items: stretch;
+  }
+}
+
+/* Compact V36 tiles (the widget title is already present in the tile chrome). */
+@container controls-safety (max-width: 440px) {
+  .auto-trader-content {
+    gap: 6px;
+  }
+
+  .auto-trader-widget-heading {
+    padding-bottom: 4px;
+  }
+
+  .auto-trader-widget-heading h2 {
+    font-size: 16px;
+  }
+
+  .auto-trader-widget-heading p {
+    display: none;
+  }
+
+  .auto-trader-controls-toolbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: stretch;
+    gap: 4px;
+    padding-block: 0 5px;
+  }
+
+  .auto-trader-control-state,
+  .auto-trader-paper-mode {
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 27px;
+    justify-content: center;
+    padding: 4px 5px;
+    overflow: hidden;
+    font-size: 10px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .auto-trader-control-action {
+    min-width: 0;
+    min-height: 30px;
+    padding: 4px 5px;
+    font-size: 10px;
+    line-height: 1.15;
+    white-space: normal;
+  }
+
+  .auto-trader-advanced-controls {
+    grid-column: 1 / -1;
+  }
+
+  .auto-trader-advanced-controls > summary {
+    min-height: 27px;
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+
+  .auto-trader-controls-grid {
+    gap: 5px;
+  }
+
+  .auto-trader-controls-grid > section {
+    padding: 6px 8px;
+  }
+
+  .auto-trader-controls-grid .operator-key-value-list > div {
+    padding: 4px 0;
+  }
+}
+
+@container decision-funnel (max-width: 440px) {
+  .operator-decision-funnel .operator-panel__body {
+    gap: 5px;
+    padding: 6px;
+  }
+
+  .operator-decision-funnel .operator-status {
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 10px;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .decision-funnel-filters {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .decision-funnel-filters label {
+    min-width: 0;
+    gap: 2px;
+    font-size: 10px;
+  }
+
+  .decision-funnel-filters select {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 27px;
+    padding: 3px 5px;
+    font-size: 10px;
+  }
+
+  .decision-funnel-source-note {
+    max-width: 100%;
+    margin: 0;
+    overflow: hidden;
+    font-size: 9px;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .decision-funnel-window-heading h3 {
+    font-size: 15px;
+  }
+
+  .decision-funnel-coverage-badge {
+    padding: 3px 6px;
+    font-size: 10px;
+  }
+
+  .decision-funnel-coverage-note {
+    margin: 0 0 4px;
+    font-size: 10px;
+    line-height: 1.2;
+  }
+
+  .decision-funnel-count-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    margin-bottom: 5px;
+  }
+
+  .decision-funnel-count-card,
+  .decision-funnel-count-card:last-child {
+    min-height: 46px;
+    grid-column: auto;
+    gap: 3px;
+    padding: 5px 6px;
+  }
+
+  .decision-funnel-count-card > span {
+    font-size: 9px;
+    line-height: 1.15;
+  }
+
+  .decision-funnel-count-card > strong {
+    font-size: 16px;
+  }
+
+  .decision-funnel-rejection-summary {
+    gap: 5px;
+    margin-bottom: 5px;
+    padding: 6px 8px;
+  }
+
+  .decision-funnel-rejection-summary h4 {
+    font-size: 12px;
+  }
+
+  .decision-funnel-rejection-summary p {
+    font-size: 9px;
+  }
+
+  .decision-funnel-rejection-counts {
+    gap: 12px;
+  }
+
+  .decision-funnel-rejection-counts span {
+    font-size: 9px;
+  }
+
+  .decision-funnel-rejection-counts strong {
+    font-size: 14px;
+  }
+
+  .decision-funnel-rejection-audit {
+    margin: 4px 0 6px;
+    padding: 7px 8px;
+  }
+
+  .decision-funnel-reason-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .decision-funnel-reason-list button {
+    padding: 6px;
+  }
+}
+
+@container learning-evidence (max-width: 440px) {
+  .learning-evidence-widget {
+    gap: 5px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Keep Evidence/Promotion reachable before the larger control and metric
+     sections consume the compact tile's first viewport. */
+  .learning-evidence-widget > .learning-evidence-widget-heading { order: 0; }
+  .learning-evidence-widget > .learning-evidence-toolbar { order: 1; }
+  .learning-evidence-widget > .operator-tabs { order: 2; }
+  .learning-evidence-widget > .operator-metrics { order: 3; }
+  .learning-evidence-widget > .learning-control-panel { order: 4; }
+  .learning-evidence-widget > .learning-evidence-tab { order: 5; }
+
+  .learning-evidence-widget-heading {
+    padding-bottom: 3px;
+  }
+
+  .learning-evidence-widget-heading h2 {
+    font-size: 16px;
+  }
+
+  .learning-evidence-widget-heading p {
+    display: none;
+  }
+
+  .learning-evidence-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px;
+    font-size: 9px;
+  }
+
+  .learning-evidence-profile-count {
+    overflow: hidden;
+    text-align: right;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .learning-evidence-filters {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    margin: 0;
+  }
+
+  .learning-evidence-filters label {
+    min-width: 0;
+    gap: 2px;
+    font-size: 9px;
+  }
+
+  .learning-evidence-filters select {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 27px;
+    padding: 3px 5px;
+    font-size: 10px;
+  }
+
+  .learning-evidence-toolbar > small {
+    display: none;
+  }
+
+  .learning-evidence-toolbar > button {
+    min-height: 27px;
+    padding: 3px 8px;
+    font-size: 10px;
+  }
+
+  .learning-control-panel {
+    gap: 4px;
+    padding: 7px;
+  }
+
+  .learning-control-heading h3 {
+    font-size: 13px;
+  }
+
+  .learning-control-heading p {
+    display: none;
+  }
+
+  .learning-control-state {
+    gap: 3px;
+  }
+
+  .learning-control-state > div {
+    padding: 4px 5px;
+  }
+
+  .learning-control-actions button {
+    min-height: 29px;
+    padding: 4px 6px;
+    font-size: 10px;
+  }
+
+  .learning-evidence-widget .operator-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+
+  .learning-evidence-widget .operator-tabs__item {
+    min-width: 0;
+    min-height: 28px;
+    padding: 4px 6px;
+    font-size: 11px;
+  }
+
+  .learning-evidence-widget > .operator-tabs {
+    flex-wrap: nowrap;
+    align-self: flex-start;
+  }
+}
+
+@container strategy-performance (max-width: 440px) {
+  .v35-strategy-performance {
+    gap: 5px;
+  }
+
+  .v35-strategy-performance__heading {
+    gap: 4px;
+    padding: 0;
+    border: 0;
+  }
+
+  .v35-strategy-performance__heading > div {
+    display: none;
+  }
+
+  .v35-strategy-performance__heading > .operator-status {
+    display: block;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    font-size: 10px;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .v35-strategy-performance__controls {
+    justify-content: flex-start;
+    gap: 4px;
+  }
+
+  .v35-strategy-performance__controls label {
+    gap: 4px;
+    font-size: 10px;
+  }
+
+  .v35-strategy-performance__controls select {
+    min-height: 27px;
+    font-size: 10px;
+  }
+
+  .v35-strategy-performance > .operator-tabs {
+    min-height: 30px;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .v35-strategy-performance > .operator-tabs > .operator-tabs__item {
+    min-width: 0;
+    min-height: 28px;
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+
+  .v35-strategy-performance > .operator-metrics {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .v35-strategy-performance .operator-metric {
+    padding: 5px 6px;
+  }
+
+  .v35-strategy-performance .operator-metric__label {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    font-size: 9px;
+    line-height: 1.15;
+  }
+
+  .v35-strategy-performance .operator-metric__value {
+    font-size: 14px;
+  }
+
+  .v35-strategy-performance .operator-metric__detail {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    overflow-wrap: anywhere;
+    font-size: 8px;
+  }
+
+  .v35-strategy-performance .operator-compact-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+@container decision-funnel (max-width: 340px) {
+  .decision-funnel-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .decision-funnel-count-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .decision-funnel-rejection-summary {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .decision-funnel-reason-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.v35-strategy-performance .operator-compact-table-scroll,
+.scout-outcomes .operator-compact-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@container scout-outcomes (max-width: 440px) {
+  .scout-outcomes > .operator-panel__body {
+    gap: 5px;
+    padding: 6px 8px;
+  }
+
+  .scout-outcomes > .operator-panel__body > header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    padding-bottom: 4px;
+  }
+
+  .scout-outcomes > .operator-panel__body > header h2,
+  .scout-outcomes__subtitle {
+    display: none;
+  }
+
+  .scout-outcomes > .operator-panel__body > header .muted {
+    min-width: 0;
+    overflow: hidden;
+    font-size: 10px;
+    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .scout-outcomes .execution-quality-toolbar {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: end;
+    gap: 4px;
+  }
+
+  .scout-outcomes .execution-quality-toolbar label {
+    min-width: 0;
+    gap: 2px;
+    font-size: 9px;
+  }
+
+  .scout-outcomes .execution-quality-toolbar select {
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 0;
+    min-height: 27px;
+    padding: 3px 4px;
+    font-size: 10px;
+  }
+
+  .scout-outcomes .execution-quality-toolbar > span {
+    grid-column: 1 / -1;
+    font-size: 9px;
+    line-height: 1.1;
+  }
+
+  .scout-outcomes .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .scout-outcomes .operator-metric {
+    min-height: 46px;
+    padding: 5px 6px;
+  }
+
+  .scout-outcomes .operator-metric__label {
+    font-size: 9px;
+  }
+
+  .scout-outcomes .operator-metric__value {
+    font-size: 15px;
+  }
+
+  .scout-outcomes .operator-metric__detail {
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+    font-size: 8px;
+  }
+
+  .scout-outcomes .operator-compact-table-scroll {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .auto-trader-controls-grid,
+  .learning-control-state {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .v35-strategy-performance > .operator-metrics,
+  .learning-evidence-widget .operator-metrics,
+  .scout-outcomes .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .learning-evidence-toolbar .learning-evidence-filters {
+    margin-left: 0;
+  }
+}

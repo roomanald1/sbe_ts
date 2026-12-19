@@ -25,7 +25,6 @@ import {
 import {
   AutoTraderStrategyPerformanceModel,
   STRATEGY_PERFORMANCE_COLUMN_GROUPS,
-  projectExitProfileSnapshot,
   projectAuditPerformanceByStrategy,
   projectAuditPerformanceMetrics,
   projectStrategyCoverageByStrategy,
@@ -434,13 +433,6 @@ export function AutoTraderStrategyPerformanceWidget({
   const closedHistory = useMemo(
     () => projectStrategyOutcomeHistory(closedRows),
     [closedRows],
-  );
-  const profileRows = useMemo(
-    () =>
-      projectExitProfileSnapshot(
-        settings.decisionParameters?.strategy_profiles ?? [],
-      ),
-    [settings.decisionParameters?.strategy_profiles],
   );
   const scoutEvidenceRows = useMemo(
     () => projectScoutOutcomeCounts(scoutState.learningOutcomes),
@@ -1353,6 +1345,10 @@ export function AutoTraderStrategyPerformanceWidget({
       aria-label="Strategy performance"
     >
       <div className="v35-strategy-performance__heading">
+        <div>
+          <h2>Strategy performance</h2>
+          <p>Closed-trade evidence and strategy-level drill-down</p>
+        </div>
         <OperatorStatus tone={state.loading ? 'warning' : 'neutral'}>
           {state.loading
             ? 'Refreshing outcomes'
@@ -1443,7 +1439,6 @@ export function AutoTraderStrategyPerformanceWidget({
           { id: 'performance', label: 'Performance' },
           { id: 'heatmap', label: 'Heatmap' },
           { id: 'history', label: 'History' },
-          { id: 'exit-policies', label: 'Learned exit policies' },
         ]}
       />
       <OperatorTabBar
@@ -2063,56 +2058,6 @@ export function AutoTraderStrategyPerformanceWidget({
             </>
           )}
         </section>
-      )}
-      {viewState.view === 'exit-policies' && (
-        <div className="v35-strategy-performance__exit-policies">
-          <CompactTable label="Strategy profile exit parameters and validation provenance">
-            <thead>
-              <tr>
-                <th scope="col">Symbol</th>
-                <th scope="col">Strategy</th>
-                <th scope="col">Profile</th>
-                <th scope="col">Exit parameters reported by profile</th>
-                <th scope="col">Effective N</th>
-                <th scope="col">Validation</th>
-              </tr>
-            </thead>
-            <tbody>
-              {profileRows.map((profile) => (
-                <tr key={`${profile.symbol}:${profile.strategy}`}>
-                  <td>{profile.symbol}</td>
-                  <td>{strategyLabel(profile.strategy as Strategy)}</td>
-                  <td>{profile.profile ?? 'Unavailable'}</td>
-                  <td>
-                    {profile.parameters.length
-                      ? profile.parameters
-                          .map(
-                            (parameter) =>
-                              `${parameter.label}: ${parameter.value === null ? 'Unavailable' : `${parameter.value} ${parameter.unit}`}`,
-                          )
-                          .join(' · ')
-                      : 'No exit parameters reported'}
-                  </td>
-                  <td>{profile.effectiveSamples ?? 'Unavailable'}</td>
-                  <td>
-                    {profile.validation === 'validated'
-                      ? 'Validated by complete returned evidence'
-                      : profile.validation === 'not-validated'
-                        ? 'Not validated / incomplete evidence'
-                        : 'Unavailable'}
-                  </td>
-                </tr>
-              ))}
-              {profileRows.length === 0 && (
-                <tr>
-                  <td colSpan={6}>
-                    No strategy profile snapshot is available.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </CompactTable>
-        </div>
       )}
       <details className="v35-strategy-performance__diagnostics" hidden>
         <summary>Entry, status and Learning diagnostics</summary>

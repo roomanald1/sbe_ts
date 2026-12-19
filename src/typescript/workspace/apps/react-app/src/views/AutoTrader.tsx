@@ -1,26 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AutoTraderPageModel } from '../models/AutoTraderPageModel';
-import { AutoTraderExitPolicyModel } from '../models/AutoTraderExitPolicyModel';
-import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
 import { useBehaviorSnapshot } from '@workspace/ui-platform';
 import {
   AutoTraderParametersDialog,
   AutoTraderSettingsDialog,
 } from './AutoTraderDialogs';
-import { AutoTraderExitPoliciesView } from './AutoTraderExitPoliciesView';
 import { AutoTraderGlobalControlsSummary } from './AutoTraderGlobalControlsSummary';
 
 export function AutoTrader() {
   const pageModel = useMemo(() => new AutoTraderPageModel(), []);
-  const exitPolicyModel = useMemo(
-    () =>
-      new AutoTraderExitPolicyModel(
-        pageModel.trader,
-        new AutoTraderOutcomesModel(),
-      ),
-    [pageModel],
-  );
-  const [exitPoliciesOpen, setExitPoliciesOpen] = useState(false);
   const [pendingControl, setPendingControl] = useState<
     'entries' | 'master' | null
   >(null);
@@ -41,6 +29,14 @@ export function AutoTrader() {
       aria-label="Auto Trader"
     >
       <div className="auto-trader-content">
+        <header className="auto-trader-widget-heading">
+          <div>
+            <h2>Controls &amp; Safety</h2>
+            <p>
+              Paper entry controls, account limits and independent safety gates
+            </p>
+          </div>
+        </header>
         <div
           className="auto-trader-controls-toolbar"
           aria-label="Paper execution controls"
@@ -185,16 +181,7 @@ export function AutoTrader() {
             />
           )}
         </div>
-        <AutoTraderGlobalControlsSummary
-          state={state}
-          onViewLearnedPolicies={() => setExitPoliciesOpen((open) => !open)}
-          learnedPoliciesOpen={exitPoliciesOpen}
-        />
-        <div id="autotrader-exit-policies" hidden={!exitPoliciesOpen}>
-          {exitPoliciesOpen && (
-            <AutoTraderExitPoliciesView model={exitPolicyModel} />
-          )}
-        </div>
+        <AutoTraderGlobalControlsSummary state={state} />
         {!state.auditHealthy && (
           <div className="auto-trader-audit-alert" role="alert">
             <strong>

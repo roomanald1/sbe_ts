@@ -114,7 +114,7 @@ export type DecisionFunnelViewState = {
   dimension: 'strategy' | 'symbol' | 'pair';
   eligibilityMode: 'strictEligibility' | 'exploratoryEligibility';
   sourceMode: 'auto_trader' | 'scout';
-  timeRange: 'latest' | '1h' | '24h' | '7d';
+  timeRange: 'latest' | 'last_cycle' | '1h' | '24h' | '7d';
   symbolFilter: string;
   strategyFilter: string;
   profileIdFilter: string;
@@ -1947,7 +1947,9 @@ export class AutoTraderDiagnosticsModel {
   private lastFunnelHistorySource?: readonly LatestEntryDiagnostic[];
   private lastFunnelLatestSource?: LatestEntryDiagnostic | null;
   private cachedFunnelHistory: FunnelCycle[] = [];
-  private readonly fetchStrategyRejectionAudit: () => Promise<Response>;
+  private readonly fetchStrategyRejectionAudit: (
+    path: string,
+  ) => Promise<Response>;
   private readonly scheduleInterval: IntervalScheduler;
   private readonly cancelInterval: IntervalCanceller;
   private clockTimer?: ReturnType<typeof setInterval>;
@@ -2024,10 +2026,8 @@ export class AutoTraderDiagnosticsModel {
       setInterval(callback, intervalMs),
     cancelInterval: IntervalCanceller = (timer) => clearInterval(timer),
     scoutSource: ScoutSource = autoTraderScoutModel,
-    fetchStrategyRejectionAudit: () => Promise<Response> = () =>
-      uiReadRpc(
-        `/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`,
-      ),
+    fetchStrategyRejectionAudit: (path: string) => Promise<Response> = (path) =>
+      uiReadRpc(path),
     fetchScoutDecisionFunnel: (path: string) => Promise<Response> = (path) =>
       uiReadRpc(`/scout${path}`, 20_000),
     fetchPersistedFunnelSummary?: () => Promise<Response>,
@@ -2176,8 +2176,16 @@ export class AutoTraderDiagnosticsModel {
 
   setFunnelSourceMode(sourceMode: DecisionFunnelViewState['sourceMode']) {
     this.selectedActivityOrderFilter = null;
+    const currentRange = this.funnelView.timeRange;
+    const timeRange =
+      sourceMode === 'scout' && currentRange === 'last_cycle'
+        ? 'latest'
+        : sourceMode === 'auto_trader' && currentRange === 'latest'
+          ? 'last_cycle'
+          : currentRange;
     this.updateFunnelView({
       sourceMode,
+      timeRange,
       selectedStage: null,
       ...(sourceMode === 'scout' ? { tab: 'funnel' as const } : {}),
     });
@@ -2191,20 +2199,15 @@ export class AutoTraderDiagnosticsModel {
   }
 
   setFunnelTimeRange(timeRange: DecisionFunnelViewState['timeRange']) {
-    this.selectedActivityOrderFilter = null;
     this.updateFunnelView({
       timeRange,
-      cycleFilter: 'all',
-      selectedStage: null,
-      scoutPage: 0,
-      ...(timeRange !== 'latest' && this.funnelView.sourceMode === 'auto_trader'
-        ? { tab: 'funnel' as const }
-        : {}),
     });
     if (this.funnelView.sourceMode === 'scout')
       void this.refreshScoutDecisionFunnel();
-    else if (timeRange !== 'latest')
+    else if (timeRange !== 'latest' && timeRange !== 'last_cycle') {
       void this.refreshPersistedAutoTraderFunnel();
+      void this.refreshStrategyRejectionAudit();
+    }
   }
 
   setScoutFunnelDetailSource(
@@ -2306,6 +2309,9 @@ export class AutoTraderDiagnosticsModel {
   selectStrategyRejectionAuditRecord(recordKey: string) {
     if (this.selectedStrategyRejectionAuditRecordKey !== recordKey)
       this.strategyRejectionAuditTab = 'checks';
+    // Selecting a rejection from the overview is an explicit drill-down action.
+    // Keep the inspector visible even when the full audit list was collapsed.
+    this.strategyRejectionAuditExpanded = true;
     this.selectedStrategyRejectionAuditRecordKey =
       this.selectedStrategyRejectionAuditRecordKey === recordKey
         ? null
@@ -2334,7 +2340,20 @@ export class AutoTraderDiagnosticsModel {
       );
     }
     try {
-      const response = await this.fetchStrategyRejectionAudit();
+      const timeRange = this.funnelView.timeRange;
+      const durationMs =
+        timeRange === '1h'
+          ? 60 * 60 * 1_000
+          : timeRange === '24h'
+            ? 24 * 60 * 60 * 1_000
+            : timeRange === '7d'
+              ? 7 * 24 * 60 * 60 * 1_000
+              : null;
+      const since =
+        durationMs === null ? '' : `&since=${this.now() - durationMs}`;
+      const response = await this.fetchStrategyRejectionAudit(
+        `/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}${since}`,
+      );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const parsed = parseStrategyRejectionAuditRecords(await response.json());
       if (!parsed)

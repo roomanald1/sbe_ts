@@ -113,7 +113,6 @@ export type StrategyPerformanceView =
   | 'performance'
   | 'heatmap'
   | 'history'
-  | 'exit-policies'
   | 'detail'
   | 'trades';
 export type StrategyPerformanceSource = 'autotrader' | 'scouts';
@@ -379,15 +378,6 @@ export type StrategyOutcomeHistoryRow = {
   entryProfileVersion: number | null;
 };
 
-export type ExitProfileSnapshotRow = {
-  symbol: string;
-  strategy: string;
-  profile: string | null;
-  parameters: Array<{ label: string; value: number | null; unit: string }>;
-  effectiveSamples: number | null;
-  validation: 'validated' | 'not-validated' | 'unavailable';
-};
-
 /** Groups audit-derived outcomes by strategy and symbol without interpreting
  * their financial fields as independently reconciled performance. */
 export function projectStrategyOutcomeCoverage(
@@ -525,40 +515,6 @@ export function projectStrategyOutcomeHistory(
       entryProfileId: row.entryProfileId ?? null,
       entryProfileVersion: row.entryProfileVersion ?? null,
     }));
-}
-
-export function projectExitProfileSnapshot(
-  profiles: readonly AutoTraderStrategyProfile[],
-): ExitProfileSnapshotRow[] {
-  return profiles.map((profile) => {
-    const evidence = profile.walk_forward_evidence;
-    const validated = isValidatedWalkForwardProfile(evidence);
-    return {
-      symbol: profile.symbol,
-      strategy: profile.strategy,
-      profile: profile.profile_id
-        ? `${profile.profile_id}${profile.profile_version === undefined ? '' : ` · v${profile.profile_version}`}`
-        : null,
-      parameters: profile.parameters
-        .filter((parameter) =>
-          /stop|target|profit|hold|trailing|breakeven/i.test(
-            `${parameter.key} ${parameter.label}`,
-          ),
-        )
-        .map((parameter) => ({
-          label: parameter.label,
-          value: Number.isFinite(parameter.value) ? parameter.value : null,
-          unit: parameter.unit,
-        })),
-      effectiveSamples: evidence?.effectiveSampleSize ?? null,
-      validation:
-        validated === true
-          ? 'validated'
-          : validated === false
-            ? 'not-validated'
-            : 'unavailable',
-    };
-  });
 }
 
 export const STRATEGY_PERFORMANCE_COLUMN_GROUPS: Array<{

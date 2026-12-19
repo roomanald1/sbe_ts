@@ -43,7 +43,7 @@ describe('Strategy Performance dashboard title', () => {
     assert.ok(navigationIndex < summaryIndex);
     assert.match(html, />History<\/button>/);
     assert.match(html, />Heatmap<\/button>/);
-    assert.match(html, />Learned exit policies<\/button>/);
+    assert.doesNotMatch(html, /Learned exit policies/);
   });
 
   it('keeps configured daily strategies visible without returned outcomes', () => {

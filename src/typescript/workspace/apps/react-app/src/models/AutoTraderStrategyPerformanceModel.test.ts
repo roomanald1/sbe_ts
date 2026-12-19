@@ -5,7 +5,6 @@ import {
   AutoTraderStrategyPerformanceModel,
   isValidatedWalkForwardProfile,
   projectWalkForwardProfileRows,
-  projectExitProfileSnapshot,
   projectStrategyCoverageByStrategy,
   projectStrategyCoverageHeatmap,
   projectStrategyOutcomeCoverage,
@@ -354,54 +353,6 @@ test('walk-forward validation does not promote incomplete or missing evidence', 
     }),
     false,
   );
-});
-
-test('exit policy snapshot exposes profile parameters without inventing validation', () => {
-  const [row] = projectExitProfileSnapshot([
-    {
-      symbol: 'BTC-USDT',
-      strategy: 'live-momentum',
-      profile_id: 'p-1',
-      profile_version: 3,
-      learning_samples: 10,
-      realized_pnl: 0,
-      parameters: [
-        {
-          key: 'stop_loss',
-          label: 'Stop loss',
-          value: 0.42,
-          learned_value: 0.42,
-          default_value: 0.5,
-          min: 0.1,
-          max: 1,
-          step: 0.1,
-          unit: '%',
-          overridden: false,
-        },
-        {
-          key: 'entry_score',
-          label: 'Entry score',
-          value: 5,
-          learned_value: 5,
-          default_value: 4,
-          min: 0,
-          max: 10,
-          step: 1,
-          unit: '',
-          overridden: false,
-        },
-      ],
-      walk_forward_evidence: null,
-    },
-  ]);
-  assert.deepEqual(row, {
-    symbol: 'BTC-USDT',
-    strategy: 'live-momentum',
-    profile: 'p-1 · v3',
-    parameters: [{ label: 'Stop loss', value: 0.42, unit: '%' }],
-    effectiveSamples: null,
-    validation: 'unavailable',
-  });
 });
 
 test('Scout evidence remains separated as raw counts with no inferred gains', () => {

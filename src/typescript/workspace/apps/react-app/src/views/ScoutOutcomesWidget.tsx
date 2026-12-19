@@ -68,7 +68,10 @@ export function ScoutOutcomesPanel({
     >
       <div className="operator-panel__body">
         <header>
-          <strong>Scout outcomes</strong>
+          <h2>Scout outcomes</h2>
+          <p className="scout-outcomes__subtitle">
+            Evaluated candidate outcomes and causal evidence
+          </p>
           <p className="muted" role="status">
             {statusText}
           </p>
