@@ -267,11 +267,7 @@ services:
     build: { context: .., dockerfile: system/Dockerfile.web }
     deploy: { resources: { limits: { memory: "${WEB_MEMORY_LIMIT:-1G}" } } }
     working_dir: /app/apps/react-app
-    command: ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
-    volumes:
-      - "${REPO_ROOT:-..}/src/typescript/workspace/apps/react-app:/app/apps/react-app"
-      - "${REPO_ROOT:-..}/src/typescript/workspace/packages/ui-platform:/app/packages/ui-platform"
-      - /app/apps/react-app/node_modules
+    command: ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
     environment:
       NODE_OPTIONS: --max-old-space-size=768
       VITE_RSOCKET_URL: ws://localhost:5174/__rsocket/feed

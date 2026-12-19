@@ -6,6 +6,7 @@ import {
   projectPortfolioIntervals,
   visiblePortfolioIntervals,
 } from './PortfolioReconciliationWidgetModel';
+import { setUiReadRequesterForTests } from '../ui_read_api';
 
 function response(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
@@ -15,6 +16,51 @@ function response(value: unknown, status = 200): Response {
 }
 
 describe('PortfolioReconciliationWidgetModel', () => {
+  it('sends persisted portfolio risk reads to the UI Read Service', async () => {
+    const originalFetch = globalThis.fetch;
+    const positionPaths: string[] = [];
+    const uiReadPaths: string[] = [];
+    globalThis.fetch = (async (input) => {
+      const path = String(input);
+      positionPaths.push(path);
+      if (path.includes('financial-snapshot'))
+        return response({ account: { cash: 0 } });
+      return response({
+        coverage: 'no_durable_checkpoint',
+        truncated: false,
+        intervals: [],
+      });
+    }) as typeof fetch;
+    setUiReadRequesterForTests(async (url) => {
+      uiReadPaths.push(url);
+      return response({
+        schema_version: 1,
+        metrics: { sharpe_ratio: null },
+        source_interval_count: 0,
+        source_history_truncated: false,
+        independent_reconciliation: 'unavailable',
+      });
+    });
+    try {
+      const model = new PortfolioReconciliationWidgetModel();
+      await model.refresh();
+      assert.deepEqual(uiReadPaths, [
+        '/api/ui/v1/position-management/portfolio-risk-metrics',
+      ]);
+      assert.equal(
+        positionPaths.some((path) =>
+          path.startsWith('/api/ui/v1/position-management/'),
+        ),
+        false,
+      );
+      assert.equal(model.state$.value.riskMetrics?.sharpe_ratio, null);
+      model.stop();
+    } finally {
+      globalThis.fetch = originalFetch;
+      setUiReadRequesterForTests();
+    }
+  });
+
   it('preserves explicit zero and does not turn absent snapshot fields into zero', async () => {
     const requestedPaths: string[] = [];
     const model = new PortfolioReconciliationWidgetModel(async (path) => {
@@ -35,7 +81,12 @@ describe('PortfolioReconciliationWidgetModel', () => {
       ),
     );
     assert.ok(
-      requestedPaths.includes('/positions/portfolio-evidence/risk-metrics'),
+      requestedPaths.includes(
+        '/api/ui/v1/position-management/portfolio-risk-metrics',
+      ),
+    );
+    assert.ok(
+      !requestedPaths.includes('/positions/portfolio-evidence/risk-metrics'),
     );
     assert.equal(
       financialSnapshotValue(model.state$.value.snapshot, 'account', 'cash'),

@@ -4257,6 +4257,7 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     let endpoint = format!("ws://{address}");
     let learning_db_path = unique_path("learning").with_extension("sqlite");
     let learning_router = learning::router(learning_db_path.clone()).unwrap();
+    super::enable_learning_app_for_test(&learning_router, false, "automatic").await;
     let responder = LifecycleResponder {
         learning_router: Arc::new(StdMutex::new(learning_router)),
         ..LifecycleResponder::default()
@@ -6302,6 +6303,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let (learning_router, learning_coordinator) =
         learning::router_with_scout_coordinator(learning_db_path.clone(), "")
             .expect("test uses the real Learning coordinator and HTTP routes");
+    super::enable_learning_app_for_test(&learning_router, false, "automatic").await;
     let responder = LifecycleResponder {
         learning_router: Arc::new(StdMutex::new(learning_router)),
         paper_exchange_router: Arc::new(StdMutex::new(Some(paper_router))),
@@ -9716,6 +9718,7 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     let (learning_router, learning_coordinator) =
         learning::router_with_scout_coordinator(learning_db_path.clone(), "")
             .expect("test uses the real Learning coordinator and HTTP routes");
+    super::enable_learning_app_for_test(&learning_router, false, "automatic").await;
     let responder = LifecycleResponder {
         learning_router: Arc::new(StdMutex::new(learning_router)),
         paper_exchange_router: Arc::new(StdMutex::new(Some(paper_router))),
@@ -9773,6 +9776,12 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
 
     let fixture_index = 700_101;
     let mut state = benchmark_precomputed_ingress_state("real-pm-lifecycle");
+    {
+        let mut settings = state.settings.lock().await;
+        settings.learning_enabled = true;
+        settings.learning_observation_only = false;
+        settings.promotion_approval_mode = "automatic".into();
+    }
     artifact_cleanup.add(state.settings_path.clone());
     let autotrader_clock = Arc::clone(&paper_clock);
     state.benchmark_clock = Some(Arc::new(move || autotrader_clock.load(Ordering::Acquire)));

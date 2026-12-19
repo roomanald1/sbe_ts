@@ -2333,6 +2333,26 @@ async fn put_runtime_control(
     Ok(Json(incoming))
 }
 
+#[cfg(test)]
+pub(crate) async fn configure_runtime_control_for_test(
+    service: &ServiceState,
+    observation_only: bool,
+    promotion_approval_mode: &str,
+) {
+    put_runtime_control(
+        State(service.clone()),
+        Json(LearningRuntimeControl {
+            learning_enabled: true,
+            observation_only,
+            promotion_approval_mode: promotion_approval_mode.to_owned(),
+            generation: 0,
+            updated_at_ms: 0,
+        }),
+    )
+    .await
+    .expect("isolated Learning fixture explicitly configures runtime control");
+}
+
 /// Operations-only HTTP surface. Domain requests are served through the
 /// Learning RSocket coordinator.
 pub fn operational_router() -> Router {
@@ -4783,6 +4803,32 @@ mod tests {
             .unwrap()
     }
 
+    async fn configure_learning_for_test(
+        app: &Router,
+        observation_only: bool,
+        promotion_approval_mode: &str,
+    ) {
+        let response = json_request(
+            app.clone(),
+            "PUT",
+            "/runtime-control",
+            Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "learning_enabled": true,
+                    "observation_only": observation_only,
+                    "promotion_approval_mode": promotion_approval_mode,
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "feedback tests must explicitly configure the test-local Learning runtime"
+        );
+    }
+
     #[tokio::test]
     async fn runtime_control_defaults_off_and_persists_manual_observation_policy_and_audit() {
         let path = std::env::temp_dir().join(format!(
@@ -4843,6 +4889,7 @@ mod tests {
             now_ms()
         ));
         let app = router(path.clone()).unwrap();
+        configure_learning_for_test(&app, true, "manual").await;
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "scout-ingress-accepted".into(),
             observed_at_ms: now_ms(),
@@ -5176,6 +5223,7 @@ mod tests {
         };
 
         let first_app = router(path.clone()).unwrap();
+        configure_learning_for_test(&first_app, true, "manual").await;
         let first = json_request(
             first_app,
             "POST",
@@ -5478,6 +5526,7 @@ mod tests {
             std::env::temp_dir().join(format!("learning-test-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let app = router(path.clone()).unwrap();
+        configure_learning_for_test(&app, false, "automatic").await;
         let profile = StrategyProfile {
             profile_id: "profile-a".into(),
             version: 0,
@@ -5616,6 +5665,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let app = router(path.clone()).unwrap();
+        configure_learning_for_test(&app, false, "automatic").await;
         let spec = ParameterSpec {
             key: "threshold".into(),
             label: "Threshold".into(),
@@ -5936,6 +5986,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let app = router(path.clone()).unwrap();
+        configure_learning_for_test(&app, false, "automatic").await;
         let spec = ParameterSpec {
             key: "minimum_flow_imbalance".into(),
             label: "Minimum flow".into(),
@@ -6256,6 +6307,7 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         let app = router(path.clone()).unwrap();
+        configure_learning_for_test(&app, true, "manual").await;
         let timestamp = now_ms().saturating_sub(100);
         for index in 0..3 {
             let event = FeedbackEvent::TradeOutcome {

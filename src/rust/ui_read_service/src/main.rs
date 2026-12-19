@@ -4,6 +4,9 @@ use axum::{
     http::StatusCode,
     routing::get,
 };
+use position_management::positions::{
+    PortfolioRiskIntervalV1, calculate_pm_portfolio_risk_metrics,
+};
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
@@ -23,6 +26,10 @@ struct AppState {
     scout_database_root: PathBuf,
     read_slots: Arc<Semaphore>,
 }
+
+const PM_RISK_METRICS_MAX_ROWS: usize = 10_000;
+const PM_RISK_METRICS_MAX_ROW_BYTES: usize = 1024 * 1024;
+const PM_RISK_METRICS_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 fn unix_now_ms() -> i64 {
     SystemTime::now()
@@ -780,6 +787,170 @@ async fn execution_paths(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+struct PortfolioRiskMetricsQuery {
+    annual_risk_free_rate: Option<f64>,
+    confidence_level: Option<f64>,
+}
+
+async fn portfolio_risk_metrics(
+    State(state): State<AppState>,
+    Query(query): Query<PortfolioRiskMetricsQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let permit = acquire_slot(&state)?;
+    let path = state.position_database_path.clone();
+    let annual_risk_free_rate = query.annual_risk_free_rate.unwrap_or(0.0);
+    let confidence_level = query.confidence_level.unwrap_or(0.95);
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load_pm_portfolio_risk_metrics(&path, annual_risk_free_rate, confidence_level)
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status":"unavailable",
+                "reason":"query_task_failed",
+                "detail":error.to_string()
+            })),
+        )
+    })?
+    .map_err(|error: anyhow::Error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status":"unavailable",
+                "reason":"read_failed",
+                "detail":error.to_string(),
+                "provenance":{
+                    "source":"position_management.portfolio_evidence_intervals",
+                    "databaseMode":"read_only",
+                    "queryTimeoutMs":3000,
+                    "maxRows":PM_RISK_METRICS_MAX_ROWS,
+                    "maxRowBytes":PM_RISK_METRICS_MAX_ROW_BYTES,
+                    "maxBytes":PM_RISK_METRICS_MAX_BYTES
+                }
+            })),
+        )
+    })?;
+    Ok(Json(result))
+}
+
+fn load_pm_portfolio_risk_metrics(
+    path: &PathBuf,
+    annual_risk_free_rate: f64,
+    confidence_level: f64,
+) -> anyhow::Result<Value> {
+    let connection = open_read_only(path)?;
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='portfolio_evidence_intervals')",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        table_exists,
+        "persisted portfolio interval source is not initialized"
+    );
+
+    let mut statement = connection.prepare(
+        "SELECT CASE WHEN length(CAST(payload AS BLOB))<=?1 THEN payload ELSE NULL END, length(CAST(payload AS BLOB)) \
+         FROM portfolio_evidence_intervals ORDER BY rowid ASC LIMIT ?2",
+    )?;
+    let mut rows = statement.query(rusqlite::params![
+        PM_RISK_METRICS_MAX_ROW_BYTES as i64,
+        PM_RISK_METRICS_MAX_ROWS as i64 + 1
+    ])?;
+    let mut intervals = Vec::with_capacity(PM_RISK_METRICS_MAX_ROWS.min(1024));
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+    while let Some(row) = rows.next()? {
+        if intervals.len() >= PM_RISK_METRICS_MAX_ROWS {
+            truncated = true;
+            break;
+        }
+        let payload_bytes = row.get::<_, i64>(1)?;
+        let Some(payload) = row.get::<_, Option<String>>(0)? else {
+            truncated = true;
+            break;
+        };
+        if payload_bytes < 0
+            || payload_bytes as usize > PM_RISK_METRICS_MAX_ROW_BYTES
+            || total_bytes.saturating_add(payload_bytes as usize) > PM_RISK_METRICS_MAX_BYTES
+        {
+            truncated = true;
+            break;
+        }
+        total_bytes += payload_bytes as usize;
+        intervals.push(serde_json::from_str::<PortfolioRiskIntervalV1>(&payload)?);
+    }
+    drop(rows);
+    drop(statement);
+
+    let last_persisted_at_ms: Option<i64> = connection
+        .query_row(
+            "SELECT observed_at_ms FROM portfolio_evidence_intervals ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    drop(connection);
+
+    let source_interval_count = intervals.len();
+    let mut metrics = serde_json::to_value(calculate_pm_portfolio_risk_metrics(
+        &intervals,
+        annual_risk_free_rate,
+        confidence_level,
+        &[7, 30, 90],
+    ))?;
+    if truncated {
+        metrics["status"] = Value::String("withheld".into());
+        metrics["reason"] = Value::String(format!(
+            "persisted source exceeds the bounded read of {PM_RISK_METRICS_MAX_ROWS} rows or {PM_RISK_METRICS_MAX_BYTES} bytes"
+        ));
+        metrics["sample_count"] = Value::from(0);
+        for field in [
+            "annualised_sharpe",
+            "sortino",
+            "calmar",
+            "maximum_drawdown",
+            "annualised_volatility",
+            "annualised_downside_deviation",
+            "confidence",
+        ] {
+            metrics[field] = Value::Null;
+        }
+        metrics["rolling"] = serde_json::json!({});
+    }
+
+    let source_status = if source_interval_count == 0 {
+        "empty"
+    } else if truncated {
+        "partial"
+    } else {
+        "available"
+    };
+    Ok(serde_json::json!({
+        "schema_version":1,
+        "source_interval_count":source_interval_count,
+        "source_history_truncated":truncated,
+        "independent_reconciliation":"not_asserted_by_pm_interval_contract",
+        "metrics":metrics,
+        "sourceStatus":source_status,
+        "provenance":{
+            "source":"position_management.portfolio_evidence_intervals",
+            "databaseMode":"read_only",
+            "retrievedAtMs":unix_now_ms(),
+            "lastPersistedAtMs":last_persisted_at_ms,
+            "coverage":if truncated { "partial" } else { source_status },
+            "queryTimeoutMs":3000,
+            "maxRows":PM_RISK_METRICS_MAX_ROWS,
+            "maxRowBytes":PM_RISK_METRICS_MAX_ROW_BYTES,
+            "maxBytes":PM_RISK_METRICS_MAX_BYTES
+        }
+    }))
+}
+
 fn app(state: AppState) -> Router {
     service_docs::routes(
         "UI Read Service",
@@ -792,6 +963,10 @@ fn app(state: AppState) -> Router {
             ("/api/ui/v1/scout/decision-funnel", &["get"]),
             ("/api/ui/v1/scout/outcomes", &["get"]),
             ("/api/ui/v1/position-management/execution-paths", &["get"]),
+            (
+                "/api/ui/v1/position-management/portfolio-risk-metrics",
+                &["get"],
+            ),
         ],
     )
     .merge(
@@ -815,6 +990,10 @@ fn app(state: AppState) -> Router {
             .route(
                 "/api/ui/v1/position-management/execution-paths",
                 get(execution_paths),
+            )
+            .route(
+                "/api/ui/v1/position-management/portfolio-risk-metrics",
+                get(portfolio_risk_metrics),
             )
             .with_state(state),
     )
@@ -850,7 +1029,7 @@ mod tests {
 
     fn fixture(path: &PathBuf) {
         let _ = std::fs::remove_file(path);
-        let connection = rusqlite::Connection::open(path).unwrap();
+        let mut connection = rusqlite::Connection::open(path).unwrap();
         connection.execute_batch(
             "CREATE TABLE auto_trader_audit_events (
                 event_key TEXT PRIMARY KEY, decision_id TEXT NOT NULL, stage TEXT NOT NULL,
@@ -954,6 +1133,60 @@ mod tests {
                 [payload.to_string()],
             )
             .unwrap();
+    }
+
+    fn position_risk_intervals_fixture(path: &PathBuf, intervals: &[Value]) {
+        let _ = std::fs::remove_file(path);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE portfolio_evidence_intervals(
+                evidence_id TEXT PRIMARY KEY,
+                observed_at_ms INTEGER NOT NULL,
+                fill_cursor_end INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            );",
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        for (index, interval) in intervals.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO portfolio_evidence_intervals(evidence_id,observed_at_ms,fill_cursor_end,payload) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![
+                    interval["evidence_id"].as_str().unwrap(),
+                    interval["interval_end_utc_ms"].as_i64().unwrap(),
+                    index as i64,
+                    interval.to_string(),
+                ],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+
+    fn pm_risk_interval(
+        evidence_id: &str,
+        start_ms: u64,
+        end_ms: u64,
+        is_baseline: bool,
+        baseline_evidence_id: &str,
+        return_percent: Option<f64>,
+    ) -> Value {
+        serde_json::json!({
+            "schema_version":1,
+            "evidence_id":evidence_id,
+            "portfolio_id":"paper-portfolio-1",
+            "execution_mode":"paper",
+            "interval_start_utc_ms":start_ms,
+            "interval_end_utc_ms":end_ms,
+            "baseline_source":if is_baseline { "pm_reporting_baseline_v1" } else { "pm_reporting_interval_v1" },
+            "baseline_evidence_id":baseline_evidence_id,
+            "is_baseline":is_baseline,
+            "opening_cash_total_usd":1000.0,
+            "complete":true,
+            "portfolio_return_complete":!is_baseline,
+            "flat_cash_period_return_pct":return_percent,
+            "portfolio_return_scope":"pm_internal_flat_cash_only"
+        })
     }
 
     fn autotrader_settings_fixture(path: &PathBuf, profiles: &Value, evidence: &Value) {
@@ -1172,6 +1405,97 @@ mod tests {
             "position_management.ledger_meta.execution_path_history"
         );
         assert!(body.get("execution_paths").is_none());
+    }
+
+    #[tokio::test]
+    async fn portfolio_risk_metrics_reads_authoritative_pm_intervals_read_only() {
+        let path = test_db("position-risk-metrics");
+        let baseline = pm_risk_interval("baseline", 0, 0, true, "baseline", None);
+        let first = pm_risk_interval("interval-1", 0, 86_400_000, false, "baseline", Some(0.10));
+        let second = pm_risk_interval(
+            "interval-2",
+            86_400_000,
+            172_800_000,
+            false,
+            "baseline",
+            Some(-0.05),
+        );
+        position_risk_intervals_fixture(&path, &[baseline, first, second]);
+
+        let (status, body) = get_with_position_database(
+            path.clone(),
+            "/api/ui/v1/position-management/portfolio-risk-metrics",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["schema_version"], 1);
+        assert_eq!(body["source_interval_count"], 3);
+        assert_eq!(body["source_history_truncated"], false);
+        assert_eq!(body["sourceStatus"], "available");
+        assert_eq!(body["metrics"]["status"], "available");
+        assert_eq!(body["metrics"]["sample_count"], 2);
+        assert_eq!(body["metrics"]["population"], "pm_portfolio");
+        assert_eq!(body["provenance"]["databaseMode"], "read_only");
+        assert_eq!(body["provenance"]["lastPersistedAtMs"], 172_800_000);
+
+        let connection = open_read_only(&path).unwrap();
+        assert!(connection.execute(
+            "INSERT INTO portfolio_evidence_intervals(evidence_id,observed_at_ms,fill_cursor_end,payload) VALUES('must-not-write',1,1,'{}')",
+            [],
+        ).is_err());
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn portfolio_risk_metrics_withholds_values_when_persisted_read_exceeds_bounds() {
+        let path = test_db("position-risk-metrics-bound");
+        let rows = (0..=PM_RISK_METRICS_MAX_ROWS)
+            .map(|index| {
+                pm_risk_interval(
+                    &format!("interval-{index}"),
+                    index as u64,
+                    index as u64 + 1,
+                    false,
+                    "baseline",
+                    Some(0.1),
+                )
+            })
+            .collect::<Vec<_>>();
+        position_risk_intervals_fixture(&path, &rows);
+
+        let (status, body) = get_with_position_database(
+            path.clone(),
+            "/api/ui/v1/position-management/portfolio-risk-metrics",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sourceStatus"], "partial");
+        assert_eq!(body["source_interval_count"], PM_RISK_METRICS_MAX_ROWS);
+        assert_eq!(body["source_history_truncated"], true);
+        assert_eq!(body["metrics"]["status"], "withheld");
+        assert_eq!(body["metrics"]["sample_count"], 0);
+        assert_eq!(body["metrics"]["annualised_sharpe"], Value::Null);
+        assert_eq!(body["provenance"]["coverage"], "partial");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn portfolio_risk_metrics_reports_missing_persisted_source() {
+        let path = test_db("position-risk-metrics-missing");
+        let _ = std::fs::remove_file(&path);
+        let (status, body) = get_with_position_database(
+            path,
+            "/api/ui/v1/position-management/portfolio-risk-metrics",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(body["reason"], "read_failed");
     }
 
     fn scout_fixture(path: &PathBuf, rows: &[(&str, Value)]) {

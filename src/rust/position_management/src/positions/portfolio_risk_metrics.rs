@@ -5,7 +5,7 @@ const MILLIS_PER_DAY: u64 = 86_400_000;
 /// do not materialize the much larger position/provenance/evidence payloads
 /// persisted alongside every interval when calculating the same metrics.
 #[derive(Clone, Debug, Deserialize)]
-struct PortfolioRiskIntervalV1 {
+pub struct PortfolioRiskIntervalV1 {
     schema_version: u32,
     evidence_id: String,
     portfolio_id: String,
@@ -31,7 +31,7 @@ struct PortfolioRiskIntervalV1 {
 /// This intentionally carries no strategy, exchange, Scout, or independent
 /// execution-reconciliation attribution: the PM interval contract has none.
 #[derive(Clone, Debug, Serialize)]
-struct PortfolioRiskMetricResult {
+pub struct PortfolioRiskMetricResult {
     status: &'static str,
     reason: Option<String>,
     sample_count: usize,
@@ -161,7 +161,7 @@ fn portfolio_rolling_withheld(
 /// Select the suffix after the latest persisted PM baseline and calculate
 /// metrics only if every return interval in that suffix is valid and complete.
 /// The values are PM portfolio-only returns, not AutoTrader or Scout metrics.
-fn calculate_pm_portfolio_risk_metrics(
+pub fn calculate_pm_portfolio_risk_metrics(
     intervals: &[PortfolioRiskIntervalV1],
     annual_risk_free_rate: f64,
     confidence_level: f64,

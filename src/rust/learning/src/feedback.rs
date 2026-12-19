@@ -4274,6 +4274,7 @@ pub(crate) mod tests {
             )),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
+        crate::configure_runtime_control_for_test(&service, false, "manual").await;
         let mut event = versioned_exploratory_trade("trade:high-fill", "source:high-fill", true);
         if let FeedbackEvent::TradeOutcome {
             replay_context: Some(context),
@@ -4593,20 +4594,20 @@ pub(crate) mod tests {
             now_ms()
         ));
         let _ = std::fs::remove_file(&path);
-        let failed_path = std::env::temp_dir().join(format!(
-            "learning-canonical-replay-failure-{}-{}",
-            std::process::id(),
-            now_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&failed_path);
-        std::fs::create_dir_all(&failed_path).unwrap();
         let mut service = ServiceState {
             state: Arc::new(Mutex::new(LearningState::default())),
-            // Opening a directory as the SQLite database deterministically
-            // fails during persistence after the in-memory apply path runs.
-            path: failed_path.clone(),
+            path: path.clone(),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
+        crate::configure_runtime_control_for_test(&service, false, "manual").await;
+        open_state_db(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_learning_fixture_persist
+                 BEFORE INSERT ON learning_metadata
+                 BEGIN SELECT RAISE(ABORT, 'fixture persistence failure'); END;",
+            )
+            .unwrap();
         let event = FeedbackEvent::TradeOutcome {
             event_id: "trade:canonical".into(),
             schema_version: Some(1),
@@ -4646,8 +4647,12 @@ pub(crate) mod tests {
             }),
         };
 
-        let failed = accept_feedback(State(service.clone()), Json(event.clone())).await;
-        assert!(failed.is_err());
+        let failed = match accept_feedback(State(service.clone()), Json(event.clone())).await {
+            Ok(_) => panic!("the injected SQLite write failure must reject the event"),
+            Err(failed) => failed,
+        };
+        assert_eq!(failed.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(failed.1.contains("fixture persistence failure"));
         {
             let state = service.state.lock().await;
             assert!(!state.seen_event_ids.contains("trade:canonical"));
@@ -4656,8 +4661,12 @@ pub(crate) mod tests {
             assert!(state.variants.is_empty());
         }
 
-        // Retry the exact event in the same process after storage recovers.
+        // Retry the exact event after removing the injected SQLite failure.
         // It must be applied and committed rather than reported as duplicate.
+        open_state_db(&path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_learning_fixture_persist;")
+            .unwrap();
         service.path = path.clone();
         let accepted = accept_feedback(State(service), Json(event.clone()))
             .await
@@ -4715,7 +4724,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-        let _ = std::fs::remove_dir_all(failed_path);
     }
 
     #[test]
@@ -5215,6 +5223,7 @@ pub(crate) mod tests {
             path: learning_path.clone(),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
+        crate::configure_runtime_control_for_test(&service, false, "automatic").await;
         let mut trade = reconciled_trade_fixture(source_event_id, attempt_started_at_ms);
         if let FeedbackEvent::TradeOutcome {
             observed_at_ms,

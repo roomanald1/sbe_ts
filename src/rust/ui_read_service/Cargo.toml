@@ -8,6 +8,7 @@ anyhow = "1.0.104"
 axum = "0.8.9"
 learning = { path = "../learning" }
 strategy = { path = "../strategy", features = ["service"] }
+position_management = { path = "../position_management" }
 paper_account_epoch = { path = "../paper_account_epoch" }
 rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }

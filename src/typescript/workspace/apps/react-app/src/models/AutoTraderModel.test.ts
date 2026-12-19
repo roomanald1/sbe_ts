@@ -13,6 +13,7 @@ import {
   setAutoTraderRpcRequesterForTests,
   setAutoTraderSocketFactoryForTests,
 } from '../auto_trader_rsocket';
+import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
 
 describe('AutoTraderModel', () => {
   it('keeps master enablement independent from an unavailable entry-pause field', () => {
@@ -49,7 +50,7 @@ describe('AutoTraderModel', () => {
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     setAutoTraderRpcRequesterForTests(async (method, path, body) => {
       calls.push({ method, path, body });
-      return new Response('{}', { status: method === 'PUT' ? 200 : 503 });
+      return new Response('{}', { status: 200 });
     });
     try {
       const model = new AutoTraderModel();
@@ -571,11 +572,40 @@ describe('AutoTraderModel', () => {
   });
 
   it('saves global controls and position safety caps without legacy allocation maps', async () => {
+    const originalFetch = globalThis.fetch;
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const scoutCalls: Array<{ method: string; path: string; body?: unknown }> =
+      [];
     setAutoTraderRpcRequesterForTests(async (method, path, body) => {
       calls.push({ method, path, body });
       return new Response('{}', { status: method === 'PUT' ? 200 : 503 });
     });
+    setScoutWorkerRpcRequesterForTests(async (method, path, body) => {
+      scoutCalls.push({ method, path, body });
+      if (method === 'GET' && path === '/configuration')
+        return new Response(
+          JSON.stringify({
+            strategies: ['live-momentum'],
+            max_active_samples: 12,
+            max_active_positions: 4,
+          }),
+          { status: 200 },
+        );
+      if (method === 'GET' && path === '/status')
+        return new Response(
+          JSON.stringify({
+            active_samples: 0,
+            learning_samples: 0,
+            realized_pnl_usd: 0,
+          }),
+          { status: 200 },
+        );
+      return new Response('{}', { status: 200 });
+    });
+    // saveLimits performs an authoritative post-save refresh. Keep that PM
+    // read deterministic here; this test is specifically about control API
+    // ownership and the Scout worker-route contract.
+    globalThis.fetch = async () => new Response('{}', { status: 200 });
     try {
       const model = new AutoTraderModel();
       model.setStrategies(['trend-50-200', 'live-momentum']);
@@ -600,9 +630,17 @@ describe('AutoTraderModel', () => {
       assert.equal('intraday_strategy_budgets' in payload, false);
       assert.equal('daily_strategy_notional_limit' in payload, false);
       assert.equal('intraday_notional_limit' in payload, false);
+      assert.ok(
+        scoutCalls.some(
+          (call) => call.method === 'POST' && call.path === '/configuration',
+        ),
+        'Scout configuration mutations use the worker-route API',
+      );
       model.stop();
     } finally {
+      globalThis.fetch = originalFetch;
       setAutoTraderRpcRequesterForTests();
+      setScoutWorkerRpcRequesterForTests();
     }
   });
 });

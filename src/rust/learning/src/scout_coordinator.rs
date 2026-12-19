@@ -6419,9 +6419,14 @@ mod tests {
     async fn local_route_notifies_replay_scheduler_only_after_new_scout_feedback() {
         let service = ServiceState {
             state: Arc::new(Mutex::new(LearningState::default())),
-            path: PathBuf::new(),
+            path: std::env::temp_dir().join(format!(
+                "learning-local-scout-feedback-{}-{}.sqlite",
+                std::process::id(),
+                crate::now_ms()
+            )),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
+        crate::configure_runtime_control_for_test(&service, true, "manual").await;
         let coordinator =
             ScoutCoordinator::new(service.clone(), "", crate::service_router(service)).unwrap();
         let event = strategy::FeedbackEvent::ScoutOutcome {
@@ -6643,6 +6648,7 @@ mod tests {
             path: state_path.clone(),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
+        crate::configure_runtime_control_for_test(&service, true, "manual").await;
         let coordinator = ScoutCoordinator::new(
             service.clone(),
             &format!("live-momentum=ws://{address}"),
@@ -9019,6 +9025,7 @@ mod tests {
         );
         crate::persist(&learning_path, &state).unwrap();
         let service = crate::service_state(learning_path.clone()).unwrap();
+        crate::configure_runtime_control_for_test(&service, false, "automatic").await;
         let retry_at_ms = {
             let state = service.state.lock().await;
             let recovered = &state.evidence_requests[&recovered_request_id];

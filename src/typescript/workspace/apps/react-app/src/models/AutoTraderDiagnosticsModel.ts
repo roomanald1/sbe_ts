@@ -185,12 +185,14 @@ export type ScoutDecisionFunnelGroup = {
     selectedAuditDecisionIds: number;
   };
   instances: {
+    aggregateComplete?: boolean;
     simulatedInstanceRecords: number;
     distinctDecisionIds: number;
     evaluatedInstanceRecords: number;
     stillOpenInstanceRecords: number;
   };
   outcomes: {
+    aggregateComplete?: boolean;
     evaluatedOutcomeRecords: number;
     distinctDecisionIds: number;
     distinctSampleGroupIds: number;
@@ -845,8 +847,10 @@ function parseScoutDecisionFunnelData(
         [groupPlanner, groupInstances, groupOutcomes].every(
           (part) =>
             part !== null &&
-            Object.values(part).every(
-              (count) => typeof count === 'number' && Number.isFinite(count),
+            Object.entries(part).every(([field, value]) =>
+              field === 'aggregateComplete'
+                ? typeof value === 'boolean'
+                : typeof value === 'number' && Number.isFinite(value),
             ),
         )
       );

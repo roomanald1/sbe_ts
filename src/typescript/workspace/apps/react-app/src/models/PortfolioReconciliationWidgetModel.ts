@@ -1,6 +1,7 @@
 import { BehaviorSubject, type Subscription } from 'rxjs';
 import { AutoTraderModel, type CapitalAllocation } from './AutoTraderModel';
 import { positionFetch } from '../position_api';
+import { uiReadRpc } from '../ui_read_api';
 
 const REFRESH_MS = 30_000;
 const INTERVAL_LIMIT = 250;
@@ -49,6 +50,13 @@ export type PortfolioFetcher = (
   path: string,
   signal?: AbortSignal,
 ) => Promise<Response>;
+
+function fetchPortfolioPath(path: string, signal?: AbortSignal) {
+  const uiReadPrefix = '/api/ui/v1';
+  if (path.startsWith(`${uiReadPrefix}/`))
+    return uiReadRpc(path.slice(uiReadPrefix.length), 5_000, signal);
+  return positionFetch(path, { signal });
+}
 
 export function visiblePortfolioIntervals(
   state: PortfolioReconciliationState,
@@ -250,8 +258,7 @@ export class PortfolioReconciliationWidgetModel {
   private request?: AbortController;
 
   constructor(
-    fetcher: PortfolioFetcher = (path, signal) =>
-      positionFetch(path, { signal }),
+    fetcher: PortfolioFetcher = fetchPortfolioPath,
     autoTrader: AutoTraderModel = new AutoTraderModel(),
     now: () => number = Date.now,
   ) {
@@ -325,7 +332,7 @@ export class PortfolioReconciliationWidgetModel {
           this.fetcher('/positions/financial-snapshot', controller.signal),
           fetchPortfolioIntervals(this.fetcher, controller.signal),
           this.fetcher(
-            '/positions/portfolio-evidence/risk-metrics',
+            '/api/ui/v1/position-management/portfolio-risk-metrics',
             controller.signal,
           ),
         ]);

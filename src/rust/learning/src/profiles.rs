@@ -3675,9 +3675,11 @@ mod tests {
             empty_json["replayReadiness"]["strategyReplayJobs"]["countsByStatus"]["pending"],
             0
         );
-        assert_eq!(
-            empty_json["replayReadiness"]["missedOpportunityJobs"]["latestTimestampMs"],
-            serde_json::Value::Null
+        assert!(
+            empty_json["replayReadiness"]
+                .get("missedOpportunityJobs")
+                .is_none(),
+            "the snapshot must not imply a persisted missed-opportunity job source"
         );
 
         let state = job_state();
@@ -3704,9 +3706,9 @@ mod tests {
             readiness["strategyReplayJobs"]["countsByStatus"]["pending"],
             1
         );
-        assert_eq!(
-            readiness["missedOpportunityJobs"]["countsByStatus"]["completed"],
-            1
+        assert!(
+            readiness.get("missedOpportunityJobs").is_none(),
+            "only persisted Scout runs and strategy replay jobs have canonical summaries"
         );
         assert_eq!(readiness["scoutReplayRuns"]["latestCreatedAtMs"], 300);
         assert!(

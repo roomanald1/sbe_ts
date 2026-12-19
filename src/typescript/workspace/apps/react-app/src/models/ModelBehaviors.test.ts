@@ -8,6 +8,7 @@ import type { Connection } from '../connection';
 import { setInsightsRpcRequesterForTests } from '../insights_rsocket';
 import { setInstrumentListRequesterForTests } from '../feed_handlers_rsocket';
 import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
+import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
 
 async function withFetch(impl: typeof fetch, run: () => Promise<void>) {
   const original = globalThis.fetch;
@@ -122,6 +123,21 @@ describe('PriceChangeChartModel', () => {
 describe('AutoTraderModel refresh', () => {
   it('maps server limits, ledger positions, order PnL, and bounded entry-cycle diagnostics', async () => {
     setInsightsRpcRequesterForTests(async () => response({ items: [] }));
+    const scoutWorkerRequests: Array<{ method: string; path: string }> = [];
+    setScoutWorkerRpcRequesterForTests(async (method, path) => {
+      scoutWorkerRequests.push({ method, path });
+      return method === 'GET' && path === '/configuration'
+        ? response({
+            strategies: ['live-momentum'],
+            max_active_samples: 12,
+            max_active_positions: 4,
+          })
+        : response({
+            active_samples: 0,
+            learning_samples: 0,
+            realized_pnl_usd: 0,
+          });
+    });
     const diagnostic = {
       cycleId: 'entry-cycle-1',
       timestampMs: 1_800_000_000_000,
@@ -268,6 +284,19 @@ describe('AutoTraderModel refresh', () => {
         const model = new AutoTraderModel();
         (model as any).usdRates = { USDT: 1 };
         await model.refresh();
+        assert.ok(
+          scoutWorkerRequests.some(
+            (request) =>
+              request.method === 'GET' && request.path === '/configuration',
+          ),
+          'Scout configuration reads use the coordinator worker-route API',
+        );
+        assert.ok(
+          scoutWorkerRequests.some(
+            (request) => request.method === 'GET' && request.path === '/status',
+          ),
+          'Scout runtime status uses the coordinator worker-route API',
+        );
         assert.equal(model.state$.value.loading, false);
         assert.equal(model.state$.value.enabled, true);
         assert.deepEqual(model.state$.value.strategies, ['trend-50-200']);
@@ -308,6 +337,7 @@ describe('AutoTraderModel refresh', () => {
         model.stop();
       },
     );
+    setScoutWorkerRpcRequesterForTests();
     setInsightsRpcRequesterForTests();
   });
 });

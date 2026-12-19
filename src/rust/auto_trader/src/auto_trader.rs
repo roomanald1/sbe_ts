@@ -35,6 +35,37 @@ use tokio::{
     time::{Duration, interval},
 };
 
+#[cfg(test)]
+pub(crate) async fn enable_learning_app_for_test(
+    app: &Router,
+    observation_only: bool,
+    promotion_approval_mode: &str,
+) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/runtime-control")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "learning_enabled": true,
+                        "observation_only": observation_only,
+                        "promotion_approval_mode": promotion_approval_mode,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("Learning test control request completes");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 include!("auto_trader/constants.rs");
 include!("auto_trader/market_data.rs");
 
@@ -254,6 +285,7 @@ mod strategy_cleanup_integration_tests {
             current_time_ms()
         ));
         let learning_app = learning::router(learning_path.clone()).unwrap();
+        super::enable_learning_app_for_test(&learning_app, false, "automatic").await;
         let strategy = Strategy::LiveMomentum;
         let symbol = "BTC-USDT";
         let specs = strategy
@@ -411,6 +443,12 @@ mod strategy_cleanup_integration_tests {
             });
 
         let state = test_state(Settings::default());
+        {
+            let mut settings = state.settings.lock().await;
+            settings.learning_enabled = true;
+            settings.learning_observation_only = false;
+            settings.promotion_approval_mode = "automatic".into();
+        }
         let socket_api = AutoTraderSocketApi {
             state: state.clone(),
         };

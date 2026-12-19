@@ -276,12 +276,14 @@ function scoutFunnelPayload(
           selectedAuditDecisionIds: 1,
         },
         instances: {
+          aggregateComplete: true,
           simulatedInstanceRecords: 1,
           distinctDecisionIds: 1,
           evaluatedInstanceRecords: 0,
           stillOpenInstanceRecords: 1,
         },
         outcomes: {
+          aggregateComplete: false,
           evaluatedOutcomeRecords: 2,
           distinctDecisionIds: 1,
           distinctSampleGroupIds: 1,
@@ -894,6 +896,16 @@ describe('AutoTraderDiagnosticsModel', () => {
       parsed?.byStrategy['scout-a']?.data?.populations.simulatedInstances
         .stillOpenInstanceRecords,
       1,
+    );
+    assert.equal(
+      parsed?.byStrategy['scout-a']?.data?.groups[0]?.instances
+        .aggregateComplete,
+      true,
+    );
+    assert.equal(
+      parsed?.byStrategy['scout-a']?.data?.groups[0]?.outcomes
+        .aggregateComplete,
+      false,
     );
     assert.equal(parsed?.coverage.failedWorkers, 1);
     assert.deepEqual(parsed?.coverage.incompleteStrategies, [

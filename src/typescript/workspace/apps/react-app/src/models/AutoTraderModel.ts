@@ -12,7 +12,7 @@ import {
   type AutoTraderUiSnapshot,
 } from '../auto_trader_stream';
 import { autoTraderFetch, autoTraderRpc } from '../auto_trader_rsocket';
-import { learningRpc } from '../learning_rsocket';
+import { scoutWorkerRpc } from '../learning_rsocket';
 import { sharedGet } from '../shared_get';
 
 const WORKER_DECISION_STATUS_POLL_MS = 2_000;
@@ -1218,7 +1218,7 @@ export class AutoTraderModel {
           /* Keep cached rates; missing currencies remain unavailable. */
         }
       }
-      const scoutConfigResponse = await learningRpc(
+      const scoutConfigResponse = await scoutWorkerRpc(
         'GET',
         '/configuration',
       ).catch(() => undefined);
@@ -1237,7 +1237,7 @@ export class AutoTraderModel {
               this.state$.value.scoutMaxActivePositions,
             ),
           };
-      const scoutStatusResponse = await learningRpc('GET', '/status').catch(
+      const scoutStatusResponse = await scoutWorkerRpc('GET', '/status').catch(
         () => undefined,
       );
       const scoutStatus = scoutStatusResponse?.ok
@@ -1843,7 +1843,7 @@ export class AutoTraderModel {
         },
       );
       if (!response.ok) throw new Error(await response.text());
-      const scoutResponse = await learningRpc('POST', '/configuration', {
+      const scoutResponse = await scoutWorkerRpc('POST', '/configuration', {
         strategies: current.scoutStrategies,
         max_active_samples: Number(current.maxConcurrentScoutSamples),
         max_active_positions: Number(current.scoutMaxActivePositions),

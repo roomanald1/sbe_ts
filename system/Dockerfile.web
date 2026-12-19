@@ -1,9 +1,25 @@
 FROM node:22-alpine
 WORKDIR /app
+ARG VITE_RSOCKET_URL=ws://localhost:5174/__rsocket/feed
+ARG VITE_INSIGHTS_RSOCKET_URL=ws://localhost:5174/__rsocket/insights-rpc
+ARG VITE_INSIGHTS_BROWSER_RSOCKET_URL=ws://localhost:5174/__rsocket/insights-browser
+ARG VITE_POSITION_RSOCKET_URL=ws://localhost:5174/__rsocket/position
+ARG VITE_PAPER_EXCHANGE_RSOCKET_URL=ws://localhost:5174/__rsocket/paper-exchange
+ARG VITE_AUTO_TRADER_RSOCKET_URL=ws://localhost:5174/__rsocket/auto-trader
+ARG VITE_LEARNING_RSOCKET_URL=ws://localhost:5174/__rsocket/learning
+ENV VITE_RSOCKET_URL=${VITE_RSOCKET_URL} \
+    VITE_INSIGHTS_RSOCKET_URL=${VITE_INSIGHTS_RSOCKET_URL} \
+    VITE_INSIGHTS_BROWSER_RSOCKET_URL=${VITE_INSIGHTS_BROWSER_RSOCKET_URL} \
+    VITE_POSITION_RSOCKET_URL=${VITE_POSITION_RSOCKET_URL} \
+    VITE_PAPER_EXCHANGE_RSOCKET_URL=${VITE_PAPER_EXCHANGE_RSOCKET_URL} \
+    VITE_AUTO_TRADER_RSOCKET_URL=${VITE_AUTO_TRADER_RSOCKET_URL} \
+    VITE_LEARNING_RSOCKET_URL=${VITE_LEARNING_RSOCKET_URL} \
+    NODE_OPTIONS=--max-old-space-size=768
 COPY src/typescript/workspace/package*.json ./
 COPY src/typescript/workspace/apps/react-app/package.json ./apps/react-app/package.json
 RUN npm ci
 COPY src/typescript/workspace ./
 WORKDIR /app/apps/react-app
+RUN npm run build
 EXPOSE 5173
-CMD ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
+CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
