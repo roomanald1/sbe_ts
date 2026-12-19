@@ -91,6 +91,8 @@ describe('Scout outcomes widget', () => {
     );
     assert.match(html, /BTC-USDT · momentum/);
     assert.match(html, /Won/);
+    assert.match(html, /up to 100 rows per worker/);
+    assert.match(html, /summary counts cover the full retained Scout history/);
     assert.match(html, /Worker coverage: partial · 1 \/ 2 workers responded/);
     assert.match(html, /0\.25%/);
     assert.match(html, /disabled=""[^>]*>Previous/);

@@ -346,7 +346,9 @@ impl StrategyWorker {
         if command.strategy != self.config.strategy {
             bail!("lifecycle command was routed to the wrong strategy worker");
         }
-        if command.request_id.trim().is_empty() || !worker_route_allowed(&command.path) {
+        if command.request_id.trim().is_empty()
+            || !worker_route_allowed(&command.path, command.method)
+        {
             bail!("invalid Scout worker lifecycle command");
         }
         let _permit = if reserve_assignment_capacity {
@@ -1599,15 +1601,16 @@ fn scout_work_decision(decision: StrategyDecision) -> ScoutWorkDecision {
     }
 }
 
-fn worker_route_allowed(path: &str) -> bool {
+fn worker_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
     let path = path.split('?').next().unwrap_or(path);
+    if path == "/outcomes" {
+        return method == ScoutWorkerHttpMethod::Post;
+    }
     matches!(
         path,
         "/configuration"
             | "/internal/learning-snapshot"
             | "/status"
-            | "/outcomes"
-            | "/decision-funnel"
             | "/samples"
             | "/scout-outcome"
             | "/scout-markout"
@@ -3812,10 +3815,12 @@ mod tests {
 
     #[test]
     fn retired_historical_replay_routes_are_not_exposed() {
-        assert!(worker_route_allowed("/decision-funnel"));
-        assert!(!worker_route_allowed("/replay/outcomes"));
-        assert!(!worker_route_allowed("/replay/searches"));
-        assert!(!worker_route_allowed("/replay/instances"));
+        assert!(!worker_route_allowed("/decision-funnel", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_allowed("/replay/outcomes", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_allowed("/replay/searches", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_allowed("/replay/instances", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_allowed("/outcomes", ScoutWorkerHttpMethod::Get));
+        assert!(worker_route_allowed("/outcomes", ScoutWorkerHttpMethod::Post));
     }
 
     #[test]

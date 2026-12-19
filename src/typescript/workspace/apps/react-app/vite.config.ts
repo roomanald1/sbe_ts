@@ -7,6 +7,7 @@ export default defineConfig({
   define: { global: {} },
   server: {
     proxy: {
+      '/api/ui': { target: 'http://ui-read-service:3011' },
       '/__rsocket/feed': { target: 'ws://feed-handlers:10001', ws: true },
       '/__rsocket/insights-rpc': { target: 'ws://insights:10004', ws: true },
       '/__rsocket/insights-browser': {

@@ -493,7 +493,7 @@ mod tests {
     fn rpc_contract_round_trips_request_and_response_json() {
         let request = RpcRequest {
             method: "POST".into(),
-            path: "/positions/auto-trader/audit".into(),
+            path: "/positions/auto-trader/settings".into(),
             body: Some(serde_json::json!({ "symbol": "BTC-USDT" })),
         };
         let encoded = serde_json::to_vec(&request).unwrap();

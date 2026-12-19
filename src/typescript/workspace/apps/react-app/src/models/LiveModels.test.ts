@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { AutoTraderScoutModel } from './AutoTraderScoutModel';
-import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
+import { setUiReadRequesterForTests } from '../ui_read_api';
 
 async function withFetch(impl: typeof fetch, run: () => Promise<void>) {
   const original = globalThis.fetch;
@@ -58,8 +58,8 @@ function scoutOutcomesResponse(rows: unknown[]) {
 describe('AutoTraderScoutModel', () => {
   it('loads unavailable Scout outcomes without an entry price from Insights', async () => {
     const timestamp = Date.now();
-    setScoutWorkerRpcRequesterForTests(async (_method, path) => {
-      assert.match(path, /\/outcomes/);
+    setUiReadRequesterForTests(async (path) => {
+      assert.match(path, /\/api\/ui\/v1\/scout\/outcomes/);
       return jsonResponse(
         scoutOutcomesResponse([
           {
@@ -87,13 +87,13 @@ describe('AutoTraderScoutModel', () => {
         model.stop();
       },
     );
-    setScoutWorkerRpcRequesterForTests();
+    setUiReadRequesterForTests();
   });
 
   it('loads the fee-aware Scout outcomes computed by Insights', async () => {
     const timestamp = Date.now();
-    setScoutWorkerRpcRequesterForTests(async (_method, path) => {
-      assert.match(path, /\/outcomes/);
+    setUiReadRequesterForTests(async (path) => {
+      assert.match(path, /\/api\/ui\/v1\/scout\/outcomes/);
       return jsonResponse(
         scoutOutcomesResponse([
           {
@@ -129,6 +129,6 @@ describe('AutoTraderScoutModel', () => {
         model.stop();
       },
     );
-    setScoutWorkerRpcRequesterForTests();
+    setUiReadRequesterForTests();
   });
 });

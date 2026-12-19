@@ -1,6 +1,7 @@
 import { BehaviorSubject, type Subscription } from 'rxjs';
 import { AutoTraderModel, type AutoTraderOrder } from './AutoTraderModel';
 import { positionFetch } from '../position_api';
+import { uiReadRpc } from '../ui_read_api';
 
 export const MAX_EXECUTION_QUALITY_ORDERS = 100;
 
@@ -348,11 +349,15 @@ export function parseExecutionPathData(
     historyTruncated:
       history && typeof history.execution_paths_truncated === 'boolean'
         ? history.execution_paths_truncated
-        : null,
+        : history && typeof history.historyTruncated === 'boolean'
+          ? history.historyTruncated
+          : null,
     historyHasMoreOrders:
       history && typeof history.has_more_orders === 'boolean'
         ? history.has_more_orders
-        : null,
+        : history?.apiVersion === 'v1' && history.historyTruncated === false
+          ? false
+          : null,
   };
 }
 
@@ -589,7 +594,9 @@ export class AutoTraderExecutionQualityModel {
   constructor(
     source: AutoTraderModel = new AutoTraderModel(),
     fetchPath: (path: string) => Promise<Response> = (path) =>
-      positionFetch(path),
+      path.startsWith('/api/ui/v1/')
+        ? uiReadRpc(path.slice('/api/ui/v1'.length))
+        : positionFetch(path),
   ) {
     this.source = source;
     this.fetchPath = fetchPath;
@@ -732,7 +739,7 @@ export class AutoTraderExecutionQualityModel {
     try {
       const [activeResult, historyResult] = await Promise.all([
         this.readPathResponse('/positions/orders'),
-        this.readPathResponse('/positions/orders/history?limit=200'),
+        this.readPathResponse('/api/ui/v1/position-management/execution-paths'),
       ]);
       if (!isCurrent()) return;
       const failures = [
@@ -809,7 +816,7 @@ export class AutoTraderExecutionQualityModel {
         error:
           error instanceof Error
             ? error.message
-            : 'Position Management path evidence unavailable',
+            : 'Execution path evidence unavailable',
       };
     }
   }

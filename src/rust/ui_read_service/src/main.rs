@@ -1,0 +1,2189 @@
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::StatusCode,
+    routing::get,
+};
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use strategy::{ScoutWorkerRouteResult, Strategy};
+use tokio::sync::Semaphore;
+
+#[derive(Clone)]
+struct AppState {
+    database_path: PathBuf,
+    position_database_path: PathBuf,
+    learning_database_path: PathBuf,
+    scout_database_root: PathBuf,
+    read_slots: Arc<Semaphore>,
+}
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64
+}
+
+fn settings_database_path() -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os("AUTO_TRADER_STATE_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/auto_trader_state.json"));
+    let active = match std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        Some(marker) => {
+            paper_account_epoch::state_path_for_marker(&base, &PathBuf::from(marker))?.0
+        }
+        None => base,
+    };
+    Ok(active.with_extension("sqlite"))
+}
+
+fn learning_database_path() -> PathBuf {
+    std::env::var_os("LEARNING_STATE_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/learning_state.sqlite"))
+}
+
+fn position_database_path() -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os("POSITIONS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/positions.json"))
+        .with_extension("sqlite");
+    let active = match std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        Some(marker) => {
+            paper_account_epoch::state_path_for_marker(&base, &PathBuf::from(marker))?.0
+        }
+        None => base,
+    };
+    Ok(active)
+}
+
+fn scout_database_root() -> PathBuf {
+    std::env::var_os("SCOUT_READ_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/scout/workers"))
+}
+
+fn open_read_only(path: &PathBuf) -> anyhow::Result<rusqlite::Connection> {
+    anyhow::ensure!(path.exists(), "persisted source unavailable");
+    let connection =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(Duration::from_millis(250))?;
+    connection.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;",
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    connection.progress_handler(10_000, Some(move || Instant::now() >= deadline))?;
+    Ok(connection)
+}
+
+fn open_auto_trader_audit_read_connection(path: &PathBuf) -> anyhow::Result<rusqlite::Connection> {
+    open_read_only(path)
+}
+
+fn acquire_slot(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, Json<Value>)> {
+    state.read_slots.clone().try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable","reason":"read_capacity_exhausted"})),
+        )
+    })
+}
+
+async fn health() -> Json<Value> {
+    Json(serde_json::json!({"status":"ok","service":"ui-read-service","apiVersion":"v1"}))
+}
+
+#[derive(Deserialize)]
+struct ScoutFunnelQuery {
+    window: Option<String>,
+    group_by: Option<String>,
+    detail_source: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ScoutOutcomesQuery {
+    since_ms: Option<u64>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+    source: Option<String>,
+    status: Option<String>,
+    learning_symbol: Option<String>,
+    sort_by: Option<String>,
+    sort_direction: Option<String>,
+}
+
+async fn scout_outcomes(
+    State(state): State<AppState>,
+    Query(query): Query<ScoutOutcomesQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let now_ms = unix_now_ms().max(0) as u64;
+    let page = query.page.unwrap_or_default().min(100_000);
+    let page_size = query.page_size.unwrap_or(50).clamp(1, 100);
+    let source = if query.source.as_deref() == Some("all") {
+        "all"
+    } else {
+        "live"
+    };
+    let status = query
+        .status
+        .as_deref()
+        .filter(|value| matches!(*value, "open" | "closed"))
+        .unwrap_or("all");
+    let sort_by = query.sort_by.as_deref().unwrap_or("openedAt");
+    let sort_direction = query.sort_direction.as_deref().unwrap_or("desc");
+    let path = format!(
+        "/outcomes?since_ms={}&source={source}&status={status}&page={page}&page_size={page_size}&learning_symbol={}&sort_by={sort_by}&sort_direction={sort_direction}",
+        query.since_ms.unwrap_or_default(),
+        query.learning_symbol.as_deref().unwrap_or("all")
+    );
+    let permit = acquire_slot(&state)?;
+    let database_root = state.scout_database_root.clone();
+    let mut remaining = SCOUT_READ_PARTITIONS.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = Vec::with_capacity(SCOUT_READ_PARTITIONS.len());
+    while !tasks.is_empty() || remaining.len() > 0 {
+        while tasks.len() < SCOUT_READ_FANOUT_LIMIT {
+            let Some(name) = remaining.next() else { break };
+            let db_path = database_root.join(format!("{name}.sqlite"));
+            let partition = name.to_owned();
+            let partition_path = db_path.clone();
+            let query = strategy::scouts::ScoutOutcomesQuery {
+                since_ms: query.since_ms,
+                // The old coordinator fetched the first 100 filtered rows
+                // from every worker, then globally sorted and paginated.
+                page: Some(0),
+                page_size: Some(100),
+                source: Some(source.to_owned()),
+                status: Some(status.to_owned()),
+                learning_symbol: query.learning_symbol.clone(),
+                sort_by: Some(sort_by.to_owned()),
+                sort_direction: Some(sort_direction.to_owned()),
+            };
+            tasks.spawn(async move {
+                let strategy =
+                    Strategy::from_name(&partition).expect("known Scout partition strategy");
+                let started = Instant::now();
+                let result = tokio::task::spawn_blocking(move || {
+                    strategy::scouts::read_scout_outcomes(&partition_path, now_ms, query)
+                })
+                .await;
+                let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let (status, body) = match result {
+                    Ok(Ok(body)) => (200, body),
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        (
+                            if message.contains("interrupted") {
+                                504
+                            } else {
+                                503
+                            },
+                            serde_json::json!({"error":message}),
+                        )
+                    }
+                    Err(error) => (503, serde_json::json!({"error":error.to_string()})),
+                };
+                ScoutWorkerRouteResult {
+                    request_id: format!("ui-read-{partition}"),
+                    strategy,
+                    status,
+                    body,
+                    elapsed_ms: Some(elapsed_ms),
+                }
+            });
+        }
+        if let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    drop(permit);
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(
+                            serde_json::json!({"status":"unavailable","reason":"scout_partition_task_failed","detail":error.to_string()}),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    drop(permit);
+    results.sort_by_key(|result| result.strategy.as_str());
+    let mut response = learning::aggregate_scout_outcomes_partitions(path, results);
+    response.body["provenance"] = serde_json::json!({
+        "source":"strategy-x-state/scout_records",
+        "databaseMode":"read_only",
+        "partitionCount":SCOUT_READ_PARTITIONS.len(),
+        "retrievedAtMs":unix_now_ms(),
+        "queryTimeoutMs":3000,
+        "maxConcurrentPartitions":SCOUT_READ_FANOUT_LIMIT,
+    });
+    let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    if !status.is_success() {
+        return Err((status, Json(response.body)));
+    }
+    Ok(Json(response.body))
+}
+
+const SCOUT_READ_PARTITIONS: [&str; 18] = [
+    "live-momentum",
+    "live-trade-flow",
+    "live-order-book",
+    "live-vwap-dislocation",
+    "live-absorption-pressure",
+    "live-range-mean-reversion",
+    "donchian-55-btc200",
+    "donchian-20-sma200",
+    "donchian-20-btc200",
+    "donchian-10-btc200",
+    "donchian-20-btc200-hold3",
+    "risk-adjusted-trend-portfolio",
+    "trend-sleeves-btc200",
+    "trend-50-200",
+    "relative-strength-90-sma200",
+    "risk-adjusted-monthly-momentum",
+    "rsi2-oversold-rebound",
+    "dated-futures-carry",
+];
+const SCOUT_READ_FANOUT_LIMIT: usize = 4;
+// One dashboard workspace can issue the six independent persisted-read
+// requests represented by its active widgets at once. Keep that page-load
+// burst inside the service rather than immediately returning synthetic
+// unavailable responses to otherwise fast audit/learning reads.
+const UI_READ_CONCURRENCY_LIMIT: usize = 6;
+
+async fn scout_decision_funnel(
+    State(state): State<AppState>,
+    Query(query): Query<ScoutFunnelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let window = query.window.as_deref().unwrap_or("7d");
+    let group_by = query.group_by.as_deref().unwrap_or("strategy");
+    let detail_source = query
+        .detail_source
+        .as_deref()
+        .unwrap_or("planner_candidates");
+    if !matches!(window, "latest" | "1h" | "24h" | "7d") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"status":"error","reason":"window_must_be_latest_1h_24h_or_7d"}),
+            ),
+        ));
+    }
+    if !matches!(group_by, "symbol" | "strategy" | "pair") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"status":"error","reason":"group_by_must_be_symbol_strategy_or_pair"}),
+            ),
+        ));
+    }
+    if !matches!(
+        detail_source,
+        "planner_candidates" | "instances" | "outcomes"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                serde_json::json!({"status":"error","reason":"detail_source_must_be_planner_candidates_instances_or_outcomes"}),
+            ),
+        ));
+    }
+    let permit = acquire_slot(&state)?;
+    let database_root = state.scout_database_root.clone();
+    let now_ms = unix_now_ms().max(0) as u64;
+    let page = query.page.unwrap_or(0).min(1_000);
+    let page_size = query.page_size.unwrap_or(25).clamp(1, 100);
+    let path = format!(
+        "/decision-funnel?window={window}&group_by={group_by}&detail_source={detail_source}&page={page}&page_size={page_size}"
+    );
+    let mut remaining = SCOUT_READ_PARTITIONS.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = Vec::with_capacity(SCOUT_READ_PARTITIONS.len());
+    while !tasks.is_empty() || remaining.len() > 0 {
+        while tasks.len() < SCOUT_READ_FANOUT_LIMIT {
+            let Some(name) = remaining.next() else { break };
+            let path = database_root.join(format!("{name}.sqlite"));
+            let window = window.to_owned();
+            let group_by = group_by.to_owned();
+            let detail_source = detail_source.to_owned();
+            tasks.spawn(async move {
+                let strategy = Strategy::from_name(name).expect("known Scout partition strategy");
+                let result = tokio::task::spawn_blocking(move || {
+                    if !path.exists() {
+                        anyhow::bail!("persisted Scout partition is unavailable");
+                    }
+                    strategy::scouts::read_scout_decision_funnel(
+                        &path,
+                        now_ms,
+                        Some(&window),
+                        Some(&group_by),
+                        Some(&detail_source),
+                        Some(page),
+                        Some(page_size),
+                    )
+                })
+                .await;
+                let (status, body) = match result {
+                    Ok(Ok(body)) => (200, body),
+                    Ok(Err(error)) => {
+                        let message = error.to_string();
+                        let status = if message.contains("interrupted") {
+                            504
+                        } else {
+                            503
+                        };
+                        (status, serde_json::json!({"error":message}))
+                    }
+                    Err(error) => (503, serde_json::json!({"error":error.to_string()})),
+                };
+                ScoutWorkerRouteResult {
+                    request_id: format!("ui-read-{name}"),
+                    strategy,
+                    status,
+                    body,
+                    elapsed_ms: None,
+                }
+            });
+        }
+        if let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    drop(permit);
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(
+                            serde_json::json!({"status":"unavailable","reason":"scout_partition_task_failed","detail":error.to_string()}),
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    drop(permit);
+    results.sort_by_key(|result| result.strategy.as_str());
+    let mut response = learning::aggregate_scout_decision_funnel_partitions(path, results);
+    response.body["provenance"] = serde_json::json!({
+        "source":"strategy-x-state/scout_records",
+        "databaseMode":"read_only",
+        "partitionCount":SCOUT_READ_PARTITIONS.len(),
+        "retrievedAtMs":unix_now_ms(),
+        "queryTimeoutMs":3000,
+        "maxConcurrentPartitions":SCOUT_READ_FANOUT_LIMIT,
+    });
+    Ok(Json(response.body))
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    stage: Option<String>,
+    since: Option<u64>,
+    cursor: Option<i64>,
+    execution: Option<bool>,
+    decision_ids: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let limit = query.limit.unwrap_or(1000);
+    if !(1..=10_000).contains(&limit) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"status":"error","reason":"limit_must_be_1_to_10000"})),
+        ));
+    }
+    let permit = acquire_slot(&state)?;
+    let path = state.database_path.clone();
+    let stage = query.stage;
+    let since = query.since.map(|value| value.min(i64::MAX as u64) as i64);
+    let cursor = query.cursor;
+    let execution = query.execution.unwrap_or(false);
+    let decision_ids = query.decision_ids;
+    let now = unix_now_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if !path.exists() {
+            anyhow::bail!("persisted AutoTrader audit source is unavailable");
+        }
+        let connection = open_read_only(&path)?;
+        let table_exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_events')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(table_exists, "persisted AutoTrader audit source is not initialized");
+        drop(connection);
+        if let Some(ids) = decision_ids {
+            let items = load_auto_trader_execution_audits_by_decision_ids(&path, &ids)?;
+            Ok(serde_json::json!({"items":items,"nextCursor":null,"sourceStatus":"available"}))
+        } else {
+            let result = load_auto_trader_audit_page(&path, stage.as_deref(), since, cursor, execution, limit)?;
+            let mut result = result;
+            result["sourceStatus"] = Value::String("available".into());
+            Ok(result)
+        }
+    }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed"}))))?
+      .map_err(|error: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()}))))?;
+    let mut result = result;
+    result["provenance"] = serde_json::json!({"source":"auto_trader_audit_events","retrievedAtMs":now,"windowStartMs":since,"databaseMode":"read_only","queryTimeoutMs":3000});
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+struct FunnelQuery {
+    window: Option<String>,
+}
+
+async fn funnel(
+    State(state): State<AppState>,
+    Query(query): Query<FunnelQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if query
+        .window
+        .as_deref()
+        .is_some_and(|window| !matches!(window, "1h" | "24h" | "7d"))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"status":"error","reason":"window_must_be_1h_24h_or_7d"})),
+        ));
+    }
+    let permit = acquire_slot(&state)?;
+    let path = state.database_path.clone();
+    let selected = query.window;
+    let now = unix_now_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load_auto_trader_funnel_snapshot(&path, selected.as_deref())
+    }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed"}))))?
+      .map_err(|error: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()}))))?;
+    let source_status = if state.database_path.exists() {
+        "available"
+    } else {
+        "unavailable"
+    };
+    let mut result = result;
+    result["sourceStatus"] = Value::String(source_status.into());
+    result["provenance"] = serde_json::json!({"source":"auto_trader_audit_events","retrievedAtMs":now,"databaseMode":"read_only","queryTimeoutMs":3000});
+    Ok(Json(result))
+}
+
+const SETTINGS_FIELD_MAX_BYTES: i64 = 4 * 1024 * 1024;
+
+fn read_normalized_settings_field(
+    connection: &rusqlite::Connection,
+    field: &str,
+) -> anyhow::Result<Option<Value>> {
+    anyhow::ensure!(
+        matches!(field, "learned_profiles" | "learned_walk_forward_evidence"),
+        "unsupported AutoTrader settings field"
+    );
+    let table = format!("setting_{field}");
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [&table],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(None);
+    }
+    let row: Option<(Option<String>, i64)> = connection
+        .query_row(
+            &format!(
+                "SELECT CASE WHEN length(value)<=?1 THEN value ELSE NULL END, length(value) \
+                 FROM {table} WHERE id=1"
+            ),
+            [SETTINGS_FIELD_MAX_BYTES],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((value, byte_len)) = row else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        byte_len <= SETTINGS_FIELD_MAX_BYTES,
+        "AutoTrader settings field {field} exceeds the 4 MiB read bound"
+    );
+    value
+        .map(|text| serde_json::from_str(&text).map_err(Into::into))
+        .transpose()
+}
+
+fn unavailable_autotrader_learning_summary(reason: &str) -> Value {
+    serde_json::json!({
+        "status":"unavailable",
+        "reason":reason,
+        "summaries":[],
+        "asOfMs":unix_now_ms(),
+        "provenance":{
+            "source":"auto_trader_state.learned_profiles+learned_walk_forward_evidence",
+            "databaseMode":"read_only",
+            "sourceTimestampStatus":"unavailable",
+            "queryTimeoutMs":3000
+        }
+    })
+}
+
+fn load_autotrader_learning_summary(path: &PathBuf) -> anyhow::Result<Value> {
+    let connection = open_read_only(path)?;
+    let Some(profiles) = read_normalized_settings_field(&connection, "learned_profiles")? else {
+        return Ok(unavailable_autotrader_learning_summary(
+            "persisted_learned_profiles_field_unavailable",
+        ));
+    };
+    let Some(evidence) =
+        read_normalized_settings_field(&connection, "learned_walk_forward_evidence")?
+    else {
+        return Ok(unavailable_autotrader_learning_summary(
+            "persisted_walk_forward_evidence_field_unavailable",
+        ));
+    };
+    let Some(profiles) = profiles.as_object() else {
+        anyhow::bail!("persisted learned_profiles field is not an object");
+    };
+    let Some(evidence) = evidence.as_object() else {
+        anyhow::bail!("persisted learned_walk_forward_evidence field is not an object");
+    };
+    let mut summaries = std::collections::BTreeMap::<String, (u64, u64, u64, u64, f64)>::new();
+    for profile in profiles.values() {
+        let Some(strategy) = profile["strategy"].as_str() else {
+            continue;
+        };
+        let totals = summaries.entry(strategy.to_owned()).or_default();
+        let samples = profile["learning_samples"].as_u64().unwrap_or_default();
+        let positive = profile["positive_samples"].as_u64().unwrap_or_default();
+        totals.0 = totals.0.saturating_add(samples);
+        totals.1 = totals.1.saturating_add(positive);
+        if let Some(item) = evidence.get(profile["profile_id"].as_str().unwrap_or_default()) {
+            let count = item["sample_count"].as_u64().unwrap_or_default();
+            totals.2 = totals.2.saturating_add(count);
+            totals.3 = totals.3.saturating_add(
+                (item["positive_net_rate"].as_f64().unwrap_or_default() * count as f64).round()
+                    as u64,
+            );
+            totals.4 += item["average_net_return_percent"]
+                .as_f64()
+                .unwrap_or_default()
+                * count as f64;
+        }
+    }
+    let summaries = summaries
+        .into_iter()
+        .map(|(strategy, (samples, positive, scout_samples, scout_positive, scout_net))| {
+            serde_json::json!({
+                "strategy":strategy,
+                "learning_samples":samples,
+                "positive_rate":(samples > 0).then_some(positive as f64 / samples as f64),
+                "scout_outcome_samples":scout_samples,
+                "scout_positive_rate":(scout_samples > 0).then_some(scout_positive as f64 / scout_samples as f64),
+                "scout_average_net_return_percent":(scout_samples > 0).then_some(scout_net / scout_samples as f64)
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "status":if summaries.is_empty() { "empty" } else { "available" },
+        "summaries":summaries,
+        "asOfMs":unix_now_ms(),
+        "provenance":{
+            "source":"auto_trader_state.learned_profiles+learned_walk_forward_evidence",
+            "databaseMode":"read_only",
+            "sourceTimestampStatus":"unavailable",
+            "queryTimeoutMs":3000
+        }
+    }))
+}
+
+async fn autotrader_learning_summary(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let permit = acquire_slot(&state)?;
+    let path = state.database_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        load_autotrader_learning_summary(&path)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed"})),
+        )
+    })?
+    .map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()})),
+        )
+    })?;
+    Ok(Json(result))
+}
+
+async fn learning_evidence_gains(
+    State(state): State<AppState>,
+    Query(query): Query<learning::EvidenceGainPageQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if query.before_observed_at_ms.is_some() != query.before_record_id.is_some()
+        || query
+            .before_record_id
+            .as_ref()
+            .is_some_and(|record_id| record_id.len() > 512)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"status":"error","reason":"invalid_cursor"})),
+        ));
+    }
+    let permit = acquire_slot(&state)?;
+    let path = state.learning_database_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        learning::read_persisted_evidence_gains(&path, query)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed","source":"learning_evidence_gain_records"})),
+        )
+    })?
+    .map_err(|message| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":message,"source":"learning_evidence_gain_records"})),
+        )
+    })?;
+    Ok(Json(result))
+}
+
+const EXECUTION_PATH_HISTORY_LIMIT: usize = 64;
+const EXECUTION_PATH_META_MAX_BYTES: i64 = 8 * 1024 * 1024;
+
+fn read_execution_path_history(path: &PathBuf, retrieved_at_ms: i64) -> anyhow::Result<Value> {
+    let connection = open_read_only(path)?;
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        table_exists,
+        "persisted Position Management ledger metadata is unavailable"
+    );
+    let payload_bytes = connection
+        .query_row(
+            "SELECT length(CAST(payload AS BLOB)) FROM ledger_meta WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let Some(payload_bytes) = payload_bytes else {
+        anyhow::bail!("persisted Position Management ledger metadata is unavailable");
+    };
+    anyhow::ensure!(
+        (0..=EXECUTION_PATH_META_MAX_BYTES).contains(&payload_bytes),
+        "persisted Position Management ledger metadata exceeds the bounded read size"
+    );
+    let row = connection.query_row(
+        "SELECT json_extract(payload, '$.execution_path_history'), json_extract(payload, '$.execution_path_history_truncated') FROM ledger_meta WHERE id=1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<bool>>(1)?,
+            ))
+        },
+    )?;
+    let (history_json, truncated_marker) = row;
+    let Some(history_json) = history_json else {
+        anyhow::bail!("persisted execution path history is unavailable");
+    };
+    let mut execution_paths: Vec<Value> = serde_json::from_str(&history_json)?;
+    anyhow::ensure!(
+        execution_paths.iter().all(Value::is_object),
+        "persisted execution path history has an invalid record"
+    );
+    let over_limit = execution_paths.len() > EXECUTION_PATH_HISTORY_LIMIT;
+    if over_limit {
+        execution_paths =
+            execution_paths.split_off(execution_paths.len() - EXECUTION_PATH_HISTORY_LIMIT);
+    }
+    // Older metadata without the truncation marker cannot establish complete
+    // retention, so fail closed instead of claiming an empty history is complete.
+    let history_truncated = truncated_marker != Some(false) || over_limit;
+    let status = if history_truncated {
+        "partial"
+    } else {
+        "available"
+    };
+    Ok(serde_json::json!({
+        "apiVersion":"v1",
+        "status":status,
+        "source":"position_management.ledger_meta.execution_path_history",
+        "execution_paths":execution_paths,
+        "historyTruncated":history_truncated,
+        "sourceTimestampStatus":"unavailable",
+        "coverage":"bounded_terminal_execution_path_history",
+        "provenance":{
+            "databaseMode":"read_only",
+            "retrievedAtMs":retrieved_at_ms,
+            "queryTimeoutMs":3000,
+            "maxRecords":EXECUTION_PATH_HISTORY_LIMIT,
+            "maxSourceBytes":EXECUTION_PATH_META_MAX_BYTES
+        }
+    }))
+}
+
+async fn execution_paths(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let permit = acquire_slot(&state)?;
+    let path = state.position_database_path.clone();
+    let retrieved_at_ms = unix_now_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_execution_path_history(&path, retrieved_at_ms)
+    })
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"apiVersion":"v1","status":"unavailable","reason":"query_task_failed","source":"position_management.ledger_meta.execution_path_history","detail":error.to_string()})),
+        )
+    })?
+    .map_err(|error| {
+        let status = if error.to_string().contains("interrupted") {
+            StatusCode::GATEWAY_TIMEOUT
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        (
+            status,
+            Json(serde_json::json!({"apiVersion":"v1","status":"unavailable","reason":"read_failed","source":"position_management.ledger_meta.execution_path_history","message":error.to_string(),"provenance":{"databaseMode":"read_only","retrievedAtMs":retrieved_at_ms,"queryTimeoutMs":3000}})),
+        )
+    })?;
+    Ok(Json(result))
+}
+
+fn app(state: AppState) -> Router {
+    service_docs::routes(
+        "UI Read Service",
+        &[
+            ("/health", &["get"]),
+            ("/api/ui/v1/autotrader/audit", &["get"]),
+            ("/api/ui/v1/autotrader/funnel", &["get"]),
+            ("/api/ui/v1/autotrader/learning-summary", &["get"]),
+            ("/api/ui/v1/learning/evidence-gains", &["get"]),
+            ("/api/ui/v1/scout/decision-funnel", &["get"]),
+            ("/api/ui/v1/scout/outcomes", &["get"]),
+            ("/api/ui/v1/position-management/execution-paths", &["get"]),
+        ],
+    )
+    .merge(
+        Router::new()
+            .route("/health", get(health))
+            .route("/api/ui/v1/autotrader/audit", get(audit))
+            .route("/api/ui/v1/autotrader/funnel", get(funnel))
+            .route(
+                "/api/ui/v1/autotrader/learning-summary",
+                get(autotrader_learning_summary),
+            )
+            .route(
+                "/api/ui/v1/learning/evidence-gains",
+                get(learning_evidence_gains),
+            )
+            .route(
+                "/api/ui/v1/scout/decision-funnel",
+                get(scout_decision_funnel),
+            )
+            .route("/api/ui/v1/scout/outcomes", get(scout_outcomes))
+            .route(
+                "/api/ui/v1/position-management/execution-paths",
+                get(execution_paths),
+            )
+            .with_state(state),
+    )
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let app = app(AppState {
+        database_path: settings_database_path()?,
+        position_database_path: position_database_path()?,
+        learning_database_path: learning_database_path(),
+        scout_database_root: scout_database_root(),
+        read_slots: Arc::new(Semaphore::new(UI_READ_CONCURRENCY_LIMIT)),
+    });
+    let addr = std::env::var("UI_READ_LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:3011".into());
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[path = "../../service_docs.rs"]
+mod service_docs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_db(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ui-read-{label}-{}.sqlite", std::process::id()))
+    }
+
+    fn fixture(path: &PathBuf) {
+        let _ = std::fs::remove_file(path);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE auto_trader_audit_events (
+                event_key TEXT PRIMARY KEY, decision_id TEXT NOT NULL, stage TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL, symbol TEXT NOT NULL, payload_json TEXT NOT NULL
+             );
+             CREATE INDEX auto_trader_audit_events_time ON auto_trader_audit_events(timestamp_ms DESC);
+             CREATE INDEX auto_trader_audit_events_stage_time ON auto_trader_audit_events(stage,timestamp_ms DESC);",
+        ).unwrap();
+        let now = unix_now_ms();
+        let event = serde_json::json!({
+            "decision_id":"decision-1", "stage":"decision", "timestamp":now,
+            "canonical_decision_id":"strategy-insight:v1:decision-1",
+            "canonical_decision_identity_version":1,
+            "opportunity_id":"strategy-insight:v1:opportunity-1",
+            "opportunity_identity_version":1, "strategy":"momentum", "symbol":"BTC-USDT"
+        });
+        connection.execute(
+            "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params!["event-1", "decision-1", "decision", now, "BTC-USDT", event.to_string()],
+        ).unwrap();
+    }
+
+    async fn get_sources(path: PathBuf, learning_path: PathBuf, uri: &str) -> (StatusCode, Value) {
+        let response = app(AppState {
+            database_path: path,
+            position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            learning_database_path: learning_path,
+            scout_database_root: PathBuf::from("/missing/scout/workers"),
+            read_slots: Arc::new(Semaphore::new(2)),
+        })
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn get(path: PathBuf, uri: &str) -> (StatusCode, Value) {
+        get_sources(path, PathBuf::from("/missing/learning_state.sqlite"), uri).await
+    }
+
+    async fn get_with_scout_root(root: PathBuf, uri: &str) -> (StatusCode, Value) {
+        let response = app(AppState {
+            database_path: PathBuf::from("/missing/autotrader.sqlite"),
+            position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            learning_database_path: PathBuf::from("/missing/learning.sqlite"),
+            scout_database_root: root,
+            read_slots: Arc::new(Semaphore::new(2)),
+        })
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn get_with_position_database(path: PathBuf, uri: &str) -> (StatusCode, Value) {
+        let response = app(AppState {
+            database_path: PathBuf::from("/missing/autotrader.sqlite"),
+            position_database_path: path,
+            learning_database_path: PathBuf::from("/missing/learning.sqlite"),
+            scout_database_root: PathBuf::from("/missing/scout/workers"),
+            read_slots: Arc::new(Semaphore::new(2)),
+        })
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn position_ledger_fixture(path: &PathBuf, payload: &Value) {
+        let _ = std::fs::remove_file(path);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE ledger_meta(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ledger_meta(id,payload) VALUES(1,?1)",
+                [payload.to_string()],
+            )
+            .unwrap();
+    }
+
+    fn autotrader_settings_fixture(path: &PathBuf, profiles: &Value, evidence: &Value) {
+        let _ = std::fs::remove_file(path);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE setting_learned_profiles(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE setting_learned_walk_forward_evidence(id INTEGER PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO setting_learned_profiles(id,value) VALUES(1,?1)",
+                [profiles.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO setting_learned_walk_forward_evidence(id,value) VALUES(1,?1)",
+                [evidence.to_string()],
+            )
+            .unwrap();
+    }
+
+    async fn get_with_autotrader_database(path: PathBuf, uri: &str) -> (StatusCode, Value) {
+        let response = app(AppState {
+            database_path: path,
+            position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            learning_database_path: PathBuf::from("/missing/learning.sqlite"),
+            scout_database_root: PathBuf::from("/missing/scout/workers"),
+            read_slots: Arc::new(Semaphore::new(1)),
+        })
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn autotrader_learning_summary_is_bounded_and_read_only() {
+        let path = test_db("autotrader-learning-summary");
+        autotrader_settings_fixture(
+            &path,
+            &serde_json::json!({
+                "BTC-USDT:live-momentum":{
+                    "profile_id":"profile-a",
+                    "strategy":"live-momentum",
+                    "learning_samples":4,
+                    "positive_samples":3
+                }
+            }),
+            &serde_json::json!({
+                "profile-a":{
+                    "sample_count":2,
+                    "positive_net_rate":0.5,
+                    "average_net_return_percent":1.25
+                }
+            }),
+        );
+
+        let (status, body) =
+            get_with_autotrader_database(path.clone(), "/api/ui/v1/autotrader/learning-summary")
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "available");
+        assert_eq!(body["summaries"].as_array().unwrap().len(), 1);
+        assert_eq!(body["summaries"][0]["strategy"], "live-momentum");
+        assert_eq!(body["summaries"][0]["learning_samples"], 4);
+        assert_eq!(body["summaries"][0]["positive_rate"], 0.75);
+        assert_eq!(body["summaries"][0]["scout_outcome_samples"], 2);
+        assert_eq!(body["summaries"][0]["scout_positive_rate"], 0.5);
+        assert_eq!(
+            body["summaries"][0]["scout_average_net_return_percent"],
+            1.25
+        );
+        assert_eq!(body["provenance"]["databaseMode"], "read_only");
+        assert_eq!(body["provenance"]["sourceTimestampStatus"], "unavailable");
+
+        let connection = open_read_only(&path).unwrap();
+        assert!(
+            connection
+                .execute(
+                    "INSERT INTO setting_learned_profiles(id,value) VALUES(2,'{}')",
+                    [],
+                )
+                .is_err()
+        );
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn autotrader_learning_summary_does_not_fabricate_missing_legacy_fields() {
+        let path = test_db("autotrader-learning-summary-missing");
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap();
+        let (status, body) =
+            get_with_autotrader_database(path.clone(), "/api/ui/v1/autotrader/learning-summary")
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(
+            body["reason"],
+            "persisted_learned_profiles_field_unavailable"
+        );
+        assert_eq!(body["summaries"], serde_json::json!([]));
+        assert_eq!(body["provenance"]["sourceTimestampStatus"], "unavailable");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn execution_path_history_is_read_from_the_existing_ledger_read_only() {
+        let path = test_db("position-execution-paths");
+        let record = serde_json::json!({
+            "order":{"id":"order-1","symbol":"BTC-USDT"},
+            "terminal_reason":"expired",
+            "terminal_at_ms":1234
+        });
+        position_ledger_fixture(
+            &path,
+            &serde_json::json!({
+                "execution_path_history":[record],
+                "execution_path_history_truncated":false
+            }),
+        );
+
+        let (status, body) = get_with_position_database(
+            path.clone(),
+            "/api/ui/v1/position-management/execution-paths",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["apiVersion"], "v1");
+        assert_eq!(body["status"], "available");
+        assert_eq!(
+            body["source"],
+            "position_management.ledger_meta.execution_path_history"
+        );
+        assert_eq!(body["execution_paths"].as_array().unwrap().len(), 1);
+        assert_eq!(body["execution_paths"][0]["order"]["id"], "order-1");
+        assert_eq!(body["historyTruncated"], false);
+        assert_eq!(body["provenance"]["databaseMode"], "read_only");
+        assert_eq!(body["provenance"]["queryTimeoutMs"], 3000);
+
+        let connection = open_read_only(&path).unwrap();
+        assert!(
+            connection
+                .execute("INSERT INTO ledger_meta(id,payload) VALUES(2,'{}')", [])
+                .is_err()
+        );
+        drop(connection);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn execution_path_history_preserves_unknown_or_truncated_retention() {
+        let path = test_db("position-execution-paths-truncated");
+        let rows = (0..EXECUTION_PATH_HISTORY_LIMIT + 1)
+            .map(|index| serde_json::json!({"id":index}))
+            .collect::<Vec<_>>();
+        position_ledger_fixture(
+            &path,
+            &serde_json::json!({
+                "execution_path_history":rows,
+                "execution_path_history_truncated":false
+            }),
+        );
+        let (status, body) = get_with_position_database(
+            path.clone(),
+            "/api/ui/v1/position-management/execution-paths",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "partial");
+        assert_eq!(
+            body["execution_paths"].as_array().unwrap().len(),
+            EXECUTION_PATH_HISTORY_LIMIT
+        );
+        assert_eq!(body["execution_paths"][0]["id"], 1);
+        assert_eq!(body["historyTruncated"], true);
+
+        position_ledger_fixture(&path, &serde_json::json!({"execution_path_history":[]}));
+        let (status, body) = get_with_position_database(
+            path.clone(),
+            "/api/ui/v1/position-management/execution-paths",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "partial");
+        assert_eq!(body["historyTruncated"], true);
+        assert_eq!(body["execution_paths"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn execution_path_history_fails_unavailable_instead_of_returning_zero_when_source_is_missing()
+     {
+        let missing = test_db("position-execution-paths-missing");
+        let _ = std::fs::remove_file(&missing);
+        let (status, body) =
+            get_with_position_database(missing, "/api/ui/v1/position-management/execution-paths")
+                .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(body["reason"], "read_failed");
+        assert_eq!(
+            body["source"],
+            "position_management.ledger_meta.execution_path_history"
+        );
+        assert!(body.get("execution_paths").is_none());
+    }
+
+    fn scout_fixture(path: &PathBuf, rows: &[(&str, Value)]) {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));
+             CREATE INDEX scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';
+             CREATE INDEX scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';
+             CREATE INDEX scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';",
+        ).unwrap();
+        for (key, payload) in rows {
+            connection.execute(
+                "INSERT INTO scout_records(collection,record_key,payload) VALUES('scout_instances',?1,?2)",
+                rusqlite::params![key, payload.to_string()],
+            ).unwrap();
+        }
+    }
+
+    fn scout_outcome_fixture(path: &PathBuf, key: &str, outcome: Value) {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO scout_records(collection,record_key,payload) VALUES('outcomes',?1,?2)",
+                rusqlite::params![key, outcome.to_string()],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scout_outcomes_matches_persisted_partition_aggregation_and_reports_missing_workers() {
+        let root = std::env::temp_dir().join(format!(
+            "ui-read-scout-outcomes-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = "dated-futures-carry";
+        let event_ms = unix_now_ms().max(0) as u64;
+        for name in SCOUT_READ_PARTITIONS {
+            if name == missing {
+                continue;
+            }
+            let rows = match name {
+                "live-momentum" => vec![(
+                    "b",
+                    serde_json::json!({"timestamp":event_ms,"decision_id":"tie-b","symbol":"BTC-USDT","strategy":"donchian-55-btc200"}),
+                )],
+                "live-trade-flow" => vec![(
+                    "a",
+                    serde_json::json!({"timestamp":event_ms,"decision_id":"tie-a","symbol":"ETH-USDT","strategy":"live-trade-flow","scout_net_return_percent":0.25}),
+                )],
+                _ => Vec::new(),
+            };
+            scout_fixture(&root.join(format!("{name}.sqlite")), &rows);
+        }
+        let outcome = serde_json::json!({
+            "decision_id":"sim-outcome", "learning_context":"fixture",
+            "simulated_net_pnl_usd":-1.0, "net_return_percent":-0.1,
+            "signal_timestamp_ms":event_ms, "evaluated_timestamp_ms":event_ms + 1,
+            "taker_fee_rate":0.001, "symbol":"SOL-USDT", "strategy":"donchian-20-sma200",
+            "exit_scenario":"strategy", "sample_group_id":"sample-1"
+        });
+        scout_outcome_fixture(
+            &root.join("live-momentum.sqlite"),
+            "sim-outcome",
+            outcome.clone(),
+        );
+        // A persisted outcome duplicating an instance decision remains
+        // deduplicated by the canonical per-worker report reader.
+        let duplicate = serde_json::json!({
+            "decision_id":"tie-a", "learning_context":"fixture",
+            "simulated_net_pnl_usd":1.0, "net_return_percent":0.25,
+            "signal_timestamp_ms":event_ms, "evaluated_timestamp_ms":event_ms + 1,
+            "taker_fee_rate":0.001, "symbol":"ETH-USDT", "strategy":"live-trade-flow",
+            "exit_scenario":"strategy", "sample_group_id":"sample-duplicate"
+        });
+        scout_outcome_fixture(&root.join("live-trade-flow.sqlite"), "duplicate", duplicate);
+
+        let uri = "/api/ui/v1/scout/outcomes?since_ms=0&source=all&status=closed&page=0&page_size=1&sort_by=openedAt&sort_direction=desc";
+        let (status, page_zero) = get_with_scout_root(root.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_zero["coverage"]["targetWorkers"], 18);
+        assert_eq!(page_zero["coverage"]["respondedWorkers"], 17);
+        assert_eq!(page_zero["coverage"]["failedWorkers"], 1);
+        assert_eq!(page_zero["coverage"]["complete"], false);
+        assert_eq!(page_zero["totalRows"], 2, "{page_zero}");
+        assert_eq!(page_zero["summary"]["all"]["total"], 3);
+        assert_eq!(page_zero["summary"]["live"]["total"], 1);
+        assert_eq!(page_zero["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(page_zero["rows"][0]["decisionId"], "sim-outcome");
+        assert_eq!(page_zero["provenance"]["databaseMode"], "read_only");
+
+        let (status, page_one) = get_with_scout_root(
+            root.clone(),
+            "/api/ui/v1/scout/outcomes?since_ms=0&source=all&status=closed&page=1&page_size=1&sort_by=openedAt&sort_direction=desc",
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_one["rows"][0]["decisionId"], "tie-a");
+        assert_eq!(page_one["totalRows"], 2);
+
+        // Compare against the same pure report and Learning coordinator
+        // aggregation used before ownership moved into the read service.
+        let now_ms = unix_now_ms().max(0) as u64;
+        let mut reference = Vec::new();
+        for name in SCOUT_READ_PARTITIONS {
+            let strategy = Strategy::from_name(name).unwrap();
+            let path = root.join(format!("{name}.sqlite"));
+            let (status, body) = if path.exists() {
+                let body = strategy::scouts::read_scout_outcomes(
+                    &path,
+                    now_ms,
+                    strategy::scouts::ScoutOutcomesQuery {
+                        since_ms: Some(0),
+                        page: Some(0),
+                        page_size: Some(100),
+                        source: Some("all".into()),
+                        status: Some("closed".into()),
+                        learning_symbol: None,
+                        sort_by: Some("openedAt".into()),
+                        sort_direction: Some("desc".into()),
+                    },
+                )
+                .unwrap();
+                (200, body)
+            } else {
+                (
+                    503,
+                    serde_json::json!({"error":"persisted Scout partition is unavailable"}),
+                )
+            };
+            reference.push(ScoutWorkerRouteResult {
+                request_id: format!("reference-{name}"),
+                strategy,
+                status,
+                body,
+                elapsed_ms: None,
+            });
+        }
+        let expected = learning::aggregate_scout_outcomes_partitions(
+            "/outcomes?since_ms=0&source=all&status=closed&page=0&page_size=1&sort_by=openedAt&sort_direction=desc".into(),
+            reference,
+        );
+        assert_eq!(expected.body["coverage"]["complete"], false);
+        assert_eq!(expected.body["coverage"]["failedWorkers"], 1);
+        assert_eq!(expected.body["totalRows"], 2);
+        assert_eq!(expected.body["summary"]["all"]["total"], 3);
+
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let _ = std::fs::remove_file(entry.unwrap().path());
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scout_funnel_matches_coordinator_aggregation_across_partitions_and_reports_gaps() {
+        let root = std::env::temp_dir().join(format!(
+            "ui-read-scout-partitions-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in SCOUT_READ_PARTITIONS {
+            if name == "dated-futures-carry" {
+                continue;
+            }
+            let rows = match name {
+                "live-momentum" => vec![
+                    (
+                        "a",
+                        serde_json::json!({"timestamp":100,"decision_id":"momentum-a","symbol":"BTC-USDT","strategy":"live-momentum"}),
+                    ),
+                    (
+                        "b",
+                        serde_json::json!({"timestamp":100,"decision_id":"momentum-b","symbol":"BTC-USDT","strategy":"live-momentum","scout_evaluated_timestamp_ms":101,"scout_net_return_percent":0.2}),
+                    ),
+                ],
+                "live-trade-flow" => vec![(
+                    "a",
+                    serde_json::json!({"timestamp":99,"decision_id":"flow-a","symbol":"ETH-USDT","strategy":"live-trade-flow"}),
+                )],
+                _ => Vec::new(),
+            };
+            scout_fixture(&root.join(format!("{name}.sqlite")), &rows);
+        }
+
+        let uri = "/api/ui/v1/scout/decision-funnel?window=latest&group_by=pair&detail_source=instances&page=0&page_size=1";
+        let (status, page_zero) = get_with_scout_root(root.clone(), uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page_zero["coverage"]["targetWorkers"], 18);
+        assert_eq!(page_zero["coverage"]["respondedWorkers"], 17);
+        assert_eq!(page_zero["coverage"]["failedWorkers"], 1);
+        assert_eq!(page_zero["coverage"]["complete"], false);
+        assert_eq!(
+            page_zero["byStrategy"]["live-momentum"]["data"]["populations"]["simulatedInstances"]["records"],
+            2
+        );
+        assert_eq!(
+            page_zero["byStrategy"]["live-momentum"]["data"]["populations"]["simulatedInstances"]["distinctDecisionIds"],
+            2
+        );
+        assert_eq!(
+            page_zero["byStrategy"]["live-momentum"]["data"]["items"][0]["record_key"],
+            "a"
+        );
+        assert_eq!(
+            page_zero["byStrategy"]["live-momentum"]["data"]["hasMore"],
+            true
+        );
+        assert_eq!(
+            page_zero["byStrategy"]["dated-futures-carry"]["status"],
+            503
+        );
+        assert_eq!(page_zero["provenance"]["databaseMode"], "read_only");
+
+        let (status, page_one) = get_with_scout_root(
+            root.clone(),
+            "/api/ui/v1/scout/decision-funnel?window=latest&group_by=pair&detail_source=instances&page=1&page_size=1",
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page_one["byStrategy"]["live-momentum"]["data"]["items"][0]["record_key"],
+            "b"
+        );
+        assert_eq!(
+            page_one["byStrategy"]["live-momentum"]["data"]["hasMore"],
+            false
+        );
+
+        // The existing Learning coordinator's aggregation contract must be
+        // byte-for-byte equivalent at the JSON value level for the same
+        // persisted per-worker responses, including missing-partition state.
+        let now = page_zero["byStrategy"]["live-momentum"]["data"]["generatedAtMs"]
+            .as_u64()
+            .unwrap();
+        let mut source_results = Vec::new();
+        for name in SCOUT_READ_PARTITIONS {
+            let strategy = Strategy::from_name(name).unwrap();
+            let path = root.join(format!("{name}.sqlite"));
+            let (status, body) = if path.exists() {
+                let body = strategy::scouts::read_scout_decision_funnel(
+                    &path,
+                    now,
+                    Some("latest"),
+                    Some("pair"),
+                    Some("instances"),
+                    Some(0),
+                    Some(1),
+                )
+                .unwrap();
+                (200, body)
+            } else {
+                (
+                    503,
+                    serde_json::json!({"error":"persisted Scout partition is unavailable"}),
+                )
+            };
+            source_results.push(ScoutWorkerRouteResult {
+                request_id: format!("reference-{name}"),
+                strategy,
+                status,
+                body,
+                elapsed_ms: None,
+            });
+        }
+        let expected = learning::aggregate_scout_decision_funnel_partitions(
+            "/decision-funnel?window=latest&group_by=pair&detail_source=instances&page=0&page_size=1".into(),
+            source_results,
+        );
+        let mut actual = page_zero;
+        actual.as_object_mut().unwrap().remove("provenance");
+        assert_eq!(actual, expected.body);
+
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let _ = std::fs::remove_file(entry.unwrap().path());
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn funnel_and_audit_read_existing_records_without_writing() {
+        let path = test_db("persisted");
+        fixture(&path);
+        let plan_connection = open_read_only(&path).unwrap();
+        let plan = plan_connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
+                 WHERE timestamp_ms>=?1 AND timestamp_ms<=?2
+                   AND stage IN ('decision','strategy_rejection','order_attempt','order_rejection','entry','entry_fill','entry_status')
+                 ORDER BY timestamp_ms DESC LIMIT ?3",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![1_i64, 2_i64, 10_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("auto_trader_audit_events_time"))
+        );
+        assert!(
+            !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "funnel query plan must not sort the full result set: {plan:?}"
+        );
+        let audit_plan = plan_connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_stage_time
+                 WHERE stage=?1 ORDER BY timestamp_ms DESC LIMIT ?2",
+            )
+            .unwrap()
+            .query_map(rusqlite::params!["decision", 11_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            audit_plan
+                .iter()
+                .any(|line| line.contains("auto_trader_audit_events_stage_time"))
+        );
+        assert!(
+            !audit_plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "stage audit page must use index ordering: {audit_plan:?}"
+        );
+        drop(plan_connection);
+        let (status, funnel) = get(path.clone(), "/api/ui/v1/autotrader/funnel?window=1h").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(funnel["sourceStatus"], "available");
+        assert_eq!(funnel["provenance"]["databaseMode"], "read_only");
+        assert_eq!(funnel["windows"][0]["metrics"]["uniqueOpportunities"], 1);
+
+        let (status, page) = get(
+            path.clone(),
+            "/api/ui/v1/autotrader/audit?stage=decision&limit=1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["decision_id"], "decision-1");
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let execution_event = serde_json::json!({
+            "decision_id":"decision-1",
+            "stage":"entry_fill",
+            "timestamp":unix_now_ms(),
+            "fill_id":"fill-1"
+        });
+        connection.execute(
+            "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES('fill-event-1','decision-1','entry_fill',?1,'BTC-USDT',?2)",
+            rusqlite::params![unix_now_ms(), execution_event.to_string()],
+        ).unwrap();
+        drop(connection);
+        let (status, executions) = get(
+            path.clone(),
+            "/api/ui/v1/autotrader/audit?execution=true&decision_ids=decision-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(executions["items"][0]["fill_id"], "fill-1");
+
+        let connection = open_read_only(&path).unwrap();
+        assert!(
+            connection
+                .execute("CREATE TABLE must_not_write(id INTEGER)", [])
+                .is_err()
+        );
+        assert!(!connection.table_exists(None, "must_not_write").unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_persisted_source_is_explicitly_unavailable_not_zero() {
+        let path = test_db("missing");
+        let _ = std::fs::remove_file(&path);
+        let (status, result) = get(path, "/api/ui/v1/autotrader/funnel?window=1h").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["sourceStatus"], "unavailable");
+        assert_eq!(
+            result["windows"][0]["metrics"]["uniqueOpportunities"],
+            Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_database_without_audit_table_is_unavailable_not_an_empty_funnel() {
+        let path = test_db("uninitialized-audit");
+        let _ = std::fs::remove_file(&path);
+        drop(rusqlite::Connection::open(&path).unwrap());
+        let (status, response) = get(path.clone(), "/api/ui/v1/autotrader/funnel?window=1h").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response["status"], "unavailable");
+        assert_eq!(response["reason"], "read_failed");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn funnel_payload_memory_cap_reports_partial_coverage() {
+        let path = test_db("payload-cap");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let payload = serde_json::json!({
+            "decision_id":"decision-large",
+            "canonical_decision_id":"strategy-insight:v1:decision-large",
+            "canonical_decision_identity_version":1,
+            "opportunity_id":"strategy-insight:v1:opportunity-large",
+            "opportunity_identity_version":1,
+            "stage":"decision",
+            "strategy":"momentum",
+            "padding":"x".repeat(1024 * 1024 + 1)
+        });
+        connection.execute(
+            "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES('large','decision-large','decision',?1,'BTC-USDT',?2)",
+            rusqlite::params![unix_now_ms(), payload.to_string()],
+        ).unwrap();
+        drop(connection);
+
+        let snapshot = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
+        assert_eq!(snapshot["windows"][0]["completeness"]["status"], "partial");
+        assert_eq!(
+            snapshot["windows"][0]["metrics"]["uniqueOpportunities"],
+            Value::Null,
+            "an oversized newest row yields unknown counts rather than an invented zero"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn canonical_funnel_keeps_opportunities_decisions_rejections_and_fills_distinct() {
+        let path = test_db("canonical-funnel");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let now = unix_now_ms();
+        connection
+            .execute("DELETE FROM auto_trader_audit_events", [])
+            .unwrap();
+        let opportunity = "strategy-insight:v1:source-event-1";
+        let events = [
+            (
+                "decision",
+                serde_json::json!({"decision_id":"d1","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"decision","timestamp":now-4000,"strategy":"momentum","opportunity_id":opportunity,"opportunity_identity_version":1}),
+            ),
+            (
+                "reject-mean",
+                serde_json::json!({"decision_id":"d1","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-3000,"strategy":"mean-reversion","opportunity_id":opportunity,"opportunity_identity_version":1}),
+            ),
+            (
+                "reject-breakout",
+                serde_json::json!({"decision_id":"d1","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-2000,"strategy":"breakout","opportunity_id":opportunity,"opportunity_identity_version":1}),
+            ),
+            (
+                "missing-identity",
+                serde_json::json!({"decision_id":"missing","canonical_decision_id":"missing","stage":"decision","timestamp":now-1000,"strategy":"momentum"}),
+            ),
+            (
+                "attempt-rejected",
+                serde_json::json!({"decision_id":"order-rejected","stage":"order_attempt","timestamp":now-900,"event_id":"attempt:rejected","client_order_id":"client:rejected"}),
+            ),
+            (
+                "rejected",
+                serde_json::json!({"decision_id":"order-rejected","stage":"order_rejection","timestamp":now-800,"event_id":"rejection:client:rejected","client_order_id":"client:rejected"}),
+            ),
+            (
+                "attempt-partial",
+                serde_json::json!({"decision_id":"order-partial","stage":"order_attempt","timestamp":now-700,"event_id":"attempt:partial","client_order_id":"client:partial"}),
+            ),
+            (
+                "entry-partial",
+                serde_json::json!({"decision_id":"order-partial","stage":"entry","timestamp":now-600,"status":"partially_filled","client_order_id":"client:partial","exchange_order_id":"exchange:partial","order_quantity":2.0,"filled_quantity":1.0,"fill_ids":["fill:1"],"opportunity_id":opportunity,"opportunity_identity_version":1}),
+            ),
+            (
+                "fill",
+                serde_json::json!({"decision_id":"order-partial","stage":"entry_fill","timestamp":now-500,"source_timestamp_ms":now-500,"fill_id":"fill:1","exchange_order_id":"exchange:partial"}),
+            ),
+        ];
+        for (key, event) in events {
+            connection.execute(
+                "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,?3,?4,'BTC-USDT',?5)",
+                rusqlite::params![key, event["decision_id"].as_str().unwrap(), event["stage"].as_str().unwrap(), event["timestamp"].as_i64().unwrap(), event.to_string()],
+            ).unwrap();
+        }
+        let repeated_rejection = serde_json::json!({
+            "decision_id":"order-rejected","stage":"order_rejection","timestamp":now-750,
+            "event_id":"rejection:client:rejected:retry","client_order_id":"client:rejected"
+        });
+        connection.execute(
+            "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES('rejection-retry','order-rejected','order_rejection',?1,'BTC-USDT',?2)",
+            rusqlite::params![now-750, repeated_rejection.to_string()],
+        ).unwrap();
+        let window = serde_json::json!({
+            "window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,
+            "dropped_events":2,"coalesced_decisions":0,"complete":false
+        });
+        let watermark = serde_json::json!({
+            "stage":"decision_queue_loss_watermark","timestamp":now,
+            "decision_audit_loss_watermark":{"one_hour":window},
+            "execution_audit_loss_watermark":{"one_hour":{ "window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,"dropped_events":0,"coalesced_decisions":0,"complete":true }}
+        });
+        connection.execute(
+            "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES('watermark','watermark','decision_queue_loss_watermark',?1,'',?2)",
+            rusqlite::params![now, watermark.to_string()],
+        ).unwrap();
+        drop(connection);
+
+        let summary = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
+        let hour = &summary["windows"][0];
+        let metrics = &hour["metrics"];
+        assert_eq!(metrics["uniqueOpportunities"], 1);
+        assert_eq!(metrics["evaluatedDecisions"], 3);
+        assert_eq!(metrics["orderAttempts"], 2);
+        assert_eq!(metrics["acceptedOrders"], 1);
+        assert_eq!(metrics["actualFills"], 1);
+        assert_eq!(metrics["partiallyFilledOrders"], 1);
+        assert_eq!(metrics["strategyRejections"], 2);
+        assert_eq!(metrics["orderRejections"], 1);
+        assert_eq!(hour["completeness"]["queueLossCount"], 2);
+        assert_eq!(hour["completeness"]["missingOpportunityIdentityCount"], 1);
+        assert_eq!(hour["completeness"]["status"], "partial");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn funnel_rejects_unbounded_or_unknown_windows() {
+        let path = test_db("invalid");
+        let (status, _) = get(path, "/api/ui/v1/autotrader/funnel?window=all").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn learning_evidence_gain_read_distinguishes_empty_from_unavailable_and_validates_cursor()
+    {
+        let auto_path = test_db("learning-auto");
+        let learning_path = test_db("learning-empty");
+        let _ = std::fs::remove_file(&learning_path);
+        let connection = rusqlite::Connection::open(&learning_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE learning_evidence_gain_records(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+                 CREATE INDEX learning_evidence_gain_records_observed ON learning_evidence_gain_records(CAST(json_extract(payload, '$.observed_at_ms') AS INTEGER) DESC,id DESC);
+                 CREATE TABLE learning_config(key TEXT PRIMARY KEY,value INTEGER NOT NULL);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let (status, empty) = get_sources(
+            auto_path.clone(),
+            learning_path.clone(),
+            "/api/ui/v1/learning/evidence-gains?limit=25",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["total_count"], 0);
+        assert_eq!(empty["records"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["provenance"]["databaseMode"], "read_only");
+
+        let (status, unavailable) = get_sources(
+            auto_path.clone(),
+            PathBuf::from("/missing/learning_state.sqlite"),
+            "/api/ui/v1/learning/evidence-gains",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable["status"], "unavailable");
+
+        let (status, _) = get_sources(
+            auto_path,
+            learning_path.clone(),
+            "/api/ui/v1/learning/evidence-gains?before_record_id=record-only",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        std::fs::remove_file(learning_path).unwrap();
+    }
+}
+
+fn load_auto_trader_audit_page(
+    database_path: &PathBuf,
+    stage: Option<&str>,
+    since_ms: Option<i64>,
+    before_rowid: Option<i64>,
+    execution_only: bool,
+    limit: usize,
+) -> anyhow::Result<serde_json::Value> {
+    if !database_path.exists() {
+        return Ok(serde_json::json!({"items": [], "nextCursor": null}));
+    }
+    let connection = open_auto_trader_audit_read_connection(database_path)?;
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_events')",
+        [], |row| row.get(0)
+    )?;
+    if !exists {
+        return Ok(serde_json::json!({"items": [], "nextCursor": null}));
+    }
+    let limit = limit.clamp(1, 10_000);
+    let mut predicates = Vec::new();
+    let mut parameters = Vec::<rusqlite::types::Value>::new();
+    if let Some(stage) = stage {
+        parameters.push(rusqlite::types::Value::Text(stage.to_owned()));
+        predicates.push(format!("stage=?{}", parameters.len()));
+    }
+    if let Some(since_ms) = since_ms {
+        parameters.push(rusqlite::types::Value::Integer(since_ms));
+        predicates.push(format!("timestamp_ms>=?{}", parameters.len()));
+    }
+    if let Some(before_rowid) = before_rowid {
+        parameters.push(rusqlite::types::Value::Integer(before_rowid));
+        predicates.push(format!("rowid<?{}", parameters.len()));
+    }
+    if execution_only {
+        predicates.push(
+            "(stage IN ('entry','entry_fill','entry_status','dated_carry_entry','dated_carry_exit') OR stage LIKE 'exit%')".into(),
+        );
+    }
+    parameters.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+    let index = if stage.is_some() {
+        "auto_trader_audit_events_stage_time"
+    } else {
+        "auto_trader_audit_events_time"
+    };
+    let predicate_sql = if predicates.is_empty() {
+        "1=1".to_owned()
+    } else {
+        predicates.join(" AND ")
+    };
+    let sql = format!(
+        "SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY {index} WHERE {predicate_sql} ORDER BY timestamp_ms DESC LIMIT ?{}",
+        parameters.len()
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(parameters.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let has_more = rows.len() > limit;
+    let mut rows = rows;
+    rows.truncate(limit);
+    let next_cursor = has_more
+        .then(|| rows.last().map(|(rowid, _)| *rowid))
+        .flatten();
+    let mut items = rows
+        .into_iter()
+        .map(|(_, json)| serde_json::from_str(&json))
+        .collect::<Result<Vec<serde_json::Value>, _>>()?;
+    items.reverse();
+    Ok(serde_json::json!({"items": items, "nextCursor": next_cursor}))
+}
+
+fn load_auto_trader_execution_audits_by_decision_ids(
+    database_path: &PathBuf,
+    raw_ids: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    const MAX_IDS: usize = 500;
+    const MAX_ID_BYTES: usize = 512;
+    const MAX_RESULTS: usize = 10_000;
+    const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_RESULT_ROW_BYTES: usize = 2 * 1024 * 1024;
+    let ids = raw_ids
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        ids.len() <= MAX_IDS,
+        "execution audit lookup exceeds {MAX_IDS} decision IDs"
+    );
+    anyhow::ensure!(
+        ids.iter().all(|id| id.len() <= MAX_ID_BYTES),
+        "execution audit decision ID exceeds {MAX_ID_BYTES} bytes"
+    );
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !database_path.exists() {
+        return Ok(Vec::new());
+    }
+    let connection = open_auto_trader_audit_read_connection(database_path)?;
+    let placeholders = std::iter::repeat_n("?", ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_stage_time WHERE decision_id IN ({placeholders}) AND (stage IN ('entry','entry_fill','entry_status','dated_carry_entry','dated_carry_exit') OR stage LIKE 'exit%') ORDER BY timestamp_ms ASC LIMIT {}",
+        MAX_RESULTS + 1
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+        row.get::<_, String>(0)
+    })?;
+    let mut payloads = Vec::new();
+    let mut total_bytes = 0_usize;
+    for row in rows {
+        let payload = row?;
+        anyhow::ensure!(
+            payloads.len() < MAX_RESULTS,
+            "execution audit lookup exceeds {MAX_RESULTS} records"
+        );
+        anyhow::ensure!(
+            payload.len() <= MAX_RESULT_ROW_BYTES
+                && total_bytes.saturating_add(payload.len()) <= MAX_RESULT_BYTES,
+            "execution audit lookup exceeds its response byte budget"
+        );
+        total_bytes += payload.len();
+        payloads.push(payload);
+    }
+    payloads
+        .into_iter()
+        .map(|row| Ok(serde_json::from_str(&row)?))
+        .collect()
+}
+
+fn empty_auto_trader_funnel_snapshot(now: i64, selected_window: Option<&str>) -> serde_json::Value {
+    const WINDOW_MS: [(&str, i64); 3] =
+        [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
+    let windows = WINDOW_MS
+        .iter()
+        .filter(|(name, _)| selected_window.map_or(true, |selected| selected == *name))
+        .map(|(name, duration)| {
+            serde_json::json!({
+                "window":name,"windowStartMs":now.saturating_sub(*duration).max(0),"windowEndMs":now.max(0),
+                "completeness":{"status":"unknown","missingOpportunityIdentityCount":null,"queueLossCount":null},
+                "metrics":{"uniqueOpportunities":null,"evaluatedDecisions":null,"orderAttempts":null,"acceptedOrders":null,"actualFills":null,"partiallyFilledOrders":null,"strategyRejections":null,"orderRejections":null}
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows})
+}
+
+fn load_auto_trader_funnel_snapshot(
+    database_path: &PathBuf,
+    selected_window: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    use std::collections::BTreeSet;
+    const WINDOW_MS: [(&str, i64); 3] =
+        [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
+    const MAX_EVENTS: usize = 250_000;
+    const MAX_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
+    const MAX_WINDOW_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+    const QUEUE_WATERMARK_STAGE: &str = "decision_queue_loss_watermark";
+    let now = unix_now_ms();
+    if !database_path.exists() {
+        return Ok(empty_auto_trader_funnel_snapshot(now, selected_window));
+    }
+    let connection = open_auto_trader_audit_read_connection(database_path)?;
+    let audit_table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_events')",
+        [], |row| row.get(0)
+    )?;
+    if !audit_table_exists {
+        anyhow::bail!("persisted AutoTrader audit source is not initialized");
+    }
+    let mut windows = Vec::new();
+    for (window_name, duration) in WINDOW_MS {
+        if selected_window.is_some_and(|selected| selected != window_name) {
+            continue;
+        }
+        let start = now.saturating_sub(duration);
+        let mut statement = connection.prepare(
+                "SELECT payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
+             WHERE timestamp_ms>=?1 AND timestamp_ms<=?2
+               AND stage IN (
+                   'decision', 'strategy_rejection', 'order_attempt',
+                   'order_rejection', 'entry', 'entry_fill', 'entry_status'
+               )
+             ORDER BY timestamp_ms DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![start, now, (MAX_EVENTS + 1) as i64],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut opportunities = BTreeSet::new();
+        let mut decisions = BTreeSet::new();
+        let mut attempts = BTreeSet::new();
+        let mut accepted = BTreeSet::new();
+        let mut fills = BTreeSet::new();
+        let mut partial_orders = BTreeSet::new();
+        let mut strategy_rejections = BTreeSet::new();
+        let mut order_rejections = BTreeSet::new();
+        let mut missing_opportunity_identity = 0_u64;
+        let mut missing_decision_identity = 0_u64;
+        let mut missing_order_identity = 0_u64;
+        let mut missing_fill_identity = 0_u64;
+        let mut missing_rejection_identity = 0_u64;
+        let mut event_bytes = 0_usize;
+        let mut event_count = 0_usize;
+        let mut capped = false;
+        for raw in rows {
+            let payload = raw?;
+            if event_count >= MAX_EVENTS
+                || payload.len() > MAX_EVENT_PAYLOAD_BYTES
+                || event_bytes.saturating_add(payload.len()) > MAX_WINDOW_PAYLOAD_BYTES
+            {
+                capped = true;
+                break;
+            }
+            event_count += 1;
+            event_bytes += payload.len();
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            let stage = event["stage"].as_str().unwrap_or("");
+            let decision_id = event["canonical_decision_id"].as_str().filter(|id| {
+                event["canonical_decision_identity_version"].as_u64() == Some(1)
+                    && id.starts_with("strategy-insight:v1:")
+                    && !id.chars().any(char::is_control)
+            });
+            let opportunity = event["opportunity_id"].as_str().filter(|id| {
+                event["opportunity_identity_version"].as_u64() == Some(1)
+                    && id.starts_with("strategy-insight:v1:")
+                    && !id.chars().any(char::is_control)
+            });
+            if matches!(stage, "decision" | "strategy_rejection" | "entry") {
+                if let Some(id) = opportunity {
+                    opportunities.insert(id.to_owned());
+                } else {
+                    missing_opportunity_identity += 1;
+                }
+            }
+            if matches!(stage, "decision" | "strategy_rejection") {
+                if let (Some(id), Some(strategy)) = (decision_id, event["strategy"].as_str()) {
+                    // A strategy decision is the canonical decision paired with
+                    // the strategy evaluated; multiple strategies may evaluate
+                    // one opportunity without multiplying the opportunity.
+                    decisions.insert((id.to_owned(), strategy.to_owned()));
+                } else {
+                    missing_decision_identity += 1;
+                }
+            }
+            if stage == "strategy_rejection" {
+                if let (Some(id), Some(strategy)) = (decision_id, event["strategy"].as_str()) {
+                    strategy_rejections.insert((id.to_owned(), strategy.to_owned()));
+                } else {
+                    missing_rejection_identity += 1;
+                }
+            }
+            if stage == "order_rejection"
+                || (stage == "entry"
+                    && matches!(event["status"].as_str(), Some("rejected" | "failed")))
+            {
+                if let Some(id) = event["client_order_id"]
+                    .as_str()
+                    .or_else(|| event["order_id"].as_str())
+                {
+                    order_rejections.insert(id.to_owned());
+                } else {
+                    missing_order_identity += 1;
+                }
+            }
+            if stage == "order_attempt" {
+                let order_id = event["client_order_id"]
+                    .as_str()
+                    .or_else(|| event["order_id"].as_str());
+                if let Some(id) = order_id {
+                    attempts.insert(id.to_owned());
+                } else {
+                    missing_order_identity += 1;
+                }
+            }
+            if stage == "entry" {
+                if let Some(id) = event["exchange_order_id"]
+                    .as_str()
+                    .filter(|_| !matches!(event["status"].as_str(), Some("rejected" | "failed")))
+                {
+                    accepted.insert(id.to_owned());
+                } else if matches!(
+                    event["status"].as_str(),
+                    Some(
+                        "accepted"
+                            | "armed"
+                            | "resting"
+                            | "partially_filled"
+                            | "partially_filled_closed"
+                            | "filled"
+                    )
+                ) {
+                    missing_order_identity += 1;
+                }
+                let order_id = event["exchange_order_id"]
+                    .as_str()
+                    .or_else(|| event["client_order_id"].as_str())
+                    .or_else(|| event["order_id"].as_str());
+                if matches!(
+                    event["status"].as_str(),
+                    Some("partially_filled" | "partially_filled_closed")
+                ) || (event["filled_quantity"].as_f64().is_some_and(|q| q > 0.0)
+                    && event["order_quantity"]
+                        .as_f64()
+                        .is_some_and(|q| q > event["filled_quantity"].as_f64().unwrap_or_default()))
+                {
+                    if let Some(id) = order_id {
+                        partial_orders.insert(id.to_owned());
+                    }
+                }
+                if let Some(records) = event["fill_ids"].as_array() {
+                    for fill in records.iter().filter_map(serde_json::Value::as_str) {
+                        fills.insert(fill.to_owned());
+                    }
+                } else if event["filled_quantity"].as_f64().is_some_and(|q| q > 0.0) {
+                    missing_fill_identity += 1;
+                }
+            } else if matches!(stage, "entry_fill" | "entry_status") {
+                let order_id = event["exchange_order_id"]
+                    .as_str()
+                    .or_else(|| event["execution_order_id"].as_str())
+                    .or_else(|| event["order_id"].as_str())
+                    .or_else(|| event["client_order_id"].as_str());
+                if stage == "entry_fill" {
+                    if let Some(fill_id) = event["fill_id"].as_str() {
+                        fills.insert(fill_id.to_owned());
+                    } else if let Some(records) = event["fill_ids"].as_array() {
+                        for fill in records.iter().filter_map(serde_json::Value::as_str) {
+                            fills.insert(fill.to_owned());
+                        }
+                    } else {
+                        missing_fill_identity += 1;
+                    }
+                    if event["source_timestamp_ms"].as_u64().is_none() {
+                        missing_fill_identity += 1;
+                    }
+                }
+                if matches!(
+                    event["status"].as_str(),
+                    Some("partially_filled" | "partially_filled_closed")
+                ) && let Some(id) = order_id
+                {
+                    partial_orders.insert(id.to_owned());
+                }
+            }
+        }
+        let watermark = connection.query_row(
+            "SELECT timestamp_ms,payload_json FROM auto_trader_audit_events WHERE stage=?1 AND timestamp_ms<=?2 ORDER BY timestamp_ms DESC,event_key DESC LIMIT 1",
+            rusqlite::params![QUEUE_WATERMARK_STAGE, now],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?.and_then(|(timestamp, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok().map(|value| (timestamp, value)));
+        let window_key = match window_name {
+            "1h" => "one_hour",
+            "24h" => "twenty_four_hours",
+            _ => "seven_days",
+        };
+        let watermark_fresh = watermark
+            .as_ref()
+            .is_some_and(|(timestamp, _)| now.saturating_sub(*timestamp) <= 15 * 60_000);
+        let decision_queue_window = watermark
+            .as_ref()
+            .filter(|_| watermark_fresh)
+            .and_then(|(_, value)| value.get("decision_audit_loss_watermark"))
+            .and_then(|value| value.get(window_key));
+        let execution_queue_window = watermark
+            .as_ref()
+            .filter(|_| watermark_fresh)
+            .and_then(|(_, value)| value.get("execution_audit_loss_watermark"))
+            .and_then(|value| value.get(window_key));
+        let queue_window_loss = |value: Option<&serde_json::Value>| {
+            Some(
+                value?["dropped_events"]
+                    .as_u64()?
+                    .saturating_add(value?["coalesced_decisions"].as_u64()?),
+            )
+        };
+        let queue_loss = match (
+            queue_window_loss(decision_queue_window),
+            queue_window_loss(execution_queue_window),
+        ) {
+            (Some(decision), Some(execution)) => Some(decision.saturating_add(execution)),
+            _ => None,
+        };
+        let queue_complete = decision_queue_window.and_then(|value| value["complete"].as_bool())
+            == Some(true)
+            && execution_queue_window.and_then(|value| value["complete"].as_bool()) == Some(true);
+        let coverage_complete = decision_queue_window
+            .and_then(|value| value["coverage_start_ms"].as_u64())
+            .is_some_and(|coverage| coverage <= start.max(0) as u64)
+            && execution_queue_window
+                .and_then(|value| value["coverage_start_ms"].as_u64())
+                .is_some_and(|coverage| coverage <= start.max(0) as u64);
+        let status = if queue_loss.is_some_and(|loss| loss > 0)
+            || capped
+            || missing_opportunity_identity > 0
+            || missing_decision_identity > 0
+            || missing_order_identity > 0
+            || missing_fill_identity > 0
+            || missing_rejection_identity > 0
+        {
+            "partial"
+        } else if queue_loss.is_some() && queue_complete && coverage_complete {
+            "complete"
+        } else {
+            "unknown"
+        };
+        let observed_or_unknown = |count: usize| -> Option<usize> {
+            if count > 0 || status == "complete" {
+                Some(count)
+            } else {
+                None
+            }
+        };
+        windows.push(serde_json::json!({
+            "window":window_name,"windowStartMs":start.max(0),"windowEndMs":now.max(0),
+            "completeness":{"status":status,"missingOpportunityIdentityCount":missing_opportunity_identity,"queueLossCount":queue_loss},
+            "metrics":{
+                "uniqueOpportunities":observed_or_unknown(opportunities.len()),
+                "evaluatedDecisions":if missing_decision_identity>0 && decisions.is_empty(){None}else{observed_or_unknown(decisions.len())},
+                "orderAttempts":if missing_order_identity>0 && attempts.is_empty(){None}else{observed_or_unknown(attempts.len())},
+                "acceptedOrders":observed_or_unknown(accepted.len()),
+                "actualFills":if missing_fill_identity>0 && fills.is_empty(){None}else{observed_or_unknown(fills.len())},
+                "partiallyFilledOrders":observed_or_unknown(partial_orders.len()),
+                "strategyRejections":if missing_rejection_identity>0 && strategy_rejections.is_empty(){None}else{observed_or_unknown(strategy_rejections.len())},
+                "orderRejections":if missing_order_identity>0 && order_rejections.is_empty(){None}else{observed_or_unknown(order_rejections.len())}
+            }
+        }));
+    }
+    Ok(
+        serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows}),
+    )
+}

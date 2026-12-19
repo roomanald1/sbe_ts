@@ -1,0 +1,20 @@
+[package]
+name = "ui_read_service"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8.9"
+learning = { path = "../learning" }
+strategy = { path = "../strategy", features = ["service"] }
+paper_account_epoch = { path = "../paper_account_epoch" }
+rusqlite = { version = "0.38", features = ["bundled", "hooks"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5.2", features = ["util"] }
+http-body-util = "0.1.5"
+
+[patch.crates-io]
+rsocket_rust = { path = "../vendor/rsocket_rust" }

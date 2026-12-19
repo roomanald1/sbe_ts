@@ -365,10 +365,7 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     matches!(
         (method, path),
-        (&Method::GET, "/positions/auto-trader/audit")
-            | (&Method::GET, "/positions/auto-trader/execution-audit")
-            | (&Method::GET, "/positions/auto-trader/funnel")
-            | (&Method::GET, "/positions/auto-trader")
+        (&Method::GET, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader/entry-pause")
             | (&Method::PUT, "/positions/auto-trader/settings")
@@ -382,7 +379,6 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/internal/monitoring-metrics")
             | (&Method::GET, "/internal/learning-feedback-queues")
             | (&Method::GET, "/internal/strategy/open-position-counts")
-            | (&Method::GET, "/positions/auto-trader/learning-summary")
     )
 }
 
@@ -529,6 +525,10 @@ mod tests {
     #[tokio::test]
     async fn refuses_operations_and_routes_outside_the_allowlist() {
         let router = Router::new();
+        assert!(!is_allowed_route(
+            &Method::GET,
+            "/positions/auto-trader/learning-summary"
+        ));
         assert!(
             dispatch_route(&router, "GET", "/health", None)
                 .await
@@ -608,15 +608,15 @@ mod tests {
             &Method::GET,
             "/positions/auto-trader/parameters"
         ));
-        assert!(is_allowed_route(
+        assert!(!is_allowed_route(
             &Method::GET,
             "/positions/auto-trader/audit?stage=decision&limit=10"
         ));
-        assert!(is_allowed_route(
+        assert!(!is_allowed_route(
             &Method::GET,
             "/positions/auto-trader/execution-audit?execution=true&limit=10"
         ));
-        assert!(is_allowed_route(
+        assert!(!is_allowed_route(
             &Method::GET,
             "/positions/auto-trader/funnel"
         ));

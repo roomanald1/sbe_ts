@@ -5,7 +5,7 @@ import {
   summarizeLearningEffectiveness,
   type LearningEffectivenessSummary,
 } from './LearningEffectivenessModel';
-import { autoTraderRpc } from '../auto_trader_rsocket';
+import { uiReadRpc } from '../ui_read_api';
 import { learningRpc } from '../learning_rsocket';
 
 export const LEARNING_DECISION_WINDOW_MS = 10 * 60_000;
@@ -229,10 +229,7 @@ const requestLearningDecisions: GetDecisions = async (
       limit: String(LEARNING_DECISION_STAGE_LIMIT),
       stage,
     });
-    const response = await autoTraderRpc(
-      'GET',
-      `/positions/auto-trader/audit?${query.toString()}`,
-    );
+    const response = await uiReadRpc(`/autotrader/audit?${query.toString()}`);
     if (!response.ok)
       throw new Error(`Decision history request failed (${response.status}).`);
     const page = (await response.json()) as {
@@ -439,14 +436,21 @@ export function projectLearningWidgetState(
 }
 
 const requestLearningSummary: GetSummary = async () => {
-  const response = await autoTraderRpc(
-    'GET',
-    '/positions/auto-trader/learning-summary',
-  );
+  const response = await uiReadRpc('/autotrader/learning-summary');
   if (!response.ok) {
     throw new Error(`Learning summary request failed (${response.status}).`);
   }
-  return (await response.json()) as LearningSummary[];
+  const payload = (await response.json()) as {
+    status?: string;
+    reason?: string;
+    summaries?: LearningSummary[];
+  };
+  if (payload.status === 'unavailable' || !Array.isArray(payload.summaries)) {
+    throw new Error(
+      payload.reason ?? 'Persisted Learning summary unavailable.',
+    );
+  }
+  return payload.summaries;
 };
 
 export class AutoTraderLearningWidgetModel {

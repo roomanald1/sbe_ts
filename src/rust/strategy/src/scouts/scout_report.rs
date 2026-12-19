@@ -1,24 +1,15 @@
 use serde_json::{Value, json};
 
-#[derive(Deserialize)]
-struct ScoutOutcomesQuery {
-    since_ms: Option<u64>,
-    page: Option<usize>,
-    page_size: Option<usize>,
-    source: Option<String>,
-    status: Option<String>,
-    learning_symbol: Option<String>,
-    sort_by: Option<String>,
-    sort_direction: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct ScoutDecisionFunnelQuery {
-    window: Option<String>,
-    group_by: Option<String>,
-    detail_source: Option<String>,
-    page: Option<usize>,
-    page_size: Option<usize>,
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ScoutOutcomesQuery {
+    pub since_ms: Option<u64>,
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub learning_symbol: Option<String>,
+    pub sort_by: Option<String>,
+    pub sort_direction: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -148,6 +139,43 @@ fn scout_funnel_window(raw: Option<&str>) -> Result<(&'static str, Option<u64>),
         "7d" => Ok(("7d", Some(7 * 24 * 60 * 60 * 1_000))),
         _ => Err("window must be latest, 1h, 24h, or 7d".into()),
     }
+}
+
+/// Build one strategy partition's source-backed Scout decision-funnel report.
+/// This public boundary lets the isolated UI read service reuse the same
+/// query, aggregation, ordering, and pagination logic as the worker route.
+pub fn read_scout_decision_funnel(
+    path: &std::path::Path,
+    now_ms: u64,
+    window: Option<&str>,
+    group_by: Option<&str>,
+    detail_source: Option<&str>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+) -> anyhow::Result<Value> {
+    let (window, duration) = scout_funnel_window(window).map_err(anyhow::Error::msg)?;
+    let group_by = group_by.unwrap_or("strategy");
+    anyhow::ensure!(
+        matches!(group_by, "symbol" | "strategy" | "pair"),
+        "group_by must be symbol, strategy, or pair"
+    );
+    let detail_source = detail_source.unwrap_or("planner_candidates");
+    anyhow::ensure!(
+        matches!(detail_source, "planner_candidates" | "instances" | "outcomes"),
+        "detail_source must be planner_candidates, instances, or outcomes"
+    );
+    let page = page.unwrap_or_default().min(SCOUT_FUNNEL_MAX_PAGE);
+    let page_size = page_size.unwrap_or(25).clamp(1, SCOUT_FUNNEL_MAX_PAGE_SIZE);
+    load_scout_decision_funnel(
+        path,
+        now_ms,
+        window,
+        duration.map(|duration| now_ms.saturating_sub(duration)),
+        group_by,
+        detail_source,
+        page,
+        page_size,
+    )
 }
 
 fn scout_funnel_group_key(
@@ -719,47 +747,38 @@ fn learning_rows(rows: &[Value]) -> Vec<Value> {
     }).collect()
 }
 
+// Kept as an internal compatibility harness for persisted-report regression
+// tests. The dashboard route is owned by ui_read_service; production routing
+// no longer registers this handler.
+#[cfg(test)]
 async fn get_scout_outcomes(
     State(service): State<ServiceState>,
-    query: axum::extract::Query<ScoutOutcomesQuery>,
+    axum::extract::Query(query): axum::extract::Query<ScoutOutcomesQuery>,
 ) -> axum::response::Response {
-    let cache_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
-        query.since_ms.unwrap_or_default(),
-        query.source.as_deref().unwrap_or(""),
-        query.status.as_deref().unwrap_or(""),
-        query.page.unwrap_or_default(),
-        query.page_size.unwrap_or_default(),
-        query.learning_symbol.as_deref().unwrap_or(""),
-        query.sort_by.as_deref().unwrap_or(""),
-        query.sort_direction.as_deref().unwrap_or(""),
-    );
-    let cached = cached_scout_outcomes_response(
-        &service.scout_outcomes_cache,
-        &cache_key,
-        std::time::Duration::from_secs(30),
-    )
-    .await;
-    if let Some(bytes) = cached {
-        return axum::response::Response::builder()
-            .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(bytes))
-            .expect("valid cached Scout outcomes response");
+    let cache_key = format!("{}|{}|{}|{}|{}|{}|{}|{}", query.since_ms.unwrap_or_default(), query.source.as_deref().unwrap_or(""), query.status.as_deref().unwrap_or(""), query.page.unwrap_or_default(), query.page_size.unwrap_or_default(), query.learning_symbol.as_deref().unwrap_or(""), query.sort_by.as_deref().unwrap_or(""), query.sort_direction.as_deref().unwrap_or(""));
+    if let Some(bytes) = cached_scout_outcomes_response(&service.scout_outcomes_cache, &cache_key, std::time::Duration::from_secs(30)).await {
+        return axum::response::Response::builder().header(axum::http::header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(bytes)).expect("valid cached Scout outcomes response");
     }
-    let now = scout_now_ms();
+    let body = match read_scout_outcomes(&service.scout.path, scout_now_ms(), query) {
+        Ok(body) => body,
+        Err(error) => return axum::response::Response::builder().status(axum::http::StatusCode::SERVICE_UNAVAILABLE).body(axum::body::Body::from(error.to_string())).expect("valid Scout outcomes error response"),
+    };
+    let bytes = axum::body::Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
+    cache_scout_outcomes_response(&mut service.scout_outcomes_cache.lock().await, cache_key, bytes.clone());
+    axum::response::Response::builder().header(axum::http::header::CONTENT_TYPE, "application/json").body(axum::body::Body::from(bytes)).expect("valid Scout outcomes response")
+}
+
+pub fn read_scout_outcomes(
+    path: &std::path::Path,
+    now_ms: u64,
+    query: ScoutOutcomesQuery,
+) -> anyhow::Result<Value> {
+    let now = now_ms;
     let since = query
         .since_ms
         .filter(|since| *since <= now)
         .unwrap_or_else(|| now.saturating_sub(7 * 86_400_000));
-    let instances = match load_scout_instances_since(&service.scout.path, since) {
-        Ok(instances) => instances,
-        Err(error) => {
-            return axum::response::Response::builder()
-                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(axum::body::Body::from(error.to_string()))
-                .expect("valid Scout outcomes error response");
-        }
-    };
+    let instances = load_scout_instances_bounded(path, since)?;
     let mut rows = instances
         .values()
         .filter_map(|audit| instance_row(audit, now))
@@ -768,15 +787,7 @@ async fn get_scout_outcomes(
         .iter()
         .filter_map(|row| row["decisionId"].as_str().map(str::to_owned))
         .collect::<BTreeSet<_>>();
-    let simulated_outcomes = match load_scout_outcomes_since(&service.scout.path, since) {
-        Ok(outcomes) => outcomes,
-        Err(error) => {
-            return axum::response::Response::builder()
-                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(axum::body::Body::from(error.to_string()))
-                .expect("valid Scout outcomes error response");
-        }
-    };
+    let simulated_outcomes = load_scout_outcomes_bounded(path, since)?;
     let simulated_outcomes = simulated_outcomes
         .into_iter()
         .filter(|outcome| !instance_ids.contains(&outcome.decision_id))
@@ -933,84 +944,60 @@ async fn get_scout_outcomes(
         .drain(page.saturating_mul(page_size)..)
         .take(page_size)
         .collect::<Vec<_>>();
-    let body = serde_json::to_vec(&json!({"rows":page_rows,"summary":{"all":all_summary,"live":live_summary},"learningRows":visible_learning_rows,"learningOutcomes":learning_outcomes,"pendingParameterProbes":pending_parameter_probes,"symbols":symbols,"learningSymbol":requested_symbol,"updatedAt":now,"source":source,"status":status.unwrap_or("all"),"sortBy":sort_by,"sortDirection":if descending {"desc"} else {"asc"},"page":page,"pageSize":page_size,"pageCount":page_count,"totalRows":total,"pageNumber":page+1,"hasPrevious":page>0,"hasNext":page+1<page_count}))
-        .unwrap_or_default();
-    let bytes = axum::body::Bytes::from(body);
-    // SQLite report construction is intentionally outside the shared cache
-    // lock. Concurrent pages/filters must not queue behind a full durable
-    // Scout scan just to check or populate unrelated cache entries.
-    let mut cache = service.scout_outcomes_cache.lock().await;
-    cache_scout_outcomes_response(&mut cache, cache_key, bytes.clone());
-    axum::response::Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(bytes))
-        .expect("valid Scout outcomes response")
+    let body = json!({"rows":page_rows,"summary":{"all":all_summary,"live":live_summary},"learningRows":visible_learning_rows,"learningOutcomes":learning_outcomes,"pendingParameterProbes":pending_parameter_probes,"symbols":symbols,"learningSymbol":requested_symbol,"updatedAt":now,"source":source,"status":status.unwrap_or("all"),"sortBy":sort_by,"sortDirection":if descending {"desc"} else {"asc"},"page":page,"pageSize":page_size,"pageCount":page_count,"totalRows":total,"pageNumber":page+1,"hasPrevious":page>0,"hasNext":page+1<page_count});
+    Ok(body)
 }
 
-/// Read source-separated Scout planner, simulated-instance, and evaluated
-/// outcome populations. These records are not market signals, physical fills,
-/// or Learning acceptance decisions.
-async fn get_scout_decision_funnel(
-    State(service): State<ServiceState>,
-    query: axum::extract::Query<ScoutDecisionFunnelQuery>,
-) -> Result<axum::Json<Value>, (axum::http::StatusCode, String)> {
-    let (window, duration) = scout_funnel_window(query.window.as_deref())
-        .map_err(|error| (axum::http::StatusCode::BAD_REQUEST, error))?;
-    let group_by = query.group_by.as_deref().unwrap_or("strategy").to_owned();
-    if !matches!(group_by.as_str(), "symbol" | "strategy" | "pair") {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "group_by must be symbol, strategy, or pair".into(),
-        ));
+const SCOUT_OUTCOMES_MAX_ROWS_PER_COLLECTION: usize = 4_096;
+const SCOUT_OUTCOMES_MAX_ROW_BYTES: usize = 64 * 1024;
+const SCOUT_OUTCOMES_MAX_BYTES_PER_COLLECTION: usize = 8 * 1024 * 1024;
+
+fn load_scout_instances_bounded(
+    path: &std::path::Path,
+    since_ms: u64,
+) -> anyhow::Result<BTreeMap<String, Value>> {
+    let connection = open_scout_read_connection(path)?;
+    let mut statement = connection.prepare(
+        "SELECT record_key, payload FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='scout_instances' AND CAST(json_extract(payload, '$.timestamp') AS INTEGER)>=?1 ORDER BY CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![since_ms.min(i64::MAX as u64) as i64, (SCOUT_OUTCOMES_MAX_ROWS_PER_COLLECTION + 1) as i64],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut values = BTreeMap::new();
+    let mut bytes = 0usize;
+    for row in rows {
+        let (key, payload) = row?;
+        anyhow::ensure!(values.len() < SCOUT_OUTCOMES_MAX_ROWS_PER_COLLECTION, "Scout outcomes partition row cap exceeded");
+        bytes = bytes.saturating_add(payload.len());
+        anyhow::ensure!(payload.len() <= SCOUT_OUTCOMES_MAX_ROW_BYTES && bytes <= SCOUT_OUTCOMES_MAX_BYTES_PER_COLLECTION, "Scout outcomes partition byte cap exceeded");
+        values.insert(key, serde_json::from_str(&payload)?);
     }
-    let detail_source = query
-        .detail_source
-        .as_deref()
-        .unwrap_or("planner_candidates")
-        .to_owned();
-    if !matches!(
-        detail_source.as_str(),
-        "planner_candidates" | "instances" | "outcomes"
-    ) {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "detail_source must be planner_candidates, instances, or outcomes".into(),
-        ));
+    Ok(values)
+}
+
+fn load_scout_outcomes_bounded(
+    path: &std::path::Path,
+    since_ms: u64,
+) -> anyhow::Result<Vec<ScoutOutcomeRequest>> {
+    let connection = open_scout_read_connection(path)?;
+    let mut statement = connection.prepare(
+        "SELECT payload FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='outcomes' AND CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER)>=?1 ORDER BY CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key LIMIT ?2",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![since_ms.min(i64::MAX as u64) as i64, (SCOUT_OUTCOMES_MAX_ROWS_PER_COLLECTION + 1) as i64],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut values = Vec::new();
+    let mut bytes = 0usize;
+    for row in rows {
+        let payload = row?;
+        anyhow::ensure!(values.len() < SCOUT_OUTCOMES_MAX_ROWS_PER_COLLECTION, "Scout outcomes partition row cap exceeded");
+        bytes = bytes.saturating_add(payload.len());
+        anyhow::ensure!(payload.len() <= SCOUT_OUTCOMES_MAX_ROW_BYTES && bytes <= SCOUT_OUTCOMES_MAX_BYTES_PER_COLLECTION, "Scout outcomes partition byte cap exceeded");
+        values.push(decode_scout_path_free(&payload)?);
     }
-    let page = query.page.unwrap_or_default().min(SCOUT_FUNNEL_MAX_PAGE);
-    let page_size = query
-        .page_size
-        .unwrap_or(25)
-        .clamp(1, SCOUT_FUNNEL_MAX_PAGE_SIZE);
-    let now = scout_now_ms();
-    let since_ms = duration.map(|duration| now.saturating_sub(duration));
-    let path = service.scout.path.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        load_scout_decision_funnel(
-            &path,
-            now,
-            window,
-            since_ms,
-            &group_by,
-            &detail_source,
-            page,
-            page_size,
-        )
-    })
-    .await
-    .map_err(|error| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?
-    .map_err(|error| {
-        (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            error.to_string(),
-        )
-    })?;
-    Ok(axum::Json(result))
+    Ok(values)
 }
 
 fn load_scout_decision_funnel(
@@ -1580,10 +1567,14 @@ fn load_scout_outcome_aggregate(
     })
 }
 
+#[cfg(test)]
 const MAX_CACHED_SCOUT_OUTCOMES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
 const MAX_CACHED_SCOUT_OUTCOMES_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
 const MAX_CACHED_SCOUT_OUTCOMES_RESPONSES: usize = 4;
 
+#[cfg(test)]
 fn cache_scout_outcomes_response(
     cache: &mut BTreeMap<String, (std::time::Instant, axum::body::Bytes)>,
     key: String,
@@ -1608,6 +1599,7 @@ fn cache_scout_outcomes_response(
     }
 }
 
+#[cfg(test)]
 async fn cached_scout_outcomes_response(
     cache: &Mutex<BTreeMap<String, (std::time::Instant, axum::body::Bytes)>>,
     key: &str,

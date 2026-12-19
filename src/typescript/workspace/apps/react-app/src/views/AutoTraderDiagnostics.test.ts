@@ -75,6 +75,7 @@ function learningEvidenceGainState(
     fetchedAtMs: 1_800_000_000_000,
     data: {
       asOfMs: 1_800_000_000_000,
+      latestPersistedEventAtMs: 1_799_999_000_000,
       recordCount: 12,
       complete,
       coverageStatus: complete ? 'complete' : 'retention_overflowed',
@@ -689,6 +690,7 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(completeHtml, /Learning evidence gains · retained records/);
     assert.match(completeHtml, /Complete for currently retained records/);
+    assert.match(completeHtml, /latest persisted Learning event/);
     assert.match(completeHtml, /Independently accepted gain records[\s\S]*?2/);
     assert.match(completeHtml, /Accepted effective-sample delta[\s\S]*?1\.500/);
     assert.match(completeHtml, /Latest Learning coverage transitions/);
@@ -750,6 +752,22 @@ describe('DecisionFunnelPanel', () => {
 
   it('renders separate canonical AutoTrader funnel populations and incomplete-data evidence', () => {
     const state = persistedFunnelState();
+    const strategyRejectionAudit = {
+      status: 'available' as const,
+      fetchedAtMs: 1_800_000_000_000,
+      capped: false,
+      records: [
+        {
+          recordKey: 'latest:decision-1:1799999999000',
+          decisionId: 'decision-1',
+          timestampMs: 1_799_999_999_000,
+          symbol: 'BTC-USDT',
+          strategy: 'trend-50-200',
+          reason: 'BTC trend gate rejected',
+          entryGate: { checks: { btc_trend: false } },
+        },
+      ],
+    };
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         cycles: [],
@@ -767,6 +785,7 @@ describe('DecisionFunnelPanel', () => {
           selectedStage: null,
         },
         persistedAutoTraderFunnel: state,
+        strategyRejectionAudit,
       }),
     );
     assert.match(markup, /AutoTrader causal funnel/);
@@ -799,6 +818,9 @@ describe('DecisionFunnelPanel', () => {
     assert.doesNotMatch(markup, /Durable rows suppressed at producer/);
     assert.doesNotMatch(markup, /Routine evaluations/);
     assert.match(markup, /no missing stage is inferred/);
+    assert.match(markup, /Strategy rejection audit · retained 1h/);
+    assert.match(markup, /Inspect 1 rejection records/);
+    assert.match(markup, /independent event list, not a cycle-stage total/);
     assert.doesNotMatch(markup, /Conversion/);
   });
 

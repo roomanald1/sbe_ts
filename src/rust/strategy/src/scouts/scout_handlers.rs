@@ -1226,6 +1226,7 @@ async fn receive_scout_outcome(
         // The durable outcome and its updated Scout instance are now visible
         // to report readers. Evict cached open/resolved projections only after
         // persistence succeeds so a failed write cannot fabricate a transition.
+        #[cfg(test)]
         service.scout_outcomes_cache.lock().await.clear();
     }
     schedule_scout_outbox_flush(&service);

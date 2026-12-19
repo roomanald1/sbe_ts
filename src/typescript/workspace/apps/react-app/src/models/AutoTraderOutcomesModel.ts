@@ -17,6 +17,7 @@ import { sharedGet } from '../shared_get';
 
 import { paperExchangeFetch } from '../paper_exchange_api';
 import { autoTraderRpc } from '../auto_trader_rsocket';
+import { uiReadRpc } from '../ui_read_api';
 
 const AUTO_TRADER_REFRESH_MS = 10_000;
 
@@ -1620,8 +1621,16 @@ export function parseLearningSummary(payload: unknown): {
   status: LearningSummaryStatus;
 } {
   if (
-    !Array.isArray(payload) ||
-    payload.some(
+    typeof payload !== 'object' ||
+    payload === null ||
+    Array.isArray(payload)
+  ) {
+    return { rows: [], status: 'unavailable' };
+  }
+  const response = payload as { status?: unknown; summaries?: unknown };
+  if (
+    !Array.isArray(response.summaries) ||
+    response.summaries.some(
       (row) =>
         typeof row !== 'object' ||
         row === null ||
@@ -1630,8 +1639,12 @@ export function parseLearningSummary(payload: unknown): {
   ) {
     return { rows: [], status: 'unavailable' };
   }
-  const rows = payload as LearningSummary[];
-  return { rows, status: rows.length ? 'available' : 'empty' };
+  const rows = response.summaries as LearningSummary[];
+  if (response.status === 'unavailable')
+    return { rows: [], status: 'unavailable' };
+  if (response.status === 'empty' && rows.length === 0)
+    return { rows, status: 'empty' };
+  return { rows, status: rows.length ? 'available' : 'unavailable' };
 }
 type StrategySymbolDiagnostic = {
   symbol: string;
@@ -2366,9 +2379,7 @@ export class AutoTraderOutcomesModel {
           : autoTraderRpc('GET', '/positions/auto-trader').catch(
               () => undefined,
             ),
-        autoTraderRpc('GET', '/positions/auto-trader/learning-summary').catch(
-          () => undefined,
-        ),
+        uiReadRpc('/autotrader/learning-summary').catch(() => undefined),
         useStreamSnapshot
           ? Promise.resolve(undefined)
           : autoTraderRpc('GET', '/positions/auto-trader/dated-carry').catch(
@@ -3616,9 +3627,8 @@ export class AutoTraderOutcomesModel {
     try {
       for (let offset = 0; offset < missing.length; offset += 100) {
         const batch = missing.slice(offset, offset + 100);
-        const auditResponse = await autoTraderRpc(
-          'GET',
-          '/positions/auto-trader/execution-audit?execution=true&decision_ids=' +
+        const auditResponse = await uiReadRpc(
+          '/autotrader/audit?execution=true&decision_ids=' +
             encodeURIComponent(batch.join(',')),
         ).catch(() => undefined);
         if (!auditResponse?.ok) continue;
@@ -3661,20 +3671,17 @@ export class AutoTraderOutcomesModel {
     try {
       const [executionResponse, gateResponse, strategyEvaluationResponse] =
         await Promise.all([
-          autoTraderRpc(
-            'GET',
-            '/positions/auto-trader/execution-audit?execution=true&limit=500',
-          ).catch(() => undefined),
+          uiReadRpc('/autotrader/audit?execution=true&limit=500').catch(
+            () => undefined,
+          ),
           Date.now() - this.gateAuditCache.refreshedAt >= 30_000
-            ? autoTraderRpc(
-                'GET',
-                '/positions/auto-trader/audit?stage=decision&limit=1000',
-              ).catch(() => undefined)
+            ? uiReadRpc('/autotrader/audit?stage=decision&limit=1000').catch(
+                () => undefined,
+              )
             : Promise.resolve(undefined),
           Date.now() - this.strategyEvaluationAuditCache.refreshedAt >= 30_000
-            ? autoTraderRpc(
-                'GET',
-                '/positions/auto-trader/audit?stage=strategy%3Aevaluation&limit=1000',
+            ? uiReadRpc(
+                '/autotrader/audit?stage=strategy%3Aevaluation&limit=1000',
               ).catch(() => undefined)
             : Promise.resolve(undefined),
         ]);
@@ -3765,9 +3772,8 @@ export class AutoTraderOutcomesModel {
         sharedGet(url),
         this.auditCursor == null
           ? Promise.resolve(undefined)
-          : autoTraderRpc(
-              'GET',
-              '/positions/auto-trader/execution-audit?execution=true&cursor=' +
+          : uiReadRpc(
+              '/autotrader/audit?execution=true&cursor=' +
                 this.auditCursor +
                 '&limit=500',
             ).catch(() => undefined),
@@ -3879,9 +3885,8 @@ export class AutoTraderOutcomesModel {
     if (cursor == null || this.state$.value.loadingOlderAudit) return;
     this.state$.next({ ...this.state$.value, loadingOlderAudit: true });
     try {
-      const response = await autoTraderRpc(
-        'GET',
-        `/positions/auto-trader/execution-audit?execution=true&cursor=${cursor}&limit=500`,
+      const response = await uiReadRpc(
+        `/autotrader/audit?execution=true&cursor=${cursor}&limit=500`,
       );
       if (!response.ok)
         throw new Error('Could not load older execution history');
