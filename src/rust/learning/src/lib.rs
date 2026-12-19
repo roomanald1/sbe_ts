@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(test)]
 use strategy::StrategyThresholdObservation;
@@ -47,7 +48,10 @@ use context::*;
 use execution::*;
 use feedback::*;
 use profiles::*;
-pub use scout_coordinator::ScoutCoordinator;
+pub use scout_coordinator::{
+    ScoutCoordinator, aggregate_scout_decision_funnel_partitions,
+    aggregate_scout_outcomes_partitions,
+};
 pub use scout_replay_config::{
     ScoutReplayBootstrapMethod, ScoutReplaySelectionObjective, ScoutReplayTrainingWindow,
     ScoutWalkForwardReplayConfig,
@@ -2113,6 +2117,7 @@ pub fn router_with_scout_coordinator(
 
 fn service_state(path: PathBuf) -> Result<ServiceState, String> {
     let mut stored = load_state(&path)?;
+    ensure_evidence_gain_read_index(&path)?;
     let state_updates = Arc::new(tokio::sync::Notify::new());
     stored.state_updates = Some(Arc::clone(&state_updates));
     for job in stored.strategy_replay_jobs.values_mut() {
@@ -2418,6 +2423,15 @@ fn open_state_db(path: &Path) -> Result<rusqlite::Connection, String> {
             )
         })?;
     Ok(connection)
+}
+
+fn ensure_evidence_gain_read_index(path: &Path) -> Result<(), String> {
+    let connection = open_state_db(path)?;
+    connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS learning_evidence_gain_records_observed ON learning_evidence_gain_records (CAST(json_extract(payload, '$.observed_at_ms') AS INTEGER) DESC, id DESC);",
+        )
+        .map_err(|error| format!("could not ensure Learning evidence-gain read index: {error}"))
 }
 
 fn durable_event_id_exists(path: &Path, table: &str, event_id: &str) -> Result<bool, String> {
@@ -2867,11 +2881,11 @@ impl EvidenceRequestsQuery {
 }
 
 #[derive(Default, Deserialize)]
-struct EvidenceGainPageQuery {
-    limit: Option<usize>,
-    since_ms: Option<u64>,
-    before_observed_at_ms: Option<u64>,
-    before_record_id: Option<String>,
+pub struct EvidenceGainPageQuery {
+    pub limit: Option<usize>,
+    pub since_ms: Option<u64>,
+    pub before_observed_at_ms: Option<u64>,
+    pub before_record_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -3264,22 +3278,12 @@ async fn get_evidence_gains(
     State(service): State<ServiceState>,
     Query(query): Query<EvidenceGainPageQuery>,
 ) -> Result<Json<EvidenceGainsResponse>, StatusCode> {
-    const DEFAULT_LIMIT: usize = 100;
-    const MAX_LIMIT: usize = 500;
     if query.before_observed_at_ms.is_some() != query.before_record_id.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let as_of_ms = now_ms();
     let state = service.state.lock().await;
-    let retained_window_records = state.evidence_gain_records.values().filter(|record| {
-        query
-            .since_ms
-            .is_none_or(|since| record.observed_at_ms >= since)
-    });
-    let summary_record_count = retained_window_records.clone().count();
-    let retained_window_summary = evidence_gain_summary(retained_window_records);
-    let mut matching = state
+    let retained_records = state
         .evidence_gain_records
         .values()
         .filter(|record| {
@@ -3287,6 +3291,32 @@ async fn get_evidence_gains(
                 .since_ms
                 .is_none_or(|since| record.observed_at_ms >= since)
         })
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(Json(evidence_gains_response(
+        retained_records,
+        &query,
+        state.evidence_gain_records_overflowed,
+        as_of_ms,
+    )))
+}
+
+fn evidence_gains_response(
+    mut retained_records: Vec<EvidenceGainRecord>,
+    query: &EvidenceGainPageQuery,
+    retention_overflowed: bool,
+    as_of_ms: u64,
+) -> EvidenceGainsResponse {
+    retained_records.sort_by(|left, right| {
+        right
+            .observed_at_ms
+            .cmp(&left.observed_at_ms)
+            .then_with(|| right.record_id.cmp(&left.record_id))
+    });
+    let summary_record_count = retained_records.len();
+    let retained_window_summary = evidence_gain_summary(&retained_records);
+    let matching = retained_records
+        .into_iter()
         .filter(|record| {
             match (
                 query.before_observed_at_ms,
@@ -3300,16 +3330,12 @@ async fn get_evidence_gains(
                 _ => true,
             }
         })
-        .cloned()
         .collect::<Vec<_>>();
-    matching.sort_by(|left, right| {
-        right
-            .observed_at_ms
-            .cmp(&left.observed_at_ms)
-            .then_with(|| right.record_id.cmp(&left.record_id))
-    });
     let total_count = matching.len();
-    let records = matching.into_iter().take(limit).collect::<Vec<_>>();
+    let records = matching
+        .into_iter()
+        .take(query.limit.unwrap_or(100).clamp(1, 500))
+        .collect::<Vec<_>>();
     let omitted_count = total_count.saturating_sub(records.len());
     let (next_before_observed_at_ms, next_before_record_id) = if omitted_count > 0 {
         records.last().map_or((None, None), |record| {
@@ -3323,28 +3349,173 @@ async fn get_evidence_gains(
         .into_iter()
         .map(project_evidence_gain_record)
         .collect::<Vec<_>>();
-    Ok(Json(EvidenceGainsResponse {
+    EvidenceGainsResponse {
         schema_version: 1,
         as_of_ms,
         total_count,
         returned_count: records.len(),
         omitted_count,
         summary_record_count,
-        retained_window_summary_complete: !state.evidence_gain_records_overflowed,
-        retained_window_summary_status: if state.evidence_gain_records_overflowed {
+        retained_window_summary_complete: !retention_overflowed,
+        retained_window_summary_status: if retention_overflowed {
             "retention_overflowed"
         } else {
             "complete"
         },
         retained_window_summary_scope: "all currently retained evidence-gain records matching since_ms, independent of page cursor; not all ScoutOutcome events",
         retention_limit: MAX_EVIDENCE_GAIN_RECORDS,
-        retention_overflowed: state.evidence_gain_records_overflowed,
+        retention_overflowed,
         next_before_observed_at_ms,
         next_before_record_id,
         summary,
         retained_window_summary,
         records,
-    }))
+    }
+}
+
+const LEARNING_EVIDENCE_GAIN_READ_MAX_ROWS: usize = MAX_EVIDENCE_GAIN_RECORDS;
+const LEARNING_EVIDENCE_GAIN_READ_MAX_BYTES: usize = 64 * 1024 * 1024;
+const LEARNING_EVIDENCE_GAIN_READ_MAX_ROW_BYTES: usize = 2 * 1024 * 1024;
+
+/// Build the dashboard evidence-gain response from the canonical persisted
+/// Learning records. This is called by the independent UI Read Service; it
+/// never opens a writable Learning connection.
+pub fn read_persisted_evidence_gains(
+    path: &Path,
+    query: EvidenceGainPageQuery,
+) -> Result<serde_json::Value, String> {
+    use rusqlite::OpenFlags;
+
+    if query.before_observed_at_ms.is_some() != query.before_record_id.is_some() {
+        return Err("before_observed_at_ms and before_record_id must be supplied together".into());
+    }
+    if query
+        .before_record_id
+        .as_ref()
+        .is_some_and(|record_id| record_id.len() > 512)
+    {
+        return Err("before_record_id exceeds 512 bytes".into());
+    }
+    if !path.exists() {
+        return Err("persisted Learning source is unavailable".into());
+    }
+    let mut connection =
+        rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+            |error| format!("could not open persisted Learning source read-only: {error}"),
+        )?;
+    connection
+        .busy_timeout(Duration::from_millis(250))
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute_batch(
+            "PRAGMA query_only=ON; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;",
+        )
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    connection
+        .progress_handler(10_000, Some(move || Instant::now() >= deadline))
+        .map_err(|error| error.to_string())?;
+    let index_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='learning_evidence_gain_records_observed')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let indexed_table = if index_exists {
+        "learning_evidence_gain_records INDEXED BY learning_evidence_gain_records_observed"
+    } else {
+        "learning_evidence_gain_records"
+    };
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| format!("could not start Learning read snapshot: {error}"))?;
+
+    let sql = if query.since_ms.is_some_and(|value| value > i64::MAX as u64) {
+        None
+    } else if query.since_ms.is_some() {
+        Some(format!(
+            "SELECT id,payload FROM {indexed_table} WHERE CAST(json_extract(payload, '$.observed_at_ms') AS INTEGER)>=?1 ORDER BY CAST(json_extract(payload, '$.observed_at_ms') AS INTEGER) DESC,id DESC LIMIT ?2"
+        ))
+    } else {
+        Some(format!(
+            "SELECT id,payload FROM {indexed_table} ORDER BY CAST(json_extract(payload, '$.observed_at_ms') AS INTEGER) DESC,id DESC LIMIT ?1"
+        ))
+    };
+    let mut retained_records = Vec::new();
+    let mut payload_bytes = 0usize;
+    if let Some(sql) = sql {
+        let mut statement = transaction
+            .prepare(&sql)
+            .map_err(|error| format!("could not prepare bounded evidence-gain query: {error}"))?;
+        let mut rows = if let Some(since_ms) = query.since_ms {
+            statement
+                .query(rusqlite::params![
+                    since_ms as i64,
+                    (LEARNING_EVIDENCE_GAIN_READ_MAX_ROWS + 1) as i64
+                ])
+                .map_err(|error| error.to_string())?
+        } else {
+            statement
+                .query([(LEARNING_EVIDENCE_GAIN_READ_MAX_ROWS + 1) as i64])
+                .map_err(|error| error.to_string())?
+        };
+        while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+            let record_id: String = row.get(0).map_err(|error| error.to_string())?;
+            let payload: String = row.get(1).map_err(|error| error.to_string())?;
+            payload_bytes = payload_bytes.saturating_add(payload.len());
+            if payload.len() > LEARNING_EVIDENCE_GAIN_READ_MAX_ROW_BYTES
+                || payload_bytes > LEARNING_EVIDENCE_GAIN_READ_MAX_BYTES
+            {
+                return Err("persisted Learning evidence-gain payload budget exceeded".into());
+            }
+            let record: EvidenceGainRecord = serde_json::from_str(&payload)
+                .map_err(|error| format!("invalid persisted evidence-gain record: {error}"))?;
+            if record.record_id != record_id {
+                return Err(
+                    "persisted evidence-gain identity does not match its database key".into(),
+                );
+            }
+            retained_records.push(record);
+        }
+    }
+    if retained_records.len() > LEARNING_EVIDENCE_GAIN_READ_MAX_ROWS {
+        return Err(
+            "persisted Learning evidence-gain retention exceeds its configured bound".into(),
+        );
+    }
+    let retention_overflowed = transaction
+        .query_row(
+            "SELECT value FROM learning_config WHERE key='evidence_gain_records_overflowed'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default()
+        != 0;
+    let latest_persisted_event_ms = retained_records
+        .iter()
+        .map(|record| record.observed_at_ms)
+        .max();
+    let response =
+        evidence_gains_response(retained_records, &query, retention_overflowed, now_ms());
+    transaction
+        .commit()
+        .map_err(|error| format!("could not finish Learning read snapshot: {error}"))?;
+    let mut value = serde_json::to_value(response).map_err(|error| error.to_string())?;
+    value["provenance"] = serde_json::json!({
+        "source":"learning_evidence_gain_records",
+        "databaseMode":"read_only",
+        "retrievedAtMs":now_ms(),
+        "latestPersistedWindowEventAtMs":latest_persisted_event_ms,
+        "windowStartMs":query.since_ms,
+        "retentionCap":LEARNING_EVIDENCE_GAIN_READ_MAX_ROWS,
+        "queryTimeoutMs":3000,
+        "payloadBudgetBytes":LEARNING_EVIDENCE_GAIN_READ_MAX_BYTES,
+        "queryMode":if index_exists {"indexed"} else {"legacy_bounded_scan"}
+    });
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -3702,6 +3873,135 @@ mod evidence_gain_api_tests {
             state.evidence_gain_records["legacy-accepted"].eligibility_status, "accepted",
             "projection must preserve the original retained row"
         );
+    }
+
+    #[test]
+    fn persisted_read_is_bounded_read_only_and_keeps_stable_cursor_semantics() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-evidence-read-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = open_state_db(&path).unwrap();
+        ensure_evidence_gain_read_index(&path).unwrap();
+        let older = record(
+            "older",
+            100,
+            Some(0.4),
+            Some(0.8),
+            true,
+            "complete",
+            "unknown",
+            "blocked",
+        );
+        let newer = record(
+            "newer",
+            200,
+            Some(0.8),
+            Some(1.2),
+            true,
+            "complete",
+            "reconciled",
+            "accepted",
+        );
+        for value in [&older, &newer] {
+            connection
+                .execute(
+                    "INSERT INTO learning_evidence_gain_records(id,payload) VALUES(?1,?2)",
+                    rusqlite::params![value.record_id, serde_json::to_string(value).unwrap()],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO learning_config(key,value) VALUES('evidence_gain_records_overflowed',0)",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let first = read_persisted_evidence_gains(
+            &path,
+            EvidenceGainPageQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(first["records"][0]["record_id"], "newer");
+        assert_eq!(first["total_count"], 2);
+        assert_eq!(first["summary_record_count"], 2);
+        assert_eq!(first["next_before_observed_at_ms"], 200);
+        assert_eq!(first["next_before_record_id"], "newer");
+        assert_eq!(
+            first["retained_window_summary"]["independently_accepted_gain_records"],
+            1
+        );
+        assert_eq!(first["provenance"]["databaseMode"], "read_only");
+
+        let second = read_persisted_evidence_gains(
+            &path,
+            EvidenceGainPageQuery {
+                limit: Some(1),
+                before_observed_at_ms: Some(200),
+                before_record_id: Some("newer".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(second["records"][0]["record_id"], "older");
+        assert_eq!(second["next_before_record_id"], serde_json::Value::Null);
+
+        assert!(
+            read_persisted_evidence_gains(
+                &path,
+                EvidenceGainPageQuery {
+                    before_record_id: Some("newer".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let connection = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM learning_evidence_gain_records",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn persisted_read_can_access_legacy_database_when_learning_is_stopped() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-evidence-legacy-read-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE learning_evidence_gain_records(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+                 CREATE TABLE learning_config(key TEXT PRIMARY KEY,value INTEGER NOT NULL);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let response =
+            read_persisted_evidence_gains(&path, EvidenceGainPageQuery::default()).unwrap();
+        assert_eq!(response["total_count"], 0);
+        assert_eq!(response["provenance"]["queryMode"], "legacy_bounded_scan");
+        assert_eq!(response["provenance"]["databaseMode"], "read_only");
+        std::fs::remove_file(path).unwrap();
     }
 }
 

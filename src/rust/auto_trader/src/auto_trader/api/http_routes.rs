@@ -2557,9 +2557,6 @@ mod decision_audit_worker_tests {
         assert!(records.iter().all(|event| event.get("signal_components").is_none()));
         assert_eq!(queue.depth(), 0);
         assert_eq!(health.load(Ordering::Relaxed) & 1, 1);
-        let page = load_auto_trader_audit_page(&database_path, Some("decision"), None, None, false, 10).unwrap();
-        assert_eq!(page["items"].as_array().unwrap().len(), 10);
-        assert!(page["nextCursor"].as_i64().is_some());
         worker.abort();
 
         let execution_queue = AuditQueue::new(8, 64 * 1024);
@@ -2587,177 +2584,14 @@ mod decision_audit_worker_tests {
         }).await.expect("execution evidence must be durable");
         assert_eq!(executions[0]["fill_id"], "fill-v1");
         assert_eq!(executions[0]["fees"], 0.12);
-        let execution_page = load_auto_trader_audit_page(&database_path, None, None, None, true, 10).unwrap();
-        assert_eq!(execution_page["items"].as_array().unwrap().len(), 1);
-        assert_eq!(execution_page["items"][0]["fill_id"], "fill-v1");
         assert_eq!(execution_queue.depth(), 0);
         execution_worker.abort();
         let _ = std::fs::remove_file(database_path);
     }
 
-    #[test]
-    fn auto_trader_funnel_counts_canonical_events_and_surfaces_incomplete_capture() {
-        let database_path = std::env::temp_dir().join(format!(
-            "auto-trader-funnel-owner-{}-{}.sqlite",
-            std::process::id(),
-            current_time_ms()
-        ));
-        let now = current_time_ms() as i64;
-        let opportunity = "strategy-insight:v1:source-event-1";
-        let empty = load_auto_trader_funnel_snapshot(&database_path).unwrap();
-        assert_eq!(empty["windows"][0]["completeness"]["status"], "unknown");
-        assert_eq!(empty["windows"][0]["metrics"]["uniqueOpportunities"], serde_json::Value::Null);
-        let mut events = vec![
-            serde_json::json!({
-                "decision_id":"decision:one","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"decision","timestamp":now-4_000,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"selected","opportunity_id":opportunity,
-                "opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"reject:momentum","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-3_000,
-                "symbol":"BTC-USDT","strategy":"mean-reversion","status":"rejected","opportunity_id":opportunity,
-                "opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"reject:reversion","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"strategy_rejection","timestamp":now-2_000,
-                "symbol":"BTC-USDT","strategy":"breakout","status":"rejected","opportunity_id":opportunity,
-                "opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"decision:missing","canonical_decision_id":"decision:missing","stage":"decision","timestamp":now-1_000,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"selected"
-            }),
-            serde_json::json!({
-                "decision_id":"order:attempt-rejected","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-attempt:v1:client:rejected","stage":"order_attempt","timestamp":now-950,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"submitting","client_order_id":"client:rejected",
-                "opportunity_id":opportunity,"opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"order:rejected","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-rejection:v1:client:rejected","stage":"order_rejection","timestamp":now-900,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"rejected","client_order_id":"client:rejected",
-                "opportunity_id":opportunity,"opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"order:attempt-partial","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"order-attempt:v1:client:partial","stage":"order_attempt","timestamp":now-850,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"submitting","client_order_id":"client:partial",
-                "opportunity_id":opportunity,"opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"order:partial","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"stage":"entry","timestamp":now-800,
-                "symbol":"BTC-USDT","strategy":"live-momentum","status":"partially_filled","client_order_id":"client:partial",
-                "exchange_order_id":"exchange:partial","order_quantity":2.0,"filled_quantity":1.0,
-                "fill_ids":["exchange-fill:1"],"opportunity_id":opportunity,"opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"order:partial-fill-event","canonical_decision_id":opportunity,"canonical_decision_identity_version":1,"event_id":"entry-fill:v1:exchange-fill:1","stage":"entry_fill","timestamp":now-790,
-                "source_timestamp_ms":now-790,"symbol":"BTC-USDT","strategy":"live-momentum","status":"filled","fill_id":"exchange-fill:1",
-                "exchange_order_id":"exchange:partial","opportunity_id":opportunity,"opportunity_identity_version":1
-            }),
-            serde_json::json!({
-                "decision_id":"decision-queue-loss-watermark:1:{}", "stage":"decision_queue_loss_watermark","timestamp":now,
-                "decision_audit_loss_watermark":{
-                    "observed_at_ms":now,"queue_started_at_ms":now-604_800_000,
-                    "one_hour":{"window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,"dropped_events":2,"coalesced_decisions":0,"complete":false},
-                    "twenty_four_hours":{"window_ms":86_400_000,"from_ms":now-86_400_000,"coverage_start_ms":now-86_400_000,"dropped_events":2,"coalesced_decisions":0,"complete":false},
-                    "seven_days":{"window_ms":604_800_000,"from_ms":now-604_800_000,"coverage_start_ms":now-604_800_000,"dropped_events":2,"coalesced_decisions":0,"complete":false}
-                },
-                "execution_audit_loss_watermark":{
-                    "one_hour":{"window_ms":3_600_000,"from_ms":now-3_600_000,"coverage_start_ms":now-3_600_000,"dropped_events":0,"coalesced_decisions":0,"complete":true},
-                    "twenty_four_hours":{"window_ms":86_400_000,"from_ms":now-86_400_000,"coverage_start_ms":now-86_400_000,"dropped_events":0,"coalesced_decisions":0,"complete":true},
-                    "seven_days":{"window_ms":604_800_000,"from_ms":now-604_800_000,"coverage_start_ms":now-604_800_000,"dropped_events":0,"coalesced_decisions":0,"complete":true}
-                }
-            }),
-        ];
-        // Duplicate delivery is idempotent in the existing audit table.
-        events.push(events[0].clone());
-        // Late arrival with an older event timestamp is still included once
-        // within the query window and does not manufacture another decision.
-        let mut late_duplicate = events[0].clone();
-        late_duplicate["timestamp"] = serde_json::json!(now - 50 * 60_000);
-        events.push(late_duplicate);
-        let mut repeated_strategy_rejection = events[1].clone();
-        repeated_strategy_rejection["timestamp"] = serde_json::json!(now - 1_700);
-        events.push(repeated_strategy_rejection);
-        // Stable event identity prevents a repeated rejection delivery from
-        // becoming another order rejection even if its timestamp changes.
-        let mut repeated_order_rejection = events[5].clone();
-        repeated_order_rejection["timestamp"] = serde_json::json!(now - 850);
-        events.push(repeated_order_rejection);
-        persist_auto_trader_audit_batch(&database_path, &events).unwrap();
-        let summary = load_auto_trader_funnel_snapshot(&database_path).unwrap();
-        let one_hour = &summary["windows"][0];
-        let metrics = &one_hour["metrics"];
-        assert_eq!(metrics["uniqueOpportunities"], 1);
-        assert_eq!(metrics["evaluatedDecisions"], 3);
-        assert_eq!(metrics["orderAttempts"], 2);
-        assert_eq!(metrics["acceptedOrders"], 1);
-        assert_eq!(metrics["actualFills"], 1);
-        assert_eq!(metrics["partiallyFilledOrders"], 1);
-        assert_eq!(metrics["strategyRejections"], 2);
-        assert_eq!(metrics["orderRejections"], 1);
-        assert_eq!(one_hour["completeness"]["queueLossCount"], 2);
-        assert_eq!(one_hour["completeness"]["missingOpportunityIdentityCount"], 1);
-        assert_eq!(one_hour["completeness"]["status"], "partial");
-        assert_eq!(summary["schemaVersion"], 2);
-        let _ = std::fs::remove_file(database_path);
-    }
+
 }
 
-#[derive(Deserialize)]
-struct AutoTraderAuditQuery {
-    since: Option<u64>,
-    execution: Option<bool>,
-    cursor: Option<i64>,
-    limit: Option<usize>,
-    stage: Option<String>,
-    decision_ids: Option<String>,
-}
-
-async fn get_auto_trader_audit(
-    State(state): State<AutoTraderState>,
-    axum::extract::Query(query): axum::extract::Query<AutoTraderAuditQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let path = state.settings_path.clone();
-    let execution_only = query.execution.unwrap_or(false);
-    let stage = query.stage;
-    let mut since = query.since;
-    if stage.as_deref() == Some("strategy_rejection") {
-        let cutoff = current_time_ms().saturating_sub(60 * 60 * 1_000);
-        since = Some(since.unwrap_or(cutoff).max(cutoff));
-    }
-    let cursor = query.cursor;
-    let limit = query.limit.unwrap_or(10_000);
-    let decision_ids = query.decision_ids;
-    let result = tokio::task::spawn_blocking(move || {
-        if let Some(ids) = decision_ids {
-            let items = load_auto_trader_execution_audits_by_decision_ids(&path, &ids)?;
-            Ok(serde_json::json!({"items": items, "nextCursor": null}))
-        } else {
-            load_auto_trader_audit_page(
-                &path,
-                stage.as_deref(),
-                since.map(|value| value as i64),
-                cursor,
-                execution_only,
-                limit,
-            )
-        }
-    }).await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-      .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    Ok(Json(result))
-}
-
-async fn get_auto_trader_funnel(
-    State(state): State<AutoTraderState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let path = state.settings_path.clone();
-    let mut result = tokio::task::spawn_blocking(move || load_auto_trader_funnel_snapshot(&settings_database_path(&path)))
-        .await.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let now_ms = crate::auto_trader::current_time_ms();
-    result["routineDiagnostics"] = serde_json::Value::Array(state.audit_tx.routine_diagnostic_windows(now_ms));
-    Ok(Json(result))
-}
 
 pub fn router() -> Router {
     router_with_socket().0
@@ -3296,9 +3130,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         state: state.clone(),
     };
     let router = Router::new()
-        .route("/positions/auto-trader/audit", get(get_auto_trader_audit))
-        .route("/positions/auto-trader/execution-audit", get(get_auto_trader_audit))
-        .route("/positions/auto-trader/funnel", get(get_auto_trader_funnel))
         .route("/positions/auto-trader", get(get_status).put(set_enabled))
         .route(
             "/positions/auto-trader/entry-pause",
@@ -3349,10 +3180,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             get(get_strategy_open_position_counts),
         )
         .route(
-            "/positions/auto-trader/learning-summary",
-            get(get_learning_summary),
-        )
-        .route(
             "/internal/learning-feedback-queues",
             get(get_learning_feedback_queue_status),
         )
@@ -3380,45 +3207,6 @@ pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router
             axum::routing::post(post_scout_execution_assignment),
         )
         .with_state(state)
-}
-
-async fn get_learning_summary(
-    State(state): State<AutoTraderState>,
-) -> axum::Json<serde_json::Value> {
-    let settings = state.settings.lock().await;
-    let mut summaries = BTreeMap::<String, (usize, usize, usize, usize, f64)>::new();
-    for profile in settings.learned_profiles.values() {
-        let totals = summaries.entry(profile.strategy.clone()).or_default();
-        totals.0 = totals.0.saturating_add(profile.learning_samples);
-        totals.1 = totals.1.saturating_add(profile.positive_samples);
-        if let Some(evidence) = settings
-            .learned_walk_forward_evidence
-            .get(&profile.profile_id)
-        {
-            totals.2 = totals.2.saturating_add(evidence.sample_count);
-            totals.3 = totals.3.saturating_add(
-                (evidence.positive_net_rate.unwrap_or_default() * evidence.sample_count as f64)
-                    .round() as usize,
-            );
-            totals.4 += evidence.average_net_return_percent.unwrap_or_default()
-                * evidence.sample_count as f64;
-        }
-    }
-    axum::Json(serde_json::Value::Array(
-        summaries
-            .into_iter()
-            .map(|(strategy, (samples, positive, scout_samples, scout_positive, scout_net))| {
-                serde_json::json!({
-                    "strategy": strategy,
-                    "learning_samples": samples,
-                    "positive_rate": (samples > 0).then_some(positive as f64 / samples as f64),
-                    "scout_outcome_samples": scout_samples,
-                    "scout_positive_rate": (scout_samples > 0).then_some(scout_positive as f64 / scout_samples as f64),
-                    "scout_average_net_return_percent": (scout_samples > 0).then_some(scout_net / scout_samples as f64),
-                })
-            })
-            .collect(),
-    ))
 }
 
 async fn get_learning_feedback_queue_status(

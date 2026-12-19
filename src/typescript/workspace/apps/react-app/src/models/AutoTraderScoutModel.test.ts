@@ -4,7 +4,7 @@ import {
   AutoTraderScoutModel,
   pairedScoutDeltas,
 } from './AutoTraderScoutModel';
-import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
+import { setUiReadRequesterForTests } from '../ui_read_api';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -56,7 +56,9 @@ describe('pairedScoutDeltas', () => {
 describe('AutoTraderScoutModel', () => {
   it('requests every resolved page with the closed status and preserves worker coverage', async () => {
     const requests: string[] = [];
-    setScoutWorkerRpcRequesterForTests((_method, path) => {
+    setUiReadRequesterForTests((url) => {
+      const parsed = new URL(url, 'http://local');
+      const path = parsed.pathname + parsed.search;
       requests.push(path);
       const query = new URL(path, 'http://local').searchParams;
       const page = Number(query.get('page'));
@@ -161,9 +163,14 @@ describe('AutoTraderScoutModel', () => {
       model.setFilters({ source: 'all', status: 'closed', page: 0 });
       await tick();
       assert.equal(requests.length, 1);
+      assert.match(requests[0]!, /^\/api\/ui\/v1\/scout\/outcomes\?/);
       assert.equal(
         new URL(requests[0]!, 'http://local').searchParams.get('status'),
         'closed',
+      );
+      assert.equal(
+        new URL(requests[0]!, 'http://local').searchParams.get('since_ms'),
+        '0',
       );
       assert.equal(model.state$.value.status, 'closed');
       assert.equal(model.state$.value.summary.all.resolved, 6_748);
@@ -194,13 +201,15 @@ describe('AutoTraderScoutModel', () => {
       assert.equal(secondPage.get('source'), 'all');
     } finally {
       model.stop();
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 
   it('retries an open-only closed page with status ordering to reveal resolved outcomes', async () => {
     const requests: string[] = [];
-    setScoutWorkerRpcRequesterForTests((_method, path) => {
+    setUiReadRequesterForTests((url) => {
+      const parsed = new URL(url, 'http://local');
+      const path = parsed.pathname + parsed.search;
       requests.push(path);
       const query = new URL(path, 'http://local').searchParams;
       const rows =
@@ -271,7 +280,7 @@ describe('AutoTraderScoutModel', () => {
       assert.equal(model.state$.value.page, 0);
     } finally {
       model.stop();
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 
@@ -297,7 +306,9 @@ describe('AutoTraderScoutModel', () => {
         unavailable: 0,
       },
     };
-    setScoutWorkerRpcRequesterForTests((_method, path) => {
+    setUiReadRequesterForTests((url) => {
+      const parsed = new URL(url, 'http://local');
+      const path = parsed.pathname + parsed.search;
       requests.push(path);
       const isRetry =
         new URL(path, 'http://local').searchParams.get('sort_by') === 'status';
@@ -352,7 +363,7 @@ describe('AutoTraderScoutModel', () => {
       );
     } finally {
       model.stop();
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 
@@ -378,7 +389,9 @@ describe('AutoTraderScoutModel', () => {
         unavailable: 0,
       },
     };
-    setScoutWorkerRpcRequesterForTests((_method, path) => {
+    setUiReadRequesterForTests((url) => {
+      const parsed = new URL(url, 'http://local');
+      const path = parsed.pathname + parsed.search;
       requests.push(path);
       const isRetry =
         new URL(path, 'http://local').searchParams.get('sort_by') === 'status';
@@ -458,12 +471,12 @@ describe('AutoTraderScoutModel', () => {
       );
     } finally {
       model.stop();
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 
   it('keeps all-worker failure details when no outcomes page is available', async () => {
-    setScoutWorkerRpcRequesterForTests(() =>
+    setUiReadRequesterForTests(() =>
       Promise.resolve(
         new Response(
           JSON.stringify({
@@ -505,7 +518,7 @@ describe('AutoTraderScoutModel', () => {
       assert.equal(model.state$.value.workerTimings?.length, 2);
     } finally {
       model.stop();
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 
@@ -516,7 +529,9 @@ describe('AutoTraderScoutModel', () => {
     }> = [];
     let activeRequests = 0;
     let maximumConcurrentRequests = 0;
-    setScoutWorkerRpcRequesterForTests((_method, path) => {
+    setUiReadRequesterForTests((url) => {
+      const parsed = new URL(url, 'http://local');
+      const path = parsed.pathname + parsed.search;
       activeRequests += 1;
       maximumConcurrentRequests = Math.max(
         maximumConcurrentRequests,
@@ -554,7 +569,7 @@ describe('AutoTraderScoutModel', () => {
     } finally {
       model.stop();
       requests.at(-1)?.finish(new Response('{}'));
-      setScoutWorkerRpcRequesterForTests();
+      setUiReadRequesterForTests();
     }
   });
 });

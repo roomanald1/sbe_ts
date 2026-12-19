@@ -3215,6 +3215,8 @@
 }
 
 .auto-trader-execution-quality .operator-tabs {
+  min-height: 34px;
+  flex-shrink: 0;
   margin-bottom: 1px;
 }
 

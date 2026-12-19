@@ -14,6 +14,7 @@ struct ServiceState {
     strategy_outcome_profile_index_ready: Arc<std::sync::atomic::AtomicBool>,
     live_scout_maximum_duration_ms: Arc<std::sync::RwLock<BTreeMap<String, u64>>>,
     live_profile_snapshot_cache: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
+    #[cfg(test)]
     scout_outcomes_cache: Arc<Mutex<BTreeMap<String, (std::time::Instant, axum::body::Bytes)>>>,
     scout: ScoutState,
 }
@@ -902,6 +903,7 @@ fn router_with_state_and_endpoints(
         strategy_outcome_profile_index_ready,
         live_scout_maximum_duration_ms,
         live_profile_snapshot_cache: Arc::new(Mutex::new(persisted_learning_profiles)),
+        #[cfg(test)]
         scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
         scout,
     };
@@ -919,8 +921,7 @@ fn router_with_state_and_endpoints(
             get(get_scout_configuration).post(set_scout_configuration),
         )
         .route("/status", get(get_scout_status))
-        .route("/outcomes", get(get_scout_outcomes).post(forward_outcome))
-        .route("/decision-funnel", get(get_scout_decision_funnel))
+        .route("/outcomes", post(forward_outcome))
         .route("/samples", post(finalize_sample))
         .route("/scout-outcome", post(receive_scout_outcome))
         .route("/scout-markout", post(receive_scout_markout))
@@ -6300,11 +6301,18 @@ fn sync_record_array(
 }
 
 fn open_scout_read_connection(path: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
-    let connection = rusqlite::Connection::open(path)?;
+    anyhow::ensure!(path.exists(), "persisted Scout source is unavailable");
+    let connection = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_millis(250))?;
     // Full-history JSON ordering must spill to disk instead of retaining a
     // sorter proportional to the entire Scout database in each worker.
     connection
-        .execute_batch("PRAGMA temp_store=FILE; PRAGMA cache_size=-4096; PRAGMA mmap_size=0;")?;
+        .execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=FILE; PRAGMA cache_size=-512; PRAGMA mmap_size=0;")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    connection.progress_handler(10_000, Some(move || std::time::Instant::now() >= deadline))?;
     Ok(connection)
 }
 
@@ -6823,6 +6831,7 @@ fn load_scout_record<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
+#[cfg(test)]
 fn load_scout_outcomes_since(
     path: &std::path::Path,
     since_ms: u64,
@@ -6914,26 +6923,6 @@ fn ensure_scout_instance_loaded(
     };
     cache_scout_instance(state, decision_id, instance.clone());
     Ok(Some(instance))
-}
-
-fn load_scout_instances_since(
-    path: &std::path::Path,
-    since_ms: u64,
-) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let connection = open_scout_read_connection(path)?;
-    let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='scout_instances' AND CAST(json_extract(payload, '$.timestamp') AS INTEGER)>=?1 ORDER BY CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key",
-    )?;
-    let rows = statement.query_map([since_ms as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut instances = BTreeMap::new();
-    for row in rows {
-        let (key, payload) = row?;
-        let instance: serde_json::Value = serde_json::from_str(&payload)?;
-        instances.insert(key, instance);
-    }
-    Ok(instances)
 }
 
 fn rebuild_portfolio_instance_index_from_db(

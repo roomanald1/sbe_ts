@@ -39,11 +39,6 @@ const DEFAULT_OUTCOMES_WORKER_TIMEOUT_MS: usize = 60_000;
 // Replay reads walk durable per-worker SQLite history and can be much slower
 // than the small live coordinator routes, especially during concurrent scans.
 const DEFAULT_REPLAY_WORKER_TIMEOUT_MS: usize = 120_000;
-// Exact bounded SQLite aggregates on the durable Scout populations are more
-// expensive than the live worker snapshot routes, especially over 7 days.
-// Keep the fanout window long enough to return complete aggregate totals while
-// leaving detail byte/page caps as the separate response bound.
-const DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS: usize = 20_000;
 // There is at most one configured endpoint per Strategy. Keep this above the
 // strategy catalog size so a slow worker cannot force /outcomes into serial
 // waves while still keeping an explicit upper bound on concurrent requests.
@@ -2435,6 +2430,15 @@ impl ScoutCoordinator {
         &self,
         command: ScoutCoordinatorRouteCommand,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
+        if command.method == ScoutWorkerHttpMethod::Get
+            && command.path.split('?').next() == Some("/outcomes")
+        {
+            return Ok(ScoutCoordinatorRouteResult {
+                request_id: command.request_id,
+                status: 410,
+                body: serde_json::json!({"error":"Scout outcomes reporting moved to ui-read-service","status":"unavailable"}),
+            });
+        }
         if !self.enabled {
             bail!("Scout execution is disabled");
         }
@@ -2455,9 +2459,6 @@ impl ScoutCoordinator {
         }
         let targets = self.route_targets(&command).await?;
         if targets.is_empty() {
-            if command.path.split('?').next() == Some("/decision-funnel") {
-                return Ok(aggregate_decision_funnel_route(command, Vec::new()));
-            }
             return Ok(ScoutCoordinatorRouteResult {
                 request_id: command.request_id,
                 status: 204,
@@ -2466,19 +2467,12 @@ impl ScoutCoordinator {
         }
         let parallel_route = worker_route_uses_parallel_fanout(
             command.path.split('?').next().unwrap_or(&command.path),
+            command.method,
         );
         if parallel_route {
             let coordinator = self.clone();
             let route_path = command.path.split('?').next();
-            let timeout = if route_path == Some("/decision-funnel") {
-                Duration::from_millis(
-                    env_limit(
-                        "LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS",
-                        DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS,
-                    )
-                    .map_err(|error| anyhow::anyhow!(error))? as u64,
-                )
-            } else if matches!(
+            let timeout = if matches!(
                 route_path,
                 Some("/replay/outcomes" | "/replay/searches" | "/replay/instances")
             ) {
@@ -2745,7 +2739,6 @@ impl ScoutCoordinator {
             || path == "/replay/outcomes"
             || path == "/replay/searches"
             || path == "/replay/instances"
-            || path == "/decision-funnel"
             || path == "/status"
             || path == "/configuration"
         {
@@ -3520,7 +3513,6 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
         (ScoutWorkerHttpMethod::Get, "/runtime-control")
             | (ScoutWorkerHttpMethod::Put, "/runtime-control")
             | (ScoutWorkerHttpMethod::Get, "/profiles")
-            | (ScoutWorkerHttpMethod::Get, "/decision-funnel")
             | (ScoutWorkerHttpMethod::Get, "/decision-snapshot")
             | (ScoutWorkerHttpMethod::Get, "/summary")
             | (ScoutWorkerHttpMethod::Get, "/evidence-requests")
@@ -3612,9 +3604,6 @@ fn aggregate_route_results(
     results: Vec<ScoutWorkerRouteResult>,
 ) -> ScoutCoordinatorRouteResult {
     let path = command.path.split('?').next().unwrap_or(&command.path);
-    if path == "/decision-funnel" {
-        return aggregate_decision_funnel_route(command, results);
-    }
     if path == "/outcomes" {
         let worker_timings = results
             .iter()
@@ -3717,6 +3706,43 @@ fn aggregate_route_results(
 /// Preserve each worker's source-backed Scout funnel independently. Planner
 /// candidate IDs and Scout decision IDs are worker-local and must not be
 /// deduplicated or summed into a synthetic cross-worker funnel.
+/// Apply the canonical Learning Scout decision-funnel aggregation contract to
+/// already-read persisted worker partitions. The UI reporting service uses
+/// this instead of reimplementing distinct-worker completeness semantics.
+pub fn aggregate_scout_decision_funnel_partitions(
+    path: String,
+    results: Vec<ScoutWorkerRouteResult>,
+) -> ScoutCoordinatorRouteResult {
+    aggregate_decision_funnel_route(
+        ScoutCoordinatorRouteCommand {
+            request_id: "ui-read-scout-decision-funnel".into(),
+            strategy: None,
+            method: ScoutWorkerHttpMethod::Get,
+            path,
+            payload: serde_json::Value::Null,
+        },
+        results,
+    )
+}
+
+/// Apply the canonical outcomes aggregation to already-read persisted Scout
+/// partitions. Used by the isolated UI reporting service, not by workers.
+pub fn aggregate_scout_outcomes_partitions(
+    path: String,
+    results: Vec<ScoutWorkerRouteResult>,
+) -> ScoutCoordinatorRouteResult {
+    aggregate_route_results(
+        ScoutCoordinatorRouteCommand {
+            request_id: "ui-read-scout-outcomes".into(),
+            strategy: None,
+            method: ScoutWorkerHttpMethod::Get,
+            path,
+            payload: serde_json::Value::Null,
+        },
+        results,
+    )
+}
+
 fn aggregate_decision_funnel_route(
     command: ScoutCoordinatorRouteCommand,
     results: Vec<ScoutWorkerRouteResult>,
@@ -3873,15 +3899,10 @@ fn aggregate_route_results_without_replay_failures(
     }
 }
 
-fn worker_route_uses_parallel_fanout(path: &str) -> bool {
-    matches!(
+fn worker_route_uses_parallel_fanout(path: &str, method: ScoutWorkerHttpMethod) -> bool {
+    (path != "/outcomes" || method == ScoutWorkerHttpMethod::Post) && matches!(
         path,
-        "/outcomes"
-            | "/replay/outcomes"
-            | "/replay/searches"
-            | "/replay/instances"
-            | "/decision-funnel"
-            | "/status"
+        "/outcomes" | "/replay/outcomes" | "/replay/searches" | "/replay/instances" | "/status"
     )
 }
 
@@ -7825,20 +7846,6 @@ mod tests {
             search_targets,
             vec![Strategy::DatedCarry, Strategy::LiveMomentum]
         );
-        let funnel_targets = coordinator
-            .route_targets(&ScoutCoordinatorRouteCommand {
-                request_id: "scout-funnel-test".into(),
-                strategy: None,
-                method: ScoutWorkerHttpMethod::Get,
-                path: "/decision-funnel?window=24h".into(),
-                payload: serde_json::Value::Null,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            funnel_targets,
-            vec![Strategy::DatedCarry, Strategy::LiveMomentum]
-        );
     }
 
     #[test]
@@ -7852,8 +7859,10 @@ mod tests {
 
     #[test]
     fn status_worker_route_uses_bounded_parallel_fanout() {
-        assert!(worker_route_uses_parallel_fanout("/status"));
-        assert!(!worker_route_uses_parallel_fanout("/configuration"));
+        assert!(worker_route_uses_parallel_fanout("/status", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_uses_parallel_fanout("/configuration", ScoutWorkerHttpMethod::Get));
+        assert!(!worker_route_uses_parallel_fanout("/outcomes", ScoutWorkerHttpMethod::Get));
+        assert!(worker_route_uses_parallel_fanout("/outcomes", ScoutWorkerHttpMethod::Post));
     }
 
     #[test]
@@ -7890,7 +7899,7 @@ mod tests {
             },
         ];
 
-        let response = aggregate_route_results(command, results);
+        let response = aggregate_decision_funnel_route(command, results);
         assert_eq!(response.status, 200);
         assert_eq!(response.body["requested"]["window"], "24h");
         assert_eq!(response.body["requested"]["groupBy"], "pair");
@@ -7941,200 +7950,9 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn decision_funnel_worker_timeout_is_bounded_and_keeps_fast_worker_rows() {
-        struct FunnelWorker {
-            response_delay: Duration,
-        }
-
-        #[rsocket_rust::async_trait]
-        impl RSocket for FunnelWorker {
-            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
-                bail!("unsupported")
-            }
-
-            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
-                bail!("unsupported")
-            }
-
-            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
-                let request: ScoutWorkerRequest =
-                    serde_json::from_slice(request.data().context("missing request data")?)?;
-                let ScoutWorkerRequest::Route(request) = request else {
-                    bail!("expected worker route")
-                };
-                tokio::time::sleep(self.response_delay).await;
-                let worker = request.strategy.as_str().to_owned();
-                let response = ScoutWorkerResponse::Route(ScoutWorkerRouteResult {
-                    request_id: request.request_id,
-                    strategy: request.strategy,
-                    status: 200,
-                    body: serde_json::json!({
-                        "populations": {
-                            "planner": {"count": 1, "complete": true},
-                            "simulatedInstances": {"records": 0, "complete": true},
-                            "evaluatedOutcomes": {"records": 0, "complete": true}
-                        },
-                        "groups": [{"key": format!("source:{worker}")}],
-                        "items": [{"candidate_id": format!("{worker}:candidate")}]
-                    }),
-                    elapsed_ms: None,
-                });
-                Ok(Some(
-                    Payload::builder()
-                        .set_data(serde_json::to_vec(&response)?)
-                        .build(),
-                ))
-            }
-
-            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
-                Box::pin(stream::empty())
-            }
-
-            fn request_channel(
-                &self,
-                requests: Flux<rsocket_rust::Result<Payload>>,
-            ) -> Flux<rsocket_rust::Result<Payload>> {
-                requests
-            }
-        }
-
-        struct RestoreDecisionFunnelTimeout(Option<std::ffi::OsString>);
-        impl Drop for RestoreDecisionFunnelTimeout {
-            fn drop(&mut self) {
-                unsafe {
-                    match self.0.take() {
-                        Some(value) => {
-                            std::env::set_var("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS", value)
-                        }
-                        None => std::env::remove_var("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS"),
-                    }
-                }
-            }
-        }
-
-        struct FunnelWorkerTask(Option<tokio::task::JoinHandle<()>>);
-        impl FunnelWorkerTask {
-            async fn abort_and_wait(mut self) {
-                if let Some(task) = self.0.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
-            }
-        }
-        impl Drop for FunnelWorkerTask {
-            fn drop(&mut self) {
-                if let Some(task) = self.0.as_ref() {
-                    task.abort();
-                }
-            }
-        }
-
-        const CONFIGURED_TIMEOUT: Duration = Duration::from_millis(250);
-        let previous_timeout = std::env::var_os("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS");
-        let _restore_timeout = RestoreDecisionFunnelTimeout(previous_timeout);
-        unsafe {
-            std::env::set_var(
-                "LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS",
-                CONFIGURED_TIMEOUT.as_millis().to_string(),
-            );
-        }
-
-        async fn start_worker(response_delay: Duration) -> (String, FunnelWorkerTask) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            drop(listener);
-            let server = RSocketFactory::receive()
-                .transport(WebsocketServerTransport::from(address.to_string()))
-                .acceptor(Box::new(move |_setup, _socket| {
-                    Ok(Box::new(FunnelWorker { response_delay }))
-                }))
-                .serve();
-            let task = tokio::spawn(async move {
-                server
-                    .await
-                    .expect("deterministic funnel worker server runs");
-            });
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            (format!("ws://{address}"), FunnelWorkerTask(Some(task)))
-        }
-
-        let (fast_endpoint, fast_server) = start_worker(Duration::from_millis(10)).await;
-        let (slow_endpoint, slow_server) = start_worker(Duration::from_secs(1)).await;
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: PathBuf::new(),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let mut coordinator = ScoutCoordinator::new(
-            service,
-            &format!("live-momentum={fast_endpoint};live-order-book={slow_endpoint}"),
-            Router::new(),
-        )
-        .unwrap();
-        coordinator.enabled = true;
-        let command = ScoutCoordinatorRouteCommand {
-            request_id: "decision-funnel-timeout-test".into(),
-            strategy: None,
-            method: ScoutWorkerHttpMethod::Get,
-            path: "/decision-funnel?window=24h&group_by=pair&page=0&page_size=20".into(),
-            payload: serde_json::Value::Null,
-        };
-
-        let started = Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(1),
-            coordinator.route_worker_command(command),
-        )
-        .await
-        .expect("the Funnel view must not wait for the delayed worker")
-        .unwrap();
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "configured {CONFIGURED_TIMEOUT:?} deadline was exceeded: {elapsed:?}"
-        );
-        assert_eq!(result.status, 200);
-        assert_eq!(result.body["coverage"]["complete"], false);
-        assert_eq!(result.body["coverage"]["targetWorkers"], 2);
-        assert_eq!(result.body["coverage"]["respondedWorkers"], 1);
-        assert_eq!(result.body["coverage"]["failedWorkers"], 1);
-        assert_eq!(
-            result.body["byStrategy"]["live-momentum"]["data"]["items"][0]["candidate_id"],
-            "live-momentum:candidate",
-            "the completed worker population remains visible"
-        );
-        let timeout_worker = result.body["workerErrors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|worker| worker["strategy"] == "live-order-book")
-            .expect("the delayed worker is attributed in the partial result");
-        assert_eq!(timeout_worker["status"], 503);
-        assert!(
-            timeout_worker["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("timed out"))
-        );
-        assert_eq!(
-            result.body["byStrategy"]["live-order-book"]["data"],
-            serde_json::Value::Null
-        );
-
-        for endpoint in [&fast_endpoint, &slow_endpoint] {
-            scout_worker_client_pool()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(endpoint);
-        }
-        fast_server.abort_and_wait().await;
-        slow_server.abort_and_wait().await;
-    }
-
     #[test]
     fn paired_return_stream_is_an_allowed_learning_route() {
-        assert!(learning_route_allowed(
+        assert!(!learning_route_allowed(
             "/decision-funnel",
             ScoutWorkerHttpMethod::Get
         ));

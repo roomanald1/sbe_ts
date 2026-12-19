@@ -165,6 +165,10 @@ export function ScoutOutcomesPanel({
           }
         />
 
+        <p className="muted" role="note">
+          Outcome pages include up to 100 rows per worker before global paging;
+          summary counts cover the full retained Scout history.
+        </p>
         {state.coverage ? (
           <p className="muted" role="note">
             Worker coverage: {state.coverage.status} ·{' '}
