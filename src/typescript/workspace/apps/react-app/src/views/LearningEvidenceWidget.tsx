@@ -17,6 +17,7 @@ import {
   type AutoTraderState,
 } from '../models/AutoTraderModel';
 import { TradeCandleInspector } from './TradeCandleInspector';
+import './learning_promotion.css';
 
 function numberOrUnavailable(value: number | null | undefined, digits = 0) {
   return value == null
@@ -762,15 +763,158 @@ export function LearningEvidenceView({
 
       {tab === 'promotion' && (
         <section
-          className="learning-evidence-promotion"
-          aria-label="Promotion evidence"
+          className="learning-promotion-progress"
+          aria-label="Learning promotion progress"
         >
-          <strong>Promotion status unavailable</strong>
-          <p>
-            The current Learning summary does not expose accepted-gain,
-            validation-event or promotion-history attribution. No promotion or
-            profitability claim is inferred.
-          </p>
+          <header className="learning-promotion-progress-heading">
+            <div>
+              <h3>Promotion lifecycle</h3>
+              <p>
+                Existing APIs expose Learning settings and evidence coverage,
+                but not versioned promotion gate events. No readiness, approval,
+                or activation is inferred.
+              </p>
+            </div>
+            <span className="learning-promotion-progress-badge">
+              Progress unavailable
+            </span>
+          </header>
+          <ol className="learning-promotion-flow">
+            <li
+              data-state={
+                controlState?.learningControlAvailable
+                  ? 'reported'
+                  : 'unavailable'
+              }
+            >
+              <span className="learning-promotion-step">1</span>
+              <div>
+                <h4>Observation</h4>
+                <strong>
+                  {!controlState?.learningControlAvailable
+                    ? 'Unavailable'
+                    : !controlState.learningEnabled
+                      ? 'Learning disabled'
+                      : controlState.learningObservationOnly
+                        ? 'Observation only'
+                        : 'Active application configured'}
+                </strong>
+                <p>
+                  {controlState?.learningControlAvailable
+                    ? 'Current Learning settings reported by the backend; this is not a promotion event.'
+                    : 'Learning control fields are not available.'}
+                </p>
+              </div>
+            </li>
+            <li data-state={view.cohorts == null ? 'unavailable' : 'evidence'}>
+              <span className="learning-promotion-step">2</span>
+              <div>
+                <h4>Evaluation</h4>
+                <strong>
+                  {view.cohorts == null
+                    ? 'Evaluation evidence unavailable'
+                    : 'Coverage evidence reported'}
+                </strong>
+                <p>
+                  {view.cohorts == null
+                    ? 'No cohort count, gate result, or progress target is assumed.'
+                    : `${numberOrUnavailable(view.cohorts.length)} returned coverage cohorts · ${numberOrUnavailable(view.evidenceGaps)} reported gap rows${(view.omittedCohorts ?? 0) > 0 ? ` · ${view.omittedCohorts} cohorts omitted` : ''}. Promotion thresholds and pass/fail results are not exposed.`}
+                </p>
+                <button
+                  type="button"
+                  className="learning-promotion-evidence-link"
+                  onClick={() => onSelectTab?.('evidence')}
+                >
+                  Review evidence and blockers
+                </button>
+              </div>
+            </li>
+            <li data-state="unavailable">
+              <span className="learning-promotion-step">3</span>
+              <div>
+                <h4>Promotion request</h4>
+                <strong>Unavailable</strong>
+                <p>
+                  No per-profile promotion request records are exposed. Evidence
+                  acquisition requests are a separate population.
+                </p>
+              </div>
+            </li>
+            <li
+              data-state={
+                controlState?.learningControlAvailable
+                  ? 'configured'
+                  : 'unavailable'
+              }
+            >
+              <span className="learning-promotion-step">4</span>
+              <div>
+                <h4>Approval</h4>
+                <strong>
+                  {controlState?.learningControlAvailable
+                    ? `${controlState.promotionApprovalMode === 'manual' ? 'Manual' : 'Automatic'} approval mode configured`
+                    : 'Approval mode unavailable'}
+                </strong>
+                <p>
+                  Per-promotion decision, approver, and approval timestamp are
+                  not reported by the current contract.
+                </p>
+              </div>
+            </li>
+            <li data-state="unavailable">
+              <span className="learning-promotion-step">5</span>
+              <div>
+                <h4>Activation</h4>
+                <strong>Promotion activation unavailable</strong>
+                <p>
+                  The Learning setting does not identify an activated profile
+                  version or effective promotion outcome.
+                </p>
+              </div>
+            </li>
+          </ol>
+          <section
+            className="learning-promotion-blockers"
+            aria-label="Reported promotion evidence blockers"
+          >
+            <h4>Reported evidence blockers</h4>
+            {view.cohorts == null && view.decisionBlockers.length === 0 ? (
+              <p role="status">
+                Blocker details unavailable; no blockers are inferred.
+              </p>
+            ) : (
+              <ul>
+                {view.decisionBlockers.slice(0, 5).map((blocker, index) => (
+                  <li key={`${blocker.symbol}:${blocker.strategy}:${index}`}>
+                    <strong>
+                      {blocker.symbol} · {blocker.strategy}
+                    </strong>
+                    <span>{blocker.reason}</span>
+                  </li>
+                ))}
+                {(view.cohorts ?? [])
+                  .filter((cohort) => cohort.gapReason)
+                  .slice(0, Math.max(0, 5 - view.decisionBlockers.length))
+                  .map((cohort) => (
+                    <li key={cohort.id}>
+                      <strong>
+                        {cohort.symbol} · {cohort.strategy}
+                      </strong>
+                      <span>{cohort.gapReason}</span>
+                    </li>
+                  ))}
+                {view.decisionBlockers.length === 0 &&
+                  !view.cohorts?.some((cohort) => cohort.gapReason) && (
+                    <li className="learning-promotion-no-blockers">
+                      <span>No explicit evidence blocker was returned.</span>
+                      <small>
+                        This does not mean a profile is eligible or approved.
+                      </small>
+                    </li>
+                  )}
+              </ul>
+            )}
+          </section>
         </section>
       )}
     </section>

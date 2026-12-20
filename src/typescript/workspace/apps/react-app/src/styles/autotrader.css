@@ -197,6 +197,15 @@
 .auto-trader-limits .auto-trader-strategy-options label:hover {
   background: var(--surface-inset);
 }
+.auto-trader-limits .auto-trader-strategy-options .auto-trader-promotion-approval {
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 320px);
+  align-items: center;
+  gap: 10px;
+}
+.auto-trader-promotion-approval select {
+  grid-column: 2;
+}
 .auto-trader-limits .auto-trader-strategy-options input[type='checkbox'] {
   width: 15px;
   height: 15px;
@@ -221,6 +230,12 @@
   .auto-trader-strategy-options {
     grid-template-columns: minmax(0, 1fr);
   }
+  .auto-trader-limits .auto-trader-strategy-options .auto-trader-promotion-approval {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .auto-trader-promotion-approval select {
+    grid-column: 1;
+  }
 }
 
 /* Orders & Positions follows the shared neutral dark operator palette. */
@@ -235,7 +250,7 @@
   flex-direction: column;
   color: var(--ink);
   font:
-    13px/1.35 Arial,
+    14px/1.45 Arial,
     system-ui,
     sans-serif;
   font-variant-numeric: tabular-nums;
@@ -256,25 +271,86 @@
   font: inherit;
 }
 
-/* The dashboard widget frame provides the visible Orders & positions title. */
+.orders-positions-heading {
+  display: none;
+  padding: 10px 18px 0;
+}
+
+.market-dashboard.dashboard-single-view .orders-positions-heading {
+  display: block;
+}
+
+.orders-positions-heading h1 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 28px;
+  line-height: 1.15;
+}
+
+.orders-positions-heading p {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+@container orders-positions (max-width: 560px) {
+  .orders-positions-heading {
+    padding: 8px 12px 0;
+  }
+
+  .orders-positions-heading h1 {
+    font-size: 20px;
+  }
+
+  .orders-positions-heading p {
+    margin-top: 3px;
+    font-size: 12px;
+  }
+}
+
+/* The dashboard frame provides the title in grid mode. */
 
 .orders-positions-redesign .operator-panel__body {
-  padding: 9px 14px 10px;
+  gap: 12px;
+  padding: 14px 18px 16px;
 }
 
 .orders-positions-redesign .operator-panel__footer {
-  padding: 6px 14px;
+  padding: 8px 18px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .orders-positions-redesign .operator-metrics {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 18px;
-  margin: 0 0 3px;
-  padding: 8px 0 12px;
+  grid-template-columns: repeat(5, minmax(128px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 4px 0 12px;
   border-bottom: 1px solid var(--line);
+}
+
+@container orders-positions (max-width: 480px) {
+  .orders-positions-redesign .operator-metrics,
+  .orders-positions-redesign[data-view='closed'] .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    padding-bottom: 9px;
+  }
+
+  .orders-positions-redesign .operator-metric {
+    min-height: 64px;
+    padding: 9px 10px;
+  }
+
+  .orders-positions-redesign .operator-metric__label,
+  .orders-positions-redesign .operator-metric__detail {
+    font-size: 11px;
+  }
+
+  .orders-positions-redesign .operator-metric__value {
+    font-size: 20px;
+  }
 }
 
 .orders-positions-redesign[data-view='closed'] .operator-metrics {
@@ -283,35 +359,41 @@
 
 .orders-positions-redesign .operator-metric {
   min-width: 0;
-  padding: 0;
-  background: transparent;
-  border-radius: 0;
+  min-height: 76px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
 }
 
 .orders-positions-redesign .operator-metric__label,
 .orders-positions-redesign .operator-metric__detail {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 .orders-positions-redesign .operator-metric__value {
   margin-top: 2px;
   color: var(--ink);
-  font-size: 19px;
+  font-size: 24px;
   line-height: 1.1;
 }
 
 .orders-positions-redesign .orders-positions-population {
-  margin: 8px 0 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 2px 0 0;
 }
 
 .orders-positions-redesign .orders-positions-population button {
-  min-height: 27px;
-  padding: 4px 9px;
+  min-height: 36px;
+  padding: 7px 12px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: 7px;
   font: inherit;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .orders-positions-redesign
@@ -322,13 +404,19 @@
 }
 
 .orders-positions-redesign .operator-tabs {
-  gap: 18px;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-inset);
 }
 
 .orders-positions-redesign .operator-tabs__item {
-  min-height: 34px;
-  padding: 7px 0 6px;
-  font-size: 12px;
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
 }
 
 .orders-positions-redesign .operator-compact-table-scroll {
@@ -342,7 +430,7 @@
   width: 100%;
   min-width: 0;
   border-collapse: collapse;
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -350,7 +438,7 @@
   padding: 7px 8px;
   color: var(--muted);
   background: var(--surface-control-inset);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   white-space: nowrap;
 }
@@ -442,7 +530,7 @@
 .orders-positions-redesign
   .operator-compact-table[aria-label='Closed positions'] {
   min-width: 760px;
-  font-size: 10px;
+  font-size: 11px;
   table-layout: fixed;
 }
 
@@ -570,8 +658,44 @@
 }
 
 @container orders-positions (max-width: 560px) {
+  .orders-positions-redesign .operator-panel__body {
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .orders-positions-redesign .operator-metrics,
+  .orders-positions-redesign[data-view='closed'] .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    padding-bottom: 9px;
+  }
+
+  .orders-positions-redesign .operator-metric {
+    min-height: 62px;
+    padding: 9px 10px;
+  }
+
+  .orders-positions-redesign .operator-metric__label,
+  .orders-positions-redesign .operator-metric__detail {
+    font-size: 11px;
+  }
+
+  .orders-positions-redesign .operator-metric__value {
+    font-size: 20px;
+  }
+
+  .orders-positions-redesign .operator-tabs {
+    gap: 4px;
+  }
+
+  .orders-positions-redesign .operator-tabs__item {
+    min-height: 34px;
+    padding-inline: 8px;
+    font-size: 12px;
+  }
+
   .orders-positions-redesign .operator-compact-table {
-    font-size: 10px;
+    font-size: 11px;
   }
 
   .orders-positions-redesign .operator-compact-table th,
@@ -1427,7 +1551,7 @@
 
 @media (max-width: 720px) {
   .orders-positions-redesign .operator-metrics {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 9px 14px;
   }
 
@@ -1975,10 +2099,101 @@
   overflow: hidden;
 }
 .auto-trader-strategy-rejection-dialog {
-  width: min(720px, calc(100vw - 32px));
-  max-height: min(88vh, 820px);
+  box-sizing: border-box;
+  width: min(1120px, calc(100vw - 32px));
+  max-width: 100%;
+  max-height: min(calc(100vh - 40px), 820px);
   overflow: auto;
   overflow-wrap: anywhere;
+  padding: 24px;
+  font-size: 14px;
+}
+.auto-trader-strategy-rejection-dialog > p {
+  font-size: 14px;
+  line-height: 1.5;
+}
+.auto-trader-strategy-rejection-dialog .operator-tabs__item {
+  min-height: 40px;
+  padding-inline: 14px;
+  font-size: 13px;
+}
+.decision-funnel-reasons-by-strategy {
+  margin-top: 10px;
+}
+.decision-funnel-strategy-reason-groups {
+  display: grid;
+  gap: 12px;
+  max-height: min(46vh, 460px);
+  overflow: auto;
+  padding: 4px;
+}
+.decision-funnel-strategy-reason-groups > section {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+.decision-funnel-strategy-reason-groups h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.decision-funnel-strategy-reason-groups ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.decision-funnel-strategy-reason-groups button {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 12px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-inset);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.decision-funnel-strategy-reason-groups button span {
+  overflow-wrap: anywhere;
+}
+.decision-funnel-strategy-reason-groups button small {
+  color: var(--muted);
+  font-size: 12px;
+}
+@media (max-width: 600px) {
+  .auto-trader-strategy-rejection-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
+    padding: 14px;
+  }
+  .decision-funnel-strategy-reason-groups button {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.decision-funnel-audit-filter {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  margin: 10px 0;
+  color: var(--vscode-descriptionForeground);
+  font: 600 11px/1.3 var(--mono);
+}
+.decision-funnel-audit-filter input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--vscode-foreground);
+  background: var(--surface);
+  font: 12px/1.35 var(--mono);
 }
 .auto-trader-strategy-rejection-dialog pre {
   max-height: min(52vh, 480px);

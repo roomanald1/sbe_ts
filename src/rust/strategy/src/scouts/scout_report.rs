@@ -918,6 +918,22 @@ pub fn read_scout_outcomes(
         .status
         .as_deref()
         .filter(|status| matches!(*status, "open" | "closed"));
+    let mut open_by_strategy = BTreeMap::<String, u64>::new();
+    for row in rows.iter().filter(|row| {
+        row["status"] == "Open"
+            && (source == "all"
+                || row["strategy"]
+                    .as_str()
+                    .is_some_and(|strategy| strategy.starts_with("live-")))
+    }) {
+        if let Some(strategy) = row["strategy"].as_str() {
+            *open_by_strategy.entry(strategy.to_owned()).or_default() += 1;
+        }
+    }
+    let open_by_strategy = open_by_strategy
+        .into_iter()
+        .map(|(strategy, count)| json!({"strategy":strategy,"count":count}))
+        .collect::<Vec<_>>();
     let mut filtered = rows
         .into_iter()
         .filter(|row| {
@@ -944,7 +960,7 @@ pub fn read_scout_outcomes(
         .drain(page.saturating_mul(page_size)..)
         .take(page_size)
         .collect::<Vec<_>>();
-    let body = json!({"rows":page_rows,"summary":{"all":all_summary,"live":live_summary},"learningRows":visible_learning_rows,"learningOutcomes":learning_outcomes,"pendingParameterProbes":pending_parameter_probes,"symbols":symbols,"learningSymbol":requested_symbol,"updatedAt":now,"source":source,"status":status.unwrap_or("all"),"sortBy":sort_by,"sortDirection":if descending {"desc"} else {"asc"},"page":page,"pageSize":page_size,"pageCount":page_count,"totalRows":total,"pageNumber":page+1,"hasPrevious":page>0,"hasNext":page+1<page_count});
+    let body = json!({"rows":page_rows,"summary":{"all":all_summary,"live":live_summary},"openByStrategy":open_by_strategy,"learningRows":visible_learning_rows,"learningOutcomes":learning_outcomes,"pendingParameterProbes":pending_parameter_probes,"symbols":symbols,"learningSymbol":requested_symbol,"updatedAt":now,"source":source,"status":status.unwrap_or("all"),"sortBy":sort_by,"sortDirection":if descending {"desc"} else {"asc"},"page":page,"pageSize":page_size,"pageCount":page_count,"totalRows":total,"pageNumber":page+1,"hasPrevious":page>0,"hasNext":page+1<page_count});
     Ok(body)
 }
 
@@ -2394,6 +2410,10 @@ mod scout_report_tests {
         assert_eq!(open_report["rows"][0]["decisionId"], "sample-1");
         assert_eq!(open_report["rows"][0]["status"], "Open");
         assert_eq!(open_report["summary"]["all"]["open"], 1);
+        assert_eq!(
+            open_report["openByStrategy"],
+            json!([{ "strategy": "live-trade-flow", "count": 1 }])
+        );
         assert_eq!(service.scout_outcomes_cache.lock().await.len(), 1);
 
         let outcome = closed_scout_outcome(now);

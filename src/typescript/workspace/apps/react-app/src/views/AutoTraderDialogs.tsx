@@ -14,6 +14,8 @@ const finiteFixed = (value: unknown, digits: number) =>
   typeof value === 'number' && Number.isFinite(value)
     ? value.toFixed(digits)
     : 'n/a';
+const isUnavailableNumericInput = (value: string | undefined) =>
+  value === undefined || value === 'undefined' || value.trim() === '';
 
 type DialogProps = { state: AutoTraderState; onClose: () => void };
 
@@ -123,39 +125,6 @@ export function AutoTraderParametersDialog({ state, onClose }: DialogProps) {
                 ))}
               </dl>
             </section>
-            <section>
-              <strong>Learned symbol and strategy profiles</strong>
-              {state.decisionParameters.contexts.length === 0 ? (
-                <p>No closed outcomes have produced learned profiles yet.</p>
-              ) : (
-                <dl>
-                  {state.decisionParameters.contexts.map((profile) => (
-                    <div key={profile.context}>
-                      <dt>{profile.context}</dt>
-                      <dd>
-                        {profile.learning_samples} trade outcomes ·{' '}
-                        {profile.positive_rate == null
-                          ? 'win rate n/a'
-                          : finiteFixed(profile.positive_rate * 100, 1) +
-                            '% positive'}{' '}
-                        · Scouts {profile.scout_learning_samples} outcomes
-                        {profile.scout_positive_rate == null
-                          ? ''
-                          : ' (' +
-                            finiteFixed(profile.scout_positive_rate * 100, 1) +
-                            '% positive)'}{' '}
-                        · strength ≥ {finiteFixed(profile.strength_floor, 3)} ·
-                        score ≥{' '}
-                        {finiteFixed(profile.exploration_score_floor, 3)}
-                        {profile.exploration_allowed
-                          ? ''
-                          : ' · exploration disabled'}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-            </section>
           </div>
         )}
       </div>
@@ -233,7 +202,7 @@ export function AutoTraderSettingsDialog({
                   />
                   Observation only (do not adopt policy changes)
                 </label>
-                <label>
+                <label className="auto-trader-promotion-approval">
                   PROMOTION APPROVAL
                   <select
                     value={state.promotionApprovalMode}
@@ -311,146 +280,156 @@ export function AutoTraderSettingsDialog({
               </div>
             )}
           </fieldset>
-          <fieldset
-            className="auto-trader-strategy-options"
-            title="Live and candle-derived insight strategies share the same AutoTrader portfolio exposure, daily loss, and open-position limits."
-          >
-            <legend>STRATEGIES · SHARED PORTFOLIO LIMITS</legend>
-            {(
-              [
-                {
-                  value: 'live-momentum',
-                  label:
-                    'Live momentum · aligned 10-second momentum or 5-minute trend; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'live-trade-flow',
-                  label:
-                    'Live trade flow · aligned imbalance ≥ 0.15; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'live-order-book',
-                  label:
-                    'Live order book · aligned imbalance ≥ 0.15; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'live-vwap-dislocation',
-                  label:
-                    'Live VWAP dislocation · aligned gap ≥ 1 bp; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'live-absorption-pressure',
-                  label:
-                    'Live absorption · opposing pressure ≥ 0.2; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'live-range-mean-reversion',
-                  label:
-                    'Live range mean reversion · range probability ≥ 0.70 and price within 12% of a range edge; configured entry order; shared protective stop/target',
-                },
-                {
-                  value: 'donchian-55-btc200',
-                  label:
-                    '55-day Donchian breakout · trade highs only while BTC is above its SMA200',
-                },
-                {
-                  value: 'donchian-20-sma200',
-                  label:
-                    '20-day Donchian breakout · buy assets above their own SMA200',
-                },
-                {
-                  value: 'donchian-20-btc200',
-                  label:
-                    '20-day Donchian + BTC SMA200 · fixed 20/200 daily signal exit · no protective stop · paper research',
-                },
-                {
-                  value: 'donchian-10-btc200',
-                  label:
-                    '10-day Donchian + BTC SMA200 · higher-frequency candidate · signal exit · no protective stop',
-                },
-                {
-                  value: 'donchian-20-btc200-hold3',
-                  label:
-                    'A2 · 20-day Donchian + BTC SMA200 · 72-hour minimum hold · 25% per-order size cap · paper only',
-                },
-                {
-                  value: 'risk-adjusted-trend-portfolio',
-                  label:
-                    'B · 16-coin trend score / volatility · BTC SMA200 · 25% target weight cap · paper only',
-                },
-                {
-                  value: 'trend-sleeves-btc200',
-                  label:
-                    'Trend sleeves · BTC/ETH SMA50 + BNB SMA100 · BTC SMA200 risk gate',
-                },
-                {
-                  value: 'trend-50-200',
-                  label:
-                    'Trend following · hold each asset above its SMA50 and SMA200',
-                },
-                {
-                  value: 'relative-strength-90-sma200',
-                  label:
-                    'Momentum rotation · hold the strongest 90-day asset above its SMA200',
-                },
-                {
-                  value: 'risk-adjusted-monthly-momentum',
-                  label:
-                    'Risk-adjusted monthly momentum · BTC SMA200 gate · 40% volatility target · signal exit, no fixed stop',
-                },
-                {
-                  value: 'rsi2-oversold-rebound',
-                  label:
-                    'Mean reversion · RSI(2) ≤ 10 above SMA200 · five-day max hold',
-                },
-                {
-                  value: 'dated-futures-carry',
-                  label:
-                    'Dated futures carry · Insights signal, paired BTC/ETH paper hedge, settlement-window exit',
-                },
-              ] as Array<{ value: Strategy; label: string }>
-            ).map(({ value, label }) => (
-              <label key={value}>
-                <input
-                  type="checkbox"
-                  checked={state.strategies.includes(value)}
-                  onChange={(event) =>
-                    model.setStrategies(
-                      event.target.checked
-                        ? [...state.strategies, value]
-                        : state.strategies.filter(
-                            (strategy) => strategy !== value,
-                          ),
-                    )
-                  }
-                />
-                {label}
-              </label>
-            ))}
-            <small>
-              Eligible opportunities share the account capital pool. Orders are
-              ranked using evidence and risk checks; allocation does not imply
-              profitability. Orders use shared account, exposure, and daily-loss
-              limits; per-strategy P&L is tracked separately. The 20-day
-              BTC-gated breakout, A2, and B use signal exits without fixed
-              stops. A2 applies a 72-hour minimum hold and 0.25 order-size
-              multiplier. B rebalances open paper positions toward capped
-              inverse-volatility target weights when drift exceeds 5% of target
-              value, subject to shared limits and book liquidity. Dated futures
-              carry has its own paper size cap.
-            </small>
-            {state.strategies.length === 0 &&
-              state.scoutStrategies.length === 0 && (
-                <small className="auto-trader-strategy-validation">
-                  Select at least one strategy or Scout before saving.
-                </small>
-              )}
-          </fieldset>
-          <AutoTraderScoutOptions
-            scoutStrategies={state.scoutStrategies}
-            saving={state.busy}
-            onChange={(strategies) => model.setScoutStrategies(strategies)}
-          />
+          <details className="auto-trader-settings-section">
+            <summary>
+              Trading strategies · {state.strategies.length} selected
+            </summary>
+            <fieldset
+              className="auto-trader-strategy-options"
+              title="Live and candle-derived insight strategies share the same AutoTrader portfolio exposure, daily loss, and open-position limits."
+            >
+              <legend>STRATEGIES · SHARED PORTFOLIO LIMITS</legend>
+              {(
+                [
+                  {
+                    value: 'live-momentum',
+                    label:
+                      'Live momentum · aligned 10-second momentum or 5-minute trend; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'live-trade-flow',
+                    label:
+                      'Live trade flow · aligned imbalance ≥ 0.15; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'live-order-book',
+                    label:
+                      'Live order book · aligned imbalance ≥ 0.15; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'live-vwap-dislocation',
+                    label:
+                      'Live VWAP dislocation · aligned gap ≥ 1 bp; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'live-absorption-pressure',
+                    label:
+                      'Live absorption · opposing pressure ≥ 0.2; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'live-range-mean-reversion',
+                    label:
+                      'Live range mean reversion · range probability ≥ 0.70 and price within 12% of a range edge; configured entry order; shared protective stop/target',
+                  },
+                  {
+                    value: 'donchian-55-btc200',
+                    label:
+                      '55-day Donchian breakout · trade highs only while BTC is above its SMA200',
+                  },
+                  {
+                    value: 'donchian-20-sma200',
+                    label:
+                      '20-day Donchian breakout · buy assets above their own SMA200',
+                  },
+                  {
+                    value: 'donchian-20-btc200',
+                    label:
+                      '20-day Donchian + BTC SMA200 · fixed 20/200 daily signal exit · no protective stop · paper research',
+                  },
+                  {
+                    value: 'donchian-10-btc200',
+                    label:
+                      '10-day Donchian + BTC SMA200 · higher-frequency candidate · signal exit · no protective stop',
+                  },
+                  {
+                    value: 'donchian-20-btc200-hold3',
+                    label:
+                      'A2 · 20-day Donchian + BTC SMA200 · 72-hour minimum hold · 25% per-order size cap · paper only',
+                  },
+                  {
+                    value: 'risk-adjusted-trend-portfolio',
+                    label:
+                      'B · 16-coin trend score / volatility · BTC SMA200 · 25% target weight cap · paper only',
+                  },
+                  {
+                    value: 'trend-sleeves-btc200',
+                    label:
+                      'Trend sleeves · BTC/ETH SMA50 + BNB SMA100 · BTC SMA200 risk gate',
+                  },
+                  {
+                    value: 'trend-50-200',
+                    label:
+                      'Trend following · hold each asset above its SMA50 and SMA200',
+                  },
+                  {
+                    value: 'relative-strength-90-sma200',
+                    label:
+                      'Momentum rotation · hold the strongest 90-day asset above its SMA200',
+                  },
+                  {
+                    value: 'risk-adjusted-monthly-momentum',
+                    label:
+                      'Risk-adjusted monthly momentum · BTC SMA200 gate · 40% volatility target · signal exit, no fixed stop',
+                  },
+                  {
+                    value: 'rsi2-oversold-rebound',
+                    label:
+                      'Mean reversion · RSI(2) ≤ 10 above SMA200 · five-day max hold',
+                  },
+                  {
+                    value: 'dated-futures-carry',
+                    label:
+                      'Dated futures carry · Insights signal, paired BTC/ETH paper hedge, settlement-window exit',
+                  },
+                ] as Array<{ value: Strategy; label: string }>
+              ).map(({ value, label }) => (
+                <label key={value}>
+                  <input
+                    type="checkbox"
+                    checked={state.strategies.includes(value)}
+                    onChange={(event) =>
+                      model.setStrategies(
+                        event.target.checked
+                          ? [...state.strategies, value]
+                          : state.strategies.filter(
+                              (strategy) => strategy !== value,
+                            ),
+                      )
+                    }
+                  />
+                  {label}
+                </label>
+              ))}
+              <small>
+                Eligible opportunities share the account capital pool. Orders
+                are ranked using evidence and risk checks; allocation does not
+                imply profitability. Orders use shared account, exposure, and
+                daily-loss limits; per-strategy P&L is tracked separately. The
+                20-day BTC-gated breakout, A2, and B use signal exits without
+                fixed stops. A2 applies a 72-hour minimum hold and 0.25
+                order-size multiplier. B rebalances open paper positions toward
+                capped inverse-volatility target weights when drift exceeds 5%
+                of target value, subject to shared limits and book liquidity.
+                Dated futures carry has its own paper size cap.
+              </small>
+              {state.strategies.length === 0 &&
+                state.scoutStrategies.length === 0 && (
+                  <small className="auto-trader-strategy-validation">
+                    Select at least one strategy or Scout before saving.
+                  </small>
+                )}
+            </fieldset>
+          </details>
+          <details className="auto-trader-settings-section">
+            <summary>
+              Scout eligibility · {state.scoutStrategies.length} selected
+            </summary>
+            <AutoTraderScoutOptions
+              scoutStrategies={state.scoutStrategies}
+              saving={state.busy}
+              onChange={(strategies) => model.setScoutStrategies(strategies)}
+            />
+          </details>
           <label title="Maximum per order and combined open plus pending exposure per symbol across all AutoTrader strategies.">
             MAX PER ORDER / SYMBOL (USD)
             <input
@@ -577,7 +556,20 @@ export function AutoTraderSettingsDialog({
               min="0"
               max="10000"
               step="1"
-              value={state.scoutMaxActivePositions}
+              value={
+                isUnavailableNumericInput(state.scoutMaxActivePositions)
+                  ? ''
+                  : state.scoutMaxActivePositions
+              }
+              placeholder={
+                isUnavailableNumericInput(state.scoutMaxActivePositions)
+                  ? 'Unavailable'
+                  : undefined
+              }
+              disabled={
+                state.busy ||
+                isUnavailableNumericInput(state.scoutMaxActivePositions)
+              }
               onChange={(event) =>
                 model.setScoutMaxActivePositions(event.target.value)
               }
@@ -590,7 +582,20 @@ export function AutoTraderSettingsDialog({
               min="0"
               max="5000"
               step="1"
-              value={state.maxConcurrentScoutSamples}
+              value={
+                isUnavailableNumericInput(state.maxConcurrentScoutSamples)
+                  ? ''
+                  : state.maxConcurrentScoutSamples
+              }
+              placeholder={
+                isUnavailableNumericInput(state.maxConcurrentScoutSamples)
+                  ? 'Unavailable'
+                  : undefined
+              }
+              disabled={
+                state.busy ||
+                isUnavailableNumericInput(state.maxConcurrentScoutSamples)
+              }
               onChange={(event) =>
                 model.setMaxConcurrentScoutSamples(event.target.value)
               }

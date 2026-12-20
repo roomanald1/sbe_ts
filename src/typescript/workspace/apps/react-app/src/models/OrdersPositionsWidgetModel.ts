@@ -180,6 +180,7 @@ export type OrdersPositionsState = {
   scoutError?: string;
   scoutUpdatedAtMs: number | null;
   scoutCounts: { open: number; completed: number };
+  scoutOpenByStrategy: Array<{ strategy: string; count: number }>;
   activityOrders: ActivityOrderIdentity[];
   history: LifecycleHistory;
   fetchedAtMs: number | null;
@@ -942,6 +943,7 @@ const emptyState: OrdersPositionsState = {
   scoutLoading: true,
   scoutUpdatedAtMs: null,
   scoutCounts: { open: 0, completed: 0 },
+  scoutOpenByStrategy: [],
   activityOrders: [],
   history: emptyHistory,
   fetchedAtMs: null,
@@ -1246,6 +1248,7 @@ export class OrdersPositionsWidgetModel {
           open: state.summary.all.open,
           completed: state.summary.all.resolved + state.summary.all.unavailable,
         },
+        scoutOpenByStrategy: state.openByStrategy ?? [],
       });
     });
     this.outcomesSubscription = this.outcomes.state$.subscribe((raw) => {

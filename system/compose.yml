@@ -76,7 +76,7 @@ services:
   insights:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: insights, BIN: insights, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${INSIGHTS_MEMORY_LIMIT:-4G}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "${INSIGHTS_MALLOC_ARENA_MAX:-4}", FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006, INSIGHTS_RPC_RSOCKET_PORT: 10007, INSIGHTS_BROWSER_RSOCKET_PORT: 10011, NEWS_SENTIMENT_RSOCKET_URL: ws://news-sentiment:10012/rsocket, LEARNING_RSOCKET_URL: ws://learning:10010, SIGNALS_FILE: /data/signals.jsonl }
+    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "${INSIGHTS_MALLOC_ARENA_MAX:-4}", FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006, INSIGHTS_RPC_RSOCKET_PORT: 10007, INSIGHTS_BROWSER_RSOCKET_PORT: 10011, NEWS_SENTIMENT_RSOCKET_URL: ws://news-sentiment:10012/rsocket, SIGNALS_FILE: /data/signals.jsonl }
     volumes: ["../logs:/var/log/app", "insights-data:/data"]
     depends_on: [feed-handlers, news-sentiment, paper-exchange]
     ports: ["11004:3004", "10104:10004", "10111:10011"]

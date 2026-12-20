@@ -7,6 +7,7 @@ import { projectAuditPerformanceByStrategy } from '../models/AutoTraderStrategyP
 
 let viteServer: ViteDevServer;
 let StrategyPerformanceWidget: typeof import('./AutoTraderStrategyPerformanceWidget').AutoTraderStrategyPerformanceWidget;
+let strategyDetailTabs: typeof import('./AutoTraderStrategyPerformanceWidget').STRATEGY_DETAIL_TABS;
 
 before(async () => {
   viteServer = await createServer({
@@ -19,6 +20,7 @@ before(async () => {
   );
   StrategyPerformanceWidget =
     module.AutoTraderStrategyPerformanceWidget as typeof StrategyPerformanceWidget;
+  strategyDetailTabs = module.STRATEGY_DETAIL_TABS;
 });
 
 after(async () => {
@@ -26,7 +28,7 @@ after(async () => {
 });
 
 describe('Strategy Performance dashboard title', () => {
-  it('renders view navigation before the summary and table content', () => {
+  it('keeps catalogue/global navigation separate from selected-strategy sections', () => {
     const html = renderToStaticMarkup(
       createElement(StrategyPerformanceWidget, {
         widgetId: 'strategy-performance-navigation-fixture',
@@ -41,9 +43,23 @@ describe('Strategy Performance dashboard title', () => {
 
     assert.notEqual(navigationIndex, -1);
     assert.ok(navigationIndex < summaryIndex);
-    assert.match(html, />History<\/button>/);
-    assert.match(html, />Heatmap<\/button>/);
+    assert.match(html, />Strategy catalogue<\/button>/);
+    assert.match(html, />Coverage<\/button>/);
+    assert.match(html, />Recent history<\/button>/);
+    assert.doesNotMatch(html, /Strategy detail<\/button>/);
+    assert.doesNotMatch(html, /Trade history<\/button>/);
     assert.doesNotMatch(html, /Learned exit policies/);
+  });
+
+  it('defines one ordered contextual hierarchy for a selected strategy', () => {
+    assert.deepEqual(
+      strategyDetailTabs.map(({ id, label }) => [id, label]),
+      [
+        ['overview', 'Overview'],
+        ['trades', 'Trade history'],
+        ['evidence', 'Evidence'],
+      ],
+    );
   });
 
   it('keeps configured daily strategies visible without returned outcomes', () => {
@@ -96,13 +112,9 @@ describe('Strategy Performance dashboard title', () => {
       }),
     );
 
-    assert.match(html, /Audit net P&amp;L/);
-    assert.match(
-      html,
-      /descriptive audit evidence, not an independent reconciliation/,
-    );
-    assert.match(html, /performance ranking remain unavailable/);
-    assert.match(html, /source-backed initial risk denominator/);
+    assert.match(html, /Reconciled net P&amp;L/);
+    assert.match(html, /Validated win rate/);
+    assert.match(html, /not an independent fill-and-fee reconciliation/);
     assert.match(html, /closed audit rows/);
   });
 
@@ -113,8 +125,15 @@ describe('Strategy Performance dashboard title', () => {
       }),
     );
 
-    assert.match(html, /Strategy financial performance evidence/);
+    assert.match(html, /Strategy catalogue and returned performance evidence/);
+    assert.match(html, /aria-label="Search strategies"/);
+    assert.match(html, /aria-label="Strategy catalogue status"/);
+    assert.match(html, /aria-label="Strategy catalogue market"/);
     assert.match(html, /View .* strategy details/);
-    assert.match(html, /Effective N/);
+    assert.match(html, /aria-label="Search strategies"/);
+    assert.match(html, /aria-label="Strategy catalogue market"/);
+    assert.match(html, /aria-label="Strategy catalogue status"/);
+    assert.match(html, /Reconciled net P&amp;L/);
+    assert.match(html, /Validated win rate/);
   });
 });

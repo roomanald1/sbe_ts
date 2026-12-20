@@ -342,7 +342,12 @@ function persistedFunnelPayload() {
     completeness: {
       status,
       missingOpportunityIdentityCount: status === 'unknown' ? null : 2,
+      missingDecisionIdentityCount: status === 'unknown' ? null : 3,
+      missingOrderIdentityCount: status === 'unknown' ? null : 4,
+      missingFillIdentityCount: status === 'unknown' ? null : 5,
+      missingRejectionIdentityCount: status === 'unknown' ? null : 6,
       queueLossCount: status === 'unknown' ? null : 0,
+      sourceRecordLimitReached: status === 'partial',
     },
     metrics: {
       uniqueOpportunities: status === 'unknown' ? null : 3,
@@ -666,6 +671,11 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(oneHour?.completeness.queueLossCount, null);
     const day = parsed.windows.find((row) => row.window === '24h');
     assert.equal(day?.completeness.status, 'partial');
+    assert.equal(day?.completeness.missingDecisionIdentityCount, 3);
+    assert.equal(day?.completeness.missingOrderIdentityCount, 4);
+    assert.equal(day?.completeness.missingFillIdentityCount, 5);
+    assert.equal(day?.completeness.missingRejectionIdentityCount, 6);
+    assert.equal(day?.completeness.sourceRecordLimitReached, true);
     assert.equal(day?.metrics.orderAttempts, null);
     assert.equal(day?.metrics.actualFills, 1);
     const week = parsed.windows.find((row) => row.window === '7d');
@@ -721,7 +731,12 @@ describe('AutoTraderDiagnosticsModel', () => {
     payload.windows[1]!.completeness = {
       status: 'partial',
       missingOpportunityIdentityCount: 1,
+      missingDecisionIdentityCount: 2,
+      missingOrderIdentityCount: 0,
+      missingFillIdentityCount: 0,
+      missingRejectionIdentityCount: 0,
       queueLossCount: 3,
+      sourceRecordLimitReached: false,
     };
     const parsed = parsePersistedAutoTraderFunnelSnapshot(payload);
     const day = parsed?.windows.find((row) => row.window === '24h');
@@ -736,6 +751,8 @@ describe('AutoTraderDiagnosticsModel', () => {
       orderRejections: 1,
     });
     assert.equal(day?.completeness.missingOpportunityIdentityCount, 1);
+    assert.equal(day?.completeness.missingDecisionIdentityCount, 2);
+    assert.equal(day?.completeness.sourceRecordLimitReached, false);
     assert.equal(day?.completeness.queueLossCount, 3);
   });
 
@@ -852,7 +869,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.deepEqual(parsed, {
       records: [
         {
-          recordKey: '0:decision-1:1800000000000',
+          recordKey: 'decision-1',
           decisionId: 'decision-1',
           timestampMs: 1_800_000_000_000,
           symbol: 'BTC-USDT',
@@ -1333,6 +1350,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     const scoutSource = diagnosticsScoutSourceFixture();
     let summaryMode: 'ok' | 'error' = 'ok';
     let summaryAsOf = 1_800_000_000_000;
+    let summaryCalls = 0;
     const model = new AutoTraderDiagnosticsModel(
       source.source,
       () => 1_800_000_000_500,
@@ -1342,6 +1360,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response('{}'),
       async () => {
+        summaryCalls++;
         if (summaryMode === 'error')
           throw new Error('summary route unavailable');
         const payload = persistedFunnelPayload();
@@ -1365,6 +1384,14 @@ describe('AutoTraderDiagnosticsModel', () => {
       )?.metrics.evaluatedDecisions,
       5,
     );
+
+    const callsBeforeLastCycle = summaryCalls;
+    model.setFunnelTimeRange('last_cycle');
+    await model.refreshPersistedAutoTraderFunnel();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(summaryCalls, callsBeforeLastCycle);
+    model.setFunnelTimeRange('24h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
 
     summaryMode = 'error';
     const retainedSummary = model.state$.value.persistedAutoTraderFunnel.data;
@@ -1504,6 +1531,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     const scoutFixture = diagnosticsScoutSourceFixture();
     const callbacks: Array<() => void> = [];
     let fetchedUrl = '';
+    let omitDecisionId: string | null = null;
     const model = new AutoTraderDiagnosticsModel(
       fixture.source,
       () => 1_800_000_000_000,
@@ -1525,7 +1553,7 @@ describe('AutoTraderDiagnosticsModel', () => {
                 symbol: 'BTC-USDT',
                 strategy: 'trend-50-200',
                 reason: 'BTC trend gate rejected',
-              })),
+              })).filter((row) => row.decision_id !== omitDecisionId),
             ],
           }),
         );
@@ -1554,7 +1582,60 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(
       model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
       selected.recordKey,
+      'decision selected before range transitions',
     );
+    model.setStrategyRejectionAuditTab('timeline');
+    for (const range of ['24h', '1h'] as const) {
+      model.setFunnelTimeRange(range);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+      assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+      assert.equal(
+        model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
+        selected.recordKey,
+        `selected record retained in ${range}`,
+      );
+    }
+    model.setFunnelTimeRange('last_cycle');
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+    assert.equal(
+      model.state$.value.selectedStrategyRejectionAuditRecord as unknown,
+      null,
+      'cycle view does not expose a decision from a different range',
+    );
+    model.setFunnelTimeRange('1h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+    assert.equal(
+      model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
+      selected.recordKey,
+      `returning to a rolling range restores the inspector when the decision is present: ${JSON.stringify({ selected, range: model.state$.value.funnelView.timeRange, status: model.state$.value.strategyRejectionAudit.status, first: model.state$.value.strategyRejectionAudit.records[0], current: model.state$.value.selectedStrategyRejectionAuditRecord })}`,
+    );
+    model.setFunnelTimeRange('24h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    model.setFunnelTimeRange('last_cycle');
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+    model.setFunnelTimeRange('24h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+    assert.equal(
+      model.state$.value.selectedStrategyRejectionAuditRecord?.recordKey,
+      selected.recordKey,
+      `24h inspector restore: ${JSON.stringify({ range: model.state$.value.funnelView.timeRange, status: model.state$.value.strategyRejectionAudit.status, first: model.state$.value.strategyRejectionAudit.records[0], current: model.state$.value.selectedStrategyRejectionAuditRecord })}`,
+    );
+    omitDecisionId = selected.decisionId;
+    model.setFunnelTimeRange('1h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(
+      model.state$.value.selectedStrategyRejectionAuditRecord as unknown,
+      null,
+      'inspector closes when selected decision is absent from refreshed range data',
+    );
+    omitDecisionId = null;
+    model.setFunnelTimeRange('24h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
     model.closeStrategyRejectionAudit();
     assert.equal(model.state$.value.strategyRejectionAuditExpanded, false);
     assert.equal(model.state$.value.selectedStrategyRejectionAuditRecord, null);
@@ -1576,6 +1657,15 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(model.state$.value.strategyRejectionAuditExpanded, false);
     assert.equal(model.state$.value.selectedStrategyRejectionAuditRecord, null);
     assert.equal(model.state$.value.strategyRejectionAuditTab, 'checks');
+    model.toggleStrategyRejectionAudit();
+    model.selectStrategyRejectionAuditRecord(selected.recordKey);
+    model.setStrategyRejectionAuditTab('timeline');
+    omitDecisionId = selected.decisionId;
+    model.setFunnelTimeRange('1h');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
+    assert.equal(model.state$.value.strategyRejectionAuditTab, 'timeline');
+    assert.equal(model.state$.value.selectedStrategyRejectionAuditRecord, null);
     model.stop();
   });
 

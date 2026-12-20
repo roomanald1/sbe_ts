@@ -1,4 +1,9 @@
 const API_ROOT = '/api/ui/v1';
+// The Read Service may wait up to 10s for one of its bounded slots and then
+// perform a SQLite read with a separate 3s query deadline. Leave a small
+// transport margin so the browser receives the service's explicit retryable
+// saturation response instead of aborting while it is still queued.
+export const UI_READ_REQUEST_TIMEOUT_MS = 15_000;
 type UiReadRequester = (url: string, signal: AbortSignal) => Promise<Response>;
 let requestUiRead: UiReadRequester = (url, signal) =>
   fetch(url, {
@@ -21,7 +26,7 @@ export function setUiReadRequesterForTests(requester?: UiReadRequester) {
 /** Browser-only analytical reads; operational commands remain on their owner APIs. */
 export function uiReadRpc(
   path: string,
-  timeoutMs = 5000,
+  timeoutMs = UI_READ_REQUEST_TIMEOUT_MS,
   signal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();

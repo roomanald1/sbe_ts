@@ -131,6 +131,7 @@ export type ScoutWorkerTiming = {
 type ScoutOutcomesResponse = {
   rows: AutoTraderScoutPosition[];
   summary: { all: ScoutCounts; live: ScoutCounts };
+  openByStrategy?: Array<{ strategy: string; count: number }>;
   learningRows: ScoutLearningSummary[];
   symbols: string[];
   learningSymbol: string | null;
@@ -227,6 +228,7 @@ export class AutoTraderScoutModel {
         unavailable: 0,
       },
     },
+    openByStrategy: [],
     learningRows: [],
     symbols: [],
     learningSymbol: null,

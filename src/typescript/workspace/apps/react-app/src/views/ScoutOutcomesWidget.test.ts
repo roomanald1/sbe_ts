@@ -8,6 +8,7 @@ import { AutoTraderScoutModel } from '../models/AutoTraderScoutModel';
 let viteServer: ViteDevServer;
 let ScoutOutcomesPanel: typeof import('./ScoutOutcomesWidget').ScoutOutcomesPanel;
 let ScoutOutcomeEvidence: typeof import('./ScoutOutcomesWidget').ScoutOutcomeEvidence;
+let ScoutRejectionExplorer: typeof import('./ScoutOutcomesWidget').ScoutRejectionExplorer;
 
 before(async () => {
   viteServer = await createServer({
@@ -21,6 +22,8 @@ before(async () => {
   ScoutOutcomesPanel = module.ScoutOutcomesPanel as typeof ScoutOutcomesPanel;
   ScoutOutcomeEvidence =
     module.ScoutOutcomeEvidence as typeof ScoutOutcomeEvidence;
+  ScoutRejectionExplorer =
+    module.ScoutRejectionExplorer as typeof ScoutRejectionExplorer;
 });
 
 after(async () => {
@@ -28,14 +31,19 @@ after(async () => {
 });
 
 describe('Scout outcomes widget', () => {
-  it('shows only source-backed outcome status and avoids bootstrap zero counts', () => {
+  it('keeps candidate populations unavailable instead of rendering bootstrap zero counts', () => {
     const model = new AutoTraderScoutModel();
     const html = renderToStaticMarkup(
       createElement(ScoutOutcomesPanel, { model, state: model.state$.value }),
     );
-    assert.doesNotMatch(html, /Candidate funnel:/);
+    assert.match(html, /Funnel overview/);
+    assert.match(html, /Rejection explorer/);
+    assert.match(html, /Unique candidates/);
+    assert.match(html, /No unique candidate population is provided/);
+    assert.match(html, /Candidate-stage conversion rates are unavailable/);
+    assert.doesNotMatch(html, /Unique candidates<\/span><strong>0/);
+    assert.doesNotMatch(html, /Reported outcome rows<\/span><strong>0/);
     assert.doesNotMatch(html, /decision gate\/check trace/i);
-    assert.doesNotMatch(html, /Outcome rows[\s\S]*?0/);
   });
 
   it('renders existing Scout outcome, coverage and pagination evidence', () => {
@@ -93,7 +101,7 @@ describe('Scout outcomes widget', () => {
     assert.match(html, /Won/);
     assert.match(html, /up to 100 rows per worker/);
     assert.match(html, /summary counts cover the full retained Scout history/);
-    assert.match(html, /Worker coverage: partial · 1 \/ 2 workers responded/);
+    assert.match(html, /Worker response: partial · 1 \/ 2 workers responded/);
     assert.match(html, /0\.25%/);
     assert.match(html, /disabled=""[^>]*>Previous/);
     const evidenceHtml = renderToStaticMarkup(
@@ -101,5 +109,17 @@ describe('Scout outcomes widget', () => {
     );
     assert.match(evidenceHtml, /scout horizon markouts/i);
     assert.match(evidenceHtml, /incomplete/);
+  });
+
+  it('labels rejection exploration unavailable when category and rule data is absent', () => {
+    const html = renderToStaticMarkup(
+      createElement(ScoutRejectionExplorer, {
+        totalRows: 27,
+        coverageStatus: 'partial',
+      }),
+    );
+    assert.match(html, /Candidate rejection reasons unavailable/);
+    assert.match(html, /but not candidate rejection categories/);
+    assert.match(html, /worker coverage partial/);
   });
 });

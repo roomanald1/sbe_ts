@@ -1,0 +1,619 @@
+{
+  "generatedAt": "2026-12-20T11:39:35.961Z",
+  "source": "headless Chromium CDP; each capture verifies actual CSS viewport immediately before Page.captureScreenshot",
+  "captures": [
+    {
+      "file": "desktop-1440x900-dashboard-grid.png",
+      "state": "Multi-widget dashboard grid",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-dashboard-grid.png",
+      "state": "Multi-widget dashboard grid",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-dashboard-grid.png",
+      "state": "Multi-widget dashboard grid",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "desktop-1440x900-controls.png",
+      "state": "Controls & Safety primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-strategy.png",
+      "state": "Strategy Performance primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-decision-funnel.png",
+      "state": "Decision Funnel primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-learning.png",
+      "state": "Learning & Evidence Acquisition primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-scout.png",
+      "state": "Scout outcomes primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-orders-positions.png",
+      "state": "Orders & Positions primary view",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-controls.png",
+      "state": "Controls & Safety primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-strategy.png",
+      "state": "Strategy Performance primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-decision-funnel.png",
+      "state": "Decision Funnel primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-learning.png",
+      "state": "Learning & Evidence Acquisition primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-scout.png",
+      "state": "Scout outcomes primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-orders-positions.png",
+      "state": "Orders & Positions primary view",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-controls.png",
+      "state": "Controls & Safety primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-strategy.png",
+      "state": "Strategy Performance primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-decision-funnel.png",
+      "state": "Decision Funnel primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-learning.png",
+      "state": "Learning & Evidence Acquisition primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-scout.png",
+      "state": "Scout outcomes primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-orders-positions.png",
+      "state": "Orders & Positions primary view",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "desktop-1440x900-controls-settings.png",
+      "state": "Controls & Safety Settings dialog",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "desktop-1440x900-controls-parameters.png",
+      "state": "Controls & Safety Parameters dialog",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-controls-settings.png",
+      "state": "Controls & Safety Settings dialog",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "reference-1024x768-controls-parameters.png",
+      "state": "Controls & Safety Parameters dialog",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-controls-settings.png",
+      "state": "Controls & Safety Settings dialog",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "compact-400x286-controls-parameters.png",
+      "state": "Controls & Safety Parameters dialog",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "desktop-1440x900-learning-promotion.png",
+      "state": "Learning promotion lifecycle",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-learning-promotion.png",
+      "state": "Learning promotion lifecycle",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-learning-promotion.png",
+      "state": "Learning promotion lifecycle",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "desktop-1440x900-strategy-detail.png",
+      "state": "Strategy detail",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-strategy-detail.png",
+      "state": "Strategy detail",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-strategy-detail.png",
+      "state": "Strategy detail",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "file": "desktop-1440x900-decision-last-cycle.png",
+      "state": "Decision Funnel Last Cycle unavailable state",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440,
+        "scrollHeight": 900
+      }
+    },
+    {
+      "file": "reference-1024x768-decision-last-cycle.png",
+      "state": "Decision Funnel Last Cycle unavailable state",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024,
+        "scrollHeight": 768
+      }
+    },
+    {
+      "file": "compact-400x286-decision-last-cycle.png",
+      "state": "Decision Funnel Last Cycle unavailable state",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400,
+        "scrollHeight": 286
+      }
+    },
+    {
+      "state": "Decision list unavailable in live response",
+      "details": {
+        "found": true,
+        "disabled": true,
+        "text": "View decisions"
+      }
+    },
+    {
+      "file": "desktop-1440x900-decision-live-inspector.png",
+      "state": "Decision Funnel: live populated persisted-decision inspector",
+      "measured": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "captureClipWidth": 1440,
+        "captureClipHeight": 900
+      },
+      "viewportMeasurement": "Chromium CDP Emulation.setDeviceMetricsOverride followed by document viewport measurement immediately before screenshot"
+    },
+    {
+      "file": "compact-400x286-decision-live-inspector.png",
+      "state": "Decision Funnel: live populated persisted-decision inspector, compact",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "captureClipWidth": 400,
+        "captureClipHeight": 286
+      },
+      "viewportMeasurement": "Chromium CDP Emulation.setDeviceMetricsOverride followed by document viewport measurement immediately before screenshot"
+    },
+    {
+      "file": "reference-1024x768-decision-last-cycle-dialog-live.png",
+      "state": "Decision Funnel: open dialog with Last Cycle unavailable",
+      "measured": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "captureClipWidth": 1024,
+        "captureClipHeight": 768
+      },
+      "viewportMeasurement": "Chromium CDP Emulation.setDeviceMetricsOverride followed by document viewport measurement immediately before screenshot"
+    },
+    {
+      "file": "compact-400x286-decision-live-dialog.png",
+      "state": "Decision Funnel: live open decisions dialog, compact",
+      "measured": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "captureClipWidth": 400,
+        "captureClipHeight": 286
+      },
+      "viewportMeasurement": "Chromium CDP Emulation.setDeviceMetricsOverride followed by document viewport measurement immediately before screenshot"
+    }
+  ],
+  "gridSettledRecapture": {
+    "generatedAt": "2026-12-20T11:40:20.453Z",
+    "captures": [
+      {
+        "file": "desktop-1440x900-dashboard-grid.png",
+        "state": "Settled multi-widget dashboard grid",
+        "measured": {
+          "innerWidth": 1440,
+          "innerHeight": 900,
+          "clientWidth": 1440,
+          "clientHeight": 900,
+          "scrollWidth": 1440,
+          "scrollHeight": 900
+        },
+        "waitAfterViewportMs": 5000
+      },
+      {
+        "file": "reference-1024x768-dashboard-grid.png",
+        "state": "Settled multi-widget dashboard grid",
+        "measured": {
+          "innerWidth": 1024,
+          "innerHeight": 768,
+          "clientWidth": 1024,
+          "clientHeight": 768,
+          "scrollWidth": 1024,
+          "scrollHeight": 768
+        },
+        "waitAfterViewportMs": 5000
+      },
+      {
+        "file": "compact-400x286-dashboard-grid.png",
+        "state": "Settled multi-widget dashboard grid",
+        "measured": {
+          "innerWidth": 400,
+          "innerHeight": 286,
+          "clientWidth": 400,
+          "clientHeight": 286,
+          "scrollWidth": 400,
+          "scrollHeight": 286
+        },
+        "waitAfterViewportMs": 5000
+      }
+    ]
+  },
+  "strategyHistoryRecapture": {
+    "generatedAt": "2026-12-20T11:40:52.782Z",
+    "captures": [
+      {
+        "file": "desktop-1440x900-strategy-history.png",
+        "state": "Strategy selected-trade history",
+        "measured": {
+          "innerWidth": 1440,
+          "innerHeight": 900,
+          "clientWidth": 1440,
+          "clientHeight": 900,
+          "scrollWidth": 1440,
+          "scrollHeight": 900
+        }
+      },
+      {
+        "file": "reference-1024x768-strategy-history.png",
+        "state": "Strategy selected-trade history",
+        "measured": {
+          "innerWidth": 1024,
+          "innerHeight": 768,
+          "clientWidth": 1024,
+          "clientHeight": 768,
+          "scrollWidth": 1024,
+          "scrollHeight": 768
+        }
+      },
+      {
+        "file": "compact-400x286-strategy-history.png",
+        "state": "Strategy selected-trade history",
+        "measured": {
+          "innerWidth": 400,
+          "innerHeight": 286,
+          "clientWidth": 400,
+          "clientHeight": 286,
+          "scrollWidth": 400,
+          "scrollHeight": 286
+        }
+      }
+    ]
+  },
+  "decisionRangeCheck": {
+    "verifiedAt": "2026-12-20T11:42:27.569946+00:00",
+    "ranges": [
+      "1h",
+      "24h",
+      "Last Cycle",
+      "1h"
+    ],
+    "results": [
+      {
+        "range": "1h",
+        "overviewRegions": 1,
+        "populationRegions": 1,
+        "state": "Persisted source returned HTTP 503; counts unknown, decision list disabled"
+      },
+      {
+        "range": "24h",
+        "overviewRegions": 1,
+        "populationRegions": 1,
+        "state": "Persisted source returned HTTP 503; counts unknown, decision list disabled"
+      },
+      {
+        "range": "Last Cycle",
+        "overviewRegions": 1,
+        "populationRegions": 1,
+        "state": "No persisted cycle boundaries; cycle counts and decisions explicitly unavailable, decision list disabled"
+      },
+      {
+        "range": "1h",
+        "overviewRegions": 1,
+        "populationRegions": 1,
+        "state": "Returned to same layout; persisted source returned HTTP 503"
+      }
+    ],
+    "dialogInspection": "Unavailable in this current runtime because View decisions is disabled while the persisted source returns HTTP 503. Automated regression suite covers dialog preservation, filters, selected decision and inspector tab transitions."
+  }
+}

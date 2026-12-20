@@ -1,0 +1,218 @@
+.learning-promotion-progress {
+  display: grid;
+  gap: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-deep);
+}
+
+.learning-promotion-progress-heading {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.learning-promotion-progress-heading h3,
+.learning-promotion-blockers h4 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.learning-promotion-progress-heading p {
+  max-width: 680px;
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.learning-promotion-progress-badge {
+  flex: 0 0 auto;
+  padding: 6px 9px;
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--line));
+  border-radius: 999px;
+  color: var(--amber);
+  font: 700 9px/1 var(--mono);
+}
+
+.learning-promotion-flow {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.learning-promotion-flow > li {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+  padding: 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+}
+
+.learning-promotion-step {
+  display: grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  color: var(--muted);
+  font: 700 10px/1 var(--mono);
+}
+
+.learning-promotion-flow > li[data-state='reported'] .learning-promotion-step,
+.learning-promotion-flow > li[data-state='evidence'] .learning-promotion-step {
+  border-color: var(--blue);
+  color: var(--blue-bright);
+}
+
+.learning-promotion-flow > li[data-state='configured'] .learning-promotion-step {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.learning-promotion-flow > li > div {
+  min-width: 0;
+}
+
+.learning-promotion-flow h4 {
+  margin: 2px 0 8px;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.learning-promotion-flow strong {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.learning-promotion-flow p {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.learning-promotion-evidence-link {
+  margin-top: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--blue-bright);
+  cursor: pointer;
+  font: 600 10px/1.35 var(--mono);
+  text-align: left;
+}
+
+.learning-promotion-evidence-link:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
+}
+
+.learning-promotion-blockers {
+  display: grid;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.learning-promotion-blockers ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.learning-promotion-blockers li {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(120px, 0.8fr) minmax(0, 2fr);
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.learning-promotion-blockers li strong {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.learning-promotion-blockers li span,
+.learning-promotion-blockers li small {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.learning-promotion-blockers li small {
+  grid-column: 2;
+}
+
+.learning-promotion-blockers > p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+@container learning-evidence (max-width: 780px) {
+  .learning-promotion-flow {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container learning-evidence (max-width: 520px) {
+  .learning-promotion-progress {
+    gap: 9px;
+    padding: 10px;
+  }
+
+  .learning-promotion-progress-heading {
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .learning-promotion-flow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .learning-promotion-flow > li {
+    gap: 6px;
+    padding: 8px;
+  }
+}
+
+@container learning-evidence (max-width: 360px) {
+  .learning-promotion-flow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .learning-promotion-blockers li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .learning-promotion-blockers li small {
+    grid-column: 1;
+  }
+}

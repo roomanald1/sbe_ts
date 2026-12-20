@@ -2215,6 +2215,10 @@ export function OrdersPositionsPanel({
           ];
   return (
     <div className="orders-positions-redesign" data-view={tab}>
+      <header className="orders-positions-heading">
+        <h1>Orders &amp; Positions</h1>
+        <p>Live order activity, open positions and protection status</p>
+      </header>
       <OperatorPanel
         status={
           population === 'autotrader' && state.pmError ? (
@@ -2261,6 +2265,26 @@ export function OrdersPositionsPanel({
           metrics={metrics}
           label="Orders and positions summary"
         />
+        {population === 'scouts' && state.scoutStatus === 'open' && (
+          <section
+            className="scout-open-strategy-summary"
+            aria-label="Open Scout strategies"
+          >
+            <h2>Open Scout strategies</h2>
+            {state.scoutOpenByStrategy.length > 0 ? (
+              <ul>
+                {state.scoutOpenByStrategy.map(({ strategy, count }) => (
+                  <li key={strategy}>
+                    <span>{strategy}</span>
+                    <strong>{count}</strong>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p>No open Scout strategies</p>
+            )}
+          </section>
+        )}
         <div
           className="orders-positions-population"
           role="group"

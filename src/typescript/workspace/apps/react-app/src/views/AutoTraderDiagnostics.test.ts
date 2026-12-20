@@ -415,7 +415,12 @@ function persistedFunnelState(
     completeness: {
       status: 'partial' as const,
       missingOpportunityIdentityCount: 1,
+      missingDecisionIdentityCount: 0,
+      missingOrderIdentityCount: 0,
+      missingFillIdentityCount: 0,
+      missingRejectionIdentityCount: 0,
       queueLossCount: 2,
+      sourceRecordLimitReached: false,
     },
     metrics: {
       uniqueOpportunities: 2,
@@ -684,7 +689,7 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
     assert.match(persistedMarkup, /Showing retained AutoTrader counts from/);
-    assert.match(persistedMarkup, /Partial coverage/);
+    assert.match(persistedMarkup, /Reporting incomplete/);
     assert.match(
       persistedMarkup,
       /<span>Accepted orders<\/span><strong>0<\/strong>/,
@@ -862,7 +867,10 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /<span>Order attempts<\/span><strong>3<\/strong>/);
     assert.match(markup, /<span>Accepted orders<\/span><strong>2<\/strong>/);
     assert.match(markup, /<span>Actual fills<\/span><strong>1<\/strong>/);
-    assert.match(markup, /Independent counts · no conversion rates/);
+    assert.match(
+      markup,
+      /Strategy rejection share: unavailable until this window is complete/,
+    );
     assert.doesNotMatch(markup, /decision-funnel-stage-bars/);
     assert.match(
       markup,
@@ -872,7 +880,7 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /<span>Order<\/span><strong>1<\/strong>/);
     assert.match(timelineMarkup, /aria-label="Recorded decision timeline"/);
     assert.match(timelineMarkup, /Strategy rejection recorded/);
-    assert.match(markup, /Missing opportunity identity: 1/);
+    assert.match(markup, /Missing opportunity identity/);
     assert.match(markup, /<th scope="row">Audit queue loss<\/th><td>2<\/td>/);
     assert.match(
       markup,
@@ -881,10 +889,19 @@ describe('DecisionFunnelPanel', () => {
     assert.doesNotMatch(markup, /Durable rows suppressed at producer/);
     assert.doesNotMatch(markup, /Routine evaluations/);
     assert.match(markup, /no missing stage is inferred/);
-    assert.match(markup, /24h selected-time search · capped at 1,000/);
+    assert.match(markup, /24h window · 1 record returned/);
+    assert.match(
+      markup,
+      /All rejection reasons by strategy · returned records/,
+    );
+    assert.match(markup, /trend-50-200/);
+    assert.match(markup, /per-cycle grouping is unavailable/);
+    assert.match(markup, /Latest 2027.* UTC/);
+    assert.match(markup, /Counts are lower bounds for this reporting window/);
+    assert.match(markup, /1 opportunity identities missing/);
+    assert.match(markup, /2 audit events were dropped or coalesced/);
     assert.match(markup, /View decisions 1 records/);
     assert.match(markup, /separate source population/);
-    assert.doesNotMatch(markup, /Conversion/);
   });
 
   it('renders unknown metrics as unknown and known complete zero distinctly', () => {
@@ -916,7 +933,7 @@ describe('DecisionFunnelPanel', () => {
         persistedAutoTraderFunnel: state,
       }),
     );
-    assert.match(markup, /Coverage unknown/);
+    assert.match(markup, /Reporting status unknown/);
     assert.match(
       markup,
       /<span>Unique opportunities<\/span><strong>Unknown<\/strong>/,
@@ -928,7 +945,10 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /<span>Accepted orders<\/span><strong>0<\/strong>/);
     assert.match(markup, /No evaluated decisions were recorded in this window/);
     assert.match(markup, /not a healthy or successful funnel state/);
-    assert.match(markup, /audit queue loss: Unknown/);
+    assert.match(
+      markup,
+      /<th scope="row">Audit queue loss<\/th><td>Unknown<\/td>/,
+    );
   });
 
   it('does not render zero counts when a persisted source is unavailable', () => {
@@ -1266,6 +1286,42 @@ describe('DecisionFunnelPanel', () => {
     );
   });
 
+  it('shows only the strategy rejection share when complete matching decision identities are available', () => {
+    const state = persistedFunnelState();
+    const window = state.data!.windows.find((row) => row.window === '24h')!;
+    window.completeness = {
+      status: 'complete',
+      missingOpportunityIdentityCount: 0,
+      missingDecisionIdentityCount: 0,
+      missingOrderIdentityCount: 0,
+      missingFillIdentityCount: 0,
+      missingRejectionIdentityCount: 0,
+      queueLossCount: 0,
+      sourceRecordLimitReached: false,
+    };
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: {
+          tab: 'funnel',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'auto_trader',
+          timeRange: '24h',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+        persistedAutoTraderFunnel: state,
+      }),
+    );
+    assert.match(markup, /50\.0% of evaluated strategy decisions/);
+    assert.match(markup, /Order-stage rates are unavailable/);
+  });
+
   it('renders durable 1h rejection records as a separate source with gate evidence', () => {
     const records = Array.from({ length: 1_000 }, (_, index) => ({
       recordKey: `${index}:decision-${index}:${1_799_999_999_000 - index}`,
@@ -1305,11 +1361,17 @@ describe('DecisionFunnelPanel', () => {
         onSelectStrategyRejectionAuditRecord: () => {},
       }),
     );
-    assert.match(markup, /Latest selected-time search · capped at 1,000/);
+    assert.match(markup, /Latest window · first 1,000 returned records/);
     assert.match(markup, /operator-panel__body--flow/);
     assert.match(markup, /1,000 matching records returned · result capped/);
     assert.match(markup, /affected opportunities are not deduplicated/);
     assert.match(markup, /response limit 1,000 reached; total may be higher/);
+    assert.match(markup, /sample counts, not complete totals/);
+    assert.match(
+      markup,
+      /All rejection reasons by strategy · returned records/,
+    );
+    assert.match(markup, /2027.* UTC/);
     assert.match(markup, /Showing 50 of 1,000 returned records/);
     assert.match(markup, /Show next 50 records/);
     assert.match(markup, /role="dialog" aria-modal="true"/);
@@ -1632,6 +1694,82 @@ describe('DecisionFunnelPanel', () => {
       markup,
       /Counts remain attached to each producer report/,
     );
+  });
+
+  it('keeps an expanded decision dialog present with range-scoped unavailable content on Last Cycle', () => {
+    const record = {
+      recordKey: '0:decision-old:1799999999000',
+      decisionId: 'decision-old',
+      timestampMs: 1_799_999_999_000,
+      symbol: 'OLD-USDT',
+      strategy: 'trend-50-200',
+      reason: 'old range rejection',
+      entryGate: null,
+    };
+    const baseView: DecisionFunnelViewState = {
+      tab: 'funnel',
+      dimension: 'strategy',
+      eligibilityMode: 'strictEligibility',
+      sourceMode: 'auto_trader',
+      timeRange: 'last_cycle',
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: '',
+      policyFilter: 'all',
+      cycleFilter: 'all',
+      selectedStage: null,
+    };
+    const lastCycleMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: baseView,
+        persistedAutoTraderFunnel: persistedFunnelState(),
+        strategyRejectionAudit: {
+          status: 'available',
+          records: [record],
+          fetchedAtMs: 1_800_000_000_000,
+          capped: false,
+        },
+        strategyRejectionAuditExpanded: true,
+        selectedStrategyRejectionAuditRecord: record,
+        strategyRejectionAuditTab: 'timeline',
+      }),
+    );
+    assert.match(lastCycleMarkup, /role="dialog"/);
+    assert.match(
+      lastCycleMarkup,
+      /Cycle-scoped decisions and rejection reasons are unavailable/,
+    );
+    assert.match(lastCycleMarkup, /aria-label="Filter decisions"/);
+    assert.match(lastCycleMarkup, /Cycle-scoped decision records unavailable/);
+    assert.match(lastCycleMarkup, /Last Cycle · source boundary unavailable/);
+    assert.match(
+      lastCycleMarkup,
+      /Cycle-specific rejection reasons are unavailable/,
+    );
+    assert.doesNotMatch(lastCycleMarkup, /OLD-USDT|old range rejection/);
+    assert.doesNotMatch(lastCycleMarkup, /0 returned audit records/);
+
+    const rollingMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: { ...baseView, timeRange: '1h' },
+        persistedAutoTraderFunnel: persistedFunnelState(),
+        strategyRejectionAudit: {
+          status: 'available',
+          records: [record],
+          fetchedAtMs: 1_800_000_000_000,
+          capped: false,
+        },
+        strategyRejectionAuditExpanded: true,
+        selectedStrategyRejectionAuditRecord: record,
+        strategyRejectionAuditTab: 'timeline',
+      }),
+    );
+    assert.match(rollingMarkup, /DECISION RECORDS · 1H WINDOW/);
+    assert.match(rollingMarkup, /OLD-USDT/);
+    assert.match(rollingMarkup, /Recorded decision timeline/);
+    assert.match(rollingMarkup, /aria-pressed="true"[^>]*>Timeline/);
   });
 
   it('shows later terminal candidate rows when drilling from strategy candidates', () => {

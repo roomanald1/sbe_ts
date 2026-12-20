@@ -1,10 +1,19 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { setUiReadRequesterForTests, uiReadRpc } from './ui_read_api';
+import {
+  setUiReadRequesterForTests,
+  UI_READ_REQUEST_TIMEOUT_MS,
+  uiReadRpc,
+} from './ui_read_api';
 
 afterEach(() => setUiReadRequesterForTests());
 
 describe('uiReadRpc', () => {
+  it('allows the Read Service bounded queue and SQLite deadline to finish', () => {
+    assert.equal(UI_READ_REQUEST_TIMEOUT_MS, 15_000);
+    assert.ok(UI_READ_REQUEST_TIMEOUT_MS > 10_000 + 3_000);
+  });
+
   it('uses the versioned same-origin read-service API and forwards cancellation', async () => {
     let requestedUrl = '';
     let requestSignal: AbortSignal | undefined;

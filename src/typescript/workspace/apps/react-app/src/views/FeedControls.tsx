@@ -4,6 +4,7 @@ import type { Connection, ConnectionState } from '../connection';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
 import { DashboardToolbar } from './DashboardToolbar';
+import { DashboardViewNavigation } from './DashboardViewNavigation';
 import { useDashboardLayout } from '@workspace/ui-platform';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import type { CandlestickAnalysis } from '../models/CandlestickDrawing';
@@ -347,27 +348,11 @@ export function FeedControls({
         )}
         {singleWidgetView ? (
           <>
-            <nav className="dashboard-view-menu" aria-label="Dashboard views">
-              {dashboardWidgets.map((widget) => {
-                const label =
-                  WIDGET_LABELS[widget.type] ??
-                  `Unavailable widget · ${widget.type}`;
-                return (
-                  <button
-                    type="button"
-                    key={widget.id}
-                    className="dashboard-view-menu-item"
-                    aria-current={
-                      selectedWidget?.id === widget.id ? 'page' : undefined
-                    }
-                    title={label}
-                    onClick={() => chooseWidget(widget.id)}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </nav>
+            <DashboardViewNavigation
+              widgets={dashboardWidgets}
+              selectedWidgetId={selectedWidget?.id ?? ''}
+              onChoose={chooseWidget}
+            />
             <section
               className="dashboard-single-content"
               aria-label="Selected dashboard widget"

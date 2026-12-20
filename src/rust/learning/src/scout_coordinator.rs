@@ -2036,6 +2036,16 @@ impl ScoutCoordinator {
         if !self.enabled {
             return Ok(());
         }
+        // Runtime Learning off must stop Learning-owned replay work too. Keep
+        // this check ahead of the state lock and walk-forward priority scan:
+        // those operations can be expensive even when there is no eligible
+        // replay job to process.
+        if !crate::load_runtime_control(&self.state.path)
+            .map(|control| control.learning_enabled)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
         let Ok(_permit) = self.replay_gate.try_lock() else {
             return Ok(());
         };
@@ -5328,6 +5338,7 @@ fn aggregate_outcomes(
     let mut learning_rows = Vec::new();
     let mut learning_outcomes = Vec::new();
     let mut pending_probes = Vec::new();
+    let mut open_by_strategy = BTreeMap::<String, u64>::new();
     let mut symbols = std::collections::BTreeSet::new();
     let mut summaries = serde_json::json!({"all":{"total":0,"open":0,"resolved":0,"wins":0,"losses":0,"flats":0,"unavailable":0},"live":{"total":0,"open":0,"resolved":0,"wins":0,"losses":0,"flats":0,"unavailable":0}});
     for body in bodies.values() {
@@ -5345,6 +5356,14 @@ fn aggregate_outcomes(
                 .cloned()
                 .unwrap_or_default(),
         );
+        for entry in body["openByStrategy"].as_array().into_iter().flatten() {
+            if let (Some(strategy), Some(count)) =
+                (entry["strategy"].as_str(), entry["count"].as_u64())
+            {
+                let total = open_by_strategy.entry(strategy.to_owned()).or_default();
+                *total = total.saturating_add(count);
+            }
+        }
         symbols.extend(
             body["symbols"]
                 .as_array()
@@ -5429,8 +5448,13 @@ fn aggregate_outcomes(
         .drain(page.saturating_mul(page_size)..)
         .take(page_size)
         .collect::<Vec<_>>();
+    let open_by_strategy = open_by_strategy
+        .into_iter()
+        .map(|(strategy, count)| serde_json::json!({"strategy":strategy,"count":count}))
+        .collect::<Vec<_>>();
     serde_json::json!({
         "rows": page_rows, "summary": summaries, "learningRows": learning_rows,
+        "openByStrategy": open_by_strategy,
         "learningOutcomes": learning_outcomes, "pendingParameterProbes": pending_probes,
         "symbols": symbols, "learningSymbol": params.get("learning_symbol").filter(|symbol| **symbol != "all").copied(), "updatedAt": crate::now_ms(),
         "source": params.get("source").copied().unwrap_or("live"),
@@ -6220,6 +6244,60 @@ mod tests {
         assert!(!should_publish_scout_profile_snapshot(true, true));
         assert!(should_publish_scout_profile_snapshot(false, true));
     }
+
+    #[tokio::test]
+    async fn runtime_learning_off_leaves_queued_strategy_replay_untouched() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-replay-runtime-off-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let mut state = LearningState::default();
+        let job: crate::StrategyReplayJob = serde_json::from_value(serde_json::json!({
+            "event_id": "runtime-off-replay",
+            "structure_policy_reference": null,
+            "symbol": "BTC-USDT",
+            "strategy": "live-momentum",
+            "profile_id": "profile-runtime-off",
+            "parameters": {},
+            "context": null,
+            "status": "pending",
+            "attempts": 0,
+            "created_at_ms": 1,
+            "updated_at_ms": 1,
+            "reason": null,
+            "result": null
+        }))
+        .unwrap();
+        state.strategy_replay_jobs.insert(job.event_id.clone(), job);
+        crate::persist(&path, &state).unwrap();
+
+        let service = crate::service_state(path).unwrap();
+        let mut coordinator = ScoutCoordinator::new(service.clone(), "", Router::new()).unwrap();
+        coordinator.enabled = true;
+
+        coordinator.process_next_strategy_replay().await.unwrap();
+        {
+            let state = service.state.lock().await;
+            let job = &state.strategy_replay_jobs["runtime-off-replay"];
+            assert_eq!(job.status, crate::StrategyReplayStatus::Pending);
+            assert_eq!(job.attempts, 0);
+        }
+
+        crate::configure_runtime_control_for_test(&service, true, "manual").await;
+        coordinator.process_next_strategy_replay().await.unwrap();
+        let state = service.state.lock().await;
+        let job = &state.strategy_replay_jobs["runtime-off-replay"];
+        assert_eq!(job.status, crate::StrategyReplayStatus::Failed);
+        assert_eq!(job.attempts, 1);
+        assert!(
+            job.reason
+                .as_deref()
+                .unwrap()
+                .contains("replay context is missing")
+        );
+    }
+
     use crate::{LearningState, RegisteredProfile, variant_key};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -8422,6 +8500,7 @@ mod tests {
                 "live-momentum".to_owned(),
                 serde_json::json!({
                     "rows":[{"decisionId":"b","openedAt":20,"strategy":"live-momentum"}],
+                    "openByStrategy":[{"strategy":"live-momentum","count":3}],
                     "summary":{"all":{"total":1,"wins":1},"live":{"total":1,"wins":1}},
                     "learningRows":[],"learningOutcomes":[],"pendingParameterProbes":[],"symbols":["BTC-USDT"]
                 }),
@@ -8430,6 +8509,7 @@ mod tests {
                 "live-trade-flow".to_owned(),
                 serde_json::json!({
                     "rows":[{"decisionId":"a","openedAt":10,"strategy":"live-trade-flow"}],
+                    "openByStrategy":[{"strategy":"live-trade-flow","count":2}],
                     "summary":{"all":{"total":1,"wins":0},"live":{"total":1,"wins":0}},
                     "learningRows":[],"learningOutcomes":[],"pendingParameterProbes":[],"symbols":["ETH-USDT"]
                 }),
@@ -8441,6 +8521,13 @@ mod tests {
         assert_eq!(response["rows"][0]["decisionId"], "a");
         assert_eq!(response["summary"]["all"]["total"], 2);
         assert_eq!(response["summary"]["all"]["wins"], 1);
+        assert_eq!(
+            response["openByStrategy"],
+            serde_json::json!([
+                {"strategy":"live-momentum","count":3},
+                {"strategy":"live-trade-flow","count":2}
+            ])
+        );
         assert_eq!(response["symbols"].as_array().unwrap().len(), 2);
     }
 

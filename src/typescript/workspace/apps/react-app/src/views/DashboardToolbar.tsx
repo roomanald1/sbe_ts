@@ -49,7 +49,16 @@ export function DashboardToolbar(props: Props) {
           aria-pressed={singleWidgetView}
           onClick={onToggleViewMode}
         >
-          {singleWidgetView ? 'Resizable grid' : 'Single widget'}
+          {singleWidgetView ? (
+            <>
+              <span className="dashboard-toggle-full-label">
+                Resizable grid
+              </span>
+              <span className="dashboard-toggle-compact-label">Grid</span>
+            </>
+          ) : (
+            'Single widget'
+          )}
         </button>
         <label className="workspace-selector">
           <span>WORKSPACE</span>
@@ -92,6 +101,28 @@ export function DashboardToolbar(props: Props) {
           Save
         </button>
       </div>
+      <details className="compact-layout-tools">
+        <summary>Layout</summary>
+        <div className="compact-layout-tools-panel" aria-label="Layout actions">
+          <input
+            aria-label="Compact workspace layout name"
+            placeholder="Layout name"
+            value={name}
+            onChange={(event) => onNameChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') onSave();
+            }}
+          />
+          <div>
+            <button type="button" onClick={onRenameStart}>
+              Rename
+            </button>
+            <button type="button" onClick={onSave} disabled={!name.trim()}>
+              Save
+            </button>
+          </div>
+        </div>
+      </details>
       <div className="widget-store-menu">
         <button
           className="widget-store-toggle"

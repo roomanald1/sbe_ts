@@ -1,28 +1,32 @@
-import { defineConfig, mergeConfig } from 'vite';
-import base from './vite.config';
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+import { nodePolyfills } from 'vite-plugin-node-polyfills';
 
-export default mergeConfig(
-  base,
-  defineConfig({
-    server: {
-      host: '0.0.0.0',
-      port: 5177,
-      proxy: {
-        '/api/ui': { target: 'http://127.0.0.1:11011', changeOrigin: true },
-        '/__rsocket/feed': { target: 'ws://127.0.0.1:10101', ws: true },
-        '/__rsocket/insights-rpc': { target: 'ws://127.0.0.1:10104', ws: true },
-        '/__rsocket/insights-browser': {
-          target: 'ws://127.0.0.1:10111',
-          ws: true,
-        },
-        '/__rsocket/position': { target: 'ws://127.0.0.1:10105', ws: true },
-        '/__rsocket/paper-exchange': {
-          target: 'ws://127.0.0.1:10106',
-          ws: true,
-        },
-        '/__rsocket/auto-trader': { target: 'ws://127.0.0.1:10009', ws: true },
-        '/__rsocket/learning': { target: 'ws://127.0.0.1:10110', ws: true },
-      },
-    },
-  }),
+const serviceProxy = Object.fromEntries(
+  [
+    ['/__rsocket/feed', 10101],
+    ['/__rsocket/insights-rpc', 10104],
+    ['/__rsocket/insights-browser', 10111],
+    ['/__rsocket/position', 10105],
+    ['/__rsocket/paper-exchange', 10106],
+    ['/__rsocket/auto-trader', 10009],
+    ['/__rsocket/learning', 10110],
+  ].map(([path, port]) => [
+    path,
+    { target: `ws://127.0.0.1:${port}`, ws: true },
+  ]),
 );
+
+export default defineConfig({
+  plugins: [react(), nodePolyfills({ globals: { Buffer: true } })],
+  define: { global: {} },
+  server: {
+    host: '0.0.0.0',
+    port: 5177,
+    strictPort: true,
+    proxy: {
+      '/api/ui': { target: 'http://localhost:11011' },
+      ...serviceProxy,
+    },
+  },
+});

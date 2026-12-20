@@ -91,19 +91,119 @@ fn open_read_only(path: &PathBuf) -> anyhow::Result<rusqlite::Connection> {
     Ok(connection)
 }
 
+fn learning_runtime_enabled(path: &PathBuf) -> anyhow::Result<bool> {
+    let connection = open_read_only(path)?;
+    let enabled = connection
+        .query_row(
+            "SELECT value FROM learning_config WHERE key='runtime_learning_enabled'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(enabled == 1)
+}
+
+fn mark_scout_outcomes_unavailable(body: &mut Value, status_filter: &str) {
+    body["openByStrategy"] = serde_json::json!([]);
+    for group in ["all", "live"] {
+        let open = body["summary"][group]["open"].as_u64().unwrap_or_default();
+        body["summary"][group]["open"] = serde_json::json!(0);
+        body["summary"][group]["unavailable"] = serde_json::json!(
+            body["summary"][group]["unavailable"]
+                .as_u64()
+                .unwrap_or_default()
+                .saturating_add(open)
+        );
+    }
+    if status_filter == "open" {
+        body["rows"] = serde_json::json!([]);
+        body["totalRows"] = serde_json::json!(0);
+        body["pageCount"] = serde_json::json!(0);
+        body["page"] = serde_json::json!(0);
+        body["pageNumber"] = serde_json::json!(1);
+        body["hasPrevious"] = serde_json::json!(false);
+        body["hasNext"] = serde_json::json!(false);
+        return;
+    }
+    if let Some(rows) = body["rows"].as_array_mut() {
+        for row in rows {
+            if row["status"] == "Open" {
+                row["status"] = serde_json::json!("Outcome unavailable");
+                row["durationLabel"] = serde_json::Value::Null;
+                row["durationMs"] = serde_json::Value::Null;
+                row["netReturnEstimated"] = serde_json::json!(false);
+            }
+        }
+    }
+}
+
 fn open_auto_trader_audit_read_connection(path: &PathBuf) -> anyhow::Result<rusqlite::Connection> {
     open_read_only(path)
 }
 
-fn acquire_slot(
+async fn acquire_slot(
     state: &AppState,
-) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, Json<Value>)> {
-    state.read_slots.clone().try_acquire_owned().map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"status":"unavailable","reason":"read_capacity_exhausted"})),
-        )
+    route: &'static str,
+) -> Result<ReadSlotLease, (StatusCode, Json<Value>)> {
+    let started = Instant::now();
+    let result = acquire_slot_with_timeout(state, Duration::from_secs(10)).await;
+    eprintln!(
+        "ui_read_slot route={route} result={} wait_ms={}",
+        if result.is_ok() {
+            "acquired"
+        } else {
+            "unavailable"
+        },
+        started.elapsed().as_millis()
+    );
+    result.map(|permit| ReadSlotLease {
+        _permit: permit,
+        route,
+        acquired_at: Instant::now(),
     })
+}
+
+struct ReadSlotLease {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    route: &'static str,
+    acquired_at: Instant,
+}
+
+impl Drop for ReadSlotLease {
+    fn drop(&mut self) {
+        eprintln!(
+            "ui_read_slot route={} result=released hold_ms={}",
+            self.route,
+            self.acquired_at.elapsed().as_millis()
+        );
+    }
+}
+
+async fn acquire_slot_with_timeout(
+    state: &AppState,
+    wait: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, (StatusCode, Json<Value>)> {
+    match tokio::time::timeout(wait, state.read_slots.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status":"unavailable",
+                "reason":"read_capacity_closed",
+                "retryable":false
+            })),
+        )),
+        Err(_) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status":"unavailable",
+                "reason":"read_capacity_wait_timed_out",
+                "retryable":true,
+                "waitTimeoutMs":wait.as_millis().min(u64::MAX as u128) as u64
+            })),
+        )),
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -155,7 +255,7 @@ async fn scout_outcomes(
         query.since_ms.unwrap_or_default(),
         query.learning_symbol.as_deref().unwrap_or("all")
     );
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "scout.outcomes").await?;
     let database_root = state.scout_database_root.clone();
     let mut remaining = SCOUT_READ_PARTITIONS.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
@@ -229,6 +329,20 @@ async fn scout_outcomes(
     drop(permit);
     results.sort_by_key(|result| result.strategy.as_str());
     let mut response = learning::aggregate_scout_outcomes_partitions(path, results);
+    if status != "closed" {
+        if !learning_runtime_enabled(&state.learning_database_path).map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status":"unavailable",
+                    "reason":"learning_runtime_control_unavailable",
+                    "detail":error.to_string(),
+                })),
+            )
+        })? {
+            mark_scout_outcomes_unavailable(&mut response.body, status);
+        }
+    }
     response.body["provenance"] = serde_json::json!({
         "source":"strategy-x-state/scout_records",
         "databaseMode":"read_only",
@@ -308,7 +422,7 @@ async fn scout_decision_funnel(
             ),
         ));
     }
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "scout.decision_funnel").await?;
     let database_root = state.scout_database_root.clone();
     let now_ms = unix_now_ms().max(0) as u64;
     let page = query.page.unwrap_or(0).min(1_000);
@@ -415,13 +529,15 @@ async fn audit(
             Json(serde_json::json!({"status":"error","reason":"limit_must_be_1_to_10000"})),
         ));
     }
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "autotrader.audit").await?;
     let path = state.database_path.clone();
     let stage = query.stage;
+    let stage_for_log = stage.as_deref().unwrap_or("none").to_owned();
     let since = query.since.map(|value| value.min(i64::MAX as u64) as i64);
     let cursor = query.cursor;
     let execution = query.execution.unwrap_or(false);
     let decision_ids = query.decision_ids;
+    let query_started = Instant::now();
     let now = unix_now_ms();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -446,8 +562,15 @@ async fn audit(
             Ok(result)
         }
     }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed"}))))?
-      .map_err(|error: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()}))))?;
-    let mut result = result;
+      .map_err(|error: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()}))));
+    eprintln!(
+        "ui_read_query route=autotrader.audit result={} elapsed_ms={} execution_only={} stage_filter={}",
+        if result.is_ok() { "ok" } else { "failed" },
+        query_started.elapsed().as_millis(),
+        execution,
+        stage_for_log,
+    );
+    let mut result = result?;
     result["provenance"] = serde_json::json!({"source":"auto_trader_audit_events","retrievedAtMs":now,"windowStartMs":since,"databaseMode":"read_only","queryTimeoutMs":3000});
     Ok(Json(result))
 }
@@ -471,15 +594,20 @@ async fn funnel(
             Json(serde_json::json!({"status":"error","reason":"window_must_be_1h_24h_or_7d"})),
         ));
     }
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "autotrader.funnel").await?;
     let path = state.database_path.clone();
     let selected = query.window;
     let now = unix_now_ms();
+    let query_started = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         load_auto_trader_funnel_snapshot(&path, selected.as_deref())
     }).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed"}))))?
       .map_err(|error: anyhow::Error| (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"status":"unavailable","reason":"read_failed","message":error.to_string()}))))?;
+    eprintln!(
+        "ui_read_query route=autotrader.funnel result=ok elapsed_ms={}",
+        query_started.elapsed().as_millis()
+    );
     let source_status = if state.database_path.exists() {
         "available"
     } else {
@@ -619,7 +747,7 @@ fn load_autotrader_learning_summary(path: &PathBuf) -> anyhow::Result<Value> {
 async fn autotrader_learning_summary(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "autotrader.learning_summary").await?;
     let path = state.database_path.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -656,7 +784,7 @@ async fn learning_evidence_gains(
             Json(serde_json::json!({"status":"error","reason":"invalid_cursor"})),
         ));
     }
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "learning.evidence_gains").await?;
     let path = state.learning_database_path.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -759,7 +887,7 @@ fn read_execution_path_history(path: &PathBuf, retrieved_at_ms: i64) -> anyhow::
 async fn execution_paths(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "position.execution_paths").await?;
     let path = state.position_database_path.clone();
     let retrieved_at_ms = unix_now_ms();
     let result = tokio::task::spawn_blocking(move || {
@@ -797,7 +925,7 @@ async fn portfolio_risk_metrics(
     State(state): State<AppState>,
     Query(query): Query<PortfolioRiskMetricsQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let permit = acquire_slot(&state)?;
+    let permit = acquire_slot(&state, "position.risk_metrics").await?;
     let path = state.position_database_path.clone();
     let annual_risk_free_rate = query.annual_risk_free_rate.unwrap_or(0.0);
     let confidence_level = query.confidence_level.unwrap_or(0.95);
@@ -1022,6 +1150,76 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
+
+    fn slot_test_state(capacity: usize) -> AppState {
+        AppState {
+            database_path: PathBuf::new(),
+            position_database_path: PathBuf::new(),
+            learning_database_path: PathBuf::new(),
+            scout_database_root: PathBuf::new(),
+            read_slots: Arc::new(Semaphore::new(capacity)),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_slot_waits_for_a_busy_dashboard_slot_to_be_released() {
+        let state = slot_test_state(0);
+        let releasing_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            releasing_state.read_slots.add_permits(1);
+        });
+
+        let permit = acquire_slot_with_timeout(&state, Duration::from_millis(250))
+            .await
+            .expect("a queued dashboard read should acquire the released slot");
+        assert_eq!(state.read_slots.available_permits(), 0);
+        drop(permit);
+        assert_eq!(state.read_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_slot_reports_a_retryable_timeout_only_after_the_wait_bound() {
+        let state = slot_test_state(0);
+        let (status, Json(body)) = acquire_slot_with_timeout(&state, Duration::from_millis(5))
+            .await
+            .expect_err("a slot that is never released must time out");
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "read_capacity_wait_timed_out");
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["waitTimeoutMs"], 5);
+    }
+
+    #[test]
+    fn disabled_learning_removes_stale_open_scout_projection() {
+        let mut body = serde_json::json!({
+            "openByStrategy":[{"strategy":"live-momentum","count":1000}],
+            "rows":[
+                {"status":"Open","durationLabel":"2d","durationMs":172800000,"netReturnEstimated":true},
+                {"status":"Won"}
+            ],
+            "summary":{
+                "all":{"total":1008,"open":1000,"resolved":8,"wins":8,"losses":0,"flats":0,"unavailable":0},
+                "live":{"total":1000,"open":1000,"resolved":0,"wins":0,"losses":0,"flats":0,"unavailable":0}
+            },
+            "totalRows":1000,"pageCount":10,"page":0,"pageNumber":1,"hasNext":true
+        });
+
+        mark_scout_outcomes_unavailable(&mut body, "all");
+        assert_eq!(body["openByStrategy"], serde_json::json!([]));
+        assert_eq!(body["summary"]["all"]["open"], 0);
+        assert_eq!(body["summary"]["all"]["unavailable"], 1000);
+        assert_eq!(body["summary"]["live"]["open"], 0);
+        assert_eq!(body["rows"][0]["status"], "Outcome unavailable");
+        assert_eq!(body["rows"][0]["durationMs"], Value::Null);
+        assert_eq!(body["rows"][1]["status"], "Won");
+
+        mark_scout_outcomes_unavailable(&mut body, "open");
+        assert_eq!(body["rows"], serde_json::json!([]));
+        assert_eq!(body["totalRows"], 0);
+        assert_eq!(body["hasNext"], false);
+    }
 
     fn test_db(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ui-read-{label}-{}.sqlite", std::process::id()))
@@ -1822,6 +2020,23 @@ mod tests {
             !audit_plan.iter().any(|line| line.contains("TEMP B-TREE")),
             "stage audit page must use index ordering: {audit_plan:?}"
         );
+        let execution_plan = plan_connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_stage_time
+                 WHERE stage IN ('entry','entry_fill','entry_status','dated_carry_entry','dated_carry_exit') OR stage LIKE 'exit%'
+                 ORDER BY timestamp_ms DESC LIMIT ?1",
+            )
+            .unwrap()
+            .query_map([501_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            execution_plan
+                .iter()
+                .any(|line| line.contains("auto_trader_audit_events_stage_time")),
+            "execution audit pages must use the composite stage/time index: {execution_plan:?}"
+        );
         drop(plan_connection);
         let (status, funnel) = get(path.clone(), "/api/ui/v1/autotrader/funnel?window=1h").await;
         assert_eq!(status, StatusCode::OK);
@@ -1857,6 +2072,13 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(executions["items"][0]["fill_id"], "fill-1");
+        let (status, execution_page) = get(
+            path.clone(),
+            "/api/ui/v1/autotrader/audit?execution=true&limit=10",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(execution_page["items"][0]["fill_id"], "fill-1");
 
         let connection = open_read_only(&path).unwrap();
         assert!(
@@ -2014,6 +2236,11 @@ mod tests {
         assert_eq!(metrics["orderRejections"], 1);
         assert_eq!(hour["completeness"]["queueLossCount"], 2);
         assert_eq!(hour["completeness"]["missingOpportunityIdentityCount"], 1);
+        assert_eq!(hour["completeness"]["missingDecisionIdentityCount"], 1);
+        assert_eq!(hour["completeness"]["missingOrderIdentityCount"], 0);
+        assert_eq!(hour["completeness"]["missingFillIdentityCount"], 0);
+        assert_eq!(hour["completeness"]["missingRejectionIdentityCount"], 0);
+        assert_eq!(hour["completeness"]["sourceRecordLimitReached"], false);
         assert_eq!(hour["completeness"]["status"], "partial");
         std::fs::remove_file(path).unwrap();
     }
@@ -2112,7 +2339,12 @@ fn load_auto_trader_audit_page(
         );
     }
     parameters.push(rusqlite::types::Value::Integer((limit + 1) as i64));
-    let index = if stage.is_some() {
+    // Execution audit pages have no explicit stage filter. Using the timestamp
+    // index makes SQLite inspect the entire multi-gigabyte audit history when
+    // execution events are sparse or absent. The composite stage/time index
+    // lets SQLite reject non-execution stages before payload lookups; it may
+    // use a bounded temporary sort for the matching set.
+    let index = if stage.is_some() || execution_only {
         "auto_trader_audit_events_stage_time"
     } else {
         "auto_trader_audit_events_time"
@@ -2494,7 +2726,16 @@ fn load_auto_trader_funnel_snapshot(
         };
         windows.push(serde_json::json!({
             "window":window_name,"windowStartMs":start.max(0),"windowEndMs":now.max(0),
-            "completeness":{"status":status,"missingOpportunityIdentityCount":missing_opportunity_identity,"queueLossCount":queue_loss},
+            "completeness":{
+                "status":status,
+                "missingOpportunityIdentityCount":missing_opportunity_identity,
+                "missingDecisionIdentityCount":missing_decision_identity,
+                "missingOrderIdentityCount":missing_order_identity,
+                "missingFillIdentityCount":missing_fill_identity,
+                "missingRejectionIdentityCount":missing_rejection_identity,
+                "queueLossCount":queue_loss,
+                "sourceRecordLimitReached":capped
+            },
             "metrics":{
                 "uniqueOpportunities":observed_or_unknown(opportunities.len()),
                 "evaluatedDecisions":if missing_decision_identity>0 && decisions.is_empty(){None}else{observed_or_unknown(decisions.len())},

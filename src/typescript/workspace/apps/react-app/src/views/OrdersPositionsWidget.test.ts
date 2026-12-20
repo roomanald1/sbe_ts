@@ -57,6 +57,7 @@ const emptyState: OrdersPositionsState = {
   scoutLoading: false,
   scoutUpdatedAtMs: null,
   scoutCounts: { open: 0, completed: 0 },
+  scoutOpenByStrategy: [],
   activityOrders: [],
   history: {
     orders: [],
@@ -403,6 +404,25 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.doesNotMatch(tableScrollRule, /overflow-[xy]\s*:/);
   });
 
+  it('uses readable V36 summary cards and a compact two-column layout', () => {
+    const styles = readFileSync(
+      new URL('../styles/autotrader.css', import.meta.url),
+      'utf8',
+    );
+    assert.match(
+      styles,
+      /\.orders-positions-redesign \.operator-metric\s*\{[^}]*min-height:\s*76px;[^}]*border-radius:\s*8px;/s,
+    );
+    assert.match(
+      styles,
+      /@container orders-positions \(max-width: 560px\)\s*\{[\s\S]*?\.orders-positions-redesign \.operator-metrics,[\s\S]*?grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/,
+    );
+    assert.match(
+      styles,
+      /\.orders-positions-redesign \.operator-tabs__item\s*\{[^}]*min-height:\s*38px;/s,
+    );
+  });
+
   it('shows the compact summary, open/closed navigation and explicit empty state', () => {
     const html = render({
       ...emptyState,
@@ -410,6 +430,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       fetchedAtMs: 1_000,
     });
     assert.doesNotMatch(html, /operator-panel__header|operator-panel__title/);
+    assert.match(html, /<h1>Orders &amp; Positions<\/h1>/);
     assert.doesNotMatch(html, /Paper ledger ·/);
     assert.match(html, /Orders and positions summary/);
     assert.match(html, /No open positions reported/);
@@ -463,6 +484,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       scoutRows,
       scoutProjection: projectScoutOutcomes(scoutRows),
       scoutCounts: { open: 1, completed: 1 },
+      scoutOpenByStrategy: [{ strategy: 'live-momentum', count: 1 }],
       scoutUpdatedAtMs: 2_000,
       population: 'scouts',
     });
@@ -470,6 +492,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Open Scout outcomes/);
     assert.match(html, /Mean visible reported net return/);
     assert.match(html, /Open Scout outcomes[\s\S]*?1/);
+    assert.match(html, /Open Scout strategies[\s\S]*?live-momentum[\s\S]*?1/);
     assert.match(html, /Resolved Scout outcomes[\s\S]*?1/);
     assert.match(html, /SCOUT-OPEN/);
     assert.match(html, /Open duration 2h 3m/);

@@ -91,6 +91,41 @@
   }
 }
 
+@media (max-width: 480px) and (max-height: 350px) {
+  .terminal:has(.market-dashboard) > .feed-controls {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    gap: 4px;
+    margin-bottom: 4px;
+  }
+
+  .terminal:has(.market-dashboard) .workspace-controls {
+    order: 0;
+    width: auto;
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    gap: 4px;
+  }
+
+  .terminal:has(.market-dashboard) .workspace-selector {
+    min-width: 0;
+    flex: 0 1 96px;
+  }
+
+  .terminal:has(.market-dashboard) .workspace-selector select {
+    width: 96px;
+    flex: 0 1 96px;
+  }
+
+  .terminal:has(.market-dashboard) .dashboard-toggle-full-label {
+    display: none;
+  }
+
+  .terminal:has(.market-dashboard) .dashboard-toggle-compact-label {
+    display: inline;
+  }
+}
+
 .widget-store-menu {
   position: relative;
   flex: 0 0 auto;

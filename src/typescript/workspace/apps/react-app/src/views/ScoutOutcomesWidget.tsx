@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   CompactTable,
   OperatorMetricStrip,
+  OperatorTabBar,
   useBehaviorSnapshot,
 } from '@workspace/ui-platform';
 import {
@@ -10,6 +11,7 @@ import {
   type ScoutSourceFilter,
   type ScoutStatusFilter,
 } from '../models/AutoTraderScoutModel';
+import '../styles/scout_candidate_funnel.css';
 
 type ScoutState = AutoTraderScoutModel['state$']['value'];
 
@@ -51,6 +53,9 @@ export function ScoutOutcomesPanel({
   state: ScoutState;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
+  const [view, setView] = useState<'overview' | 'rejections' | 'candidate'>(
+    'overview',
+  );
   const selected = state.rows.find((row) => row.decisionId === selectedId);
   const counts = state.summary?.[state.source];
   const statusText = state.loading
@@ -76,6 +81,20 @@ export function ScoutOutcomesPanel({
             {statusText}
           </p>
         </header>
+        <OperatorTabBar
+          label="Scout funnel views"
+          selectedId={view}
+          onSelect={(id) => setView(id as typeof view)}
+          tabs={[
+            { id: 'overview', label: 'Funnel overview' },
+            { id: 'rejections', label: 'Rejection explorer' },
+            {
+              id: 'candidate',
+              label: 'Candidate inspector',
+              disabled: !selected,
+            },
+          ]}
+        />
         <div className="execution-quality-toolbar">
           <label>
             Source
@@ -137,64 +156,164 @@ export function ScoutOutcomesPanel({
           </span>
         </div>
 
-        <OperatorMetricStrip
-          label="Scout outcome-row summary"
-          metrics={
-            counts && state.updatedAt > 0
-              ? [
-                  {
-                    label: 'Outcome rows',
-                    value: counts.total.toLocaleString(),
-                    detail: `${state.source} source`,
-                  },
-                  {
-                    label: 'Open rows',
-                    value: counts.open.toLocaleString(),
-                    detail: 'Reported outcomes',
-                  },
-                  {
-                    label: 'Resolved rows',
-                    value: counts.resolved.toLocaleString(),
-                    detail: `${counts.wins} wins · ${counts.losses} losses · ${counts.flats} flat`,
-                  },
-                  {
-                    label: 'Unavailable outcomes',
-                    value: counts.unavailable.toLocaleString(),
-                    detail: 'Insufficient outcome evidence',
-                    tone: counts.unavailable ? 'warning' : undefined,
-                  },
-                ]
-              : []
-          }
-        />
+        {view === 'overview' && (
+          <OperatorMetricStrip
+            label="Scout outcome-row summary"
+            metrics={
+              counts && state.updatedAt > 0
+                ? [
+                    {
+                      label: 'Outcome rows',
+                      value: counts.total.toLocaleString(),
+                      detail: `${state.source} source`,
+                    },
+                    {
+                      label: 'Open rows',
+                      value: counts.open.toLocaleString(),
+                      detail: 'Reported outcomes',
+                    },
+                    {
+                      label: 'Resolved rows',
+                      value: counts.resolved.toLocaleString(),
+                      detail: `${counts.wins} wins · ${counts.losses} losses · ${counts.flats} flat`,
+                    },
+                    {
+                      label: 'Unavailable outcomes',
+                      value: counts.unavailable.toLocaleString(),
+                      detail: 'Insufficient outcome evidence',
+                      tone: counts.unavailable ? 'warning' : undefined,
+                    },
+                  ]
+                : []
+            }
+          />
+        )}
 
-        <p className="muted" role="note">
-          Outcome pages include up to 100 rows per worker before global paging;
-          summary counts cover the full retained Scout history.
-        </p>
-        {state.coverage ? (
-          <p className="muted" role="note">
-            Worker coverage: {state.coverage.status} ·{' '}
-            {state.coverage.respondedWorkers ?? 'Unavailable'} /{' '}
-            {state.coverage.targetWorkers ?? 'Unavailable'} workers responded
-            {state.coverage.failedWorkers
-              ? ` · ${state.coverage.failedWorkers} failed`
-              : ''}
-            .
-          </p>
-        ) : state.updatedAt > 0 && !state.loading ? (
-          <p className="muted" role="note">
-            Worker coverage unavailable.
-          </p>
-        ) : null}
-        {state.workerErrors?.length ? (
-          <ul aria-label="Scout worker errors">
-            {state.workerErrors.map((worker) => (
-              <li key={`${worker.strategy}-${worker.status}`}>
-                {worker.strategy}: {worker.error} (status {worker.status})
+        {view === 'overview' && (
+          <section
+            className="scout-funnel__stages"
+            aria-label="Scout candidate funnel stages"
+          >
+            <div className="scout-funnel__section-heading">
+              <div>
+                <h3>Candidate journey</h3>
+                <p>
+                  Counts are shown only for populations exposed by this
+                  response.
+                </p>
+              </div>
+              <span
+                className="scout-funnel__coverage"
+                data-state={
+                  state.loading
+                    ? 'loading'
+                    : state.error
+                      ? 'unavailable'
+                      : state.coverage?.complete
+                        ? 'complete'
+                        : state.coverage
+                          ? 'partial'
+                          : 'unknown'
+                }
+              >
+                {state.loading
+                  ? 'Loading coverage'
+                  : state.error
+                    ? 'Outcome data unavailable'
+                    : state.coverage?.complete
+                      ? 'Worker coverage complete'
+                      : state.coverage
+                        ? 'Worker coverage partial'
+                        : 'Worker coverage unknown'}
+              </span>
+            </div>
+            <ol className="scout-funnel__stage-list">
+              <li>
+                <span>Unique candidates</span>
+                <strong>Unavailable</strong>
+                <small>
+                  No unique candidate population is provided by the outcomes
+                  response.
+                </small>
               </li>
-            ))}
-          </ul>
+              <li>
+                <span>Evaluated candidates</span>
+                <strong>Unavailable</strong>
+                <small>
+                  Repeated Scout evaluations cannot be deduplicated here.
+                </small>
+              </li>
+              <li>
+                <span>Passed candidate gates</span>
+                <strong>Unavailable</strong>
+                <small>
+                  Candidate eligibility and gate results are not included.
+                </small>
+              </li>
+              <li>
+                <span>Complete candidate evidence</span>
+                <strong>Unavailable</strong>
+                <small>
+                  Candidate-level evidence completeness is not included.
+                </small>
+              </li>
+              <li className="is-reported">
+                <span>Reported outcome rows</span>
+                <strong>
+                  {counts && state.updatedAt > 0
+                    ? counts.total.toLocaleString()
+                    : 'Unavailable'}
+                </strong>
+                <small>
+                  {state.coverage?.complete
+                    ? 'Retained outcome history; complete worker response.'
+                    : state.coverage
+                      ? 'Retained outcome history; partial worker response, not a candidate total.'
+                      : 'Retained outcome history; worker completeness unknown.'}
+                </small>
+              </li>
+            </ol>
+            <p className="scout-funnel__semantic-note" role="note">
+              Candidate-stage conversion rates are unavailable: candidate
+              identities and linked stage cohorts are not supplied. Outcome rows
+              are a separate population.
+            </p>
+          </section>
+        )}
+
+        {view === 'rejections' && (
+          <ScoutRejectionExplorer
+            totalRows={counts?.total}
+            coverageStatus={state.coverage?.status}
+          />
+        )}
+
+        <div className="scout-funnel__coverage-note" role="note">
+          {state.coverage ? (
+            <>
+              Worker response: {state.coverage.status} ·{' '}
+              {state.coverage.respondedWorkers ?? 'Unavailable'} /{' '}
+              {state.coverage.targetWorkers ?? 'Unavailable'} workers responded
+              {state.coverage.failedWorkers
+                ? ` · ${state.coverage.failedWorkers} failed`
+                : ''}
+              .
+            </>
+          ) : state.updatedAt > 0 && !state.loading ? (
+            'Worker completeness unavailable.'
+          ) : null}
+        </div>
+        {state.workerErrors?.length ? (
+          <details className="scout-funnel__worker-details">
+            <summary>Worker diagnostics · {state.workerErrors.length}</summary>
+            <ul aria-label="Scout worker errors">
+              {state.workerErrors.map((worker) => (
+                <li key={`${worker.strategy}-${worker.status}`}>
+                  {worker.strategy}: {worker.error} (status {worker.status})
+                </li>
+              ))}
+            </ul>
+          </details>
         ) : null}
 
         {state.error && (
@@ -202,85 +321,150 @@ export function ScoutOutcomesPanel({
             Retry Scout outcomes
           </button>
         )}
-        {!state.loading && !state.error && state.rows.length === 0 && (
-          <p role="status">
-            No Scout outcome rows are available for these filters.
-          </p>
-        )}
-        <CompactTable label="Scout outcome rows">
-          <thead>
-            <tr>
-              <th>Symbol / strategy</th>
-              <th>Scenario</th>
-              <th>Direction</th>
-              <th>Status</th>
-              <th>Net return</th>
-              <th>Opened</th>
-              <th>Closed</th>
-              <th>Evidence</th>
-            </tr>
-          </thead>
-          <tbody>
-            {state.rows.map((row) => (
-              <tr key={row.decisionId}>
-                <td>
-                  {row.symbol} · {row.strategy}
-                </td>
-                <td>{row.exitScenario}</td>
-                <td>{row.direction}</td>
-                <td>{row.status}</td>
-                <td>
-                  {row.status === 'Outcome unavailable'
-                    ? 'Unavailable'
-                    : rowReturn(row)}
-                  {row.netReturnEstimated ? ' (estimated)' : ''}
-                </td>
-                <td>{time(row.openedAt)}</td>
-                <td>{time(row.closedAt)}</td>
-                <td>
-                  <button
-                    type="button"
-                    aria-label={`Inspect ${row.symbol} outcome evidence`}
-                    onClick={() =>
-                      setSelectedId(
-                        selectedId === row.decisionId
-                          ? undefined
-                          : row.decisionId,
-                      )
-                    }
-                  >
-                    {selectedId === row.decisionId ? 'Hide' : 'Inspect'}
-                  </button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </CompactTable>
+        {view === 'overview' &&
+          !state.loading &&
+          !state.error &&
+          state.rows.length === 0 && (
+            <p role="status">
+              No Scout outcome rows are available for these filters.
+            </p>
+          )}
+        {view === 'overview' && (
+          <>
+            <CompactTable label="Scout outcome rows">
+              <thead>
+                <tr>
+                  <th>Symbol / strategy</th>
+                  <th>Scenario</th>
+                  <th>Direction</th>
+                  <th>Status</th>
+                  <th>Net return</th>
+                  <th>Opened</th>
+                  <th>Closed</th>
+                  <th>Evidence</th>
+                </tr>
+              </thead>
+              <tbody>
+                {state.rows.map((row) => (
+                  <tr key={row.decisionId}>
+                    <td>
+                      {row.symbol} · {row.strategy}
+                    </td>
+                    <td>{row.exitScenario}</td>
+                    <td>{row.direction}</td>
+                    <td>{row.status}</td>
+                    <td>
+                      {row.status === 'Outcome unavailable'
+                        ? 'Unavailable'
+                        : rowReturn(row)}
+                      {row.netReturnEstimated ? ' (estimated)' : ''}
+                    </td>
+                    <td>{time(row.openedAt)}</td>
+                    <td>{time(row.closedAt)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        aria-label={`Inspect ${row.symbol} outcome evidence`}
+                        onClick={() => {
+                          setSelectedId(row.decisionId);
+                          setView('candidate');
+                        }}
+                      >
+                        Inspect →
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </CompactTable>
 
-        {selected && <ScoutOutcomeEvidence row={selected} />}
-        <nav
-          className="scout-outcomes__pagination"
-          aria-label="Scout outcome pages"
-        >
-          <button
-            type="button"
-            disabled={!state.hasPrevious || state.loading}
-            onClick={() =>
-              model.setFilters({ page: Math.max(0, state.page - 1) })
-            }
+            <p className="scout-funnel__sample-note" role="note">
+              Outcome pages include up to 100 rows per worker before global
+              paging; summary counts cover the full retained Scout history.
+              Outcome rows are not unique candidate or evaluation counts.
+            </p>
+            <nav
+              className="scout-outcomes__pagination"
+              aria-label="Scout outcome pages"
+            >
+              <button
+                type="button"
+                disabled={!state.hasPrevious || state.loading}
+                onClick={() =>
+                  model.setFilters({ page: Math.max(0, state.page - 1) })
+                }
+              >
+                Previous
+              </button>
+              <span>Page {state.pageNumber}</span>
+              <button
+                type="button"
+                disabled={!state.hasNext || state.loading}
+                onClick={() => model.setFilters({ page: state.page + 1 })}
+              >
+                Next
+              </button>
+            </nav>
+          </>
+        )}
+        {view === 'candidate' && (
+          <section
+            className="scout-funnel__candidate-view"
+            aria-label="Candidate and outcome inspector"
           >
-            Previous
-          </button>
-          <span>Page {state.pageNumber}</span>
-          <button
-            type="button"
-            disabled={!state.hasNext || state.loading}
-            onClick={() => model.setFilters({ page: state.page + 1 })}
-          >
-            Next
-          </button>
-        </nav>
+            <nav
+              className="scout-funnel__back-nav"
+              aria-label="Scout candidate navigation"
+            >
+              <button type="button" onClick={() => setView('overview')}>
+                Back to filtered outcomes
+              </button>
+              <span>Candidate inspector</span>
+            </nav>
+            {selected ? (
+              <>
+                <ScoutOutcomeEvidence row={selected} />
+                <p className="scout-funnel__semantic-note" role="note">
+                  This record is an outcome row, not a canonical candidate
+                  evaluation. Candidate gate trace, primary rejection rule and
+                  linked Learning profile are unavailable in the current
+                  response.
+                </p>
+              </>
+            ) : (
+              <p role="status">
+                No selected outcome row is present on the current filtered page.
+                Return to the filtered outcome list and select a row to inspect
+                its recorded evidence.
+              </p>
+            )}
+          </section>
+        )}
       </div>
+    </section>
+  );
+}
+
+export function ScoutRejectionExplorer({
+  totalRows,
+  coverageStatus,
+}: {
+  totalRows?: number;
+  coverageStatus?: string;
+}) {
+  return (
+    <section className="scout-funnel__unavailable" role="status">
+      <h3>Candidate rejection reasons unavailable</h3>
+      <p>
+        This Scout outcomes response includes resolved/open outcome rows and
+        aggregate Learning observations, but not candidate rejection categories,
+        exact rules, or candidate-to-rejection links. No rejection counts,
+        shares, or rule-level results are inferred.
+      </p>
+      <p>
+        Current outcome summary: {totalRows?.toLocaleString() ?? 'Unavailable'}{' '}
+        reported rows; worker coverage {coverageStatus ?? 'unavailable'}.
+      </p>
     </section>
   );
 }

@@ -312,7 +312,13 @@ describe('LearningEvidenceView', () => {
       evidenceMarkup,
       /Sample counts and eligibility are not assumed to be zero/,
     );
-    assert.match(promotionMarkup, /Promotion status unavailable/);
+    assert.match(promotionMarkup, /Promotion lifecycle/);
+    assert.match(promotionMarkup, /Promotion request/);
+    assert.match(promotionMarkup, /Promotion activation unavailable/);
+    assert.match(
+      promotionMarkup,
+      /No readiness, approval, or activation is inferred/,
+    );
     assert.doesNotMatch(promotionMarkup, /Actual promotion count: 0/);
   });
 
@@ -352,7 +358,8 @@ describe('LearningEvidenceView', () => {
     assert.doesNotMatch(evidenceMarkup, /Strict ready/);
     assert.doesNotMatch(evidenceMarkup, /Effective gain \/ 24h/);
     assert.match(historyMarkup, /Evidence coverage by profile/);
-    assert.match(promotionMarkup, /Promotion status unavailable/);
+    assert.match(promotionMarkup, /Promotion lifecycle/);
+    assert.match(promotionMarkup, /Progress unavailable/);
   });
 
   it('marks returned gap-row counts as partial when coverage rows were omitted', () => {
@@ -419,5 +426,57 @@ describe('LearningEvidenceView', () => {
     assert.match(html, /Disable Learning/);
     assert.match(html, /current automatic promotion approval remains enabled/i);
     assert.doesNotMatch(html, /Enable automatic promotion/);
+  });
+
+  it('shows real evidence counts and blockers without treating them as promotion eligibility', () => {
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, {
+        view: populatedEvidenceView(),
+        tab: 'promotion',
+      }),
+    );
+
+    assert.match(html, /Coverage evidence reported/);
+    assert.match(html, /1 returned coverage cohorts · 1 reported gap rows/);
+    assert.match(
+      html,
+      /Promotion thresholds and pass\/fail results are not exposed/,
+    );
+    assert.match(html, /No per-profile promotion request records are exposed/);
+    assert.match(
+      html,
+      /Effective sample size remains below evaluator requirement/,
+    );
+    assert.match(html, /Review evidence and blockers/);
+    assert.doesNotMatch(
+      html,
+      /Ready for promotion|Eligible for promotion|\d+%/i,
+    );
+  });
+
+  it('labels the approval setting as configuration, not an approved promotion', () => {
+    const controlState = {
+      ...new AutoTraderModel().state$.value,
+      learningControlAvailable: true,
+      learningEnabled: true,
+      learningObservationOnly: true,
+      promotionApprovalMode: 'manual' as const,
+    };
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, {
+        view: emptyEvidenceView(),
+        tab: 'promotion',
+        controlState,
+      }),
+    );
+
+    assert.match(html, /Observation only/);
+    assert.match(html, /Manual approval mode configured/);
+    assert.match(
+      html,
+      /Per-promotion decision, approver, and approval timestamp are not reported/,
+    );
+    assert.match(html, /Promotion activation unavailable/);
+    assert.doesNotMatch(html, /Approved by|Activated profile v\d+/);
   });
 });

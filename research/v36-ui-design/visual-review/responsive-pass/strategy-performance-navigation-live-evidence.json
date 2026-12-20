@@ -1,0 +1,287 @@
+{
+  "environment": "Current Docker UI, http://localhost:5174/",
+  "capturedAt": "2026-12-20",
+  "method": "Chrome DevTools Protocol viewport override; CSS viewport and document client dimensions read immediately before capture.",
+  "results": [
+    {
+      "viewport": "1440x900",
+      "dims": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900,
+        "scrollWidth": 1440
+      },
+      "scrollBefore": 0,
+      "detailState": {
+        "title": "Live order book",
+        "back": true,
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "true"
+          },
+          {
+            "label": "Trade history",
+            "selected": "false"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "scrollWidth": 1440
+      },
+      "tradeState": {
+        "title": "Live order book",
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "false"
+          },
+          {
+            "label": "Trade history",
+            "selected": "true"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "text": false
+      },
+      "flow": {
+        "scrollBefore": 0,
+        "detail": {
+          "title": "Live order book",
+          "back": true,
+          "focused": "Live order book",
+          "scroll": 0
+        },
+        "trade": {
+          "tabs": [
+            {
+              "label": "Overview",
+              "selected": "false"
+            },
+            {
+              "label": "Trade history",
+              "selected": "true"
+            },
+            {
+              "label": "Evidence",
+              "selected": "false"
+            }
+          ]
+        },
+        "back": {
+          "query": "live order book",
+          "status": "enabled",
+          "market": "all",
+          "focused": "Strategy catalogue",
+          "scroll": 0,
+          "documentWidth": 1440
+        }
+      },
+      "viewportCss": {
+        "innerWidth": 1440,
+        "innerHeight": 900,
+        "clientWidth": 1440,
+        "clientHeight": 900
+      },
+      "screenshots": {
+        "catalogue": "strategy-performance-catalogue-1440x900.png",
+        "selectedStrategyOverview": "strategy-performance-detail-1440x900.png",
+        "selectedStrategyTradeHistory": "strategy-performance-trade-history-1440x900.png"
+      }
+    },
+    {
+      "viewport": "1024x768",
+      "dims": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768,
+        "scrollWidth": 1024
+      },
+      "scrollBefore": 0,
+      "detailState": {
+        "title": "Live order book",
+        "back": true,
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "true"
+          },
+          {
+            "label": "Trade history",
+            "selected": "false"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "scrollWidth": 1024
+      },
+      "tradeState": {
+        "title": "Live order book",
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "false"
+          },
+          {
+            "label": "Trade history",
+            "selected": "true"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "text": false
+      },
+      "flow": {
+        "scrollBefore": 0,
+        "detail": {
+          "title": "Live order book",
+          "back": true,
+          "focused": "Live order book",
+          "scroll": 0
+        },
+        "trade": {
+          "tabs": [
+            {
+              "label": "Overview",
+              "selected": "false"
+            },
+            {
+              "label": "Trade history",
+              "selected": "true"
+            },
+            {
+              "label": "Evidence",
+              "selected": "false"
+            }
+          ]
+        },
+        "back": {
+          "query": "live order book",
+          "status": "enabled",
+          "market": "all",
+          "focused": "Strategy catalogue",
+          "scroll": 0,
+          "documentWidth": 1024
+        }
+      },
+      "viewportCss": {
+        "innerWidth": 1024,
+        "innerHeight": 768,
+        "clientWidth": 1024,
+        "clientHeight": 768
+      },
+      "screenshots": {
+        "catalogue": "strategy-performance-catalogue-1024x768.png",
+        "selectedStrategyOverview": "strategy-performance-detail-1024x768.png",
+        "selectedStrategyTradeHistory": "strategy-performance-trade-history-1024x768.png"
+      }
+    },
+    {
+      "viewport": "400x286",
+      "dims": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286,
+        "scrollWidth": 400
+      },
+      "scrollBefore": 120,
+      "detailState": {
+        "title": "Live order book",
+        "back": true,
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "true"
+          },
+          {
+            "label": "Trade history",
+            "selected": "false"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "scrollWidth": 400
+      },
+      "tradeState": {
+        "title": "Live order book",
+        "tabs": [
+          {
+            "label": "Overview",
+            "selected": "false"
+          },
+          {
+            "label": "Trade history",
+            "selected": "true"
+          },
+          {
+            "label": "Evidence",
+            "selected": "false"
+          }
+        ],
+        "text": false
+      },
+      "flow": {
+        "scrollBefore": 120,
+        "detail": {
+          "title": "Live order book",
+          "back": true,
+          "focused": "Live order book",
+          "scroll": 100
+        },
+        "trade": {
+          "tabs": [
+            {
+              "label": "Overview",
+              "selected": "false"
+            },
+            {
+              "label": "Trade history",
+              "selected": "true"
+            },
+            {
+              "label": "Evidence",
+              "selected": "false"
+            }
+          ]
+        },
+        "back": {
+          "query": "live order book",
+          "status": "enabled",
+          "market": "all",
+          "focused": "Strategy catalogue",
+          "scroll": 120,
+          "documentWidth": 400
+        }
+      },
+      "viewportCss": {
+        "innerWidth": 400,
+        "innerHeight": 286,
+        "clientWidth": 400,
+        "clientHeight": 286
+      },
+      "screenshots": {
+        "catalogue": "strategy-performance-catalogue-400x286.png",
+        "selectedStrategyOverview": "strategy-performance-detail-400x286.png",
+        "selectedStrategyTradeHistory": "strategy-performance-trade-history-400x286.png"
+      }
+    }
+  ],
+  "notes": [
+    "Trade history has 0 returned closed audit rows; this is the current authoritative empty state, not a filled/reconciled trade history.",
+    "No trading, settings, safety, or operational action was invoked."
+  ]
+}

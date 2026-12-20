@@ -1,0 +1,298 @@
+.v36-strategy-catalogue__filters {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-raised);
+}
+
+/* Strategy evidence tables may be wider than a compact widget, but their
+   overflow must remain local instead of widening the dashboard page. */
+.v35-strategy-performance .operator-compact-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.v36-strategy-catalogue__heading {
+  margin: 16px 0 6px;
+  color: var(--ink);
+  font-size: clamp(20px, 2vw, 26px);
+  line-height: 1.2;
+}
+
+.v36-strategy-detail-nav {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+
+.v36-strategy-detail-nav__back,
+.v36-strategy-detail-nav__global button {
+  width: fit-content;
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 7px 11px;
+  color: var(--ink);
+  background: var(--surface-inset);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.v36-strategy-detail-nav__back:hover,
+.v36-strategy-detail-nav__global button:hover {
+  border-color: var(--ink);
+  background: var(--surface-control-raised);
+}
+
+.v36-strategy-detail-nav__breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.v36-strategy-detail-nav__breadcrumb [aria-current='page'] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.v36-strategy-detail-nav__title {
+  margin: 0;
+  color: var(--ink);
+  font-size: clamp(22px, 2.4vw, 30px);
+  line-height: 1.18;
+}
+
+.v36-strategy-detail-nav__title:focus-visible,
+.v36-strategy-catalogue__heading:focus-visible {
+  outline: 2px solid var(--focus, var(--ink));
+  outline-offset: 3px;
+}
+
+.v36-strategy-detail-nav__global {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.v36-strategy-detail-nav__global > span {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.v36-strategy-detail-evidence {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.v36-strategy-detail-evidence h3 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.v36-strategy-detail-evidence__summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.v36-strategy-detail-evidence__summary > div {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-raised);
+}
+
+.v36-strategy-detail-evidence__summary dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.v36-strategy-detail-evidence__summary dd {
+  overflow-wrap: anywhere;
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.v36-strategy-catalogue__filters > label {
+  display: grid;
+  gap: 5px;
+  min-width: 150px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.v36-strategy-catalogue__filters input,
+.v36-strategy-catalogue__filters select,
+.v36-strategy-catalogue__detail-button {
+  min-height: 34px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--ink);
+  background: var(--surface-inset);
+  font: inherit;
+}
+
+.v36-strategy-catalogue__result-count {
+  margin-left: auto;
+  padding: 0 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.v36-strategy-catalogue__status {
+  display: inline-block;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 8px;
+  color: var(--ink);
+  background: var(--surface-control-raised);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.v36-strategy-catalogue__status[data-enabled='true'] {
+  border-color: color-mix(in srgb, var(--green) 50%, var(--line));
+  color: var(--green);
+}
+
+.v36-strategy-catalogue__status[data-enabled='false'] {
+  color: var(--muted);
+}
+
+.v36-strategy-catalogue__run-state {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.v36-strategy-catalogue__detail-button {
+  display: block;
+  margin-top: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.v36-strategy-catalogue__strategy-name {
+  display: block;
+  min-width: 9rem;
+  font-weight: 650;
+}
+
+.v36-strategy-catalogue__detail-button:hover {
+  border-color: var(--ink);
+  background: var(--surface-control-raised);
+}
+
+.v36-strategy-catalogue__coverage {
+  margin-top: 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 9px 12px;
+  color: var(--muted);
+  background: var(--surface-raised);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.v36-strategy-catalogue__coverage summary {
+  color: var(--ink);
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.v36-strategy-catalogue__coverage p {
+  margin: 8px 0 0;
+}
+
+.v36-strategy-detail__profile {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.v36-strategy-detail__profile > div {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: var(--surface-raised);
+}
+
+.v36-strategy-detail__profile dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.v36-strategy-detail__profile dd {
+  overflow-wrap: anywhere;
+  margin: 4px 0 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+@media (max-width: 760px) {
+  .v36-strategy-catalogue__filters {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .v36-strategy-catalogue__filters > label:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .v36-strategy-catalogue__result-count {
+    margin-left: 0;
+  }
+
+  .v36-strategy-detail__profile {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .v36-strategy-catalogue__filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v36-strategy-catalogue__filters > label:first-child {
+    grid-column: auto;
+  }
+
+  .v36-strategy-detail__profile {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .v36-strategy-detail-evidence__summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -1627,6 +1627,17 @@ fn insight_daily_batch(
     Ok(batch)
 }
 
+fn daily_scan_strategy_names(auto_trader_strategies: &[String]) -> Vec<String> {
+    // Insights owns this closed daily-analysis inventory. AutoTrader may add
+    // currently active strategies, but the Insights scan must not discover its
+    // supported strategy set by calling Learning's Scout coordinator.
+    let mut strategies = auto_trader_strategies.to_vec();
+    strategies.extend(DAILY_STRATEGIES.iter().map(|strategy| (*strategy).to_owned()));
+    strategies.sort();
+    strategies.dedup();
+    strategies
+}
+
 async fn poll_daily_strategy_signals(
     strategy_signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
     legacy_strategy_signal_events: tokio::sync::broadcast::Sender<bytes::Bytes>,
@@ -1635,8 +1646,6 @@ async fn poll_daily_strategy_signals(
 ) {
     let auto = std::env::var("AUTO_TRADER_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
-    let learning = std::env::var("LEARNING_RSOCKET_URL")
-        .unwrap_or_else(|_| "ws://127.0.0.1:10010".into());
     let mut ticker = tokio::time::interval(Duration::from_secs(30));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -1646,17 +1655,10 @@ async fn poll_daily_strategy_signals(
                 auto_trader_rpc(&auto, format!("insights-daily:{}", now_ms()), strategy::ScoutWorkerHttpMethod::Get, "/positions/auto-trader", serde_json::Value::Null),
                 auto_trader_rpc(&auto, format!("insights-daily:{}", now_ms()), strategy::ScoutWorkerHttpMethod::Get, "/internal/strategy/daily-scan-parameters", serde_json::Value::Null),
             )?;
-            let mut strategies = status.get("strategies").and_then(serde_json::Value::as_array)
+            let auto_trader_strategies = status.get("strategies").and_then(serde_json::Value::as_array)
                 .into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned))
                 .collect::<Vec<_>>();
-            let learning_configuration = strategy::request_scout_worker_route(&learning, &strategy::ScoutCoordinatorRouteCommand {
-                request_id: format!("insights-daily:{}", now_ms()), strategy: None,
-                method: strategy::ScoutWorkerHttpMethod::Get, path: "/configuration".into(),
-                payload: serde_json::Value::Null,
-            }).await;
-            append_learning_strategies(&mut strategies, learning_configuration);
-            strategies.sort();
-            strategies.dedup();
+            let strategies = daily_scan_strategy_names(&auto_trader_strategies);
             let symbols = if strategies.iter().any(|strategy| strategy == "risk-adjusted-trend-portfolio") {
                 "BTCUSDT,ETHUSDT,BNBUSDT,XRPUSDT,ADAUSDT,SOLUSDT,DOGEUSDT,LTCUSDT,TRXUSDT,LINKUSDT,BCHUSDT,XLMUSDT,ETCUSDT,FILUSDT,AVAXUSDT,DOTUSDT"
             } else {
@@ -1779,50 +1781,30 @@ async fn poll_daily_strategy_signals(
     }
 }
 
-fn append_learning_strategies(
-    strategies: &mut Vec<String>,
-    configuration: anyhow::Result<strategy::ScoutCoordinatorRouteResult>,
-) {
-    match configuration {
-        Ok(response) if response.status < 400 => {
-            strategies.extend(response.body.get("strategies").and_then(serde_json::Value::as_array)
-                .into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)));
-        }
-        Ok(response) => crate::service_log!("ERROR", "Learning Scout configuration route returned {}; continuing with AutoTrader strategy list", response.status),
-        Err(error) => crate::service_log!("ERROR", "Learning Scout configuration unavailable; continuing with AutoTrader strategy list: {error}"),
-    }
-}
-
 #[cfg(test)]
-mod daily_strategy_configuration_tests {
+mod daily_strategy_inventory_tests {
     use super::*;
 
     #[test]
-    fn learning_route_failure_keeps_autotrader_strategies_for_daily_scan() {
-        let mut strategies = vec!["donchian-20-btc200".to_owned()];
+    fn daily_scan_inventory_is_owned_by_insights_and_keeps_autotrader_strategies() {
+        let strategies = daily_scan_strategy_names(&[
+            "donchian-20-btc200".to_owned(),
+            "custom-autotrader-strategy".to_owned(),
+        ]);
 
-        append_learning_strategies(
-            &mut strategies,
-            Err(anyhow::anyhow!("Learning coordinator is unavailable")),
-        );
-
-        assert_eq!(strategies, ["donchian-20-btc200"]);
-    }
-
-    #[test]
-    fn successful_learning_configuration_adds_daily_strategies() {
-        let mut strategies = vec!["donchian-20-btc200".to_owned()];
-
-        append_learning_strategies(
-            &mut strategies,
-            Ok(strategy::ScoutCoordinatorRouteResult {
-                request_id: "test".into(),
-                status: 200,
-                body: serde_json::json!({"strategies": ["trend-50-200"]}),
-            }),
-        );
-
-        assert_eq!(strategies, ["donchian-20-btc200", "trend-50-200"]);
+        assert_eq!(strategies, {
+            let mut expected = DAILY_STRATEGIES
+                .iter()
+                .map(|strategy| (*strategy).to_owned())
+                .collect::<Vec<_>>();
+            expected.extend([
+                "donchian-20-btc200".to_owned(),
+                "custom-autotrader-strategy".to_owned(),
+            ]);
+            expected.sort();
+            expected.dedup();
+            expected
+        });
     }
 }
 

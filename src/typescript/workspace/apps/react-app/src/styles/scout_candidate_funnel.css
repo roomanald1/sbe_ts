@@ -1,0 +1,181 @@
+.scout-funnel__stages,
+.scout-funnel__unavailable,
+.scout-funnel__candidate-view {
+  min-width: 0;
+  margin-block: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px;
+  background: var(--surface-raised);
+}
+
+.scout-funnel__section-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+}
+
+.scout-funnel__section-heading h3,
+.scout-funnel__unavailable h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 16px;
+}
+
+.scout-funnel__section-heading p,
+.scout-funnel__unavailable p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.scout-funnel__coverage {
+  flex: 0 1 auto;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 5px 9px;
+  color: var(--ink);
+  background: var(--surface-inset);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.scout-funnel__coverage[data-state='partial'],
+.scout-funnel__coverage[data-state='unknown'] {
+  color: var(--warning, var(--muted));
+}
+
+.scout-funnel__coverage[data-state='unavailable'] {
+  color: var(--coral);
+}
+
+.scout-funnel__stage-list {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.scout-funnel__stage-list li {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 10px;
+  background: var(--surface-inset);
+}
+
+.scout-funnel__stage-list li.is-reported {
+  border-color: color-mix(in srgb, var(--ink) 35%, var(--line));
+}
+
+.scout-funnel__stage-list span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.scout-funnel__stage-list strong {
+  color: var(--ink);
+  font-size: clamp(16px, 1.5vw, 21px);
+  font-variant-numeric: tabular-nums;
+}
+
+.scout-funnel__stage-list small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.scout-funnel__semantic-note,
+.scout-funnel__sample-note,
+.scout-funnel__coverage-note {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.scout-funnel__unavailable {
+  border-left: 3px solid var(--warning, var(--line));
+}
+
+.scout-funnel__worker-details {
+  margin-block: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: var(--muted);
+  background: var(--surface-raised);
+  font-size: 11px;
+}
+
+.scout-funnel__worker-details summary {
+  color: var(--ink);
+  cursor: pointer;
+  font-weight: 650;
+}
+
+.scout-funnel__worker-details ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.scout-funnel__back-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.scout-funnel__candidate-view > p[role='status'] {
+  margin: 12px 0;
+}
+
+@media (max-width: 900px) {
+  .scout-funnel__stage-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .scout-funnel__stage-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .scout-funnel__coverage {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 420px) {
+  .scout-funnel__stages,
+  .scout-funnel__unavailable,
+  .scout-funnel__candidate-view {
+    padding: 10px;
+  }
+
+  .scout-funnel__stage-list {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .scout-funnel__stage-list li {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 10px;
+    padding: 8px;
+  }
+
+  .scout-funnel__stage-list small {
+    grid-column: 1 / -1;
+  }
+}

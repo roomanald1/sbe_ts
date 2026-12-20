@@ -301,7 +301,12 @@ export type PersistedAutoTraderFunnelWindow = {
   completeness: {
     status: FunnelCompleteness;
     missingOpportunityIdentityCount: number | null;
+    missingDecisionIdentityCount?: number | null;
+    missingOrderIdentityCount?: number | null;
+    missingFillIdentityCount?: number | null;
+    missingRejectionIdentityCount?: number | null;
     queueLossCount: number | null;
+    sourceRecordLimitReached?: boolean;
   };
   metrics: {
     uniqueOpportunities: CanonicalFunnelMetric;
@@ -662,6 +667,22 @@ export function parsePersistedAutoTraderFunnelSnapshot(
         completeness.queueLossCount === null ||
         funnelSafeNumber(completeness.queueLossCount)
       ) ||
+      (
+        [
+          'missingDecisionIdentityCount',
+          'missingOrderIdentityCount',
+          'missingFillIdentityCount',
+          'missingRejectionIdentityCount',
+        ] as const
+      ).some((key) =>
+        completeness[key] === undefined
+          ? false
+          : !(
+              completeness[key] === null || funnelSafeNumber(completeness[key])
+            ),
+      ) ||
+      (completeness.sourceRecordLimitReached !== undefined &&
+        typeof completeness.sourceRecordLimitReached !== 'boolean') ||
       !metrics ||
       metricNames.some(
         (name) => !(metrics[name] === null || funnelSafeNumber(metrics[name])),
@@ -676,7 +697,27 @@ export function parsePersistedAutoTraderFunnelSnapshot(
         status: completeness.status as FunnelCompleteness,
         missingOpportunityIdentityCount:
           completeness.missingOpportunityIdentityCount as number | null,
+        missingDecisionIdentityCount:
+          completeness.missingDecisionIdentityCount === undefined
+            ? null
+            : (completeness.missingDecisionIdentityCount as number | null),
+        missingOrderIdentityCount:
+          completeness.missingOrderIdentityCount === undefined
+            ? null
+            : (completeness.missingOrderIdentityCount as number | null),
+        missingFillIdentityCount:
+          completeness.missingFillIdentityCount === undefined
+            ? null
+            : (completeness.missingFillIdentityCount as number | null),
+        missingRejectionIdentityCount:
+          completeness.missingRejectionIdentityCount === undefined
+            ? null
+            : (completeness.missingRejectionIdentityCount as number | null),
         queueLossCount: completeness.queueLossCount as number | null,
+        sourceRecordLimitReached:
+          completeness.sourceRecordLimitReached === undefined
+            ? undefined
+            : (completeness.sourceRecordLimitReached as boolean),
       },
       metrics: Object.fromEntries(
         metricNames.map((name) => [name, metrics[name]]),
@@ -1119,6 +1160,15 @@ export function parseStrategyRejectionAuditRecords(
         return [];
       const row = item as Record<string, unknown>;
       if (row.stage !== 'strategy_rejection') return [];
+      const decisionId =
+        typeof row.decision_id === 'string' ? row.decision_id : null;
+      const timestampMs =
+        typeof row.timestamp === 'number' && Number.isFinite(row.timestamp)
+          ? row.timestamp
+          : null;
+      const symbol = typeof row.symbol === 'string' ? row.symbol : null;
+      const strategy = typeof row.strategy === 'string' ? row.strategy : null;
+      const reason = typeof row.reason === 'string' ? row.reason : null;
       const entryGate =
         typeof row.entry_gate === 'object' &&
         row.entry_gate !== null &&
@@ -1127,16 +1177,14 @@ export function parseStrategyRejectionAuditRecords(
           : null;
       return [
         {
-          recordKey: `${index}:${typeof row.decision_id === 'string' ? row.decision_id : ''}:${typeof row.timestamp === 'number' ? row.timestamp : ''}`,
-          decisionId:
-            typeof row.decision_id === 'string' ? row.decision_id : null,
-          timestampMs:
-            typeof row.timestamp === 'number' && Number.isFinite(row.timestamp)
-              ? row.timestamp
-              : null,
-          symbol: typeof row.symbol === 'string' ? row.symbol : null,
-          strategy: typeof row.strategy === 'string' ? row.strategy : null,
-          reason: typeof row.reason === 'string' ? row.reason : null,
+          recordKey:
+            decisionId ??
+            `${index}:${timestampMs ?? ''}:${symbol ?? ''}:${strategy ?? ''}:${reason ?? ''}`,
+          decisionId,
+          timestampMs,
+          symbol,
+          strategy,
+          reason,
           entryGate,
         },
       ];
@@ -1955,6 +2003,8 @@ export class AutoTraderDiagnosticsModel {
   private clockTimer?: ReturnType<typeof setInterval>;
   private rejectionAuditTimer?: ReturnType<typeof setInterval>;
   private rejectionAuditInFlight = false;
+  private rejectionAuditInFlightRange: string | null = null;
+  private rejectionAuditRefreshPending = false;
   private rejectionAuditRunning = false;
   private strategyRejectionAudit: StrategyRejectionAuditState = {
     status: 'unavailable',
@@ -2193,7 +2243,10 @@ export class AutoTraderDiagnosticsModel {
     else {
       this.scoutFunnelRequestId++;
       this.scoutFunnelRefreshPending = false;
-      if (this.funnelView.timeRange !== 'latest')
+      if (
+        this.funnelView.timeRange !== 'latest' &&
+        this.funnelView.timeRange !== 'last_cycle'
+      )
         void this.refreshPersistedAutoTraderFunnel();
     }
   }
@@ -2330,17 +2383,37 @@ export class AutoTraderDiagnosticsModel {
   }
 
   private async refreshStrategyRejectionAudit() {
-    if (!this.rejectionAuditRunning || this.rejectionAuditInFlight) return;
-    this.rejectionAuditInFlight = true;
-    const previous = this.strategyRejectionAudit;
-    if (previous.fetchedAtMs === null) {
-      this.strategyRejectionAudit = { ...previous, status: 'loading' };
-      this.state$.next(
-        this.project(this.source.state$.value, this.scoutSource.state$.value),
-      );
+    if (!this.rejectionAuditRunning) return;
+    const requestedRange = this.funnelView.timeRange;
+    if (requestedRange === 'latest' || requestedRange === 'last_cycle') return;
+    if (this.rejectionAuditInFlight) {
+      if (this.rejectionAuditInFlightRange !== requestedRange) {
+        this.rejectionAuditRefreshPending = true;
+        this.strategyRejectionAudit = {
+          ...this.strategyRejectionAudit,
+          status: 'loading',
+          error: undefined,
+        };
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+      }
+      return;
     }
+    this.rejectionAuditInFlight = true;
+    this.rejectionAuditInFlightRange = requestedRange;
+    this.rejectionAuditRefreshPending = false;
+    const previous = this.strategyRejectionAudit;
+    this.strategyRejectionAudit = {
+      ...previous,
+      status: 'loading',
+      error: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
     try {
-      const timeRange = this.funnelView.timeRange;
+      const timeRange = requestedRange;
       const durationMs =
         timeRange === '1h'
           ? 60 * 60 * 1_000
@@ -2359,6 +2432,10 @@ export class AutoTraderDiagnosticsModel {
       if (!parsed)
         throw new Error('Audit response did not contain an items list');
       if (!this.rejectionAuditRunning) return;
+      if (this.funnelView.timeRange !== timeRange) {
+        this.rejectionAuditRefreshPending = true;
+        return;
+      }
       if (
         this.selectedStrategyRejectionAuditRecordKey !== null &&
         !parsed.records.some(
@@ -2377,6 +2454,10 @@ export class AutoTraderDiagnosticsModel {
       };
     } catch (error) {
       if (!this.rejectionAuditRunning) return;
+      if (this.funnelView.timeRange !== requestedRange) {
+        this.rejectionAuditRefreshPending = true;
+        return;
+      }
       this.strategyRejectionAudit = {
         ...previous,
         status: previous.fetchedAtMs === null ? 'unavailable' : 'stale',
@@ -2384,10 +2465,25 @@ export class AutoTraderDiagnosticsModel {
       };
     } finally {
       this.rejectionAuditInFlight = false;
-      if (this.rejectionAuditRunning)
+      this.rejectionAuditInFlightRange = null;
+      const refreshPending =
+        this.rejectionAuditRefreshPending ||
+        this.funnelView.timeRange !== requestedRange;
+      const selectedRangeSupportsAudit =
+        this.funnelView.timeRange !== 'latest' &&
+        this.funnelView.timeRange !== 'last_cycle';
+      this.rejectionAuditRefreshPending = false;
+      if (
+        this.rejectionAuditRunning &&
+        refreshPending &&
+        selectedRangeSupportsAudit
+      ) {
+        void this.refreshStrategyRejectionAudit();
+      } else if (this.rejectionAuditRunning) {
         this.state$.next(
           this.project(this.source.state$.value, this.scoutSource.state$.value),
         );
+      }
     }
   }
 
@@ -2523,6 +2619,11 @@ export class AutoTraderDiagnosticsModel {
 
   private async refreshPersistedFunnelSummary(skipWhenInFlight = false) {
     if (!this.persistedFunnelRunning) return;
+    if (
+      this.funnelView.timeRange === 'last_cycle' ||
+      this.funnelView.timeRange === 'latest'
+    )
+      return;
     if (this.persistedFunnelInFlight) {
       if (!skipWhenInFlight) this.persistedFunnelRefreshPending = true;
       return;
@@ -2707,10 +2808,13 @@ export class AutoTraderDiagnosticsModel {
         ),
       ),
       selectedStrategyRejectionAuditRecord:
-        this.strategyRejectionAudit.records.find(
-          (record) =>
-            record.recordKey === this.selectedStrategyRejectionAuditRecordKey,
-        ) ?? null,
+        this.funnelView.timeRange === 'last_cycle'
+          ? null
+          : (this.strategyRejectionAudit.records.find(
+              (record) =>
+                record.recordKey ===
+                this.selectedStrategyRejectionAuditRecordKey,
+            ) ?? null),
       strategyRejectionAuditTab: this.strategyRejectionAuditTab,
       scoutDecisionFunnel: this.scoutDecisionFunnel,
       persistedAutoTraderFunnel: this.persistedAutoTraderFunnel,

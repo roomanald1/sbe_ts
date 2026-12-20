@@ -6,6 +6,81 @@ import {
   AutoTraderSettingsDialog,
 } from './AutoTraderDialogs';
 import { AutoTraderGlobalControlsSummary } from './AutoTraderGlobalControlsSummary';
+import type { AutoTraderState } from '../models/AutoTraderModel';
+import '../styles/auto_trader_readiness.css';
+
+export function AutoTraderReadinessSummary({
+  state,
+}: {
+  state: AutoTraderState;
+}) {
+  const statusUnavailable =
+    state.loading || Boolean(state.autoTraderStatusRefreshError);
+  const reportedMaster = statusUnavailable
+    ? state.autoTraderStatusLastSuccessAtMs === null
+      ? 'Unavailable'
+      : `Last reported ${state.enabled ? 'Enabled' : 'Disabled'}`
+    : state.enabled
+      ? 'Enabled'
+      : 'Disabled';
+  const reportedEntries = statusUnavailable
+    ? state.autoTraderStatusLastSuccessAtMs === null ||
+      state.entriesPaused === null
+      ? 'Unavailable'
+      : `Last reported ${state.entriesPaused ? 'Paused' : 'Allowed'}`
+    : state.entriesPaused === null
+      ? 'Unavailable'
+      : state.entriesPaused
+        ? 'Paused'
+        : 'Allowed';
+  const auditState = state.loading
+    ? 'Unavailable'
+    : state.auditFailureLatched
+      ? 'Safety latch set'
+      : state.auditHealthy
+        ? 'No audit hold reported'
+        : 'Audit persistence degraded';
+
+  return (
+    <section
+      className="auto-trader-readiness-card"
+      aria-labelledby="auto-trader-readiness-title"
+    >
+      <div className="auto-trader-readiness-copy">
+        <div>
+          <h3 id="auto-trader-readiness-title">Overall readiness</h3>
+          <span className="auto-trader-readiness-unavailable">Unavailable</span>
+        </div>
+        <p>
+          The operational APIs do not provide an aggregate readiness result.
+          Current reported controls, audit state and configured boundaries are
+          shown separately; unavailable values are not treated as clear.
+        </p>
+        {state.autoTraderStatusRefreshError &&
+          state.autoTraderStatusLastSuccessAtMs !== null && (
+            <p className="auto-trader-readiness-stale" role="status">
+              The latest status refresh failed. Values marked “Last reported”
+              may be stale.
+            </p>
+          )}
+      </div>
+      <dl className="auto-trader-readiness-facts">
+        <div>
+          <dt>Master control</dt>
+          <dd>{reportedMaster}</dd>
+        </div>
+        <div>
+          <dt>New entries</dt>
+          <dd>{reportedEntries}</dd>
+        </div>
+        <div>
+          <dt>Audit safety</dt>
+          <dd>{auditState}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
 
 export function AutoTrader() {
   const pageModel = useMemo(() => new AutoTraderPageModel(), []);
@@ -37,6 +112,7 @@ export function AutoTrader() {
             </p>
           </div>
         </header>
+        <AutoTraderReadinessSummary state={state} />
         <div
           className="auto-trader-controls-toolbar"
           aria-label="Paper execution controls"
@@ -181,7 +257,13 @@ export function AutoTrader() {
             />
           )}
         </div>
-        <AutoTraderGlobalControlsSummary state={state} />
+        <section
+          className="auto-trader-boundaries-card"
+          aria-label="Operational boundaries and safety state"
+        >
+          <h3>Operational boundaries and safety</h3>
+          <AutoTraderGlobalControlsSummary state={state} />
+        </section>
         {!state.auditHealthy && (
           <div className="auto-trader-audit-alert" role="alert">
             <strong>
