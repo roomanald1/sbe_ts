@@ -11,8 +11,38 @@ async fn submit_order(
     State(store): State<Arc<PositionStore>>,
     Json(request): Json<NewOrder>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
+    submit_order_with_context(store, request, None).await
+}
+
+pub(super) async fn submit_order_with_candidate_context(
+    State(store): State<Arc<PositionStore>>,
+    axum::Extension(verified_candidate_execution): axum::Extension<
+        Option<Arc<VerifiedCandidateExecutionContext>>,
+    >,
+    Json(request): Json<NewOrder>,
+) -> Result<Json<OrderResponse>, (StatusCode, String)> {
+    submit_order_with_context(
+        store,
+        request,
+        verified_candidate_execution.as_deref().cloned(),
+    )
+    .await
+}
+
+async fn submit_order_with_context(
+    store: Arc<PositionStore>,
+    request: NewOrder,
+    verified_candidate_execution: Option<VerifiedCandidateExecutionContext>,
+) -> Result<Json<OrderResponse>, (StatusCode, String)> {
     let paper_exchange_endpoint = store.paper_exchange_endpoint();
-    let mut response = submit_order_inner(store, request, None).await?;
+    let mut response = submit_order_inner(
+        store,
+        request,
+        None,
+        verified_candidate_execution,
+        None,
+    )
+    .await?;
     attach_exact_settled_fee_evidence(&mut response.fill_evidence, &paper_exchange_endpoint).await;
     response.unknown_fee_fills = response
         .fill_evidence
@@ -30,7 +60,7 @@ async fn submit_order_with_test_match(
     State((store, prepared)): State<(Arc<PositionStore>, PreparedMarketMatch)>,
     Json(request): Json<NewOrder>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
-    submit_order_inner(store, request, Some(prepared)).await
+    submit_order_inner(store, request, Some(prepared), None, None).await
 }
 
 fn activate_resting_order_market_matching(store: &Arc<PositionStore>, symbol: &str) {
@@ -52,6 +82,8 @@ async fn submit_order_inner(
     store: Arc<PositionStore>,
     mut request: NewOrder,
     prepared_override: Option<PreparedMarketMatch>,
+    verified_candidate_execution: Option<VerifiedCandidateExecutionContext>,
+    test_capacity_rates: Option<Arc<UsdRatesResponse>>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
     let symbol = request.symbol.to_ascii_uppercase();
     if !valid_position_symbol(&symbol) {
@@ -91,6 +123,9 @@ async fn submit_order_inner(
             return Ok(Json(response));
         }
     }
+    // The production HTTP route has no trusted account-capability provider,
+    // so candidate entry orders remain fail-closed at admission.
+    validate_candidate_execution_context(&request, verified_candidate_execution.as_ref())?;
     if matches!(
         &request.order_type,
         OrderType::Barrier | OrderType::StopMarket | OrderType::StopLimit | OrderType::TrailingStop
@@ -109,6 +144,8 @@ async fn submit_order_inner(
     // not need an FX lookup before matching or ledger persistence.
     let capacity_rates = if request.reduce_only {
         None
+    } else if let Some(rates) = test_capacity_rates {
+        Some(rates)
     } else {
         let rates_started = Instant::now();
         let rates = cached_usd_rates_for_order().await?;
@@ -858,6 +895,302 @@ mod order_ledger_contention_tests {
         .unwrap()
     }
 
+    fn qepr_lifecycle() -> CanonicalLifecycleLink {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "opportunity_id": "qepr-opportunity",
+            "episode_id": "qepr-episode",
+            "trade_id": "qepr-trade",
+            "candidate_configuration_identity": {
+                "candidateId": "QEPR00270",
+                "configurationVersion": 3,
+                "contentHash": format!("sha256:{}", "a".repeat(64))
+            },
+            "execution_mode": "paper",
+            "entry_policy": "explore",
+            "source": "auto"
+        }))
+        .unwrap()
+    }
+
+    fn verified_candidate_context(
+        filters: feed_handlers::okx::connectivity::OkxInstrumentFilters,
+        position_effect: CandidatePositionEffect,
+        side: TradeSide,
+    ) -> VerifiedCandidateExecutionContext {
+        VerifiedCandidateExecutionContext {
+            approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+            filters,
+            account_mode: OkxAccountMode::Cash,
+            position_mode: None,
+            position_effect,
+            side,
+            can_open_long: true,
+            can_open_short: false,
+            can_close_long: true,
+            can_close_short: false,
+        }
+    }
+
+    fn published_spot_filters(
+        status: &str,
+        minimum_size: &str,
+        lot_size: &str,
+        tick_size: &str,
+    ) -> feed_handlers::okx::connectivity::OkxInstrumentFilters {
+        feed_handlers::okx::connectivity::OkxInstrumentFilters {
+            symbol: "BTC-USDT".into(),
+            instrument_type: "SPOT".into(),
+            status: status.into(),
+            tick_size: tick_size.into(),
+            lot_size: lot_size.into(),
+            minimum_size: minimum_size.into(),
+            minimum_notional: None,
+            contract_type: None,
+            contract_value: None,
+            base_currency: Some("BTC".into()),
+            quote_currency: Some("USDT".into()),
+        }
+    }
+
+    fn test_order_capacity_rates() -> Arc<UsdRatesResponse> {
+        Arc::new(UsdRatesResponse {
+            rates: BTreeMap::from([("USD".into(), 1.0), ("USDT".into(), 1.0)]),
+            updated_at: 1,
+            updated_at_by_currency: BTreeMap::from([("USD".into(), 1), ("USDT".into(), 1)]),
+            source_record_id_by_currency: BTreeMap::from([(
+                "USDT".into(),
+                "test-usdt-rate".into(),
+            )]),
+            source_system: "deterministic_test_fixture".into(),
+            synthetic: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn qepr_entry_without_verified_execution_context_is_rejected_at_submit_boundary() {
+        let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
+        let mut request = order_request("market", None, "qepr-entry-missing-context");
+        request.reduce_only = false;
+        request.lifecycle = Some(qepr_lifecycle());
+
+        let result = submit_order_inner(
+            Arc::clone(&store),
+            request,
+            Some(prepared_match(0.5, 0.0)),
+            None,
+            None,
+        )
+        .await;
+
+        let Err((status, message)) = result else {
+            panic!("QEPR entry without verified account and instrument context must fail closed");
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(message.contains("verified OKX instrument and account execution context"));
+        assert!(store.market_mark_pollers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn qepr_reduce_only_close_keeps_existing_submission_path() {
+        let store = Arc::new(response_store(short_position_ledger(), PathBuf::new()));
+        let mut request = order_request("market", None, "qepr-reduce-only-close");
+        request.lifecycle = Some(qepr_lifecycle());
+        request.side = TradeSide::Buy;
+
+        let result = submit_order_inner(
+            Arc::clone(&store),
+            request,
+            Some(prepared_match(0.5, 0.0)),
+            None,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "reduce-only QEPR close remains eligible");
+    }
+
+    #[tokio::test]
+    async fn qepr_entry_with_verified_filters_uses_same_match_and_fill_path() {
+        let ledger = Ledger {
+            // Match the composed DAY001 fixture's configured paper opening cash.
+            initial_cash: 10_000.0,
+            ..Ledger::default()
+        };
+        let store = Arc::new(response_store(ledger, PathBuf::new()));
+        let mut request = order_request("market", None, "qepr-entry-verified-context");
+        request.reduce_only = false;
+        request.lifecycle = Some(qepr_lifecycle());
+        let context = verified_candidate_context(
+            published_spot_filters("live", "0.1", "0.1", "0.01"),
+            CandidatePositionEffect::OpenLong,
+            TradeSide::Buy,
+        );
+
+        let response = submit_order_inner(
+            Arc::clone(&store),
+            request,
+            Some(prepared_match(0.5, 0.0)),
+            Some(context),
+            Some(test_order_capacity_rates()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.0.filled_quantity, 0.5);
+        assert!(response.0.order.is_none());
+        assert_eq!(store.ledger.lock().await.trades.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn qepr_entry_filter_rejections_happen_before_matching() {
+        let cases = [
+            (
+                "below-minimum",
+                order_request("market", None, "qepr-below-minimum"),
+                published_spot_filters("live", "0.6", "0.1", "0.01"),
+                StatusCode::BAD_REQUEST,
+                "below the OKX minimum size",
+            ),
+            (
+                "lot-step",
+                order_request("market", None, "qepr-lot-step"),
+                published_spot_filters("live", "0.1", "0.2", "0.01"),
+                StatusCode::BAD_REQUEST,
+                "does not match the OKX lot step",
+            ),
+            (
+                "price-tick",
+                order_request("limit", Some(100.05), "qepr-price-tick"),
+                published_spot_filters("live", "0.1", "0.1", "0.1"),
+                StatusCode::BAD_REQUEST,
+                "does not match the OKX tick size",
+            ),
+            (
+                "status",
+                order_request("market", None, "qepr-status"),
+                published_spot_filters("suspend", "0.1", "0.1", "0.01"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "instrument status does not support",
+            ),
+        ];
+
+        for (name, mut request, filters, expected_status, expected_message) in cases {
+            let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
+            request.reduce_only = false;
+            request.lifecycle = Some(qepr_lifecycle());
+            let context = verified_candidate_context(
+                filters,
+                CandidatePositionEffect::OpenLong,
+                TradeSide::Buy,
+            );
+            let result = submit_order_inner(
+                Arc::clone(&store),
+                request,
+                Some(prepared_match(0.5, 0.0)),
+                Some(context),
+                None,
+            )
+            .await;
+            let Err((status, message)) = result else {
+                panic!("{name} filter must reject before matching");
+            };
+            assert_eq!(status, expected_status, "{name}");
+            assert!(message.contains(expected_message), "{name}: {message}");
+            assert!(
+                store.market_mark_pollers.lock().unwrap().is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qepr_entry_rejects_unmatched_inst_type_and_unpermitted_side() {
+        let mut mismatched_filters = published_spot_filters("live", "0.1", "0.1", "0.01");
+        mismatched_filters.instrument_type = "SWAP".into();
+        let cases = [
+            (
+                "inst-type",
+                TradeSide::Buy,
+                verified_candidate_context(
+                    mismatched_filters,
+                    CandidatePositionEffect::OpenLong,
+                    TradeSide::Buy,
+                ),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "does not match the approved instrument",
+            ),
+            (
+                "side-capability",
+                TradeSide::Sell,
+                verified_candidate_context(
+                    published_spot_filters("live", "0.1", "0.1", "0.01"),
+                    CandidatePositionEffect::OpenShort,
+                    TradeSide::Sell,
+                ),
+                StatusCode::FORBIDDEN,
+                "does not authorize this position effect and side",
+            ),
+        ];
+
+        for (name, side, context, expected_status, expected_message) in cases {
+            let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
+            let mut request = order_request("market", None, &format!("qepr-{name}"));
+            request.reduce_only = false;
+            request.lifecycle = Some(qepr_lifecycle());
+            request.side = side;
+            let result = submit_order_inner(
+                Arc::clone(&store),
+                request,
+                Some(prepared_match(0.5, 0.0)),
+                Some(context),
+                None,
+            )
+            .await;
+            let Err((status, message)) = result else {
+                panic!("{name} must be rejected before matching");
+            };
+            assert_eq!(status, expected_status, "{name}");
+            assert!(message.contains(expected_message), "{name}: {message}");
+            assert!(
+                store.market_mark_pollers.lock().unwrap().is_empty(),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn qepr_derivative_entry_requires_published_contract_metadata() {
+        let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
+        let mut request = order_request("market", None, "qepr-swap-missing-contract-fields");
+        request.reduce_only = false;
+        request.lifecycle = Some(qepr_lifecycle());
+        let mut filters = published_spot_filters("live", "1", "1", "0.1");
+        filters.instrument_type = "SWAP".into();
+        let mut context =
+            verified_candidate_context(filters, CandidatePositionEffect::OpenLong, TradeSide::Buy);
+        context.approved_instrument_type =
+            feed_handlers::okx::connectivity::OkxInstrumentType::Swap;
+        context.account_mode = OkxAccountMode::Cross;
+        context.position_mode = Some(OkxPositionMode::Net);
+
+        let result = submit_order_inner(
+            Arc::clone(&store),
+            request,
+            Some(prepared_match(0.5, 0.0)),
+            Some(context),
+            None,
+        )
+        .await;
+
+        let Err((status, message)) = result else {
+            panic!("derivative entry without published contract metadata must fail closed");
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(message.contains("derivative contract type or positive contract value"));
+        assert!(store.market_mark_pollers.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn accepted_resting_order_is_durable_before_matching_activation() {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -875,6 +1208,8 @@ mod order_ledger_contention_tests {
             Arc::clone(&store),
             order_request("post-only-limit", Some(98.0), "resting-activation"),
             Some(prepared_match(0.0, 0.5)),
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -908,6 +1243,8 @@ mod order_ledger_contention_tests {
             Arc::clone(&rejected_store),
             order_request("post-only-limit", Some(102.0), "crossing-post-only"),
             Some(prepared_match(0.0, 0.5)),
+            None,
+            None,
         )
         .await;
         match rejected {
@@ -929,6 +1266,8 @@ mod order_ledger_contention_tests {
             Arc::clone(&filled_store),
             fully_filled_request,
             Some(prepared_match(0.5, 0.0)),
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -1119,6 +1458,8 @@ mod order_ledger_contention_tests {
             Arc::clone(&store),
             order_request("market", None, barrier_id),
             Some(prepared_barrier_match(barrier_id, 0.5)),
+            None,
+            None,
         )
         .await
         .unwrap()
@@ -1186,6 +1527,8 @@ mod order_ledger_contention_tests {
             Arc::clone(&restarted_store),
             order_request("market", None, barrier_id),
             Some(prepared_match(0.0, 0.5)),
+            None,
+            None,
         )
         .await
         .unwrap()
@@ -1264,6 +1607,22 @@ mod order_ledger_contention_tests {
             "profile_id": "profile-7",
             "profile_hash": "sha256:profile-hash",
             "profile_version": 7,
+            "candidate_configuration_identity": {
+                "candidateId": "QEPR00270",
+                "configurationVersion": 3,
+                "contentHash": format!("sha256:{}", "a".repeat(64))
+            },
+            "candidate_configuration_snapshot": {
+                "identity": {
+                    "candidate_id":"QEPR00270",
+                    "configuration_version":3,
+                    "content_hash":format!("sha256:{}", "a".repeat(64))
+                },
+                "configuration": {
+                    "risk":{"maximum_stop_risk_usd":50.0},
+                    "exits":{"ordered_rules":[]}
+                }
+            },
             "execution_mode": "paper",
             "entry_policy": "explore",
             "source": "auto"
@@ -1457,6 +1816,26 @@ mod order_ledger_contention_tests {
             .expect("restarted PM trade-history projection includes the submitted fill");
         assert_eq!(recovered["fill_id"], stable_fill_id);
         assert_eq!(recovered["lifecycle"], lifecycle);
+        assert_eq!(
+            recovered["lifecycle"]["candidate_configuration_identity"]["candidateId"],
+            "QEPR00270"
+        );
+        assert_eq!(
+            recovered["lifecycle"]["candidate_configuration_identity"]["configurationVersion"],
+            3
+        );
+        assert_eq!(
+            recovered["lifecycle"]["candidate_configuration_identity"]["contentHash"],
+            format!("sha256:{}", "a".repeat(64))
+        );
+        assert_eq!(
+            recovered["lifecycle"]["candidate_configuration_snapshot"]["identity"]["candidate_id"],
+            "QEPR00270"
+        );
+        assert_eq!(
+            recovered["lifecycle"]["candidate_configuration_snapshot"]["configuration"]["risk"]["maximum_stop_risk_usd"],
+            50.0
+        );
         assert_eq!(recovered["action_arm_lineage"]["catalogue_id"], "REV-SFP");
         assert_eq!(
             recovered["action_arm_lineage"]["variant_id"],

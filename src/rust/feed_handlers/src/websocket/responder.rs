@@ -148,7 +148,9 @@ impl RSocket for ServerResponder {
         }
 
         crate::service_log!("INFO", "RSocket request stream source: OKX");
-        let stream = futures_util::stream::unfold(self.price_updates.subscribe(), |mut updates| async move {
+        let stream = futures_util::stream::unfold(
+            self.price_updates.subscribe(),
+            |mut updates| async move {
                 loop {
                     match updates.recv().await {
                         Ok(data) => {
@@ -165,8 +167,9 @@ impl RSocket for ServerResponder {
                         Err(broadcast::error::RecvError::Closed) => break None,
                     }
                 }
-            })
-            .boxed();
+            },
+        )
+        .boxed();
 
         log_stream_end(
             stream,
@@ -270,24 +273,35 @@ impl RSocket for ServerResponder {
                 .data()
                 .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
                 .ok_or_else(|| anyhow::anyhow!("invalid FeedHandlers request-response route"))?;
-            if !is_instrument_list_request(&req) {
+            let Some(instrument_type) =
+                crate::okx::connectivity::OkxInstrumentType::parse_route(route)
+            else {
                 anyhow::bail!("unsupported FeedHandlers request-response route: {route}");
-            }
-            let symbols = match get_all_spot_instruments().await {
-                Ok(symbols) => symbols,
-                Err(error) => {
-                    crate::service_log!(
-                        "ERROR",
-                        "Unable to load full spot instrument list: {error:#}; using ticker symbols"
-                    );
-                    get_instrument_data().await.unwrap_or_default()
-                }
             };
-            let instruments = crate::okx::connectivity::get_spot_instrument_precisions()
-                .await
-                .unwrap_or_default();
+            let instrument_filters =
+                crate::okx::connectivity::get_instrument_filters(instrument_type)
+                    .await
+                    .unwrap_or_default();
+            let symbols = if instrument_type == crate::okx::connectivity::OkxInstrumentType::Spot {
+                match get_all_spot_instruments().await {
+                    Ok(symbols) => symbols,
+                    Err(error) => {
+                        crate::service_log!(
+                            "ERROR",
+                            "Unable to load full spot instrument list: {error:#}; using ticker symbols"
+                        );
+                        get_instrument_data().await.unwrap_or_default()
+                    }
+                }
+            } else {
+                instrument_filters
+                    .iter()
+                    .filter(|instrument| instrument.status == "live")
+                    .map(|instrument| instrument.symbol.clone())
+                    .collect()
+            };
             let data = serde_json::to_vec(
-                &serde_json::json!({"symbols": symbols, "instruments": instruments}),
+                &serde_json::json!({"symbols": symbols, "instruments": instrument_filters}),
             )?;
             Ok(Some(Payload::new(Some(Bytes::from(data)), None)))
         })
@@ -306,7 +320,9 @@ fn is_instrument_list_request(payload: &Payload) -> bool {
     payload
         .data()
         .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
-        == Some("instruments:list")
+        .is_some_and(|route| {
+            crate::okx::connectivity::OkxInstrumentType::parse_route(route).is_some()
+        })
 }
 
 #[cfg(test)]

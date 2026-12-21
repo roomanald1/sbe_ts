@@ -110,6 +110,42 @@ pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
     signal: &Signal,
     now_seconds: u64,
 ) -> Option<String> {
+    match candidate_configuration_identity_for_signal(signal) {
+        Ok(Some(identity)) => {
+            let evaluation = signal
+                .strategy_decision
+                .as_ref()
+                .and_then(|decision| decision.get("configured_candidate_evaluation"));
+            let evaluation_matches_signal = evaluation.is_some_and(|evaluation| {
+                evaluation
+                    .get("signal_close_time_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(signal.timestamp)
+                    && evaluation
+                        .get("entry_conditions_met")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    && evaluation
+                        .get("regime_conditions_met")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+            });
+            if signal.strategy.as_deref() == Some("qepr_candidate")
+                && signal.strategy_candidate
+                && !identity.candidate_id.trim().is_empty()
+                && evaluation_matches_signal
+            {
+                // A valid approved configuration is not itself strict
+                // performance evidence. Route it through AutoTrader's
+                // existing bounded exploration pool until an explicit
+                // candidate evidence adapter exists.
+                return Some("configured_candidate_requires_exploration_allocation".into());
+            }
+            return Some("configured_candidate_evaluation_invalid".into());
+        }
+        Err(()) => return Some("configured_candidate_identity_invalid".into()),
+        Ok(None) => {}
+    }
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return Some("walk_forward_strategy_missing".into());
     };
@@ -293,13 +329,21 @@ fn select_cycle_signal<'a>(
         });
     }
     if !input.allow_exploratory {
-        return Err(skipped("Learning/Scouts are disabled; exploratory fallback is paused"));
+        return Err(skipped(
+            "Learning/Scouts are disabled; exploratory fallback is paused",
+        ));
     }
     let exploration_strength_floor = MIN_EXPLORATION_STRENGTH * risk_floor_scale(risk_appetite);
     let exploratory_candidates = fresh_directional
         .iter()
         .copied()
         .filter(|signal| {
+            if signal.strategy.as_deref() == Some("qepr_candidate")
+                && strict_strategy_entry_rejection(signal, input.now).as_deref()
+                    != Some("configured_candidate_requires_exploration_allocation")
+            {
+                return false;
+            }
             let context = market_context(signal);
             !is_live_scout_only_signal(signal)
                 && passes_pullback_confirmation(signal)
@@ -317,7 +361,7 @@ fn select_cycle_signal<'a>(
                         .map(|thresholds| thresholds.exploration_score_floor)
                         .unwrap_or(MIN_EXPLORATION_SCORE)
                         * risk_floor_scale(risk_appetite))
-                        .max(0.0)
+                    .max(0.0)
                 && (!is_mixed_market_context(&context)
                     || validated_strategy_evidence(signal)
                     || (signal.strategy_candidate
@@ -480,8 +524,61 @@ mod signal_selection_behavior_tests {
         selection_input.allow_exploratory = false;
         let selected = select_cycle_signal(selection_input)
             .unwrap_or_else(|_| panic!("strict approved strategy must remain selectable"));
-        assert_eq!(selected.signal.strategy.as_deref(), Some("dated-futures-carry"));
+        assert_eq!(
+            selected.signal.strategy.as_deref(),
+            Some("dated-futures-carry")
+        );
         assert!(!selected.exploratory);
+    }
+
+    #[test]
+    fn configured_candidate_requires_explicit_exploration_until_strict_evidence_adapter_exists() {
+        let mut configured = signal(0.9, 0.9, Some("qepr_candidate"), true);
+        configured.strategy_decision = Some(serde_json::json!({
+            "candidate_configuration_identity": {
+                "candidateId":"DAY001",
+                "configurationVersion":1,
+                "contentHash":format!("sha256:{}", "a".repeat(64))
+            },
+            "configured_candidate_evaluation": {
+                "signal_close_time_ms":100,
+                "entry_conditions_met":true,
+                "regime_conditions_met":true
+            }
+        }));
+        assert_eq!(
+            strict_strategy_entry_rejection(&configured, 100).as_deref(),
+            Some("configured_candidate_requires_exploration_allocation")
+        );
+
+        let signals = vec![configured.clone()];
+        let fresh = vec![&configured];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.allow_exploratory = false;
+        assert!(select_cycle_signal(selection_input).is_err());
+
+        let selected = select_cycle_signal(input(&selection_dashboard, &signals, &fresh, 50.0))
+            .unwrap_or_else(|_| panic!("configured candidate uses the existing exploratory pool"));
+        assert!(selected.exploratory);
+        assert_eq!(selected.signal.strategy.as_deref(), Some("qepr_candidate"));
+
+        let mut malformed = configured;
+        malformed.strategy_decision.as_mut().unwrap()["candidate_configuration_identity"] =
+            serde_json::json!({
+                "candidateId":"DAY001",
+                "configurationVersion":1,
+                "contentHash":"not-a-hash"
+            });
+        let malformed_signals = vec![malformed.clone()];
+        let malformed_fresh = vec![&malformed];
+        assert!(select_cycle_signal(input(
+            &selection_dashboard,
+            &malformed_signals,
+            &malformed_fresh,
+            50.0,
+        ))
+        .is_err());
     }
 
     #[test]

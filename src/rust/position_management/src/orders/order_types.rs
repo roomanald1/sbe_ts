@@ -58,7 +58,7 @@ struct VwapRunsResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum TradeSide {
+pub enum TradeSide {
     Buy,
     Sell,
 }
@@ -75,6 +75,12 @@ struct CanonicalLifecycleLink {
     profile_hash: Option<String>,
     #[serde(default)]
     profile_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_configuration_identity: Option<strategy::CandidateConfigurationIdentity>,
+    /// Immutable configuration content captured with an opened candidate
+    /// position; absent on legacy and non-candidate fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate_configuration_snapshot: Option<serde_json::Value>,
     execution_mode: String,
     entry_policy: String,
     source: String,
@@ -961,6 +967,18 @@ mod position_trade_fee_migration_tests {
             profile_id: Some("profile-v1".into()),
             profile_hash: None,
             profile_version: Some(4),
+            candidate_configuration_identity: Some(strategy::CandidateConfigurationIdentity {
+                candidate_id: "QEPR00270".into(),
+                configuration_version: 3,
+                content_hash: format!("sha256:{}", "a".repeat(64)),
+            }),
+            candidate_configuration_snapshot: Some(serde_json::json!({
+                "candidate_id":"QEPR00270",
+                "configuration_version":3,
+                "content_hash":format!("sha256:{}", "a".repeat(64)),
+                "risk":{"maximum_stop_risk_usd":50.0},
+                "exits":{"ordered_rules":[]}
+            })),
             execution_mode: "paper".into(),
             entry_policy: "strict".into(),
             source: "auto_trader_entry_reservation".into(),
@@ -972,7 +990,44 @@ mod position_trade_fee_migration_tests {
         });
         let linked: PositionTrade = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(linked.lifecycle, Some(link.clone()));
+        assert_eq!(
+            linked
+                .lifecycle
+                .as_ref()
+                .unwrap()
+                .candidate_configuration_identity,
+            link.candidate_configuration_identity
+        );
+        assert_eq!(
+            linked
+                .lifecycle
+                .as_ref()
+                .unwrap()
+                .candidate_configuration_snapshot,
+            link.candidate_configuration_snapshot
+        );
         assert_eq!(linked.fill_id, None);
+        let mut legacy_lifecycle = value.clone();
+        legacy_lifecycle["lifecycle"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_configuration_identity");
+        let legacy_linked: PositionTrade = serde_json::from_value(legacy_lifecycle).unwrap();
+        assert_eq!(
+            legacy_linked
+                .lifecycle
+                .as_ref()
+                .unwrap()
+                .candidate_configuration_identity,
+            None
+        );
+        assert_eq!(
+            legacy_linked
+                .lifecycle
+                .unwrap()
+                .candidate_configuration_snapshot,
+            None
+        );
         value.as_object_mut().unwrap().remove("lifecycle");
         let legacy: PositionTrade = serde_json::from_value(value).unwrap();
         assert_eq!(legacy.lifecycle, None);
@@ -1454,6 +1509,43 @@ enum OrderType {
     TrailingStop,
     PostOnlyLimit,
     Fok,
+}
+
+/// Typed verified execution context. Production HTTP requests cannot supply
+/// this value; the test-support service constructor may attach a fixed fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OkxAccountMode {
+    Cash,
+    Cross,
+    Isolated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OkxPositionMode {
+    Net,
+    LongShort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidatePositionEffect {
+    OpenLong,
+    OpenShort,
+    CloseLong,
+    CloseShort,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedCandidateExecutionContext {
+    pub approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType,
+    pub filters: feed_handlers::okx::connectivity::OkxInstrumentFilters,
+    pub account_mode: OkxAccountMode,
+    pub position_mode: Option<OkxPositionMode>,
+    pub position_effect: CandidatePositionEffect,
+    pub side: TradeSide,
+    pub can_open_long: bool,
+    pub can_open_short: bool,
+    pub can_close_long: bool,
+    pub can_close_short: bool,
 }
 
 #[derive(Deserialize)]

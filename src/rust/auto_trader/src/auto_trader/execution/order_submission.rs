@@ -97,10 +97,23 @@ async fn submit_and_record_selected_order(
     let state = &state;
     let signal = &signal;
     let scout_assignment = scout_assignment_for_signal(signal);
-    let arm_position_key = strategy_position_key(
+    let candidate_identity = candidate_configuration_identity_for_signal(signal)
+        .ok()
+        .flatten();
+    let candidate_strategy_key = candidate_attributed_strategy_key(
         signal.strategy.as_deref().unwrap_or("unattributed"),
+        candidate_identity.as_ref(),
+    );
+    let arm_position_key = strategy_position_key(
+        &candidate_strategy_key,
         scout_assignment.as_ref(),
     );
+    let candidate_configuration_snapshot = persisted_request
+        .body
+        .get("lifecycle")
+        .and_then(|lifecycle| lifecycle.get("candidate_configuration_snapshot"))
+        .filter(|snapshot| snapshot.is_object())
+        .cloned();
     let side = side.as_str();
     let decision_id = decision_id.as_str();
     let learning_context = learning_context.as_str();
@@ -424,7 +437,7 @@ async fn submit_and_record_selected_order(
                 strategy_positions,
                 positions,
                 &signal.symbol,
-                signal.strategy.as_deref().unwrap_or("unattributed"),
+                &candidate_strategy_key,
                 side,
                 filled,
                 price,
@@ -458,6 +471,8 @@ async fn submit_and_record_selected_order(
                     position.trade_id = Some(position_trade_id.clone());
                     position.lifecycle_identity = lifecycle_identity_for_position.clone();
                     position.executable_entry_context = executable_entry_context.clone();
+                    position.candidate_configuration_snapshot =
+                        candidate_configuration_snapshot.clone();
                 }
             }
             if let Some(position) = strategy_positions
@@ -480,6 +495,8 @@ async fn submit_and_record_selected_order(
                     position.lifecycle_identity = lifecycle_identity_for_position.clone();
                     position.exit_parameter_provenance = Some(exit_parameter_provenance.clone());
                     position.executable_entry_context = executable_entry_context.clone();
+                    position.candidate_configuration_snapshot =
+                        candidate_configuration_snapshot.clone();
                 }
             }
             if exploratory {

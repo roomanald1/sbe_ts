@@ -10,6 +10,8 @@ test-support = []
 arc-swap = "1.7.1"
 paper_account_epoch = { path = "../paper_account_epoch" }
 paper_exchange = { path = "../paper_exchange" }
+strategy = { path = "../strategy" }
+feed_handlers = { path = "../feed_handlers" }
 anyhow = "1.0.104"
 axum = "0.8.9"
 bytes = "1.12.1"

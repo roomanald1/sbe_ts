@@ -1,0 +1,716 @@
+{
+  "assertions_for_rust_tests": [
+    "Parse the pinned raw_bars slice preserving exact source OHLCV decimal strings; convert to f64 only when constructing ConfiguredCandle.",
+    "For every expected_signal_checks record, compute source-equivalent SMA50 and assert abs(actual_sma50 - expected.sma50) <= 1e-8; assert active exactly equals (close > SMA50).",
+    "Assert entry_signal_candle.signal_available_at_ms == entry_open.open_time_ms == source_event.entry_ms == source_event.decision_ms; use the previous completed daily candle, never the current unfinished candle.",
+    "Assert expected_signal_checks active path is true on the entry signal and the next three completed candles, then false on the fourth; first invalidation is exactly source_event.exit_ms.",
+    "Assert emitted entry fill is raw_bars[entry_open.raw_row_index].open_price and emitted exit fill is raw_bars[exit_next_open.raw_row_index].open_price; timestamps and hold_bars match expected_assertions exactly.",
+    "Assert every configured candle has source-exact high, low, and volume in addition to open/close, and validates as a 1d candle; do not fill or derive missing OHLCV fields."
+  ],
+  "expected_assertions": {
+    "active_after_entry": {
+      "all_true": true,
+      "source_aligned_row_indices": [
+        481,
+        482,
+        483
+      ]
+    },
+    "entry_open": {
+      "open_price": "43839.99000000",
+      "open_time_ms": 1644278400000,
+      "raw_row_index": 1636,
+      "source_aligned_row_index": 481
+    },
+    "entry_signal_candle": {
+      "active": true,
+      "raw_row_index": 1635,
+      "signal_available_at_ms": 1644278400000,
+      "source_aligned_row_index": 480
+    },
+    "exit_next_open": {
+      "hold_bars": 4,
+      "open_price": "42373.73000000",
+      "open_time_ms": 1644624000000,
+      "raw_row_index": 1640,
+      "source_aligned_row_index": 485
+    },
+    "first_invalidation": {
+      "active": false,
+      "raw_row_index": 1639,
+      "signal_available_at_ms": 1644624000000,
+      "source_aligned_row_index": 484
+    },
+    "sma50_values_at_entry_signal_and_invalidation": [
+      {
+        "raw_row_index": 1635,
+        "value": 42819.836999999956
+      },
+      {
+        "raw_row_index": 1639,
+        "value": 42400.91439999998
+      }
+    ]
+  },
+  "expected_signal_checks": [
+    {
+      "active": true,
+      "close_price": "43839.99000000",
+      "signal_available_at_ms": 1644278400000,
+      "signal_candle_open_time_ms": 1644192000000,
+      "signal_candle_raw_row_index": 1635,
+      "sma50": 42819.836999999956,
+      "source_aligned_row_index": 480
+    },
+    {
+      "active": true,
+      "close_price": "44042.99000000",
+      "signal_available_at_ms": 1644364800000,
+      "signal_candle_open_time_ms": 1644278400000,
+      "signal_candle_raw_row_index": 1636,
+      "sma50": 42762.41359999992,
+      "source_aligned_row_index": 481
+    },
+    {
+      "active": true,
+      "close_price": "44372.72000000",
+      "signal_available_at_ms": 1644451200000,
+      "signal_candle_open_time_ms": 1644364800000,
+      "signal_candle_raw_row_index": 1637,
+      "sma50": 42672.07039999992,
+      "source_aligned_row_index": 482
+    },
+    {
+      "active": true,
+      "close_price": "43495.44000000",
+      "signal_available_at_ms": 1644537600000,
+      "signal_candle_open_time_ms": 1644451200000,
+      "signal_candle_raw_row_index": 1638,
+      "sma50": 42570.21599999994,
+      "source_aligned_row_index": 483
+    },
+    {
+      "active": false,
+      "close_price": "42373.73000000",
+      "signal_available_at_ms": 1644624000000,
+      "signal_candle_open_time_ms": 1644537600000,
+      "signal_candle_raw_row_index": 1639,
+      "sma50": 42400.91439999998,
+      "source_aligned_row_index": 484
+    }
+  ],
+  "fixture_schema": "qepr-day001-sma50-timing/1",
+  "raw_bars": [
+    {
+      "close_price": "46914.16000000",
+      "high_price": "47537.57000000",
+      "low_price": "45558.85000000",
+      "open_price": "46681.24000000",
+      "open_time_ms": 1639958400000,
+      "raw_row_index": 1586,
+      "source_aligned_row_index": 431,
+      "volume": "35848.50609000"
+    },
+    {
+      "close_price": "48889.88000000",
+      "high_price": "49328.96000000",
+      "low_price": "46630.00000000",
+      "open_price": "46914.17000000",
+      "open_time_ms": 1640044800000,
+      "raw_row_index": 1587,
+      "source_aligned_row_index": 432,
+      "volume": "37713.92924000"
+    },
+    {
+      "close_price": "48588.16000000",
+      "high_price": "49576.13000000",
+      "low_price": "48421.87000000",
+      "open_price": "48887.59000000",
+      "open_time_ms": 1640131200000,
+      "raw_row_index": 1588,
+      "source_aligned_row_index": 433,
+      "volume": "27004.20220000"
+    },
+    {
+      "close_price": "50838.81000000",
+      "high_price": "51375.00000000",
+      "low_price": "47920.42000000",
+      "open_price": "48588.17000000",
+      "open_time_ms": 1640217600000,
+      "raw_row_index": 1589,
+      "source_aligned_row_index": 434,
+      "volume": "35192.54046000"
+    },
+    {
+      "close_price": "50820.00000000",
+      "high_price": "51810.00000000",
+      "low_price": "50384.43000000",
+      "open_price": "50838.82000000",
+      "open_time_ms": 1640304000000,
+      "raw_row_index": 1590,
+      "source_aligned_row_index": 435,
+      "volume": "31684.84269000"
+    },
+    {
+      "close_price": "50399.66000000",
+      "high_price": "51156.23000000",
+      "low_price": "50142.32000000",
+      "open_price": "50819.99000000",
+      "open_time_ms": 1640390400000,
+      "raw_row_index": 1591,
+      "source_aligned_row_index": 436,
+      "volume": "19135.51613000"
+    },
+    {
+      "close_price": "50775.49000000",
+      "high_price": "51280.00000000",
+      "low_price": "49412.00000000",
+      "open_price": "50399.67000000",
+      "open_time_ms": 1640476800000,
+      "raw_row_index": 1592,
+      "source_aligned_row_index": 437,
+      "volume": "22569.88914000"
+    },
+    {
+      "close_price": "50701.44000000",
+      "high_price": "52088.00000000",
+      "low_price": "50449.00000000",
+      "open_price": "50775.48000000",
+      "open_time_ms": 1640563200000,
+      "raw_row_index": 1593,
+      "source_aligned_row_index": 438,
+      "volume": "28792.21566000"
+    },
+    {
+      "close_price": "47543.74000000",
+      "high_price": "50704.05000000",
+      "low_price": "47313.01000000",
+      "open_price": "50701.44000000",
+      "open_time_ms": 1640649600000,
+      "raw_row_index": 1594,
+      "source_aligned_row_index": 439,
+      "volume": "45853.33924000"
+    },
+    {
+      "close_price": "46464.66000000",
+      "high_price": "48139.08000000",
+      "low_price": "46096.99000000",
+      "open_price": "47543.74000000",
+      "open_time_ms": 1640736000000,
+      "raw_row_index": 1595,
+      "source_aligned_row_index": 440,
+      "volume": "39498.87000000"
+    },
+    {
+      "close_price": "47120.87000000",
+      "high_price": "47900.00000000",
+      "low_price": "45900.00000000",
+      "open_price": "46464.66000000",
+      "open_time_ms": 1640822400000,
+      "raw_row_index": 1596,
+      "source_aligned_row_index": 441,
+      "volume": "30352.29569000"
+    },
+    {
+      "close_price": "46216.93000000",
+      "high_price": "48548.26000000",
+      "low_price": "45678.00000000",
+      "open_price": "47120.88000000",
+      "open_time_ms": 1640908800000,
+      "raw_row_index": 1597,
+      "source_aligned_row_index": 442,
+      "volume": "34937.99796000"
+    },
+    {
+      "close_price": "47722.65000000",
+      "high_price": "47954.63000000",
+      "low_price": "46208.37000000",
+      "open_price": "46216.93000000",
+      "open_time_ms": 1640995200000,
+      "raw_row_index": 1598,
+      "source_aligned_row_index": 443,
+      "volume": "19604.46325000"
+    },
+    {
+      "close_price": "47286.18000000",
+      "high_price": "47990.00000000",
+      "low_price": "46654.00000000",
+      "open_price": "47722.66000000",
+      "open_time_ms": 1641081600000,
+      "raw_row_index": 1599,
+      "source_aligned_row_index": 444,
+      "volume": "18340.46040000"
+    },
+    {
+      "close_price": "46446.10000000",
+      "high_price": "47570.00000000",
+      "low_price": "45696.00000000",
+      "open_price": "47286.18000000",
+      "open_time_ms": 1641168000000,
+      "raw_row_index": 1600,
+      "source_aligned_row_index": 445,
+      "volume": "27662.07710000"
+    },
+    {
+      "close_price": "45832.01000000",
+      "high_price": "47557.54000000",
+      "low_price": "45500.00000000",
+      "open_price": "46446.10000000",
+      "open_time_ms": 1641254400000,
+      "raw_row_index": 1601,
+      "source_aligned_row_index": 446,
+      "volume": "35491.41360000"
+    },
+    {
+      "close_price": "43451.13000000",
+      "high_price": "47070.00000000",
+      "low_price": "42500.00000000",
+      "open_price": "45832.01000000",
+      "open_time_ms": 1641340800000,
+      "raw_row_index": 1602,
+      "source_aligned_row_index": 447,
+      "volume": "51784.11857000"
+    },
+    {
+      "close_price": "43082.31000000",
+      "high_price": "43816.00000000",
+      "low_price": "42430.58000000",
+      "open_price": "43451.14000000",
+      "open_time_ms": 1641427200000,
+      "raw_row_index": 1603,
+      "source_aligned_row_index": 448,
+      "volume": "38880.37305000"
+    },
+    {
+      "close_price": "41566.48000000",
+      "high_price": "43145.83000000",
+      "low_price": "40610.00000000",
+      "open_price": "43082.30000000",
+      "open_time_ms": 1641513600000,
+      "raw_row_index": 1604,
+      "source_aligned_row_index": 449,
+      "volume": "54836.50818000"
+    },
+    {
+      "close_price": "41679.74000000",
+      "high_price": "42300.00000000",
+      "low_price": "40501.00000000",
+      "open_price": "41566.48000000",
+      "open_time_ms": 1641600000000,
+      "raw_row_index": 1605,
+      "source_aligned_row_index": 450,
+      "volume": "32952.73111000"
+    },
+    {
+      "close_price": "41864.62000000",
+      "high_price": "42786.70000000",
+      "low_price": "41200.02000000",
+      "open_price": "41679.74000000",
+      "open_time_ms": 1641686400000,
+      "raw_row_index": 1606,
+      "source_aligned_row_index": 451,
+      "volume": "22724.39426000"
+    },
+    {
+      "close_price": "41822.49000000",
+      "high_price": "42248.50000000",
+      "low_price": "39650.00000000",
+      "open_price": "41864.62000000",
+      "open_time_ms": 1641772800000,
+      "raw_row_index": 1607,
+      "source_aligned_row_index": 452,
+      "volume": "50729.17019000"
+    },
+    {
+      "close_price": "42729.29000000",
+      "high_price": "43100.00000000",
+      "low_price": "41268.93000000",
+      "open_price": "41822.49000000",
+      "open_time_ms": 1641859200000,
+      "raw_row_index": 1608,
+      "source_aligned_row_index": 453,
+      "volume": "37296.43729000"
+    },
+    {
+      "close_price": "43902.66000000",
+      "high_price": "44322.00000000",
+      "low_price": "42450.00000000",
+      "open_price": "42729.29000000",
+      "open_time_ms": 1641945600000,
+      "raw_row_index": 1609,
+      "source_aligned_row_index": 454,
+      "volume": "33943.29280000"
+    },
+    {
+      "close_price": "42560.11000000",
+      "high_price": "44500.00000000",
+      "low_price": "42311.22000000",
+      "open_price": "43902.65000000",
+      "open_time_ms": 1642032000000,
+      "raw_row_index": 1610,
+      "source_aligned_row_index": 455,
+      "volume": "34910.87762000"
+    },
+    {
+      "close_price": "43059.96000000",
+      "high_price": "43448.78000000",
+      "low_price": "41725.95000000",
+      "open_price": "42558.35000000",
+      "open_time_ms": 1642118400000,
+      "raw_row_index": 1611,
+      "source_aligned_row_index": 456,
+      "volume": "32640.88292000"
+    },
+    {
+      "close_price": "43084.29000000",
+      "high_price": "43800.00000000",
+      "low_price": "42555.00000000",
+      "open_price": "43059.96000000",
+      "open_time_ms": 1642204800000,
+      "raw_row_index": 1612,
+      "source_aligned_row_index": 457,
+      "volume": "21936.05616000"
+    },
+    {
+      "close_price": "43071.66000000",
+      "high_price": "43475.00000000",
+      "low_price": "42581.79000000",
+      "open_price": "43084.29000000",
+      "open_time_ms": 1642291200000,
+      "raw_row_index": 1613,
+      "source_aligned_row_index": 458,
+      "volume": "20602.35271000"
+    },
+    {
+      "close_price": "42201.62000000",
+      "high_price": "43176.18000000",
+      "low_price": "41540.42000000",
+      "open_price": "43071.66000000",
+      "open_time_ms": 1642377600000,
+      "raw_row_index": 1614,
+      "source_aligned_row_index": 459,
+      "volume": "27562.08613000"
+    },
+    {
+      "close_price": "42352.12000000",
+      "high_price": "42691.00000000",
+      "low_price": "41250.00000000",
+      "open_price": "42201.63000000",
+      "open_time_ms": 1642464000000,
+      "raw_row_index": 1615,
+      "source_aligned_row_index": 460,
+      "volume": "29324.08257000"
+    },
+    {
+      "close_price": "41660.01000000",
+      "high_price": "42559.13000000",
+      "low_price": "41138.56000000",
+      "open_price": "42352.12000000",
+      "open_time_ms": 1642550400000,
+      "raw_row_index": 1616,
+      "source_aligned_row_index": 461,
+      "volume": "31685.72159000"
+    },
+    {
+      "close_price": "40680.91000000",
+      "high_price": "43505.00000000",
+      "low_price": "40553.31000000",
+      "open_price": "41660.00000000",
+      "open_time_ms": 1642636800000,
+      "raw_row_index": 1617,
+      "source_aligned_row_index": 462,
+      "volume": "42330.33953000"
+    },
+    {
+      "close_price": "36445.31000000",
+      "high_price": "41100.00000000",
+      "low_price": "35440.45000000",
+      "open_price": "40680.92000000",
+      "open_time_ms": 1642723200000,
+      "raw_row_index": 1618,
+      "source_aligned_row_index": 463,
+      "volume": "88860.89199900"
+    },
+    {
+      "close_price": "35071.42000000",
+      "high_price": "36835.22000000",
+      "low_price": "34008.00000000",
+      "open_price": "36445.31000000",
+      "open_time_ms": 1642809600000,
+      "raw_row_index": 1619,
+      "source_aligned_row_index": 464,
+      "volume": "90471.33896100"
+    },
+    {
+      "close_price": "36244.55000000",
+      "high_price": "36499.00000000",
+      "low_price": "34601.01000000",
+      "open_price": "35071.42000000",
+      "open_time_ms": 1642896000000,
+      "raw_row_index": 1620,
+      "source_aligned_row_index": 465,
+      "volume": "44279.52354000"
+    },
+    {
+      "close_price": "36660.35000000",
+      "high_price": "37550.00000000",
+      "low_price": "32917.17000000",
+      "open_price": "36244.55000000",
+      "open_time_ms": 1642982400000,
+      "raw_row_index": 1621,
+      "source_aligned_row_index": 466,
+      "volume": "91904.75321100"
+    },
+    {
+      "close_price": "36958.32000000",
+      "high_price": "37545.14000000",
+      "low_price": "35701.00000000",
+      "open_price": "36660.35000000",
+      "open_time_ms": 1643068800000,
+      "raw_row_index": 1622,
+      "source_aligned_row_index": 467,
+      "volume": "49232.40183000"
+    },
+    {
+      "close_price": "36809.34000000",
+      "high_price": "38919.98000000",
+      "low_price": "36234.63000000",
+      "open_price": "36958.32000000",
+      "open_time_ms": 1643155200000,
+      "raw_row_index": 1623,
+      "source_aligned_row_index": 468,
+      "volume": "69830.16036000"
+    },
+    {
+      "close_price": "37160.10000000",
+      "high_price": "37234.47000000",
+      "low_price": "35507.01000000",
+      "open_price": "36807.24000000",
+      "open_time_ms": 1643241600000,
+      "raw_row_index": 1624,
+      "source_aligned_row_index": 469,
+      "volume": "53020.87934000"
+    },
+    {
+      "close_price": "37716.56000000",
+      "high_price": "38000.00000000",
+      "low_price": "36155.01000000",
+      "open_price": "37160.11000000",
+      "open_time_ms": 1643328000000,
+      "raw_row_index": 1625,
+      "source_aligned_row_index": 470,
+      "volume": "42154.26956000"
+    },
+    {
+      "close_price": "38166.84000000",
+      "high_price": "38720.74000000",
+      "low_price": "37268.44000000",
+      "open_price": "37716.57000000",
+      "open_time_ms": 1643414400000,
+      "raw_row_index": 1626,
+      "source_aligned_row_index": 471,
+      "volume": "26129.49682000"
+    },
+    {
+      "close_price": "37881.76000000",
+      "high_price": "38359.26000000",
+      "low_price": "37351.63000000",
+      "open_price": "38166.83000000",
+      "open_time_ms": 1643500800000,
+      "raw_row_index": 1627,
+      "source_aligned_row_index": 472,
+      "volume": "21430.66527000"
+    },
+    {
+      "close_price": "38466.90000000",
+      "high_price": "38744.00000000",
+      "low_price": "36632.61000000",
+      "open_price": "37881.75000000",
+      "open_time_ms": 1643587200000,
+      "raw_row_index": 1628,
+      "source_aligned_row_index": 473,
+      "volume": "36855.24580000"
+    },
+    {
+      "close_price": "38694.59000000",
+      "high_price": "39265.20000000",
+      "low_price": "38000.00000000",
+      "open_price": "38466.90000000",
+      "open_time_ms": 1643673600000,
+      "raw_row_index": 1629,
+      "source_aligned_row_index": 474,
+      "volume": "34574.44663000"
+    },
+    {
+      "close_price": "36896.36000000",
+      "high_price": "38855.92000000",
+      "low_price": "36586.95000000",
+      "open_price": "38694.59000000",
+      "open_time_ms": 1643760000000,
+      "raw_row_index": 1630,
+      "source_aligned_row_index": 475,
+      "volume": "35794.68130000"
+    },
+    {
+      "close_price": "37311.61000000",
+      "high_price": "37387.00000000",
+      "low_price": "36250.00000000",
+      "open_price": "36896.37000000",
+      "open_time_ms": 1643846400000,
+      "raw_row_index": 1631,
+      "source_aligned_row_index": 476,
+      "volume": "32081.10999000"
+    },
+    {
+      "close_price": "41574.25000000",
+      "high_price": "41772.33000000",
+      "low_price": "37026.73000000",
+      "open_price": "37311.98000000",
+      "open_time_ms": 1643932800000,
+      "raw_row_index": 1632,
+      "source_aligned_row_index": 477,
+      "volume": "64703.95874000"
+    },
+    {
+      "close_price": "41382.59000000",
+      "high_price": "41913.69000000",
+      "low_price": "40843.01000000",
+      "open_price": "41571.70000000",
+      "open_time_ms": 1644019200000,
+      "raw_row_index": 1633,
+      "source_aligned_row_index": 478,
+      "volume": "32532.34372000"
+    },
+    {
+      "close_price": "42380.87000000",
+      "high_price": "42656.00000000",
+      "low_price": "41116.56000000",
+      "open_price": "41382.60000000",
+      "open_time_ms": 1644105600000,
+      "raw_row_index": 1634,
+      "source_aligned_row_index": 479,
+      "volume": "22405.16704000"
+    },
+    {
+      "close_price": "43839.99000000",
+      "high_price": "44500.50000000",
+      "low_price": "41645.85000000",
+      "open_price": "42380.87000000",
+      "open_time_ms": 1644192000000,
+      "raw_row_index": 1635,
+      "source_aligned_row_index": 480,
+      "volume": "51060.62006000"
+    },
+    {
+      "close_price": "44042.99000000",
+      "high_price": "45492.00000000",
+      "low_price": "42666.00000000",
+      "open_price": "43839.99000000",
+      "open_time_ms": 1644278400000,
+      "raw_row_index": 1636,
+      "source_aligned_row_index": 481,
+      "volume": "64880.29387000"
+    },
+    {
+      "close_price": "44372.72000000",
+      "high_price": "44799.00000000",
+      "low_price": "43117.92000000",
+      "open_price": "44043.00000000",
+      "open_time_ms": 1644364800000,
+      "raw_row_index": 1637,
+      "source_aligned_row_index": 482,
+      "volume": "34428.16729000"
+    },
+    {
+      "close_price": "43495.44000000",
+      "high_price": "45821.00000000",
+      "low_price": "43174.01000000",
+      "open_price": "44372.71000000",
+      "open_time_ms": 1644451200000,
+      "raw_row_index": 1638,
+      "source_aligned_row_index": 483,
+      "volume": "62357.29091000"
+    },
+    {
+      "close_price": "42373.73000000",
+      "high_price": "43920.00000000",
+      "low_price": "41938.51000000",
+      "open_price": "43495.44000000",
+      "open_time_ms": 1644537600000,
+      "raw_row_index": 1639,
+      "source_aligned_row_index": 484,
+      "volume": "44975.16870000"
+    },
+    {
+      "close_price": "42217.87000000",
+      "high_price": "43079.49000000",
+      "low_price": "41688.88000000",
+      "open_price": "42373.73000000",
+      "open_time_ms": 1644624000000,
+      "raw_row_index": 1640,
+      "source_aligned_row_index": 485,
+      "volume": "26556.85681000"
+    }
+  ],
+  "scope": "Single source-derived historical DAY001/BTC event; exact raw OHLCV source slice and expected source semantics. This tests daily SMA, completed-bar decision timestamp, next-open entry, and first invalidation/next-open exit only.",
+  "source_provenance": {
+    "daily_events_csv": "/mnt/t/Trading/Research/portfolio-daily-v1/events.csv",
+    "daily_events_csv_sha256": "0d5091369adba58200a64894a64f95d43f951736afa375ee501b9f008e0bdd6b",
+    "daily_manifest": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json",
+    "daily_manifest_sha256": "0e17978caab89e9cf66372becb466a77de55af8299fcd64655d2c8f5d88f6ea3",
+    "manifest_raw_candle_sha256": "22a6ed249eabb3e0f337709a30be9b35296d2b5140d3ce18645c369596c6f36b",
+    "raw_candle_file": "/home/ronnie/dev/sbe_ts/research/autotrader/data/binance_spot_candidates_16_daily/BTCUSDT-1d.json",
+    "raw_candle_sha256": "22a6ed249eabb3e0f337709a30be9b35296d2b5140d3ce18645c369596c6f36b",
+    "raw_hash_matches_manifest": true,
+    "research_script": "/home/ronnie/qepr/tools/portfolio_daily.py",
+    "research_script_sha256": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050",
+    "source_event": {
+      "candidate_id": "DAY001",
+      "decision_ms": "1644278400000",
+      "entry": "BTC_SMA50",
+      "entry_ms": "1644278400000",
+      "entry_open": "43839.99",
+      "exit_ms": "1644624000000",
+      "exit_open": "42373.73",
+      "exit_policy": "signal_invalidation",
+      "exit_timestamp_convention": "next_open",
+      "gate": "BTC_SMA50",
+      "hold_bars": "4",
+      "side": "1",
+      "source": "daily-explicit-v1",
+      "symbol": "BTCUSDT",
+      "tf_minutes": "1440"
+    },
+    "source_event_count_for_candidate_symbol": 51,
+    "source_event_selector": {
+      "candidate_id": "DAY001",
+      "decision_ms": "1644278400000",
+      "entry_ms": "1644278400000",
+      "symbol": "BTCUSDT"
+    },
+    "source_locator": "portfolio_daily.py:24-25 (SMA), :49-54 (completed prior mask, event timing and open fills)"
+  },
+  "source_semantics": {
+    "aligned_grid_start_ms": 1602720000000,
+    "daily_ms": 86400000,
+    "entry_exit": "When active and flat, source opens at current row open. On first inactive prior-completed mask, source exits at current row open.",
+    "fixture_fields_used": [
+      "open_time_ms",
+      "open_price",
+      "high_price",
+      "low_price",
+      "close_price",
+      "volume"
+    ],
+    "raw_columns_used": [
+      "open_time_ms",
+      "open_price",
+      "high_price",
+      "low_price",
+      "close_price"
+    ],
+    "raw_file_row_index_at_aligned_grid_start": 1155,
+    "signal_state_indexing": "At loop index i, source reads mask[i-1], so the prior candle is complete at its open_time_ms + 86400000, equal to current candle/open boundary.",
+    "sma50": "Source portfolio_daily.py uses a 50-close simple trailing mean, formed by cumulative sum differences; active is close > SMA50."
+  }
+}

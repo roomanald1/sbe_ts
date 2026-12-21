@@ -132,6 +132,35 @@ fn lifecycle_query_parameter<'a>(path: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+async fn configured_candidate_http_post(
+    router: axum::Router,
+    path: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .expect("candidate lifecycle HTTP route responds");
+    let status = response.status().as_u16();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("candidate lifecycle HTTP response body reads")
+        .to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    });
+    (status, body)
+}
+
 impl DeterministicBookFeed {
     fn book_message(&self, symbol: &str, _sequence: u64) -> Vec<u8> {
         let mut bytes = vec![0_u8; 272];
@@ -189,8 +218,98 @@ impl RSocket for DeterministicBookFeed {
         anyhow::bail!("unsupported")
     }
 
-    async fn request_response(&self, _: Payload) -> anyhow::Result<Option<Payload>> {
-        anyhow::bail!("unsupported")
+    async fn request_response(&self, payload: Payload) -> anyhow::Result<Option<Payload>> {
+        let bytes = payload
+            .data()
+            .ok_or_else(|| anyhow::anyhow!("FeedHandlers request data missing"))?;
+        let request: strategy::ScoutCoordinatorRequest = serde_json::from_slice(bytes.as_ref())?;
+        let strategy::ScoutCoordinatorRequest::WorkerRoute(command) = request else {
+            anyhow::bail!("deterministic FeedHandlers only supports WorkerRoute requests")
+        };
+        anyhow::ensure!(
+            command.path == "/internal/market/candles"
+                && command.method == strategy::ScoutWorkerHttpMethod::Post,
+            "unsupported deterministic FeedHandlers route {} {}",
+            format!("{:?}", command.method),
+            command.path
+        );
+        let interval = command.payload["interval"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("candle interval missing"))?;
+        anyhow::ensure!(
+            interval == "1d",
+            "candidate fixture supports only daily candles"
+        );
+        let start_time_ms = command.payload["start_time_ms"]
+            .as_u64()
+            .unwrap_or_default();
+        let end_time_ms = command.payload["end_time_ms"].as_u64().unwrap_or_default();
+        const DAY_MS: u64 = 86_400_000;
+        let anchor_ms = self
+            .initial_timestamp_ms
+            .saturating_div(DAY_MS)
+            .saturating_add(1)
+            .saturating_mul(DAY_MS);
+        let mut rows = Vec::new();
+        for index in 0..=53_u64 {
+            let open_time_ms = anchor_ms.saturating_sub(51 * DAY_MS) + index * DAY_MS;
+            if open_time_ms < start_time_ms || open_time_ms > end_time_ms {
+                continue;
+            }
+            let open: f64 = if index == 0 {
+                100.0
+            } else if index == 51 {
+                101.0
+            } else if index == 52 {
+                102.0
+            } else if index == 53 {
+                99.0
+            } else {
+                100.0
+            };
+            let close: f64 = match index {
+                50 => 101.0,
+                51 => 102.0,
+                52 => 99.0,
+                53 => 101.0,
+                _ => 100.0,
+            };
+            rows.push(serde_json::json!({
+                "source_record_id": format!("qepr-test:BTCUSDT:1d:{open_time_ms}"),
+                "revision_of": null,
+                "open_time_ms": open_time_ms,
+                "open": open,
+                "high": open.max(close) + 0.5,
+                "low": open.min(close) - 0.5,
+                "close": close,
+                "base_volume": 10.0,
+                "quote_volume": 1_000.0,
+                "close_time_ms": open_time_ms + DAY_MS - 1,
+                "trade_count": 10,
+                "taker_buy_base_volume": 5.0,
+                "taker_buy_quote_volume": 500.0
+            }));
+        }
+        let envelope = serde_json::json!({
+            "schema_version": 1,
+            "source": "binance_spot_rest",
+            "interval": interval,
+            "fetched_at_ms": self.clock.load(Ordering::Acquire),
+            "source_epoch": "qepr-configured-candle-fixture-v1",
+            "candles": { "BTCUSDT": rows }
+        });
+        let response = strategy::ScoutCoordinatorResponse::WorkerRoute(
+            strategy::ScoutCoordinatorRouteResult {
+                request_id: command.request_id,
+                status: 200,
+                body: envelope,
+            },
+        );
+        Ok(Some(
+            Payload::builder()
+                .set_data(serde_json::to_vec(&response)?)
+                .build(),
+        ))
     }
 
     fn request_stream(
@@ -273,7 +392,7 @@ impl RSocket for DeterministicBookFeed {
                 // contract. Keep it monotonic and within one second of wall
                 // time while preserving the fixture's deterministic cadence.
                 let target_ms = sequence_time_ms.max(current_time_ms().saturating_sub(1_000));
-                let virtual_now_ms = clock.fetch_max(target_ms, Ordering::AcqRel).max(target_ms);
+                clock.fetch_max(target_ms, Ordering::AcqRel);
                 let current_book = Self {
                     clock,
                     initial_timestamp_ms,
@@ -9502,6 +9621,604 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "restarted Learning profile snapshot still exposes the reconciled trade outcome"
     );
 
+    // Exercise the first configuration-driven QEPR lifecycle against this
+    // test's real Paper Exchange and Position Management services. The only
+    // synthetic input is a deterministic RSocket test candle source; production
+    // evaluation uses the existing FeedHandlers completed-candle route.
+    const QEPR_DAY_MS: u64 = 86_400_000;
+    let qepr_entry_boundary_ms = initial_paper_timestamp_ms
+        .saturating_div(QEPR_DAY_MS)
+        .saturating_add(1)
+        .saturating_mul(QEPR_DAY_MS);
+    paper_clock.store(qepr_entry_boundary_ms.saturating_sub(1), Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let sma50 = strategy::ConditionExpression::Component(strategy::ComponentConfiguration {
+        component: strategy::StrategyComponent::Sma,
+        version: 1,
+        predicate: strategy::ComponentPredicate::PriceAbove,
+        parameters: [(
+            "lookback".to_owned(),
+            strategy::ComponentParameter::Integer(50),
+        )]
+        .into_iter()
+        .collect(),
+        direction: Some(strategy::TradeDirection::Long),
+    });
+    let qepr_configuration = strategy::StrategyConfiguration {
+        schema_version: strategy::STRATEGY_CONFIGURATION_SCHEMA_VERSION,
+        candidate_id: "DAY001".into(),
+        configuration_version: 1,
+        parent: None,
+        source: strategy::CandidateSource::QeprFrozen,
+        signal_timing: strategy::SignalTiming::CompletedCandle,
+        market: strategy::MarketDefinition {
+            symbols: vec!["BTC-USDT".into()],
+            universe: None,
+            signal_timeframe: "1d".into(),
+            direction: strategy::TradeDirection::Long,
+            reference_markets: vec![],
+            minimum_warmup_bars: 50,
+        },
+        entry: sma50.clone(),
+        regime: Some(sma50),
+        exits: strategy::ExitPolicy {
+            ordered_rules: vec![strategy::ExitRule {
+                component: strategy::ExitComponent::SignalInvalidation,
+                parameters: BTreeMap::new(),
+            }],
+            simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
+        },
+        // DAY001 has no authoritative per-candidate sizing parameters. The
+        // shared AutoTrader allocation and platform hard controls remain the
+        // sizing authority for this disabled-by-default configuration.
+        risk: strategy::CandidateRiskSettings::default(),
+        provenance: Some(strategy::ResearchProvenance {
+            reference: "test-only deterministic completed-candle lifecycle".into(),
+            artifact_hashes: BTreeMap::new(),
+        }),
+    };
+    let mut qepr_candidate = strategy::ConfiguredCandidate::new(qepr_configuration.clone())
+        .expect("DAY001 test configuration hashes canonically");
+    let qepr_hash = qepr_configuration.content_hash().unwrap();
+    qepr_candidate.validation_state = strategy::ConfigurationValidationState::SchemaValid;
+    qepr_candidate.promotion_state = strategy::PromotionState::Approved;
+    qepr_candidate.approval = Some(strategy::ConfigurationApproval {
+        approver_id: "qepr-test-reviewer".into(),
+        approved_content_hash: qepr_hash.clone(),
+        approved_at_ms: qepr_entry_boundary_ms,
+    });
+    let qepr_settings_path = unique_path("qepr-day001-paper-lifecycle");
+    artifact_cleanup.add(qepr_settings_path.clone());
+    let mut qepr_state = strategy_cleanup_integration_tests::test_state(Settings::default());
+    qepr_state.settings_path = qepr_settings_path.clone();
+    qepr_state.dated_carry_path = unique_path("qepr-day001-paper-lifecycle-carry");
+    artifact_cleanup.add(qepr_state.dated_carry_path.clone());
+    let qepr_clock = Arc::clone(&paper_clock);
+    qepr_state.benchmark_clock = Some(Arc::new(move || qepr_clock.load(Ordering::Acquire)));
+    {
+        let mut settings = qepr_state.settings.lock().await;
+        settings.enabled = true;
+        settings.entries_paused = false;
+        // Existing AutoTrader policy only authorizes bounded exploration
+        // allocations when Learning is enabled. Keep Learning read-only and
+        // promotion manual while exercising the QEPR identity adapter.
+        settings.learning_enabled = true;
+        settings.learning_observation_only = true;
+        settings.promotion_approval_mode = "manual".into();
+    }
+    let qepr_router = configured_candidate_router_for_test(qepr_state.clone());
+    let (load_status, load_receipt) = configured_candidate_http_post(
+        qepr_router.clone(),
+        "/internal/strategy/configured-candidates",
+        serde_json::to_value(&qepr_candidate).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        load_status, 200,
+        "DAY001 remains load-only and disabled: {load_receipt}"
+    );
+    let candidate_identity = load_receipt["candidateConfigurationIdentity"].clone();
+    assert_eq!(load_receipt["loaded"]["contentHash"], qepr_hash);
+    let empty_dashboard: Dashboard =
+        serde_json::from_value(serde_json::json!({"best": [], "markets": {}})).unwrap();
+    let _closed_gate_cycle = run_cycle_inner(&qepr_state, empty_dashboard.clone()).await;
+    assert!(qepr_state.settings.lock().await.orders.is_empty());
+    assert!(
+        qepr_state
+            .settings
+            .lock()
+            .await
+            .configured_candidate_observations
+            .values()
+            .any(|observation| {
+                observation.candidate_configuration_identity.candidate_id == "DAY001"
+                    && !observation.paper_parity_gate_enabled
+            }),
+        "loaded DAY001 is observed while its default-closed paper/parity gate prevents orders"
+    );
+    let (gate_status, gate_receipt) = configured_candidate_http_post(
+        qepr_router,
+        "/internal/strategy/configured-candidates/paper-parity-gate",
+        serde_json::json!({
+            "candidateConfigurationIdentity": candidate_identity.clone(),
+            "approvedBy": "qepr-paper-test-reviewer",
+            "paperEvidenceId": "deterministic-paper-harness-fixture",
+            "paperEvidenceHash": qepr_hash,
+            "parityEvidenceId": "day001-source-fixture-contract",
+            "parityEvidenceHash": qepr_hash
+        }),
+    )
+    .await;
+    assert_eq!(
+        gate_status, 200,
+        "test-only evidence gate opens only this exact hash: {gate_receipt}"
+    );
+    assert_eq!(gate_receipt["enabled"], true);
+    assert!(
+        !qepr_state
+            .settings
+            .lock()
+            .await
+            .approved_candidate_configurations
+            .values()
+            .next()
+            .unwrap()
+            .enabled,
+        "the per-candidate test gate does not mutate the loaded configuration's disabled state"
+    );
+
+    // Use a clean real PM ledger for DAY001 so unrelated positions/barriers
+    // from the surrounding lifecycle fixture cannot affect its paper fills.
+    let qepr_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qepr_pm_address = qepr_pm_listener.local_addr().unwrap();
+    let qepr_pm_endpoint = format!("ws://{qepr_pm_address}");
+    drop(qepr_pm_listener);
+    let qepr_pm_db_path = unique_path("qepr-day001-pm-ledger").with_extension("sqlite");
+    artifact_cleanup.add(qepr_pm_db_path.clone());
+    let qepr_execution_context =
+        position_management::positions::VerifiedCandidateExecutionContext {
+            approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+            filters: feed_handlers::okx::connectivity::OkxInstrumentFilters {
+                symbol: "BTC-USDT".into(),
+                instrument_type: "SPOT".into(),
+                status: "live".into(),
+                tick_size: "0.01".into(),
+                lot_size: "0.00001".into(),
+                minimum_size: "0.00001".into(),
+                minimum_notional: None,
+                contract_type: None,
+                contract_value: None,
+                base_currency: Some("BTC".into()),
+                quote_currency: Some("USDT".into()),
+            },
+            account_mode: position_management::positions::OkxAccountMode::Cash,
+            position_mode: None,
+            position_effect: position_management::positions::CandidatePositionEffect::OpenLong,
+            side: position_management::positions::TradeSide::Buy,
+            can_open_long: true,
+            can_open_short: false,
+            can_close_long: true,
+            can_close_short: false,
+        };
+    let (qepr_pm_server, qepr_barrier_worker, qepr_market_mark_poller) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_and_candidate_execution_context(
+            qepr_pm_db_path.clone(),
+            qepr_pm_address.to_string(),
+            Arc::clone(&paper_clock),
+            "BTC-USDT",
+            qepr_execution_context,
+        )
+        .await
+        .expect("isolated real PM service uses the same replay clock and verified fixture execution context for DAY001");
+    let _qepr_pm_abort = AbortOnDrop(qepr_pm_server.abort_handle());
+    let _qepr_barrier_abort = AbortOnDrop(qepr_barrier_worker.abort_handle());
+    let _qepr_mark_poller_abort = AbortOnDrop(qepr_market_mark_poller.abort_handle());
+    qepr_state.set_position_management_endpoint_for_test(qepr_pm_endpoint.clone());
+    // SAFETY: test endpoint environment is serialized and restored by the
+    // enclosing lifecycle fixture's EndpointEnvironmentRestore guard.
+    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &qepr_pm_endpoint) };
+
+    let _before_open_cycle = run_cycle_inner(&qepr_state, empty_dashboard.clone()).await;
+    assert!(
+        qepr_state.settings.lock().await.orders.is_empty(),
+        "the historical DAY001 next-open decision is not executable one millisecond before open"
+    );
+    paper_clock.store(qepr_entry_boundary_ms, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _entry_cycle = run_cycle_inner(&qepr_state, empty_dashboard.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if qepr_state.settings.lock().await.orders.iter().any(|order| {
+                order.strategy.as_deref() == Some("qepr_candidate")
+                    && order.status == "resting"
+                    && order.execution_order_id.is_some()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("real PM accepts the DAY001 post-only order on the non-crossing next-open book");
+    let qepr_resting_limit = qepr_state
+        .settings
+        .lock()
+        .await
+        .orders
+        .iter()
+        .rev()
+        .find(|order| {
+            order.strategy.as_deref() == Some("qepr_candidate") && order.status == "resting"
+        })
+        .and_then(|order| order.submitted_limit_price)
+        .expect("resting DAY001 order exposes its production-submitted limit");
+    // The deterministic source starts with a non-crossing book so earlier
+    // lifecycle checks exercise passive resting behaviour. Advance it to the
+    // valid executable quote only after the DAY001 order has been admitted.
+    // Keep the quote just through the admitted limit so the unchanged Paper
+    // Exchange matching path, rather than an injected fill, executes it.
+    crossed_book.store(true, Ordering::Release);
+    let qepr_crossing_bid = qepr_resting_limit - 0.02;
+    let qepr_crossing_ask = qepr_resting_limit - 0.01;
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((qepr_crossing_bid, qepr_crossing_ask));
+    // Advance the shared replay clock from the exact next-open instant after
+    // admission. This gives the existing source-mark sampler a new executable
+    // timestamp without sleeping for market time or changing freshness rules.
+    paper_clock.fetch_add(4_000, Ordering::AcqRel);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if paper_market.book("BTC-USDT").is_some_and(|book| {
+                book.bids
+                    .first()
+                    .is_some_and(|level| (level.price - qepr_crossing_bid).abs() < 1e-9)
+                    && book
+                        .asks
+                        .first()
+                        .is_some_and(|level| (level.price - qepr_crossing_ask).abs() < 1e-9)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("FeedHandlers publishes the post-admission executable open quote");
+    let mut qepr_entry_order = None;
+    for attempt in 0..1_500 {
+        if attempt % 10 == 0 {
+            let _ = reconcile_maker_fills(&qepr_pm_endpoint, &qepr_state).await;
+        }
+        qepr_entry_order = qepr_state
+            .settings
+            .lock()
+            .await
+            .orders
+            .iter()
+            .rev()
+            .find(|order| {
+                order
+                    .strategy
+                    .as_deref()
+                    .is_some_and(|strategy| strategy == "qepr_candidate")
+            })
+            .cloned();
+        if qepr_entry_order
+            .as_ref()
+            .is_some_and(|order| order.status == "filled")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let qepr_entry_order = qepr_entry_order.expect("configured DAY001 order is durably recorded");
+    let qepr_exchange_mark = qepr_state
+        .paper_exchange_get("/internal/market-mark?symbol=BTC-USDT")
+        .await
+        .ok();
+    let qepr_pm_orders =
+        crate::service_rpc::position_get_at(&qepr_pm_endpoint, "/positions/orders")
+            .await
+            .ok();
+    assert_eq!(
+        qepr_entry_order.status,
+        "filled",
+        "configured DAY001 order fills through existing maker reconciliation: order={}, clock_ms={}, exchange_mark={}, pm_orders={}",
+        serde_json::to_value(&qepr_entry_order).unwrap_or(serde_json::Value::Null),
+        paper_clock.load(Ordering::Acquire),
+        qepr_exchange_mark.unwrap_or(serde_json::Value::Null),
+        qepr_pm_orders.unwrap_or(serde_json::Value::Null),
+    );
+    assert_eq!(qepr_entry_order.symbol, "BTC-USDT");
+    assert!(qepr_entry_order.timestamp >= qepr_entry_boundary_ms);
+    let qepr_open_position = qepr_state
+        .settings
+        .lock()
+        .await
+        .strategy_positions
+        .get("BTC-USDT")
+        .and_then(|lots| {
+            lots.iter().find(|(strategy, position)| {
+                let snapshot_matches = position
+                    .candidate_configuration_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot["identity"]["candidateId"].as_str())
+                    == Some("DAY001");
+                (strategy.starts_with("qepr_candidate") || snapshot_matches)
+                    && position.quantity > 0.0
+                    && snapshot_matches
+            })
+        })
+        .map(|(_, position)| position.clone())
+        .expect("paper fill creates a candidate-attributed position with its immutable configuration snapshot");
+    assert_eq!(
+        qepr_open_position
+            .candidate_configuration_snapshot
+            .as_ref()
+            .unwrap()["identity"]["candidateId"],
+        "DAY001"
+    );
+
+    // Persist/restore AutoTrader state while the real PM position is still
+    // open, then let the configured invalidation rule close it through the
+    // existing exit order → PM → Paper Exchange path.
+    let before_restart_settings = qepr_state.settings.lock().await.clone();
+    persist_durable_settings_snapshot(&qepr_settings_path, &before_restart_settings)
+        .expect("open DAY001 position and loaded config persist before restart");
+    let recovered_settings = read_settings_database(&qepr_settings_path)
+        .expect("DAY001 settings DB reads")
+        .expect("open DAY001 state survives AutoTrader restart");
+    let mut recovered_qepr_state =
+        strategy_cleanup_integration_tests::test_state(Settings::default());
+    recovered_qepr_state.settings_path = qepr_settings_path;
+    recovered_qepr_state.set_position_management_endpoint_for_test(qepr_pm_endpoint.clone());
+    let recovered_clock = Arc::clone(&paper_clock);
+    recovered_qepr_state.benchmark_clock =
+        Some(Arc::new(move || recovered_clock.load(Ordering::Acquire)));
+    *recovered_qepr_state.settings.lock().await = recovered_settings;
+    let recovered_open_position = recovered_qepr_state
+        .settings
+        .lock()
+        .await
+        .strategy_positions
+        .get("BTC-USDT")
+        .and_then(|lots| lots.values().find(|position| position.quantity > 0.0))
+        .cloned()
+        .expect("AutoTrader restart retains the open DAY001 position");
+    let recovered_snapshot = recovered_open_position
+        .candidate_configuration_snapshot
+        .as_ref()
+        .expect("restart retains the entry-time configuration snapshot");
+    assert_eq!(
+        recovered_snapshot["identity"]["candidateId"], "DAY001",
+        "recovery preserves candidate attribution"
+    );
+    assert_eq!(
+        recovered_snapshot["identity"]["configurationVersion"],
+        candidate_identity["configurationVersion"]
+    );
+    assert_eq!(
+        recovered_snapshot["identity"]["contentHash"],
+        candidate_identity["contentHash"]
+    );
+    assert_eq!(
+        recovered_snapshot["configuration"]["exits"]["orderedRules"][0]["component"],
+        "signal_invalidation",
+        "the immutable snapshot retains the DAY001 exit policy"
+    );
+
+    // Revoke the active candidate while the position is open. New admissions
+    // must stop, while PM continues to evaluate the entry-time snapshot.
+    let recovered_qepr_router = configured_candidate_router_for_test(recovered_qepr_state.clone());
+    let (rollback_status, rollback_receipt) = configured_candidate_http_post(
+        recovered_qepr_router,
+        "/internal/strategy/configured-candidates/rollback",
+        serde_json::json!({
+            "candidateConfigurationIdentity": candidate_identity,
+            "reason": "test verifies revocation blocks entries but preserves open-position exits"
+        }),
+    )
+    .await;
+    assert_eq!(
+        rollback_status, 200,
+        "exact DAY001 hash revokes: {rollback_receipt}"
+    );
+    assert!(
+        rollback_receipt["rollback"]["rolledBackAtMs"]
+            .as_u64()
+            .is_some()
+    );
+    let qepr_entry_order_count = recovered_qepr_state
+        .settings
+        .lock()
+        .await
+        .orders
+        .iter()
+        .filter(|order| {
+            order.strategy.as_deref() == Some("qepr_candidate")
+                && order.side == "buy"
+                && order.purpose == "signal"
+        })
+        .count();
+
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((100.70, 100.72));
+    paper_clock.store(
+        qepr_entry_boundary_ms
+            .saturating_add(2 * QEPR_DAY_MS)
+            .saturating_add(4_000),
+        Ordering::Release,
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _revoked_cycle = run_cycle_inner(&recovered_qepr_state, empty_dashboard.clone()).await;
+    assert_eq!(
+        recovered_qepr_state
+            .settings
+            .lock()
+            .await
+            .orders
+            .iter()
+            .filter(|order| {
+                order.strategy.as_deref() == Some("qepr_candidate")
+                    && order.side == "buy"
+                    && order.purpose == "signal"
+            })
+            .count(),
+        qepr_entry_order_count,
+        "revoked DAY001 does not produce another entry while its old position remains open"
+    );
+    let _exit_cycle = run_cycle_inner(&recovered_qepr_state, empty_dashboard.clone()).await;
+    run_position_maintenance(&recovered_qepr_state)
+        .await
+        .expect("production position-maintenance path evaluates the completed DAY001 invalidation");
+    let qepr_exit_order = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut reconcile_attempts = 0_u32;
+        loop {
+            reconcile_attempts = reconcile_attempts.saturating_add(1);
+            if reconcile_attempts % 10 == 0 {
+                let _ = run_position_maintenance(&recovered_qepr_state).await;
+            }
+            if let Some(order) = recovered_qepr_state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| {
+                    order.symbol == "BTC-USDT"
+                        && order.side == "sell"
+                        && order.purpose == "research-regime-exit"
+                        && order.status == "filled"
+                        && order.timestamp >= qepr_entry_boundary_ms
+                })
+                .cloned()
+            {
+                break Some(order);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let qepr_exit_state_orders = recovered_qepr_state
+        .settings
+        .lock()
+        .await
+        .orders
+        .iter()
+        .filter(|order| order.symbol == "BTC-USDT")
+        .map(|order| {
+            (
+                order.timestamp,
+                order.side.clone(),
+                order.purpose.clone(),
+                order.status.clone(),
+                order.failure_reason.clone(),
+                order.execution_order_id.clone(),
+                order.filled_quantity,
+            )
+        })
+        .collect::<Vec<_>>();
+    let qepr_exit_pm_orders =
+        crate::service_rpc::position_get_at(&qepr_pm_endpoint, "/positions/orders")
+            .await
+            .ok();
+    assert!(
+        qepr_exit_order
+            .as_ref()
+            .is_some_and(|order| order.status == "filled"),
+        "persisted DAY001 invalidation reaches Position Management and Paper Exchange; state_orders={:?}; pm_open_order_count={}",
+        qepr_exit_state_orders,
+        qepr_exit_pm_orders
+            .as_ref()
+            .and_then(|orders| orders["orders"].as_array())
+            .map_or(0, Vec::len),
+    );
+    let qepr_exit_order = qepr_exit_order.expect("filled DAY001 signal-invalidation order exists");
+    assert!(
+        qepr_exit_order.timestamp > qepr_entry_order.timestamp,
+        "the real exit order timestamp advances monotonically after the filled entry"
+    );
+    assert_ne!(
+        qepr_exit_order.timestamp, qepr_entry_order.timestamp,
+        "entry and exit order identities cannot collide on a replay timestamp"
+    );
+    assert!(
+        qepr_exit_order.fees_paid > 0.0,
+        "exit fill fees are recorded"
+    );
+    let qepr_closed_state = recovered_qepr_state.settings.lock().await.clone();
+    assert!(
+        qepr_closed_state
+            .strategy_positions
+            .get("BTC-USDT")
+            .is_none_or(|lots| lots
+                .values()
+                .all(|position| position.quantity.abs() <= 1e-12))
+    );
+    let qepr_trade_id = qepr_open_position
+        .trade_id
+        .as_deref()
+        .expect("candidate exit retains the persisted canonical trade identity");
+    let qepr_reconciliation = crate::service_rpc::position_request(
+        "GET",
+        &format!("/positions/closed-trade-reconciliation?trade_id={qepr_trade_id}"),
+        None,
+    )
+    .await
+    .expect("real PM reconciles DAY001 Paper Exchange settlement and fees");
+    assert_eq!(qepr_reconciliation.status, 200);
+    assert_eq!(qepr_reconciliation.body["status"], "reconciled");
+    let qepr_fills = qepr_reconciliation.body["receipt"]["fills"]
+        .as_array()
+        .expect("reconciled DAY001 entry and exit fills are listed");
+    assert!(qepr_fills.len() >= 2);
+    assert!(qepr_fills.iter().all(|fill| {
+        fill["pm_fee_amount"]
+            .as_f64()
+            .is_some_and(|fee| fee.is_finite() && fee < 0.0)
+            && fill["pm_fee_amount"] == fill["paper_exchange_fee_amount"]
+    }));
+    let entry_notional = qepr_fills
+        .iter()
+        .filter(|fill| fill["role"] == "entry")
+        .map(|fill| {
+            fill["pm_quantity"].as_f64().unwrap_or_default()
+                * fill["pm_execution_price"].as_f64().unwrap_or_default()
+        })
+        .sum::<f64>();
+    let gross_cashflow = qepr_fills
+        .iter()
+        .map(|fill| {
+            let notional = fill["pm_quantity"].as_f64().unwrap_or_default()
+                * fill["pm_execution_price"].as_f64().unwrap_or_default();
+            if fill["role"] == "entry" {
+                -notional
+            } else {
+                notional
+            }
+        })
+        .sum::<f64>();
+    let total_fees = qepr_fills
+        .iter()
+        .map(|fill| fill["pm_fee_amount"].as_f64().unwrap_or_default().abs())
+        .sum::<f64>();
+    let realized_net_usd = gross_cashflow - total_fees;
+    let realized_net_percent = realized_net_usd / entry_notional * 100.0;
+    assert!(realized_net_percent.is_finite());
+    assert!(qepr_closed_state.realized_pnl.is_finite());
+    let auto_trader_realized_delta =
+        qepr_closed_state.realized_pnl - before_restart_settings.realized_pnl;
+    assert!(
+        (auto_trader_realized_delta - realized_net_usd).abs() <= 0.01,
+        "AutoTrader realized P&L must equal matched PM cashflow less both settled fees: auto_delta={auto_trader_realized_delta}, pm_net={realized_net_usd}, net_percent={realized_net_percent}"
+    );
     if let Some(server) = pm_server.take() {
         server.abort();
         let _ = server.await;

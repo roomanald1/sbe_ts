@@ -1050,6 +1050,95 @@ fn position_exit_order_matches_position(
             || order.decision_id == position.entry_decision_id)
 }
 
+fn immutable_candidate_configuration_snapshot(
+    position: &TraderPosition,
+) -> Option<(
+    strategy::CandidateConfigurationIdentity,
+    strategy::StrategyConfiguration,
+)> {
+    let snapshot = position.candidate_configuration_snapshot.as_ref()?;
+    let identity: strategy::CandidateConfigurationIdentity =
+        serde_json::from_value(snapshot.get("identity")?.clone()).ok()?;
+    let configuration: strategy::StrategyConfiguration =
+        serde_json::from_value(snapshot.get("configuration")?.clone()).ok()?;
+    let content_hash = configuration.content_hash().ok()?;
+    (identity.candidate_id == configuration.candidate_id
+        && identity.configuration_version == configuration.configuration_version
+        && identity.content_hash == content_hash)
+        .then_some((identity, configuration))
+}
+
+async fn evaluate_configured_candidate_position_exit(
+    state: &AutoTraderState,
+    symbol: &str,
+    position: &TraderPosition,
+    evaluation_time_ms: u64,
+) -> Option<strategy::CandidateExitDecision> {
+    let Some((identity, configuration)) = immutable_candidate_configuration_snapshot(position)
+    else {
+        return None;
+    };
+    if !configuration.market.symbols.iter().any(|allowed| allowed == symbol) {
+        return None;
+    }
+    let series = match crate::service_rpc::configured_candidate_candle_series(
+        &[symbol.to_owned()],
+        &configuration.market.signal_timeframe,
+        1_000,
+        evaluation_time_ms,
+    )
+    .await
+    {
+        Ok(series) => series,
+        Err(error) => {
+            crate::service_log!(
+                "WARN",
+                "Skipping configured candidate exit for {symbol}: completed candle source unavailable ({error})"
+            );
+            return None;
+        }
+    };
+    let Some(series) = series.into_iter().find(|series| series.symbol == symbol) else {
+        return None;
+    };
+    let held_bars = series
+        .candles
+        .iter()
+        .filter(|candle| candle.open_time_ms >= position.entry_timestamp_ms)
+        .count()
+        .min(u32::MAX as usize) as u32;
+    let mut market_data = strategy::CandidateMarketData::default();
+    market_data.insert(symbol, series.timeframe, series.candles);
+    let snapshot = strategy::CandidatePositionSnapshot {
+        identity,
+        symbol: symbol.to_owned(),
+        direction: if position.quantity >= 0.0 {
+            strategy::TradeDirection::Long
+        } else {
+            strategy::TradeDirection::Short
+        },
+        entry_price: position.average_entry_price,
+        entry_time_ms: position.entry_timestamp_ms,
+        entry_atr: None,
+        held_bars,
+    };
+    match strategy::evaluate_candidate_exit(
+        &configuration,
+        &market_data,
+        &snapshot,
+        evaluation_time_ms,
+    ) {
+        Ok(exit) => exit,
+        Err(error) => {
+            crate::service_log!(
+                "WARN",
+                "Configured candidate exit evaluation failed closed for {symbol}: {error:?}"
+            );
+            None
+        }
+    }
+}
+
 async fn evaluate_position_exit(
     state: &AutoTraderState,
     symbol: String,
@@ -1098,6 +1187,11 @@ async fn evaluate_position_exit(
         return Ok(None);
     };
     let observed_at = state.now_ms();
+    // QEPR positions carry the exact approved configuration captured at entry.
+    // Evaluate its ordered exit policy from completed FeedHandlers candles;
+    // a rollback cannot rewrite risk/exit semantics for an already-open lot.
+    let configured_candidate_exit =
+        evaluate_configured_candidate_position_exit(state, &symbol, &position, observed_at).await;
     let source_updated_at_ms = market["updated_at_ms"].as_u64();
     let freshness_contract_version = market["symbol_freshness"]["contract_version"]
         .as_u64()
@@ -1286,7 +1380,7 @@ async fn evaluate_position_exit(
             }
         }
     }
-    let (strategy_enabled, strategy_no_longer_eligible) = {
+    let (legacy_strategy_enabled, strategy_no_longer_eligible) = {
         let settings = state.settings.lock().await;
         let enabled = position.strategy.as_ref().is_some_and(|name| {
             settings
@@ -1296,6 +1390,8 @@ async fn evaluate_position_exit(
         });
         (enabled, position.strategy.clone())
     };
+    let is_configured_candidate_position = position.candidate_configuration_snapshot.is_some();
+    let strategy_enabled = legacy_strategy_enabled || is_configured_candidate_position;
     let expected_profile_id = position.strategy.as_deref().map(|strategy_name| {
         let parameters = position_strategy_parameters(&position);
         let profile_symbol = position
@@ -1325,7 +1421,9 @@ async fn evaluate_position_exit(
             < (minimum_hold_days * 86_400_000.0) as u64;
     // Strategy workers own entry and exit decisions from their Insights
     // subscriptions. AutoTrader consumes the latest profile-attributed result.
-    let strategy_decision = if !strategy_enabled {
+    let strategy_decision = if configured_candidate_exit.is_some() {
+        StrategyDecision::Exit
+    } else if !strategy_enabled {
         StrategyDecision::Exit
     } else if minimum_hold_active {
         StrategyDecision::Hold
@@ -1489,6 +1587,15 @@ async fn evaluate_position_exit(
     );
     let exit_decision_context = serde_json::json!({
         "strategy_decision": format!("{strategy_decision:?}"),
+        "configured_candidate_exit": configured_candidate_exit.as_ref().map(|decision| serde_json::json!({
+            "identity": decision.identity,
+            "component": decision.component,
+            "rule_index": decision.rule_index,
+            "completed_candle_timestamp_ms": decision.timestamp_ms,
+            "trigger_price": decision.trigger_price,
+            "reason": decision.reason,
+            "configuration_source": "immutable_entry_snapshot",
+        })),
         "exit_parameter_provenance": position.exit_parameter_provenance.as_ref(),
         "selected_take_profit_percent": position.exit_parameter_provenance
             .as_ref()
@@ -1667,7 +1774,12 @@ async fn evaluate_position_exit(
     // Reserve the exit while holding the cycle lock, then release it before
     // protective-stop cancellation and order submission perform network I/O.
     let reservation_prepare_started = Instant::now();
-    let timestamp = next_unique_order_timestamp(state.now_ms());
+    // Protective-stop records use the simulated `now_ms` directly rather than
+    // the global order timestamp allocator. Reserve an order timestamp beyond
+    // that instant, then check the persisted order set while holding its lock
+    // so a stop and an IOC exit cannot share the timestamp used for fill
+    // reconciliation below.
+    let mut timestamp = next_unique_order_timestamp(state.now_ms().saturating_add(1));
     let side = if position.quantity > 0.0 {
         "sell"
     } else {
@@ -1691,6 +1803,13 @@ async fn evaluate_position_exit(
         let order_record_started = Instant::now();
         reset_daily_budget(&mut settings);
         settings.used_notional_today = allocated_notional(&settings);
+        while settings
+            .orders
+            .iter()
+            .any(|order| order.timestamp == timestamp)
+        {
+            timestamp = next_unique_order_timestamp(timestamp.saturating_add(1));
+        }
         settings.orders.push(new_position_exit_order(
             timestamp,
             &symbol,

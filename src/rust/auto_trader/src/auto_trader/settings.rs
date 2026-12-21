@@ -183,6 +183,24 @@ struct Settings {
     /// Explicitly selected concurrent live parameter profiles, keyed by strategy.
     #[serde(default)]
     active_live_strategy_profiles: BTreeMap<String, Vec<strategy::LiveStrategyProfile>>,
+    /// Exact manually approved, immutable QEPR configurations published by
+    /// Learning. Loaded configurations remain disabled and non-orderable until
+    /// a separate per-candidate paper/parity receipt opens their gate.
+    #[serde(default)]
+    approved_candidate_configurations: BTreeMap<String, strategy::ConfiguredCandidate>,
+    /// Durable receipt timestamps for exact loaded candidate identities; kept
+    /// after revocation so publication retries remain idempotent.
+    #[serde(default)]
+    approved_candidate_loaded_at_ms: BTreeMap<String, u64>,
+    /// Candidate-local paper/parity authorization receipts. Absence is closed;
+    /// this is deliberately independent of candidate publication and global
+    /// `enabled` state.
+    #[serde(default)]
+    candidate_paper_parity_gates: BTreeMap<String, CandidatePaperParityGateReceipt>,
+    /// Latest non-order observations, keyed by immutable candidate identity,
+    /// symbol and timeframe so reconnects cannot duplicate a closed candle.
+    #[serde(default)]
+    configured_candidate_observations: BTreeMap<String, ConfiguredCandidateObservation>,
     #[serde(default)]
     learned_scout_parameter_variants: Vec<strategy::ScoutParameterVariant>,
     #[serde(default)]
@@ -253,6 +271,175 @@ struct Settings {
     // Persisted so a service restart cannot replay the same closed-candle signal.
     #[serde(default)]
     daily_strategy_signal_cursors: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CandidatePaperParityGateReceipt {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    enabled: bool,
+    approved_by: String,
+    paper_evidence_id: String,
+    paper_evidence_hash: String,
+    parity_evidence_id: String,
+    parity_evidence_hash: String,
+    enabled_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfiguredCandidateObservation {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    symbol: String,
+    timeframe: String,
+    evaluated_at_ms: u64,
+    signal_close_time_ms: u64,
+    entry_conditions_met: bool,
+    regime_conditions_met: bool,
+    eligible: bool,
+    paper_parity_gate_enabled: bool,
+    source_candle_identity: String,
+}
+
+fn approved_candidate_identity(
+    candidate: &strategy::ConfiguredCandidate,
+) -> Result<strategy::CandidateConfigurationIdentity, String> {
+    let recomputed_hash = candidate
+        .configuration
+        .content_hash()
+        .map_err(|_| "candidate configuration cannot be canonically hashed".to_owned())?;
+    let approval_matches = candidate
+        .approval
+        .as_ref()
+        .is_some_and(|approval| {
+            !approval.approver_id.trim().is_empty()
+                && approval.approved_at_ms > 0
+                && approval.approved_content_hash == recomputed_hash
+        });
+    let activation_matches = candidate
+        .activation
+        .as_ref()
+        .is_some_and(|activation| activation.activated_content_hash == recomputed_hash);
+    if candidate.content_hash != recomputed_hash
+        || candidate.configuration.candidate_id.trim().is_empty()
+        || candidate.configuration.configuration_version == 0
+        || !candidate.enabled
+        || candidate.automatic_promotion
+        || candidate.rollback.is_some()
+        || candidate.validation_state != strategy::ConfigurationValidationState::ExecutionReady
+        || candidate.promotion_state != strategy::PromotionState::Active
+        || !approval_matches
+        || !activation_matches
+    {
+        return Err("candidate must be manually approved and activated for its exact current content hash".into());
+    }
+    Ok(candidate.identity())
+}
+
+fn loaded_candidate_identity(
+    candidate: &strategy::ConfiguredCandidate,
+) -> Result<strategy::CandidateConfigurationIdentity, String> {
+    let recomputed_hash = candidate
+        .configuration
+        .content_hash()
+        .map_err(|_| "candidate configuration cannot be canonically hashed".to_owned())?;
+    let approval_matches = candidate
+        .approval
+        .as_ref()
+        .is_some_and(|approval| {
+            !approval.approver_id.trim().is_empty()
+                && approval.approved_at_ms > 0
+                && approval.approved_content_hash == recomputed_hash
+        });
+    if candidate.content_hash != recomputed_hash
+        || candidate.configuration.candidate_id.trim().is_empty()
+        || candidate.configuration.configuration_version == 0
+        || candidate.enabled
+        || candidate.automatic_promotion
+        || candidate.rollback.is_some()
+        || candidate.activation.is_some()
+        || candidate.validation_state != strategy::ConfigurationValidationState::SchemaValid
+        || candidate.promotion_state != strategy::PromotionState::Approved
+        || !approval_matches
+    {
+        return Err("candidate must be an exact manually approved, loaded, disabled configuration".into());
+    }
+    Ok(candidate.identity())
+}
+
+fn candidate_configuration_registry_key(
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> String {
+    format!(
+        "{}:{}:{}",
+        identity.candidate_id, identity.configuration_version, identity.content_hash
+    )
+}
+
+fn resolve_approved_candidate_configuration<'a>(
+    settings: &'a Settings,
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> Option<&'a strategy::ConfiguredCandidate> {
+    let candidate = settings
+        .approved_candidate_configurations
+        .get(&candidate_configuration_registry_key(identity))?;
+    (approved_candidate_identity(candidate).ok().as_ref() == Some(identity)).then_some(candidate)
+}
+
+fn resolve_loaded_candidate_configuration<'a>(
+    settings: &'a Settings,
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> Option<&'a strategy::ConfiguredCandidate> {
+    let candidate = settings
+        .approved_candidate_configurations
+        .get(&candidate_configuration_registry_key(identity))?;
+    (loaded_candidate_identity(candidate).ok().as_ref() == Some(identity)).then_some(candidate)
+}
+
+fn candidate_paper_parity_gate_enabled(
+    settings: &Settings,
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> bool {
+    let key = candidate_configuration_registry_key(identity);
+    let Some(receipt) = settings.candidate_paper_parity_gates.get(&key) else {
+        return false;
+    };
+    receipt.candidate_configuration_identity == *identity
+        && receipt.enabled
+        && !receipt.approved_by.trim().is_empty()
+        && !receipt.paper_evidence_id.trim().is_empty()
+        && !receipt.parity_evidence_id.trim().is_empty()
+        && receipt.enabled_at_ms > 0
+        && valid_evidence_hash(&receipt.paper_evidence_hash)
+        && valid_evidence_hash(&receipt.parity_evidence_hash)
+        && settings
+            .approved_candidate_configurations
+            .get(&key)
+            .is_some_and(|candidate| {
+                loaded_candidate_identity(candidate).as_ref() == Ok(identity)
+                    || approved_candidate_identity(candidate).as_ref() == Ok(identity)
+            })
+}
+
+fn valid_evidence_hash(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn configured_candidate_observation_key(
+    identity: &strategy::CandidateConfigurationIdentity,
+    symbol: &str,
+    timeframe: &str,
+) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        identity.candidate_id,
+        identity.configuration_version,
+        identity.content_hash,
+        symbol,
+        timeframe
+    )
 }
 
 impl Settings {
@@ -923,6 +1110,10 @@ impl Default for Settings {
             test_only_synthetic_walk_forward_token: None,
             learned_context_thresholds: BTreeMap::new(),
             active_live_strategy_profiles: BTreeMap::new(),
+            approved_candidate_configurations: BTreeMap::new(),
+            approved_candidate_loaded_at_ms: BTreeMap::new(),
+            candidate_paper_parity_gates: BTreeMap::new(),
+            configured_candidate_observations: BTreeMap::new(),
             learned_scout_parameter_variants: Vec::new(),
             learned_strategy_size_multipliers: BTreeMap::new(),
             paper_learning_exploration_until_ms: 0,

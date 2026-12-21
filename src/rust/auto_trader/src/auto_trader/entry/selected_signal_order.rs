@@ -1546,7 +1546,14 @@ fn scout_pair_position_blocker(
     signal: &Signal,
     assignment: &ScoutExecutionAssignment,
 ) -> Option<String> {
-    let own_key = strategy_position_key(&assignment.strategy, Some(assignment));
+    let candidate_key = candidate_attributed_strategy_key(
+        &assignment.strategy,
+        candidate_configuration_identity_for_signal(signal)
+            .ok()
+            .flatten()
+            .as_ref(),
+    );
+    let own_key = strategy_position_key(&candidate_key, Some(assignment));
     for position in settings
         .strategy_positions
         .get(&assignment.symbol)
@@ -1736,6 +1743,41 @@ async fn snapshot_signal_settings(
     })
 }
 
+fn candidate_risk_notional_ceiling_usd(
+    risk: &strategy::CandidateRiskSettings,
+    daily_notional_limit_usd: f64,
+    effective_stop_loss_percent: f64,
+) -> Option<f64> {
+    if risk.is_unset() {
+        return (daily_notional_limit_usd.is_finite() && daily_notional_limit_usd > 0.0)
+            .then_some(daily_notional_limit_usd);
+    }
+    if !risk.allocation_fraction.is_finite()
+        || !(0.0..=1.0).contains(&risk.allocation_fraction)
+        || risk.allocation_fraction <= 0.0
+        || !risk.maximum_position_notional_usd.is_finite()
+        || risk.maximum_position_notional_usd <= 0.0
+        || !risk.maximum_stop_risk_usd.is_finite()
+        || risk.maximum_stop_risk_usd <= 0.0
+        || !daily_notional_limit_usd.is_finite()
+        || daily_notional_limit_usd <= 0.0
+        || !effective_stop_loss_percent.is_finite()
+        || effective_stop_loss_percent <= 0.0
+    {
+        return None;
+    }
+    // The daily notional limit is the only trusted USD allocation basis in the
+    // current AutoTrader reservation contract; use it conservatively without
+    // mutating it or consulting synthetic/account-default equity.
+    let allocation_cap = daily_notional_limit_usd * risk.allocation_fraction;
+    let stop_risk_cap = risk.maximum_stop_risk_usd * 100.0 / effective_stop_loss_percent;
+    let ceiling = risk
+        .maximum_position_notional_usd
+        .min(allocation_cap)
+        .min(stop_risk_cap);
+    (ceiling.is_finite() && ceiling > 0.0).then_some(ceiling)
+}
+
 async fn submit_selected_signal(
     request: SelectedSignalOrderRequest<'_>,
 ) -> Result<CycleResult, (StatusCode, String)> {
@@ -1746,6 +1788,35 @@ async fn submit_selected_signal_attempt(
     request: SelectedSignalOrderRequest<'_>,
     retry_once_on_stale_decision: bool,
 ) -> Result<CycleResult, (StatusCode, String)> {
+    let candidate_identity = match candidate_configuration_identity_for_signal(request.signal) {
+        Ok(identity) => identity,
+        Err(()) => {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "Candidate configuration identity is invalid",
+            ));
+        }
+    };
+    let candidate_configuration = if let Some(identity) = candidate_identity.as_ref() {
+        let settings = request.state.settings.lock().await;
+        let Some(candidate) = resolve_loaded_candidate_configuration(&settings, identity)
+            .or_else(|| resolve_approved_candidate_configuration(&settings, identity))
+        else {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "Candidate configuration identity is not registered as the exact loaded hash",
+            ));
+        };
+        if !candidate_paper_parity_gate_enabled(&settings, identity) {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "Candidate paper/parity gate is not enabled for this exact configuration identity",
+            ));
+        }
+        Some(candidate.configuration.clone())
+    } else {
+        None
+    };
     if is_stablecoin_pair(&request.signal.symbol) {
         return Ok(skipped_for_signal(
             request.signal,
@@ -1772,7 +1843,11 @@ async fn submit_selected_signal_attempt(
         market_cache_lookup_ms,
         market_http_fetch_ms,
     } = request;
-    let epoch_started_at_ms = state.settings.lock().await.paper_account_epoch_started_at_ms;
+    let epoch_started_at_ms = state
+        .settings
+        .lock()
+        .await
+        .paper_account_epoch_started_at_ms;
     if signal_predates_paper_account_epoch(signal.timestamp, epoch_started_at_ms) {
         return Ok(skipped_for_signal(
             signal,
@@ -1799,6 +1874,8 @@ async fn submit_selected_signal_attempt(
     let decision_settings_revision = decision.settings_revision();
     let signal_key = signal.symbol.clone();
     let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
+    let candidate_position_strategy_key =
+        candidate_attributed_strategy_key(strategy_key, candidate_identity.as_ref());
     // The paired baseline and close-confirmation candidate use the existing
     // bounded IOC path. A first-reclaim retest candidate uses the existing
     // post-only lifecycle so fills, misses and cancellations are measured from
@@ -1948,7 +2025,15 @@ async fn submit_selected_signal_attempt(
             signal,
             signal.strategy.as_deref().and_then(Strategy::from_name),
         );
-    if !exploratory {
+    // A configured candidate enters this path only after the exact manually
+    // approved identity and paper/parity gate passed signal generation; final
+    // reservation rechecks both. Its evidence contract is the configured
+    // lifecycle receipt, not a legacy Scout walk-forward certificate.
+    let hash_bound_configured_candidate = candidate_configuration_identity_for_signal(signal)
+        .ok()
+        .flatten()
+        .is_some();
+    if !exploratory && !hash_bound_configured_candidate {
         if let Some(reason) =
             strict_net_edge_blocker(strategy_edge, contextual_net_edge, reducing_rebalance)
         {
@@ -2147,6 +2232,17 @@ async fn submit_selected_signal_attempt(
     let (quantity, lifecycle_identity, persisted_request) = {
         let reservation_lock_started = Instant::now();
         let mut settings = state.settings.lock().await;
+        if let Some(identity) = candidate_identity.as_ref() {
+            if (resolve_loaded_candidate_configuration(&settings, identity).is_none()
+                && resolve_approved_candidate_configuration(&settings, identity).is_none())
+                || !candidate_paper_parity_gate_enabled(&settings, identity)
+            {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Candidate identity was revoked or its paper/parity gate closed before reservation",
+                ));
+            }
+        }
         stage_timings_ms.insert(
             "reservation_lock_wait".to_owned(),
             reservation_lock_started.elapsed().as_secs_f64() * 1_000.0,
@@ -2266,23 +2362,40 @@ async fn submit_selected_signal_attempt(
         // Cap gross open and pending exposure for this symbol across all strategies.
         let symbol_remaining_budget =
             settings.max_order_notional - allocated_notional_for_symbol(&settings, &signal.symbol);
-        let strategy_remaining_budget = Strategy::from_name(strategy_key)
-            .map(|kind| {
-                if kind.is_dated_carry() {
-                    f64::INFINITY
-                } else {
-                    signal_candidate_budget(
-                        request.state,
-                        &settings,
-                        dashboard,
-                        kind,
-                        signal,
-                        request.exploratory,
-                        now_ms,
-                    ) - allocated_notional_for_candidate(&settings, strategy_key, &signal.symbol)
-                }
-            })
-            .unwrap_or(f64::INFINITY);
+        let configured_allocation_key = configured_candidate_allocation_key(signal);
+        let strategy_remaining_budget = if let Some(key) = configured_allocation_key.as_ref() {
+            signal_candidate_budget(
+                request.state,
+                &settings,
+                dashboard,
+                None,
+                signal,
+                request.exploratory,
+                now_ms,
+            ) - allocated_notional_for_candidate(&settings, &key.0, &signal.symbol)
+        } else {
+            Strategy::from_name(strategy_key)
+                .map(|kind| {
+                    if kind.is_dated_carry() {
+                        f64::INFINITY
+                    } else {
+                        signal_candidate_budget(
+                            request.state,
+                            &settings,
+                            dashboard,
+                            Some(kind),
+                            signal,
+                            request.exploratory,
+                            now_ms,
+                        ) - allocated_notional_for_candidate(
+                            &settings,
+                            strategy_key,
+                            &signal.symbol,
+                        )
+                    }
+                })
+                .unwrap_or(f64::INFINITY)
+        };
         let remaining_budget = if reducing_rebalance {
             f64::INFINITY
         } else {
@@ -2310,6 +2423,19 @@ async fn submit_selected_signal_attempt(
                     * mid
                     * quote_rate,
             );
+        }
+        if let Some(configuration) = candidate_configuration.as_ref() {
+            let Some(candidate_ceiling) = candidate_risk_notional_ceiling_usd(
+                &configuration.risk,
+                settings.daily_notional_limit,
+                effective_stop_loss_percent,
+            ) else {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Candidate risk snapshot is invalid or exceeds supported allocation bounds",
+                ));
+            };
+            notional = notional.min(candidate_ceiling);
         }
         if notional < minimum_book_order {
             return Ok(skipped_for_signal(
@@ -2385,7 +2511,10 @@ async fn submit_selected_signal_attempt(
             .strategy_positions
             .get(&signal.symbol)
             .and_then(|lots| {
-                let key = strategy_position_key(strategy_key, scout_assignment.as_ref());
+                let key = strategy_position_key(
+                    &candidate_position_strategy_key,
+                    scout_assignment.as_ref(),
+                );
                 lots.get(&key)
             })
             .and_then(|position| position.trade_id.as_deref())
@@ -2431,6 +2560,17 @@ async fn submit_selected_signal_attempt(
             false,
             Some(&lifecycle_identity),
         );
+        if let Some(identity) = candidate_identity.as_ref() {
+            request_body["lifecycle"]["candidate_configuration_identity"] =
+                serde_json::to_value(identity).expect("candidate identity is serializable");
+            if let Some(configuration) = candidate_configuration.as_ref() {
+                request_body["lifecycle"]["candidate_configuration_snapshot"] = serde_json::json!({
+                    "identity": identity,
+                    "captured_at_ms": now_ms,
+                    "configuration": configuration,
+                });
+            }
+        }
         // Carry exact Scout assignment identity onto PM's durable fill rows.
         // The PM ledger keeps legacy/unassigned fills unattributed and rejects
         // incomplete lineage from action-scoped evidence.
@@ -2815,13 +2955,55 @@ async fn submit_selected_signal_attempt(
 
 #[cfg(test)]
 mod paper_account_epoch_signal_tests {
-    use super::signal_predates_paper_account_epoch;
+    use super::{
+        Signal, candidate_configuration_identity_for_signal, signal_predates_paper_account_epoch,
+    };
 
     #[test]
     fn old_epoch_signals_are_rejected_but_new_epoch_signals_are_eligible() {
         let epoch_started_at_ms = 10_000;
-        assert!(signal_predates_paper_account_epoch(1_000, epoch_started_at_ms));
-        assert!(!signal_predates_paper_account_epoch(10_001, epoch_started_at_ms));
+        assert!(signal_predates_paper_account_epoch(
+            1_000,
+            epoch_started_at_ms
+        ));
+        assert!(!signal_predates_paper_account_epoch(
+            10_001,
+            epoch_started_at_ms
+        ));
+    }
+
+    #[test]
+    fn candidate_identity_is_optional_for_legacy_signals_and_validated_when_present() {
+        let mut signal = Signal::default();
+        assert_eq!(
+            candidate_configuration_identity_for_signal(&signal),
+            Ok(None)
+        );
+
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: "QEPR00270".into(),
+            configuration_version: 3,
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+        };
+        signal.strategy_decision = Some(serde_json::json!({
+            "candidate_configuration_identity": identity,
+        }));
+        assert_eq!(
+            candidate_configuration_identity_for_signal(&signal),
+            Ok(Some(identity))
+        );
+
+        signal.strategy_decision = Some(serde_json::json!({
+            "candidate_configuration_identity": {
+                "candidateId":"QEPR00270",
+                "configurationVersion":0,
+                "contentHash":"sha256:bad"
+            }
+        }));
+        assert_eq!(
+            candidate_configuration_identity_for_signal(&signal),
+            Err(())
+        );
     }
 }
 
@@ -3038,9 +3220,8 @@ mod selected_signal_order_fee_tests {
             std::process::id(),
             current_time_ms(),
         ));
-        let mut state = crate::auto_trader::strategy_cleanup_integration_tests::test_state(
-            Settings::default(),
-        );
+        let mut state =
+            crate::auto_trader::strategy_cleanup_integration_tests::test_state(Settings::default());
         state.settings_path = path.clone();
         let mut assignment = source_backed_scout_assignment();
         assignment.request_id = "learning-off-assignment".into();
@@ -3049,13 +3230,20 @@ mod selected_signal_order_fee_tests {
             .expect("disabled Scout assignment is a durable no-order receipt");
         assert_eq!(receipt.disposition, "no_order");
         assert_eq!(receipt.reserved_notional_usd, 0.0);
-        assert!(receipt.reason.as_deref().unwrap_or_default().contains("disabled"));
+        assert!(
+            receipt
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disabled")
+        );
         let persisted = read_settings_database(&path).unwrap().unwrap();
         assert_eq!(persisted.scout_execution_assignments.len(), 1);
         assert!(
-            !persisted.execution_feedback_outbox.iter().any(|event| {
-                event.event_id == "scout-arm-no-order:v1:learning-off-assignment"
-            }),
+            !persisted
+                .execution_feedback_outbox
+                .iter()
+                .any(|event| { event.event_id == "scout-arm-no-order:v1:learning-off-assignment" }),
             "normal paired-arm assignment receipts do not synthesize abstention feedback"
         );
         assert_eq!(
@@ -4504,5 +4692,53 @@ mod selected_signal_order_fee_tests {
             current_settings.entry_decision_revision(),
             current_settings.entry_decision_revision()
         ));
+    }
+}
+
+#[cfg(test)]
+mod candidate_risk_ceiling_tests {
+    use super::candidate_risk_notional_ceiling_usd;
+
+    #[test]
+    fn candidate_risk_limits_combine_allocation_notional_and_stop_caps() {
+        let risk = strategy::CandidateRiskSettings {
+            allocation_fraction: 0.25,
+            maximum_position_notional_usd: 900.0,
+            maximum_stop_risk_usd: 4.0,
+        };
+        // 25% of the existing $1,000 daily budget is $250; the 2% stop
+        // permits $200; the configured position maximum is $900.
+        assert_eq!(
+            candidate_risk_notional_ceiling_usd(&risk, 1_000.0, 2.0),
+            Some(200.0)
+        );
+    }
+
+    #[test]
+    fn unset_candidate_caps_defer_to_existing_shared_and_platform_limits() {
+        let risk = strategy::CandidateRiskSettings::default();
+        assert_eq!(
+            candidate_risk_notional_ceiling_usd(&risk, 1_000.0, 2.0),
+            Some(1_000.0)
+        );
+        assert_eq!(candidate_risk_notional_ceiling_usd(&risk, 0.0, 2.0), None);
+    }
+
+    #[test]
+    fn candidate_risk_ceiling_fails_closed_on_invalid_fraction_or_stop() {
+        let mut risk = strategy::CandidateRiskSettings {
+            allocation_fraction: 1.01,
+            maximum_position_notional_usd: 900.0,
+            maximum_stop_risk_usd: 4.0,
+        };
+        assert_eq!(
+            candidate_risk_notional_ceiling_usd(&risk, 1_000.0, 2.0),
+            None
+        );
+        risk.allocation_fraction = 0.5;
+        assert_eq!(
+            candidate_risk_notional_ceiling_usd(&risk, 1_000.0, 0.0),
+            None
+        );
     }
 }

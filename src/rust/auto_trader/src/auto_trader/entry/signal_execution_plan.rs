@@ -1068,7 +1068,7 @@ fn signal_candidate_budget(
     state: &AutoTraderState,
     settings: &impl EntryDecisionSettings,
     dashboard: &Dashboard,
-    strategy: Strategy,
+    strategy: Option<Strategy>,
     signal: &Signal,
     exploratory_authorized: bool,
     now_ms: u64,
@@ -1085,14 +1085,50 @@ fn signal_candidate_budget(
         snapshot.pool_limit = settings.daily_notional_limit;
         snapshot.candidates = candidates.clone();
     }
-    candidates
-        .get(&(
-            strategy.as_str().to_owned(),
-            signal.symbol.clone(),
-            allocation_horizon(strategy).to_owned(),
-        ))
+    let key = configured_candidate_allocation_key(signal).or_else(|| {
+        strategy.map(|strategy| {
+            (
+                strategy.as_str().to_owned(),
+                signal.symbol.clone(),
+                allocation_horizon(strategy).to_owned(),
+            )
+        })
+    });
+    key.and_then(|key| candidates.get(&key))
         .map(|snapshot| snapshot.effective_allocation)
         .unwrap_or(0.0)
+}
+
+/// QEPR candidates reuse the existing shared allocator only when AutoTrader's
+/// current selection explicitly authorizes exploration. Their immutable
+/// identity keeps candidates on the same symbol/timeframe from borrowing one
+/// another's allocation. A missing/malformed identity has no adapter key and
+/// therefore receives no candidate allocation.
+fn configured_candidate_allocation_key(signal: &Signal) -> Option<(String, String, String)> {
+    if signal.strategy.as_deref() != Some("qepr_candidate") {
+        return None;
+    }
+    let identity = candidate_configuration_identity_for_signal(signal)
+        .ok()
+        .flatten()?;
+    let timeframe = signal
+        .strategy_decision
+        .as_ref()?
+        .get("configured_candidate_evaluation")?
+        .get("timeframe")?
+        .as_str()?
+        .trim();
+    if timeframe.is_empty() {
+        return None;
+    }
+    Some((
+        format!(
+            "qepr_candidate::qepr:{}:v{}:{}",
+            identity.candidate_id, identity.configuration_version, identity.content_hash
+        ),
+        signal.symbol.clone(),
+        timeframe.to_ascii_lowercase(),
+    ))
 }
 
 fn allocation_equity_series(
@@ -1227,34 +1263,48 @@ fn shared_candidate_allocations(
             && signal.timestamp <= now_ms
             && now_ms - signal.timestamp <= signal_max_age_seconds(signal) * 1_000
     }) {
-        let Some(kind) = signal
+        let configured_key = configured_candidate_allocation_key(signal);
+        let kind = signal
             .strategy
             .as_deref()
             .and_then(Strategy::from_name)
-            .filter(|kind| enabled.contains(kind))
-        else {
+            .filter(|kind| enabled.contains(kind));
+        if kind.is_none() && configured_key.is_none() {
             continue;
-        };
-        let key = (
-            kind.as_str().to_owned(),
-            signal.symbol.clone(),
-            allocation_horizon(kind).to_owned(),
-        );
-        let edge = validated_strategy_entry_edge_at(signal, kind, now_ms)
-            .ok()
+        }
+        let key = configured_key.unwrap_or_else(|| {
+            let kind = kind.expect("legacy allocation key has a Strategy");
+            (
+                kind.as_str().to_owned(),
+                signal.symbol.clone(),
+                allocation_horizon(kind).to_owned(),
+            )
+        });
+        let edge = kind
+            .and_then(|kind| validated_strategy_entry_edge_at(signal, kind, now_ms).ok())
             .filter(|edge| edge.is_finite() && *edge > 0.0);
         let selected_exploratory = selected_candidate.is_some_and(|(selected, allowed)| {
-            allowed && selected.symbol == signal.symbol && selected.strategy == signal.strategy
+            allowed
+                && selected.symbol == signal.symbol
+                && selected.strategy == signal.strategy
+                && (configured_candidate_allocation_key(selected).is_none()
+                    || configured_candidate_allocation_key(selected)
+                        == configured_candidate_allocation_key(signal))
         });
         let selected_current = selected_candidate.is_some_and(|(selected, _)| {
-            selected.symbol == signal.symbol && selected.strategy == signal.strategy
+            selected.symbol == signal.symbol
+                && selected.strategy == signal.strategy
+                && (configured_candidate_allocation_key(selected).is_none()
+                    || configured_candidate_allocation_key(selected)
+                        == configured_candidate_allocation_key(signal))
         });
         let entry_gate_mode = signal
             .entry_gate
             .as_ref()
             .and_then(|gate| gate.get("selection_mode"))
             .and_then(serde_json::Value::as_str);
-        let strict_eligible = edge.is_some()
+        let strict_eligible = kind.is_some()
+            && edge.is_some()
             && ((selected_current && !selected_exploratory) || entry_gate_mode == Some("strict"));
         let exploratory_eligible =
             !strict_eligible && (selected_exploratory || entry_gate_mode == Some("exploratory"));
@@ -1263,6 +1313,7 @@ fn shared_candidate_allocations(
         }
         let setup_confidence = directional_budget_confidence(signal);
         let weight = if strict_eligible {
+            let kind = kind.expect("strict candidate requires a registered Strategy");
             let learning = if kind.is_live_insight() {
                 intraday_strategy_size_multiplier(&settings, kind, now_ms)
             } else {
@@ -3291,26 +3342,42 @@ async fn prepare_signal_execution_plan(
     let strategy_remaining_budget = if rebalance_delta.is_some() {
         f64::INFINITY
     } else {
-        signal
-            .strategy
-            .as_deref()
-            .and_then(Strategy::from_name)
-            .map(|kind| {
-                if kind.is_dated_carry() {
-                    f64::INFINITY
-                } else {
-                    signal_candidate_budget(
-                        state,
-                        &settings,
-                        dashboard,
-                        kind,
-                        &signal,
-                        exploratory,
-                        now_ms,
-                    ) - allocated_notional_for_candidate(&settings, kind.as_str(), &signal.symbol)
-                }
-            })
-            .unwrap_or(f64::INFINITY)
+        if let Some(key) = configured_candidate_allocation_key(&signal) {
+            signal_candidate_budget(
+                state,
+                &settings,
+                dashboard,
+                None,
+                &signal,
+                exploratory,
+                now_ms,
+            ) - allocated_notional_for_candidate(&settings, &key.0, &signal.symbol)
+        } else {
+            signal
+                .strategy
+                .as_deref()
+                .and_then(Strategy::from_name)
+                .map(|kind| {
+                    if kind.is_dated_carry() {
+                        f64::INFINITY
+                    } else {
+                        signal_candidate_budget(
+                            state,
+                            &settings,
+                            dashboard,
+                            Some(kind),
+                            &signal,
+                            exploratory,
+                            now_ms,
+                        ) - allocated_notional_for_candidate(
+                            &settings,
+                            kind.as_str(),
+                            &signal.symbol,
+                        )
+                    }
+                })
+                .unwrap_or(f64::INFINITY)
+        }
     };
     let remaining_budget = if rebalance_delta.is_some() && signal.direction == "bearish" {
         f64::INFINITY
@@ -4271,6 +4338,60 @@ mod signal_execution_budget_tests {
             .expect("the selected signal receives bounded exploratory allocation");
         assert_eq!(allocation.state, "exploratory");
         assert_eq!(allocation.effective_allocation, 2.0);
+    }
+
+    #[test]
+    fn configured_candidate_identity_uses_only_the_existing_exploration_pool() {
+        let now_ms = 2_000_000_000_000;
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: "DAY001".into(),
+            configuration_version: 3,
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+        };
+        let mut candidate = Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            score: 1.0,
+            timestamp: now_ms,
+            stale: false,
+            strategy_candidate: true,
+            strategy: Some("qepr_candidate".into()),
+            strategy_decision: Some(serde_json::json!({
+                "candidate_configuration_identity": identity,
+                "configured_candidate_evaluation": {"timeframe":"1d"}
+            })),
+            ..Signal::default()
+        };
+        let mut settings = Settings::default();
+        settings.daily_notional_limit = 500.0;
+        settings.exploration_percent = 10.0;
+        let dashboard = dashboard(vec![candidate.clone()]);
+
+        // A configured candidate does not become strict merely because it has
+        // an approved config identity. Only the existing selector's explicit
+        // exploratory authorization routes it into the bounded exploration
+        // pool; otherwise there is no candidate allocation.
+        assert!(
+            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, false)),)
+                .is_empty()
+        );
+        let allocations =
+            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, true)));
+        let key = configured_candidate_allocation_key(&candidate).unwrap();
+        let allocation = allocations
+            .get(&key)
+            .expect("QEPR identity has a candidate-isolated exploration allocation");
+        assert_eq!(allocation.state, "exploratory");
+        assert!(allocation.effective_allocation > 0.0);
+        assert!(allocation.effective_allocation <= 50.0);
+
+        candidate.strategy_decision.as_mut().unwrap()["candidate_configuration_identity"] = serde_json::json!({
+        "candidateId":"DAY009",
+        "configurationVersion":3,
+        "contentHash":format!("sha256:{}", "b".repeat(64))
+        });
+        assert_ne!(configured_candidate_allocation_key(&candidate), Some(key));
     }
 
     fn context_return_key(signal: &Signal) -> String {
@@ -5861,7 +5982,7 @@ mod signal_execution_budget_tests {
                     risk_appetite: 1.0,
                     open_positions: &positions,
                     max_entries_per_auto_position: 3,
-            allow_exploratory: true,
+                    allow_exploratory: true,
                 })
                 .unwrap_or_else(|_| {
                     panic!(

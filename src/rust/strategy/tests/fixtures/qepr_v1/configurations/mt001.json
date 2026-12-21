@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "MT001",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "LINKUSDT"
+    ],
+    "signalTimeframe": "4h",
+    "direction": "long",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 201
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "momentum",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 20
+              },
+              "threshold_bps": {
+                "type": "number",
+                "value": 0.0
+              }
+            },
+            "direction": "long"
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "momentum",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 1
+              },
+              "threshold_bps": {
+                "type": "number",
+                "value": 0.0
+              }
+            },
+            "direction": "long"
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "one_bar_return_acceleration",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {},
+            "direction": "long"
+          }
+        }
+      ]
+    }
+  },
+  "regime": {
+    "operator": "component",
+    "conditions": {
+      "component": "asset_trend",
+      "version": 1,
+      "predicate": "sideways",
+      "parameters": {
+        "lookback": {
+          "type": "integer",
+          "value": 200
+        },
+        "threshold_bps": {
+          "type": "number",
+          "value": 100.0
+        }
+      }
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "fixed_holding_period",
+        "parameters": {
+          "bars": {
+            "type": "integer",
+            "value": 16
+          }
+        }
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "MT001 frozen source definition: LINKUSDT 4h long live_momentum_proxy, requiring 20-bar momentum, one-bar acceleration and one-bar return all positive; sideways is close/SMA200 within +/-1%; fixed 16-bar next-open research horizon. Research rule configuration only; execution contracts remain incomplete.",
+    "artifactHashes": {
+      "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+      "LINKUSDT-candles_15m.csv": "90145f79b152b8d666211e706ccc69d59b40850c903df0c9759d9fc98b0642cf",
+      "selected_portfolio.csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33",
+      "reference_trades.csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+    }
+  }
+}

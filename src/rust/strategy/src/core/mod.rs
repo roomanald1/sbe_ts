@@ -2,6 +2,7 @@
 //!
 //! This module preserves the public API formerly provided by the strategy_core crate.
 
+pub mod configuration;
 pub mod context;
 pub mod contracts;
 pub mod dated_carry;
@@ -9,6 +10,16 @@ pub mod execution;
 pub mod feedback;
 pub mod profiles;
 
+pub use configuration::{
+    CandidateConfigurationIdentity, CandidateRiskSettings, CandidateSource, ComponentConfiguration,
+    ComponentParameter, ComponentPredicate, ConditionExpression, ConfigurationActivation,
+    ConfigurationApproval, ConfigurationHardLimits, ConfigurationReference, ConfigurationRollback,
+    ConfigurationValidationContext, ConfigurationValidationIssue, ConfigurationValidationMode,
+    ConfigurationValidationState, ConfiguredCandidate, ExitComponent, ExitPolicy, ExitRule,
+    MarketDefinition, PromotionState, ResearchProvenance, STRATEGY_CONFIGURATION_SCHEMA_VERSION,
+    SignalTiming, SimultaneousExitResolution, StrategyComponent, StrategyConfiguration,
+    TradeDirection, validate_candidate, validate_unique_candidate_versions,
+};
 pub use context::{
     ContextLearningStat, ContextThresholdInput, ContextThresholdRequest, ContextThresholdResponse,
     ContextThresholds,

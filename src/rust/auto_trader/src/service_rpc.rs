@@ -3,10 +3,11 @@
 //! operational tooling.
 
 use anyhow::Context;
-use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
+use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex as StdMutex, OnceLock},
@@ -27,6 +28,308 @@ pub struct RpcResponse {
     pub body: Value,
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FeedCandleEnvelope {
+    schema_version: u16,
+    source: String,
+    interval: String,
+    fetched_at_ms: u64,
+    source_epoch: String,
+    candles: BTreeMap<String, Vec<FeedCandle>>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct FeedCandle {
+    source_record_id: String,
+    #[serde(default)]
+    revision_of: Option<String>,
+    open_time_ms: u64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    base_volume: f64,
+    quote_volume: f64,
+    close_time_ms: u64,
+    trade_count: u64,
+    taker_buy_base_volume: f64,
+    taker_buy_quote_volume: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfiguredCandleSeries {
+    pub symbol: String,
+    pub timeframe: String,
+    pub candles: Vec<strategy::ConfiguredCandle>,
+    pub source_record_ids: Vec<String>,
+    pub revision_of: Vec<Option<String>>,
+    pub source_epoch: String,
+}
+
+const CANDIDATE_CANDLE_MAX_STALENESS_MS: u64 = 301_000;
+const CANDIDATE_CANDLE_MAX_LIMIT: usize = 1_000;
+const CANDIDATE_CANDLE_MAX_RANGE_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+
+pub async fn configured_candidate_candle_series(
+    symbols: &[String],
+    timeframe: &str,
+    limit: usize,
+    now_ms: u64,
+) -> anyhow::Result<Vec<ConfiguredCandleSeries>> {
+    anyhow::ensure!(
+        !symbols.is_empty(),
+        "at least one candidate symbol is required"
+    );
+    anyhow::ensure!(
+        (1..=CANDIDATE_CANDLE_MAX_LIMIT).contains(&limit),
+        "candidate candle limit is outside the FeedHandlers contract"
+    );
+    let interval_ms = configured_interval_ms(timeframe)?;
+    let anchor_ms = configured_interval_open_at_or_before(now_ms, timeframe, interval_ms);
+    let latest_closed_open_ms = anchor_ms.saturating_sub(interval_ms);
+    let range_limit = (CANDIDATE_CANDLE_MAX_RANGE_MS / interval_ms).max(1) as usize;
+    let limit = limit.min(range_limit);
+    let start_time_ms = latest_closed_open_ms
+        .saturating_sub((limit.saturating_sub(1) as u64).saturating_mul(interval_ms));
+    let canonical_to_feed = symbols
+        .iter()
+        .map(|symbol| {
+            anyhow::ensure!(
+                strategy::is_autotrader_symbol_allowed(symbol),
+                "candidate candle symbol is not allowed: {symbol}"
+            );
+            Ok((symbol.clone(), symbol.replace('-', "")))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let feed_symbols = canonical_to_feed
+        .iter()
+        .map(|(_, symbol)| symbol.clone())
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        feed_symbols.iter().collect::<BTreeSet<_>>().len() == feed_symbols.len(),
+        "candidate symbols collide after FeedHandlers symbol normalization"
+    );
+    let endpoint = std::env::var("FEED_HANDLERS_RSOCKET_URL")
+        .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
+    static REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let request = strategy::ScoutCoordinatorRouteCommand {
+        request_id: format!(
+            "autotrader-candidate-candles-{}",
+            REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
+        strategy: None,
+        method: strategy::ScoutWorkerHttpMethod::Post,
+        path: "/internal/market/candles".into(),
+        payload: serde_json::json!({
+            "symbols": feed_symbols,
+            "interval": timeframe,
+            "limit": limit,
+            "start_time_ms": start_time_ms,
+            "end_time_ms": latest_closed_open_ms
+        }),
+    };
+    let response = strategy::request_scout_service_route_with_timeouts(
+        &endpoint,
+        &request,
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    anyhow::ensure!(
+        response.status == 200,
+        "FeedHandlers candle route returned status {}",
+        response.status
+    );
+    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)?;
+    validate_configured_candle_envelope(
+        envelope,
+        &canonical_to_feed,
+        timeframe,
+        interval_ms,
+        now_ms,
+    )
+}
+
+fn validate_configured_candle_envelope(
+    envelope: FeedCandleEnvelope,
+    canonical_to_feed: &[(String, String)],
+    timeframe: &str,
+    interval_ms: u64,
+    now_ms: u64,
+) -> anyhow::Result<Vec<ConfiguredCandleSeries>> {
+    anyhow::ensure!(
+        envelope.schema_version == 1,
+        "unsupported FeedHandlers candle schema"
+    );
+    anyhow::ensure!(
+        envelope.source == "binance_spot_rest",
+        "unexpected FeedHandlers candle source"
+    );
+    anyhow::ensure!(
+        envelope.interval == timeframe,
+        "FeedHandlers returned a different interval"
+    );
+    anyhow::ensure!(
+        !envelope.source_epoch.trim().is_empty(),
+        "FeedHandlers source epoch is missing"
+    );
+    anyhow::ensure!(
+        envelope.fetched_at_ms <= now_ms
+            && now_ms.saturating_sub(envelope.fetched_at_ms) <= CANDIDATE_CANDLE_MAX_STALENESS_MS,
+        "FeedHandlers candle response is stale or future-dated"
+    );
+
+    let mut result = Vec::with_capacity(canonical_to_feed.len());
+    let mut response_identities = BTreeMap::<String, (String, FeedCandle)>::new();
+    for (canonical_symbol, feed_symbol) in canonical_to_feed {
+        let rows = envelope.candles.get(feed_symbol).ok_or_else(|| {
+            anyhow::anyhow!("FeedHandlers omitted requested candle series for {feed_symbol}")
+        })?;
+        let mut source_record_ids = Vec::with_capacity(rows.len());
+        let mut revisions = Vec::with_capacity(rows.len());
+        let mut candles = Vec::with_capacity(rows.len());
+        let mut previous_open_time_ms = None;
+        for row in rows {
+            let _reported_trade_count = row.trade_count;
+            anyhow::ensure!(
+                !row.source_record_id.trim().is_empty(),
+                "FeedHandlers candle identity is missing"
+            );
+            let source_identity = format!("{}:{}", envelope.source_epoch, row.source_record_id);
+            if let Some((previous_symbol, previous_row)) = response_identities.get(&source_identity)
+            {
+                anyhow::ensure!(
+                    previous_symbol == canonical_symbol && previous_row == row,
+                    "source candle identity was reused for different data"
+                );
+                continue;
+            }
+            anyhow::ensure!(
+                row.close_time_ms < envelope.fetched_at_ms,
+                "FeedHandlers included an incomplete candle"
+            );
+            anyhow::ensure!(
+                row.close_time_ms
+                    == row
+                        .open_time_ms
+                        .saturating_add(interval_ms)
+                        .saturating_sub(1),
+                "FeedHandlers candle close does not match requested interval"
+            );
+            anyhow::ensure!(
+                [row.open, row.high, row.low, row.close]
+                    .iter()
+                    .all(|price| price.is_finite() && *price > 0.0)
+                    && row.high >= row.open.max(row.close)
+                    && row.low <= row.open.min(row.close)
+                    && row.high >= row.low
+                    && [
+                        row.base_volume,
+                        row.quote_volume,
+                        row.taker_buy_base_volume,
+                        row.taker_buy_quote_volume,
+                    ]
+                    .iter()
+                    .all(|volume| volume.is_finite() && *volume >= 0.0),
+                "FeedHandlers returned malformed OHLCV"
+            );
+            if let Some(previous) = previous_open_time_ms {
+                anyhow::ensure!(
+                    row.open_time_ms > previous,
+                    "FeedHandlers candles are duplicate or out of order"
+                );
+                anyhow::ensure!(
+                    row.open_time_ms == previous.saturating_add(interval_ms),
+                    "FeedHandlers candle series has a continuity gap"
+                );
+            }
+            previous_open_time_ms = Some(row.open_time_ms);
+            response_identities.insert(source_identity, (canonical_symbol.clone(), row.clone()));
+            source_record_ids.push(row.source_record_id.clone());
+            revisions.push(row.revision_of.clone());
+            candles.push(strategy::ConfiguredCandle {
+                open_time_ms: row.open_time_ms,
+                // FeedHandlers follows Binance's inclusive close timestamp;
+                // Strategy's causal series contract uses the exclusive boundary.
+                close_time_ms: row.close_time_ms.saturating_add(1),
+                open: row.open,
+                high: row.high,
+                low: row.low,
+                close: row.close,
+                volume: row.base_volume,
+            });
+        }
+        anyhow::ensure!(
+            !candles.is_empty(),
+            "FeedHandlers returned no completed candles for {feed_symbol}"
+        );
+        result.push(ConfiguredCandleSeries {
+            symbol: canonical_symbol.clone(),
+            timeframe: timeframe.to_owned(),
+            candles,
+            source_record_ids,
+            revision_of: revisions,
+            source_epoch: envelope.source_epoch.clone(),
+        });
+    }
+    // A single multi-symbol response is one synchronized evaluation snapshot.
+    // Do not allow a reference symbol to silently lag/lead the primary series;
+    // downstream strategy evaluation relies on exact completed-candle identity.
+    if let Some(first) = result.first() {
+        let expected_closes = first
+            .candles
+            .iter()
+            .map(|candle| candle.close_time_ms)
+            .collect::<Vec<_>>();
+        for series in result.iter().skip(1) {
+            let actual_closes = series
+                .candles
+                .iter()
+                .map(|candle| candle.close_time_ms)
+                .collect::<Vec<_>>();
+            anyhow::ensure!(
+                actual_closes == expected_closes,
+                "FeedHandlers returned misaligned completed candles for {}",
+                series.symbol
+            );
+        }
+    }
+    Ok(result)
+}
+
+fn configured_interval_ms(timeframe: &str) -> anyhow::Result<u64> {
+    let (amount, unit) = if let Some(value) = timeframe.strip_suffix('m') {
+        (value, 60_000_u64)
+    } else if let Some(value) = timeframe.strip_suffix('h') {
+        (value, 3_600_000_u64)
+    } else if let Some(value) = timeframe.strip_suffix('d') {
+        (value, 86_400_000_u64)
+    } else if let Some(value) = timeframe.strip_suffix('w') {
+        (value, 604_800_000_u64)
+    } else {
+        anyhow::bail!("unsupported configured candidate timeframe {timeframe}")
+    };
+    let amount = amount.parse::<u64>()?;
+    anyhow::ensure!(amount > 0, "candidate candle timeframe must be positive");
+    amount
+        .checked_mul(unit)
+        .ok_or_else(|| anyhow::anyhow!("candidate candle timeframe overflow"))
+}
+
+fn configured_interval_open_at_or_before(now_ms: u64, timeframe: &str, interval_ms: u64) -> u64 {
+    let remainder = now_ms % interval_ms;
+    if timeframe == "1w" {
+        const BINANCE_WEEK_ANCHOR_MS: u64 = 4 * 24 * 60 * 60 * 1_000;
+        if remainder >= BINANCE_WEEK_ANCHOR_MS {
+            now_ms.saturating_sub(remainder - BINANCE_WEEK_ANCHOR_MS)
+        } else {
+            now_ms.saturating_sub(remainder + interval_ms - BINANCE_WEEK_ANCHOR_MS)
+        }
+    } else {
+        now_ms.saturating_sub(remainder)
+    }
 }
 
 pub async fn request(endpoint: &str, request: &RpcRequest) -> anyhow::Result<RpcResponse> {
@@ -488,6 +791,144 @@ pub async fn learning_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candle(open_time_ms: u64, id: &str) -> FeedCandle {
+        FeedCandle {
+            source_record_id: id.to_owned(),
+            revision_of: None,
+            open_time_ms,
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            base_volume: 5.0,
+            quote_volume: 55.0,
+            close_time_ms: open_time_ms + 899_999,
+            trade_count: 2,
+            taker_buy_base_volume: 2.0,
+            taker_buy_quote_volume: 22.0,
+        }
+    }
+
+    fn candle_envelope(candles: Vec<FeedCandle>, fetched_at_ms: u64) -> FeedCandleEnvelope {
+        FeedCandleEnvelope {
+            schema_version: 1,
+            source: "binance_spot_rest".to_owned(),
+            interval: "15m".to_owned(),
+            fetched_at_ms,
+            source_epoch: "epoch-1".to_owned(),
+            candles: BTreeMap::from([("BTCUSDT".to_owned(), candles)]),
+        }
+    }
+
+    #[test]
+    fn configured_candle_validation_deduplicates_source_identity_and_uses_exclusive_close() {
+        let result = validate_configured_candle_envelope(
+            candle_envelope(vec![candle(0, "record-0"), candle(0, "record-0")], 900_100),
+            &[("BTC-USDT".to_owned(), "BTCUSDT".to_owned())],
+            "15m",
+            900_000,
+            900_100,
+        )
+        .unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].candles.len(), 1);
+        assert_eq!(result[0].candles[0].close_time_ms, 900_000);
+        assert_eq!(result[0].source_record_ids, vec!["record-0"]);
+    }
+
+    #[test]
+    fn configured_candle_validation_rejects_stale_incomplete_and_gapped_series() {
+        let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(vec![candle(0, "old")], 900_100),
+            &canonical,
+            "15m",
+            900_000,
+            400_000,
+        )
+        .is_err());
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(vec![candle(0, "incomplete")], 899_999),
+            &canonical,
+            "15m",
+            900_000,
+            900_100,
+        )
+        .is_err());
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(
+                vec![candle(0, "first"), candle(1_800_000, "gap")],
+                2_000_000
+            ),
+            &canonical,
+            "15m",
+            900_000,
+            2_000_000,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn configured_candle_validation_requires_exact_multi_symbol_alignment() {
+        let canonical = [
+            ("BTC-USDT".to_owned(), "BTCUSDT".to_owned()),
+            ("ETH-USDT".to_owned(), "ETHUSDT".to_owned()),
+        ];
+        let mut aligned = candle_envelope(
+            vec![candle(0, "btc-0"), candle(900_000, "btc-1")],
+            1_800_100,
+        );
+        aligned.candles.insert(
+            "ETHUSDT".to_owned(),
+            vec![candle(0, "eth-0"), candle(900_000, "eth-1")],
+        );
+        let result = validate_configured_candle_envelope(
+            aligned.clone(),
+            &canonical,
+            "15m",
+            900_000,
+            1_800_100,
+        )
+        .unwrap();
+        assert_eq!(
+            result[0]
+                .candles
+                .iter()
+                .map(|c| c.close_time_ms)
+                .collect::<Vec<_>>(),
+            result[1]
+                .candles
+                .iter()
+                .map(|c| c.close_time_ms)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(result[0].source_record_ids, vec!["btc-0", "btc-1"]);
+        assert_eq!(result[1].source_record_ids, vec!["eth-0", "eth-1"]);
+
+        aligned
+            .candles
+            .insert("ETHUSDT".to_owned(), vec![candle(900_000, "eth-1")]);
+        assert!(validate_configured_candle_envelope(
+            aligned, &canonical, "15m", 900_000, 1_800_100,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn configured_weekly_interval_alignment_uses_binance_thursday_anchor() {
+        let interval_ms = configured_interval_ms("1w").unwrap();
+        let thursday = 4 * 24 * 60 * 60 * 1_000;
+        assert_eq!(
+            configured_interval_open_at_or_before(thursday + 123, "1w", interval_ms),
+            thursday
+        );
+        assert_eq!(
+            configured_interval_open_at_or_before(thursday - 1, "1w", interval_ms),
+            thursday - interval_ms
+        );
+    }
 
     #[test]
     fn rpc_contract_round_trips_request_and_response_json() {

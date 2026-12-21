@@ -1,0 +1,3261 @@
+{
+  "candidate_id": "DAY004",
+  "symbol": "ETHUSDT",
+  "timeframe": "1d",
+  "side": "long",
+  "source_provenance": {
+    "candidate_rule": "/home/ronnie/qepr/tools/portfolio_daily.py; ETH close>SMA50 AND BTC close>SMA200; prior completed daily state evaluated and next open used for entry/exit.",
+    "candidate_rule_sha256": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050",
+    "candle_source": "research/autotrader/data/binance_spot_candidates_16_daily/{ETHUSDT,BTCUSDT}-1d.json; per-file hashes equal daily family manifest.",
+    "daily_manifest_sha256": "0e17978caab89e9cf66372becb466a77de55af8299fcd64655d2c8f5d88f6ea3",
+    "candle_sha256": {
+      "ETHUSDT": "ece45e00eebe4e168da0212f605390c1ed09cbb419bfaa2ea54b9292bc0f26b6",
+      "BTCUSDT": "22a6ed249eabb3e0f337709a30be9b35296d2b5140d3ce18645c369596c6f36b"
+    },
+    "source_event": {
+      "candidate_id": "DAY004",
+      "symbol": "ETHUSDT",
+      "tf_minutes": "1440",
+      "side": "1",
+      "hold_bars": "49",
+      "gate": "ETH_SMA50_BTC200",
+      "entry": "ETH_SMA50_BTC200",
+      "decision_ms": "1673654400000",
+      "entry_ms": "1673654400000",
+      "exit_ms": "1677888000000",
+      "entry_open": "1451.21",
+      "exit_open": "1569.45",
+      "base_net_return": "0.07823726541787845",
+      "exit_policy": "signal_invalidation",
+      "source": "daily-explicit-v1",
+      "exit_timestamp_convention": "next_open"
+    },
+    "unified_ledger_stage": "portfolio-unified-v1/reference_trades.csv, family=all,cost_bps=20; mapped stage-level event, not proof of portfolio admission.",
+    "unified_ledger_event": {
+      "family": "all",
+      "cost_bps": "20",
+      "candidate_id": "DAY004",
+      "symbol": "ETHUSDT",
+      "tf_minutes": "1440",
+      "side": "1",
+      "hold_bars": "49",
+      "gate": "ETH_SMA50_BTC200",
+      "entry": "ETH_SMA50_BTC200",
+      "decision_ms": "1673654400000",
+      "entry_ms": "1673654400000",
+      "exit_ms": "1677888000000",
+      "entry_open": "1451.21",
+      "exit_open": "1569.45",
+      "base_net_return": "0.07823726541787845",
+      "exit_policy": "signal_invalidation",
+      "source": "daily-explicit-v1",
+      "exit_timestamp_convention": "next_open",
+      "id": "10224",
+      "notional": "1035.56053688607",
+      "pnl": "78.94830350686402"
+    },
+    "selected_candidate": {
+      "rank": "18",
+      "candidate_id": "DAY004",
+      "trades": "2",
+      "gross_stressed_net_pnl": "278.61493564024977",
+      "marginal_nonoverlap_pnl": "278.61493564024977",
+      "overlapping_trades": "0",
+      "overlap_duration_fraction": "0.0",
+      "overlapping_trade_pnl_excluded": "0",
+      "parameters": "{\"entry\": \"ETH_SMA50_BTC200\", \"exit_policy\": \"signal_invalidation\", \"exit_timestamp_convention\": \"next_open\", \"gate\": \"ETH_SMA50_BTC200\", \"side\": \"1\", \"source\": \"daily-explicit-v1\", \"tf_minutes\": \"1440\"}",
+      "symbols": "ETHUSDT"
+    }
+  },
+  "raw_bars": {
+    "ETHUSDT": [
+      {
+        "source_row_index": 1926,
+        "open_time_ms": 1669334400000,
+        "open_price": "1203.72000000",
+        "high_price": "1207.77000000",
+        "low_price": "1171.20000000",
+        "close_price": "1199.30000000",
+        "volume": "391430.16580000"
+      },
+      {
+        "source_row_index": 1927,
+        "open_time_ms": 1669420800000,
+        "open_price": "1199.29000000",
+        "high_price": "1235.66000000",
+        "low_price": "1196.20000000",
+        "close_price": "1205.60000000",
+        "volume": "379840.81160000"
+      },
+      {
+        "source_row_index": 1928,
+        "open_time_ms": 1669507200000,
+        "open_price": "1205.61000000",
+        "high_price": "1223.33000000",
+        "low_price": "1188.65000000",
+        "close_price": "1193.88000000",
+        "volume": "286386.79860000"
+      },
+      {
+        "source_row_index": 1929,
+        "open_time_ms": 1669593600000,
+        "open_price": "1193.88000000",
+        "high_price": "1199.25000000",
+        "low_price": "1151.02000000",
+        "close_price": "1167.77000000",
+        "volume": "478795.60930000"
+      },
+      {
+        "source_row_index": 1930,
+        "open_time_ms": 1669680000000,
+        "open_price": "1167.77000000",
+        "high_price": "1228.37000000",
+        "low_price": "1158.27000000",
+        "close_price": "1216.49000000",
+        "volume": "512143.58610000"
+      },
+      {
+        "source_row_index": 1931,
+        "open_time_ms": 1669766400000,
+        "open_price": "1216.49000000",
+        "high_price": "1309.77000000",
+        "low_price": "1212.50000000",
+        "close_price": "1294.46000000",
+        "volume": "815679.27170000"
+      },
+      {
+        "source_row_index": 1932,
+        "open_time_ms": 1669852800000,
+        "open_price": "1294.46000000",
+        "high_price": "1299.90000000",
+        "low_price": "1262.77000000",
+        "close_price": "1276.41000000",
+        "volume": "430018.73910000"
+      },
+      {
+        "source_row_index": 1933,
+        "open_time_ms": 1669939200000,
+        "open_price": "1276.40000000",
+        "high_price": "1297.18000000",
+        "low_price": "1265.24000000",
+        "close_price": "1295.59000000",
+        "volume": "371559.58500000"
+      },
+      {
+        "source_row_index": 1934,
+        "open_time_ms": 1670025600000,
+        "open_price": "1295.58000000",
+        "high_price": "1309.00000000",
+        "low_price": "1236.26000000",
+        "close_price": "1240.51000000",
+        "volume": "347148.25880000"
+      },
+      {
+        "source_row_index": 1935,
+        "open_time_ms": 1670112000000,
+        "open_price": "1240.50000000",
+        "high_price": "1287.19000000",
+        "low_price": "1240.10000000",
+        "close_price": "1279.41000000",
+        "volume": "324129.54660000"
+      },
+      {
+        "source_row_index": 1936,
+        "open_time_ms": 1670198400000,
+        "open_price": "1279.40000000",
+        "high_price": "1305.11000000",
+        "low_price": "1246.61000000",
+        "close_price": "1259.41000000",
+        "volume": "391628.51660000"
+      },
+      {
+        "source_row_index": 1937,
+        "open_time_ms": 1670284800000,
+        "open_price": "1259.41000000",
+        "high_price": "1274.76000000",
+        "low_price": "1241.56000000",
+        "close_price": "1271.32000000",
+        "volume": "301631.83900000"
+      },
+      {
+        "source_row_index": 1938,
+        "open_time_ms": 1670371200000,
+        "open_price": "1271.31000000",
+        "high_price": "1278.69000000",
+        "low_price": "1218.01000000",
+        "close_price": "1231.18000000",
+        "volume": "398559.51660000"
+      },
+      {
+        "source_row_index": 1939,
+        "open_time_ms": 1670457600000,
+        "open_price": "1231.18000000",
+        "high_price": "1292.58000000",
+        "low_price": "1222.01000000",
+        "close_price": "1280.18000000",
+        "volume": "406653.54470000"
+      },
+      {
+        "source_row_index": 1940,
+        "open_time_ms": 1670544000000,
+        "open_price": "1280.18000000",
+        "high_price": "1296.64000000",
+        "low_price": "1250.00000000",
+        "close_price": "1263.10000000",
+        "volume": "406008.00320000"
+      },
+      {
+        "source_row_index": 1941,
+        "open_time_ms": 1670630400000,
+        "open_price": "1263.11000000",
+        "high_price": "1283.61000000",
+        "low_price": "1259.60000000",
+        "close_price": "1266.35000000",
+        "volume": "182278.63960000"
+      },
+      {
+        "source_row_index": 1942,
+        "open_time_ms": 1670716800000,
+        "open_price": "1266.35000000",
+        "high_price": "1284.75000000",
+        "low_price": "1255.85000000",
+        "close_price": "1263.01000000",
+        "volume": "180494.90200000"
+      },
+      {
+        "source_row_index": 1943,
+        "open_time_ms": 1670803200000,
+        "open_price": "1263.00000000",
+        "high_price": "1278.90000000",
+        "low_price": "1240.03000000",
+        "close_price": "1275.40000000",
+        "volume": "363750.54810000"
+      },
+      {
+        "source_row_index": 1944,
+        "open_time_ms": 1670889600000,
+        "open_price": "1275.41000000",
+        "high_price": "1349.00000000",
+        "low_price": "1255.10000000",
+        "close_price": "1320.69000000",
+        "volume": "659393.88250000"
+      },
+      {
+        "source_row_index": 1945,
+        "open_time_ms": 1670976000000,
+        "open_price": "1320.69000000",
+        "high_price": "1352.72000000",
+        "low_price": "1301.00000000",
+        "close_price": "1307.44000000",
+        "volume": "554465.57170000"
+      },
+      {
+        "source_row_index": 1946,
+        "open_time_ms": 1671062400000,
+        "open_price": "1307.45000000",
+        "high_price": "1311.14000000",
+        "low_price": "1259.27000000",
+        "close_price": "1266.54000000",
+        "volume": "390051.24470000"
+      },
+      {
+        "source_row_index": 1947,
+        "open_time_ms": 1671148800000,
+        "open_price": "1266.53000000",
+        "high_price": "1280.06000000",
+        "low_price": "1155.32000000",
+        "close_price": "1166.83000000",
+        "volume": "751422.27790000"
+      },
+      {
+        "source_row_index": 1948,
+        "open_time_ms": 1671235200000,
+        "open_price": "1166.82000000",
+        "high_price": "1190.03000000",
+        "low_price": "1161.92000000",
+        "close_price": "1187.16000000",
+        "volume": "328881.62810000"
+      },
+      {
+        "source_row_index": 1949,
+        "open_time_ms": 1671321600000,
+        "open_price": "1187.16000000",
+        "high_price": "1199.54000000",
+        "low_price": "1170.32000000",
+        "close_price": "1183.06000000",
+        "volume": "252260.14400000"
+      },
+      {
+        "source_row_index": 1950,
+        "open_time_ms": 1671408000000,
+        "open_price": "1183.06000000",
+        "high_price": "1195.00000000",
+        "low_price": "1150.51000000",
+        "close_price": "1167.82000000",
+        "volume": "296832.72280000"
+      },
+      {
+        "source_row_index": 1951,
+        "open_time_ms": 1671494400000,
+        "open_price": "1167.82000000",
+        "high_price": "1230.47000000",
+        "low_price": "1163.12000000",
+        "close_price": "1216.94000000",
+        "volume": "465184.19430000"
+      },
+      {
+        "source_row_index": 1952,
+        "open_time_ms": 1671580800000,
+        "open_price": "1216.95000000",
+        "high_price": "1223.39000000",
+        "low_price": "1203.02000000",
+        "close_price": "1213.78000000",
+        "volume": "245723.83770000"
+      },
+      {
+        "source_row_index": 1953,
+        "open_time_ms": 1671667200000,
+        "open_price": "1213.78000000",
+        "high_price": "1237.99000000",
+        "low_price": "1182.54000000",
+        "close_price": "1217.71000000",
+        "volume": "336761.65980000"
+      },
+      {
+        "source_row_index": 1954,
+        "open_time_ms": 1671753600000,
+        "open_price": "1217.72000000",
+        "high_price": "1231.99000000",
+        "low_price": "1210.00000000",
+        "close_price": "1219.99000000",
+        "volume": "278604.28820000"
+      },
+      {
+        "source_row_index": 1955,
+        "open_time_ms": 1671840000000,
+        "open_price": "1219.98000000",
+        "high_price": "1227.99000000",
+        "low_price": "1214.69000000",
+        "close_price": "1220.41000000",
+        "volume": "123701.53010000"
+      },
+      {
+        "source_row_index": 1956,
+        "open_time_ms": 1671926400000,
+        "open_price": "1220.42000000",
+        "high_price": "1225.00000000",
+        "low_price": "1193.18000000",
+        "close_price": "1218.51000000",
+        "volume": "231652.06120000"
+      },
+      {
+        "source_row_index": 1957,
+        "open_time_ms": 1672012800000,
+        "open_price": "1218.52000000",
+        "high_price": "1231.09000000",
+        "low_price": "1211.67000000",
+        "close_price": "1228.11000000",
+        "volume": "162723.08570000"
+      },
+      {
+        "source_row_index": 1958,
+        "open_time_ms": 1672099200000,
+        "open_price": "1228.12000000",
+        "high_price": "1233.73000000",
+        "low_price": "1200.58000000",
+        "close_price": "1211.55000000",
+        "volume": "262437.63980000"
+      },
+      {
+        "source_row_index": 1959,
+        "open_time_ms": 1672185600000,
+        "open_price": "1211.55000000",
+        "high_price": "1215.78000000",
+        "low_price": "1181.06000000",
+        "close_price": "1190.15000000",
+        "volume": "367828.89140000"
+      },
+      {
+        "source_row_index": 1960,
+        "open_time_ms": 1672272000000,
+        "open_price": "1190.15000000",
+        "high_price": "1206.57000000",
+        "low_price": "1186.77000000",
+        "close_price": "1200.49000000",
+        "volume": "249130.48690000"
+      },
+      {
+        "source_row_index": 1961,
+        "open_time_ms": 1672358400000,
+        "open_price": "1200.48000000",
+        "high_price": "1202.15000000",
+        "low_price": "1181.08000000",
+        "close_price": "1199.99000000",
+        "volume": "266014.21150000"
+      },
+      {
+        "source_row_index": 1962,
+        "open_time_ms": 1672444800000,
+        "open_price": "1199.98000000",
+        "high_price": "1208.46000000",
+        "low_price": "1191.66000000",
+        "close_price": "1196.13000000",
+        "volume": "139379.28110000"
+      },
+      {
+        "source_row_index": 1963,
+        "open_time_ms": 1672531200000,
+        "open_price": "1196.13000000",
+        "high_price": "1204.67000000",
+        "low_price": "1190.57000000",
+        "close_price": "1200.34000000",
+        "volume": "117762.06850000"
+      },
+      {
+        "source_row_index": 1964,
+        "open_time_ms": 1672617600000,
+        "open_price": "1200.33000000",
+        "high_price": "1224.29000000",
+        "low_price": "1193.00000000",
+        "close_price": "1214.00000000",
+        "volume": "252794.14000000"
+      },
+      {
+        "source_row_index": 1965,
+        "open_time_ms": 1672704000000,
+        "open_price": "1213.99000000",
+        "high_price": "1219.89000000",
+        "low_price": "1204.93000000",
+        "close_price": "1214.55000000",
+        "volume": "205519.49440000"
+      },
+      {
+        "source_row_index": 1966,
+        "open_time_ms": 1672790400000,
+        "open_price": "1214.56000000",
+        "high_price": "1272.60000000",
+        "low_price": "1212.71000000",
+        "close_price": "1256.90000000",
+        "volume": "457799.66480000"
+      },
+      {
+        "source_row_index": 1967,
+        "open_time_ms": 1672876800000,
+        "open_price": "1256.91000000",
+        "high_price": "1259.95000000",
+        "low_price": "1242.81000000",
+        "close_price": "1251.24000000",
+        "volume": "272805.33000000"
+      },
+      {
+        "source_row_index": 1968,
+        "open_time_ms": 1672963200000,
+        "open_price": "1251.25000000",
+        "high_price": "1276.70000000",
+        "low_price": "1236.00000000",
+        "close_price": "1269.14000000",
+        "volume": "342344.20230000"
+      },
+      {
+        "source_row_index": 1969,
+        "open_time_ms": 1673049600000,
+        "open_price": "1269.13000000",
+        "high_price": "1271.09000000",
+        "low_price": "1261.30000000",
+        "close_price": "1264.07000000",
+        "volume": "129474.28840000"
+      },
+      {
+        "source_row_index": 1970,
+        "open_time_ms": 1673136000000,
+        "open_price": "1264.06000000",
+        "high_price": "1296.00000000",
+        "low_price": "1257.77000000",
+        "close_price": "1290.16000000",
+        "volume": "213636.78480000"
+      },
+      {
+        "source_row_index": 1971,
+        "open_time_ms": 1673222400000,
+        "open_price": "1290.15000000",
+        "high_price": "1344.91000000",
+        "low_price": "1285.44000000",
+        "close_price": "1320.39000000",
+        "volume": "581727.69680000"
+      },
+      {
+        "source_row_index": 1972,
+        "open_time_ms": 1673308800000,
+        "open_price": "1320.40000000",
+        "high_price": "1347.69000000",
+        "low_price": "1316.80000000",
+        "close_price": "1335.62000000",
+        "volume": "459660.23070000"
+      },
+      {
+        "source_row_index": 1973,
+        "open_time_ms": 1673395200000,
+        "open_price": "1335.63000000",
+        "high_price": "1398.00000000",
+        "low_price": "1321.04000000",
+        "close_price": "1389.39000000",
+        "volume": "472465.95560000"
+      },
+      {
+        "source_row_index": 1974,
+        "open_time_ms": 1673481600000,
+        "open_price": "1389.40000000",
+        "high_price": "1438.00000000",
+        "low_price": "1361.92000000",
+        "close_price": "1415.92000000",
+        "volume": "877712.44920000"
+      },
+      {
+        "source_row_index": 1975,
+        "open_time_ms": 1673568000000,
+        "open_price": "1415.91000000",
+        "high_price": "1464.00000000",
+        "low_price": "1401.03000000",
+        "close_price": "1451.20000000",
+        "volume": "499377.86490000"
+      },
+      {
+        "source_row_index": 1976,
+        "open_time_ms": 1673654400000,
+        "open_price": "1451.21000000",
+        "high_price": "1599.98000000",
+        "low_price": "1449.14000000",
+        "close_price": "1549.90000000",
+        "volume": "940691.77740000"
+      },
+      {
+        "source_row_index": 1977,
+        "open_time_ms": 1673740800000,
+        "open_price": "1549.91000000",
+        "high_price": "1566.66000000",
+        "low_price": "1516.03000000",
+        "close_price": "1552.52000000",
+        "volume": "387832.71380000"
+      },
+      {
+        "source_row_index": 1978,
+        "open_time_ms": 1673827200000,
+        "open_price": "1552.52000000",
+        "high_price": "1604.50000000",
+        "low_price": "1521.31000000",
+        "close_price": "1576.94000000",
+        "volume": "574622.89530000"
+      },
+      {
+        "source_row_index": 1979,
+        "open_time_ms": 1673913600000,
+        "open_price": "1576.94000000",
+        "high_price": "1609.00000000",
+        "low_price": "1541.15000000",
+        "close_price": "1565.57000000",
+        "volume": "506771.72190000"
+      },
+      {
+        "source_row_index": 1980,
+        "open_time_ms": 1674000000000,
+        "open_price": "1565.56000000",
+        "high_price": "1610.00000000",
+        "low_price": "1501.39000000",
+        "close_price": "1511.43000000",
+        "volume": "752534.88570000"
+      },
+      {
+        "source_row_index": 1981,
+        "open_time_ms": 1674086400000,
+        "open_price": "1511.44000000",
+        "high_price": "1564.43000000",
+        "low_price": "1509.15000000",
+        "close_price": "1551.09000000",
+        "volume": "308679.46450000"
+      },
+      {
+        "source_row_index": 1982,
+        "open_time_ms": 1674172800000,
+        "open_price": "1551.09000000",
+        "high_price": "1669.90000000",
+        "low_price": "1542.02000000",
+        "close_price": "1658.52000000",
+        "volume": "440570.99740000"
+      },
+      {
+        "source_row_index": 1983,
+        "open_time_ms": 1674259200000,
+        "open_price": "1658.53000000",
+        "high_price": "1679.26000000",
+        "low_price": "1616.21000000",
+        "close_price": "1626.66000000",
+        "volume": "494248.60090000"
+      },
+      {
+        "source_row_index": 1984,
+        "open_time_ms": 1674345600000,
+        "open_price": "1626.65000000",
+        "high_price": "1663.89000000",
+        "low_price": "1604.00000000",
+        "close_price": "1627.44000000",
+        "volume": "431729.69090000"
+      },
+      {
+        "source_row_index": 1985,
+        "open_time_ms": 1674432000000,
+        "open_price": "1627.43000000",
+        "high_price": "1648.09000000",
+        "low_price": "1585.29000000",
+        "close_price": "1626.29000000",
+        "volume": "407267.11560000"
+      },
+      {
+        "source_row_index": 1986,
+        "open_time_ms": 1674518400000,
+        "open_price": "1626.28000000",
+        "high_price": "1641.46000000",
+        "low_price": "1535.00000000",
+        "close_price": "1555.97000000",
+        "volume": "462275.32430000"
+      },
+      {
+        "source_row_index": 1987,
+        "open_time_ms": 1674604800000,
+        "open_price": "1555.97000000",
+        "high_price": "1641.00000000",
+        "low_price": "1518.00000000",
+        "close_price": "1611.94000000",
+        "volume": "646474.91660000"
+      },
+      {
+        "source_row_index": 1988,
+        "open_time_ms": 1674691200000,
+        "open_price": "1611.95000000",
+        "high_price": "1632.84000000",
+        "low_price": "1577.43000000",
+        "close_price": "1601.09000000",
+        "volume": "532777.84660000"
+      },
+      {
+        "source_row_index": 1989,
+        "open_time_ms": 1674777600000,
+        "open_price": "1601.08000000",
+        "high_price": "1621.00000000",
+        "low_price": "1552.54000000",
+        "close_price": "1597.62000000",
+        "volume": "512093.38750000"
+      },
+      {
+        "source_row_index": 1990,
+        "open_time_ms": 1674864000000,
+        "open_price": "1597.61000000",
+        "high_price": "1606.83000000",
+        "low_price": "1555.99000000",
+        "close_price": "1572.10000000",
+        "volume": "313675.65740000"
+      },
+      {
+        "source_row_index": 1991,
+        "open_time_ms": 1674950400000,
+        "open_price": "1572.10000000",
+        "high_price": "1660.00000000",
+        "low_price": "1566.33000000",
+        "close_price": "1644.72000000",
+        "volume": "551767.91340000"
+      },
+      {
+        "source_row_index": 1992,
+        "open_time_ms": 1675036800000,
+        "open_price": "1644.73000000",
+        "high_price": "1647.53000000",
+        "low_price": "1535.00000000",
+        "close_price": "1566.20000000",
+        "volume": "595055.32810000"
+      },
+      {
+        "source_row_index": 1993,
+        "open_time_ms": 1675123200000,
+        "open_price": "1566.21000000",
+        "high_price": "1605.18000000",
+        "low_price": "1561.63000000",
+        "close_price": "1585.33000000",
+        "volume": "348856.67510000"
+      },
+      {
+        "source_row_index": 1994,
+        "open_time_ms": 1675209600000,
+        "open_price": "1585.32000000",
+        "high_price": "1647.77000000",
+        "low_price": "1555.18000000",
+        "close_price": "1641.68000000",
+        "volume": "474617.17090000"
+      },
+      {
+        "source_row_index": 1995,
+        "open_time_ms": 1675296000000,
+        "open_price": "1641.67000000",
+        "high_price": "1714.68000000",
+        "low_price": "1626.85000000",
+        "close_price": "1643.12000000",
+        "volume": "629188.88740000"
+      },
+      {
+        "source_row_index": 1996,
+        "open_time_ms": 1675382400000,
+        "open_price": "1643.12000000",
+        "high_price": "1676.00000000",
+        "low_price": "1625.93000000",
+        "close_price": "1663.52000000",
+        "volume": "464815.03200000"
+      },
+      {
+        "source_row_index": 1997,
+        "open_time_ms": 1675468800000,
+        "open_price": "1663.52000000",
+        "high_price": "1695.29000000",
+        "low_price": "1645.43000000",
+        "close_price": "1666.38000000",
+        "volume": "308227.12950000"
+      },
+      {
+        "source_row_index": 1998,
+        "open_time_ms": 1675555200000,
+        "open_price": "1666.39000000",
+        "high_price": "1673.81000000",
+        "low_price": "1609.30000000",
+        "close_price": "1629.02000000",
+        "volume": "413579.67480000"
+      },
+      {
+        "source_row_index": 1999,
+        "open_time_ms": 1675641600000,
+        "open_price": "1629.01000000",
+        "high_price": "1658.56000000",
+        "low_price": "1605.01000000",
+        "close_price": "1614.29000000",
+        "volume": "384119.41970000"
+      },
+      {
+        "source_row_index": 2000,
+        "open_time_ms": 1675728000000,
+        "open_price": "1614.28000000",
+        "high_price": "1678.37000000",
+        "low_price": "1613.14000000",
+        "close_price": "1671.03000000",
+        "volume": "451922.40000000"
+      },
+      {
+        "source_row_index": 2001,
+        "open_time_ms": 1675814400000,
+        "open_price": "1671.03000000",
+        "high_price": "1697.91000000",
+        "low_price": "1630.47000000",
+        "close_price": "1650.43000000",
+        "volume": "417966.25390000"
+      },
+      {
+        "source_row_index": 2002,
+        "open_time_ms": 1675900800000,
+        "open_price": "1650.42000000",
+        "high_price": "1656.17000000",
+        "low_price": "1524.40000000",
+        "close_price": "1545.35000000",
+        "volume": "658011.69640000"
+      },
+      {
+        "source_row_index": 2003,
+        "open_time_ms": 1675987200000,
+        "open_price": "1545.35000000",
+        "high_price": "1555.01000000",
+        "low_price": "1490.00000000",
+        "close_price": "1513.06000000",
+        "volume": "484654.21990000"
+      },
+      {
+        "source_row_index": 2004,
+        "open_time_ms": 1676073600000,
+        "open_price": "1513.05000000",
+        "high_price": "1543.00000000",
+        "low_price": "1505.00000000",
+        "close_price": "1538.51000000",
+        "volume": "289691.57080000"
+      },
+      {
+        "source_row_index": 2005,
+        "open_time_ms": 1676160000000,
+        "open_price": "1538.50000000",
+        "high_price": "1548.02000000",
+        "low_price": "1493.08000000",
+        "close_price": "1514.83000000",
+        "volume": "286758.37400000"
+      },
+      {
+        "source_row_index": 2006,
+        "open_time_ms": 1676246400000,
+        "open_price": "1514.82000000",
+        "high_price": "1526.10000000",
+        "low_price": "1461.93000000",
+        "close_price": "1505.24000000",
+        "volume": "643152.39040000"
+      },
+      {
+        "source_row_index": 2007,
+        "open_time_ms": 1676332800000,
+        "open_price": "1505.25000000",
+        "high_price": "1569.00000000",
+        "low_price": "1482.66000000",
+        "close_price": "1555.71000000",
+        "volume": "668964.37680000"
+      },
+      {
+        "source_row_index": 2008,
+        "open_time_ms": 1676419200000,
+        "open_price": "1555.70000000",
+        "high_price": "1680.00000000",
+        "low_price": "1542.55000000",
+        "close_price": "1674.92000000",
+        "volume": "581207.85860000"
+      },
+      {
+        "source_row_index": 2009,
+        "open_time_ms": 1676505600000,
+        "open_price": "1674.92000000",
+        "high_price": "1742.97000000",
+        "low_price": "1633.72000000",
+        "close_price": "1637.84000000",
+        "volume": "832723.67310000"
+      },
+      {
+        "source_row_index": 2010,
+        "open_time_ms": 1676592000000,
+        "open_price": "1637.83000000",
+        "high_price": "1722.00000000",
+        "low_price": "1630.51000000",
+        "close_price": "1693.87000000",
+        "volume": "579934.66300000"
+      },
+      {
+        "source_row_index": 2011,
+        "open_time_ms": 1676678400000,
+        "open_price": "1693.81000000",
+        "high_price": "1713.13000000",
+        "low_price": "1679.77000000",
+        "close_price": "1691.62000000",
+        "volume": "267305.78130000"
+      },
+      {
+        "source_row_index": 2012,
+        "open_time_ms": 1676764800000,
+        "open_price": "1691.62000000",
+        "high_price": "1726.59000000",
+        "low_price": "1666.14000000",
+        "close_price": "1679.75000000",
+        "volume": "401023.04770000"
+      },
+      {
+        "source_row_index": 2013,
+        "open_time_ms": 1676851200000,
+        "open_price": "1679.74000000",
+        "high_price": "1719.89000000",
+        "low_price": "1650.56000000",
+        "close_price": "1703.27000000",
+        "volume": "451314.83350000"
+      },
+      {
+        "source_row_index": 2014,
+        "open_time_ms": 1676937600000,
+        "open_price": "1703.27000000",
+        "high_price": "1716.66000000",
+        "low_price": "1636.30000000",
+        "close_price": "1659.76000000",
+        "volume": "520354.46880000"
+      },
+      {
+        "source_row_index": 2015,
+        "open_time_ms": 1677024000000,
+        "open_price": "1659.77000000",
+        "high_price": "1666.95000000",
+        "low_price": "1595.07000000",
+        "close_price": "1643.14000000",
+        "volume": "528875.48090000"
+      },
+      {
+        "source_row_index": 2016,
+        "open_time_ms": 1677110400000,
+        "open_price": "1643.15000000",
+        "high_price": "1679.00000000",
+        "low_price": "1628.75000000",
+        "close_price": "1650.53000000",
+        "volume": "501305.97170000"
+      },
+      {
+        "source_row_index": 2017,
+        "open_time_ms": 1677196800000,
+        "open_price": "1650.52000000",
+        "high_price": "1664.66000000",
+        "low_price": "1575.64000000",
+        "close_price": "1607.80000000",
+        "volume": "512515.49820000"
+      },
+      {
+        "source_row_index": 2018,
+        "open_time_ms": 1677283200000,
+        "open_price": "1607.80000000",
+        "high_price": "1608.98000000",
+        "low_price": "1557.33000000",
+        "close_price": "1594.58000000",
+        "volume": "290188.03910000"
+      },
+      {
+        "source_row_index": 2019,
+        "open_time_ms": 1677369600000,
+        "open_price": "1594.58000000",
+        "high_price": "1651.26000000",
+        "low_price": "1587.76000000",
+        "close_price": "1641.36000000",
+        "volume": "308607.99410000"
+      },
+      {
+        "source_row_index": 2020,
+        "open_time_ms": 1677456000000,
+        "open_price": "1641.37000000",
+        "high_price": "1665.22000000",
+        "low_price": "1608.00000000",
+        "close_price": "1633.45000000",
+        "volume": "431861.41290000"
+      },
+      {
+        "source_row_index": 2021,
+        "open_time_ms": 1677542400000,
+        "open_price": "1633.45000000",
+        "high_price": "1647.52000000",
+        "low_price": "1596.66000000",
+        "close_price": "1605.23000000",
+        "volume": "393523.16470000"
+      },
+      {
+        "source_row_index": 2022,
+        "open_time_ms": 1677628800000,
+        "open_price": "1605.24000000",
+        "high_price": "1669.72000000",
+        "low_price": "1595.00000000",
+        "close_price": "1665.22000000",
+        "volume": "474456.82350000"
+      },
+      {
+        "source_row_index": 2023,
+        "open_time_ms": 1677715200000,
+        "open_price": "1665.23000000",
+        "high_price": "1677.86000000",
+        "low_price": "1619.18000000",
+        "close_price": "1647.86000000",
+        "volume": "423023.80820000"
+      },
+      {
+        "source_row_index": 2024,
+        "open_time_ms": 1677801600000,
+        "open_price": "1647.86000000",
+        "high_price": "1649.25000000",
+        "low_price": "1544.39000000",
+        "close_price": "1569.45000000",
+        "volume": "742816.59760000"
+      },
+      {
+        "source_row_index": 2025,
+        "open_time_ms": 1677888000000,
+        "open_price": "1569.45000000",
+        "high_price": "1577.53000000",
+        "low_price": "1549.12000000",
+        "close_price": "1566.73000000",
+        "volume": "237640.26060000"
+      }
+    ],
+    "BTCUSDT": [
+      {
+        "source_row_index": 1776,
+        "open_time_ms": 1656374400000,
+        "open_price": "20742.57000000",
+        "high_price": "21212.10000000",
+        "low_price": "20202.01000000",
+        "close_price": "20281.29000000",
+        "volume": "63801.08320000"
+      },
+      {
+        "source_row_index": 1777,
+        "open_time_ms": 1656460800000,
+        "open_price": "20281.28000000",
+        "high_price": "20432.31000000",
+        "low_price": "19854.92000000",
+        "close_price": "20123.01000000",
+        "volume": "77309.04379000"
+      },
+      {
+        "source_row_index": 1778,
+        "open_time_ms": 1656547200000,
+        "open_price": "20123.00000000",
+        "high_price": "20179.08000000",
+        "low_price": "18626.00000000",
+        "close_price": "19942.21000000",
+        "volume": "93846.64806000"
+      },
+      {
+        "source_row_index": 1779,
+        "open_time_ms": 1656633600000,
+        "open_price": "19942.21000000",
+        "high_price": "20918.35000000",
+        "low_price": "18975.00000000",
+        "close_price": "19279.80000000",
+        "volume": "111844.59494000"
+      },
+      {
+        "source_row_index": 1780,
+        "open_time_ms": 1656720000000,
+        "open_price": "19279.80000000",
+        "high_price": "19467.39000000",
+        "low_price": "18977.01000000",
+        "close_price": "19252.81000000",
+        "volume": "46180.30210000"
+      },
+      {
+        "source_row_index": 1781,
+        "open_time_ms": 1656806400000,
+        "open_price": "19252.82000000",
+        "high_price": "19647.63000000",
+        "low_price": "18781.00000000",
+        "close_price": "19315.83000000",
+        "volume": "51087.46631000"
+      },
+      {
+        "source_row_index": 1782,
+        "open_time_ms": 1656892800000,
+        "open_price": "19315.83000000",
+        "high_price": "20354.01000000",
+        "low_price": "19055.31000000",
+        "close_price": "20236.71000000",
+        "volume": "74814.04601000"
+      },
+      {
+        "source_row_index": 1783,
+        "open_time_ms": 1656979200000,
+        "open_price": "20236.71000000",
+        "high_price": "20750.00000000",
+        "low_price": "19304.40000000",
+        "close_price": "20175.83000000",
+        "volume": "96041.13756000"
+      },
+      {
+        "source_row_index": 1784,
+        "open_time_ms": 1657065600000,
+        "open_price": "20175.84000000",
+        "high_price": "20675.22000000",
+        "low_price": "19761.25000000",
+        "close_price": "20564.51000000",
+        "volume": "82439.58080000"
+      },
+      {
+        "source_row_index": 1785,
+        "open_time_ms": 1657152000000,
+        "open_price": "20564.51000000",
+        "high_price": "21838.10000000",
+        "low_price": "20251.68000000",
+        "close_price": "21624.98000000",
+        "volume": "85014.58261000"
+      },
+      {
+        "source_row_index": 1786,
+        "open_time_ms": 1657238400000,
+        "open_price": "21624.99000000",
+        "high_price": "22527.37000000",
+        "low_price": "21189.26000000",
+        "close_price": "21594.75000000",
+        "volume": "403081.57349000"
+      },
+      {
+        "source_row_index": 1787,
+        "open_time_ms": 1657324800000,
+        "open_price": "21594.75000000",
+        "high_price": "21980.00000000",
+        "low_price": "21322.12000000",
+        "close_price": "21591.83000000",
+        "volume": "178417.84468000"
+      },
+      {
+        "source_row_index": 1788,
+        "open_time_ms": 1657411200000,
+        "open_price": "21592.15000000",
+        "high_price": "21607.65000000",
+        "low_price": "20655.00000000",
+        "close_price": "20862.47000000",
+        "volume": "192188.21556000"
+      },
+      {
+        "source_row_index": 1789,
+        "open_time_ms": 1657497600000,
+        "open_price": "20861.11000000",
+        "high_price": "20868.48000000",
+        "low_price": "19875.23000000",
+        "close_price": "19963.61000000",
+        "volume": "137535.40724000"
+      },
+      {
+        "source_row_index": 1790,
+        "open_time_ms": 1657584000000,
+        "open_price": "19963.61000000",
+        "high_price": "20059.42000000",
+        "low_price": "19240.00000000",
+        "close_price": "19328.75000000",
+        "volume": "139506.45862000"
+      },
+      {
+        "source_row_index": 1791,
+        "open_time_ms": 1657670400000,
+        "open_price": "19331.28000000",
+        "high_price": "20366.61000000",
+        "low_price": "18910.94000000",
+        "close_price": "20234.87000000",
+        "volume": "209250.24888000"
+      },
+      {
+        "source_row_index": 1792,
+        "open_time_ms": 1657756800000,
+        "open_price": "20234.87000000",
+        "high_price": "20900.00000000",
+        "low_price": "19616.07000000",
+        "close_price": "20588.84000000",
+        "volume": "174809.21696000"
+      },
+      {
+        "source_row_index": 1793,
+        "open_time_ms": 1657843200000,
+        "open_price": "20588.84000000",
+        "high_price": "21200.00000000",
+        "low_price": "20382.29000000",
+        "close_price": "20830.04000000",
+        "volume": "143343.30490000"
+      },
+      {
+        "source_row_index": 1794,
+        "open_time_ms": 1657929600000,
+        "open_price": "20830.04000000",
+        "high_price": "21588.94000000",
+        "low_price": "20478.61000000",
+        "close_price": "21195.60000000",
+        "volume": "121011.67393000"
+      },
+      {
+        "source_row_index": 1795,
+        "open_time_ms": 1658016000000,
+        "open_price": "21195.60000000",
+        "high_price": "21684.54000000",
+        "low_price": "20750.01000000",
+        "close_price": "20798.16000000",
+        "volume": "118229.45250000"
+      },
+      {
+        "source_row_index": 1796,
+        "open_time_ms": 1658102400000,
+        "open_price": "20799.58000000",
+        "high_price": "22777.63000000",
+        "low_price": "20762.45000000",
+        "close_price": "22432.58000000",
+        "volume": "239942.73132000"
+      },
+      {
+        "source_row_index": 1797,
+        "open_time_ms": 1658188800000,
+        "open_price": "22432.58000000",
+        "high_price": "23800.00000000",
+        "low_price": "21579.54000000",
+        "close_price": "23396.62000000",
+        "volume": "263770.76574000"
+      },
+      {
+        "source_row_index": 1798,
+        "open_time_ms": 1658275200000,
+        "open_price": "23398.48000000",
+        "high_price": "24276.74000000",
+        "low_price": "22906.19000000",
+        "close_price": "23223.30000000",
+        "volume": "238762.17094000"
+      },
+      {
+        "source_row_index": 1799,
+        "open_time_ms": 1658361600000,
+        "open_price": "23223.30000000",
+        "high_price": "23442.77000000",
+        "low_price": "22341.46000000",
+        "close_price": "23152.19000000",
+        "volume": "184817.68191000"
+      },
+      {
+        "source_row_index": 1800,
+        "open_time_ms": 1658448000000,
+        "open_price": "23152.19000000",
+        "high_price": "23756.49000000",
+        "low_price": "22500.00000000",
+        "close_price": "22684.83000000",
+        "volume": "171598.43966000"
+      },
+      {
+        "source_row_index": 1801,
+        "open_time_ms": 1658534400000,
+        "open_price": "22684.83000000",
+        "high_price": "23000.77000000",
+        "low_price": "21934.57000000",
+        "close_price": "22451.07000000",
+        "volume": "122137.77375000"
+      },
+      {
+        "source_row_index": 1802,
+        "open_time_ms": 1658620800000,
+        "open_price": "22448.58000000",
+        "high_price": "23014.64000000",
+        "low_price": "22257.15000000",
+        "close_price": "22579.68000000",
+        "volume": "115189.67277000"
+      },
+      {
+        "source_row_index": 1803,
+        "open_time_ms": 1658707200000,
+        "open_price": "22577.13000000",
+        "high_price": "22666.00000000",
+        "low_price": "21250.00000000",
+        "close_price": "21310.90000000",
+        "volume": "180344.76643000"
+      },
+      {
+        "source_row_index": 1804,
+        "open_time_ms": 1658793600000,
+        "open_price": "21310.90000000",
+        "high_price": "21347.82000000",
+        "low_price": "20706.50000000",
+        "close_price": "21254.67000000",
+        "volume": "177817.24326000"
+      },
+      {
+        "source_row_index": 1805,
+        "open_time_ms": 1658880000000,
+        "open_price": "21254.67000000",
+        "high_price": "23112.63000000",
+        "low_price": "21042.53000000",
+        "close_price": "22952.45000000",
+        "volume": "210971.19796000"
+      },
+      {
+        "source_row_index": 1806,
+        "open_time_ms": 1658966400000,
+        "open_price": "22954.31000000",
+        "high_price": "24199.72000000",
+        "low_price": "22582.13000000",
+        "close_price": "23842.93000000",
+        "volume": "236029.07410000"
+      },
+      {
+        "source_row_index": 1807,
+        "open_time_ms": 1659052800000,
+        "open_price": "23845.25000000",
+        "high_price": "24442.66000000",
+        "low_price": "23414.03000000",
+        "close_price": "23773.75000000",
+        "volume": "198298.50623000"
+      },
+      {
+        "source_row_index": 1808,
+        "open_time_ms": 1659139200000,
+        "open_price": "23777.28000000",
+        "high_price": "24668.00000000",
+        "low_price": "23502.25000000",
+        "close_price": "23643.51000000",
+        "volume": "151060.13211000"
+      },
+      {
+        "source_row_index": 1809,
+        "open_time_ms": 1659225600000,
+        "open_price": "23644.64000000",
+        "high_price": "24194.82000000",
+        "low_price": "23227.31000000",
+        "close_price": "23293.32000000",
+        "volume": "127743.32483000"
+      },
+      {
+        "source_row_index": 1810,
+        "open_time_ms": 1659312000000,
+        "open_price": "23296.36000000",
+        "high_price": "23509.68000000",
+        "low_price": "22850.00000000",
+        "close_price": "23268.01000000",
+        "volume": "144210.16219000"
+      },
+      {
+        "source_row_index": 1811,
+        "open_time_ms": 1659398400000,
+        "open_price": "23266.90000000",
+        "high_price": "23459.89000000",
+        "low_price": "22654.37000000",
+        "close_price": "22987.79000000",
+        "volume": "158073.28225000"
+      },
+      {
+        "source_row_index": 1812,
+        "open_time_ms": 1659484800000,
+        "open_price": "22985.93000000",
+        "high_price": "23647.68000000",
+        "low_price": "22681.22000000",
+        "close_price": "22818.37000000",
+        "volume": "145948.80995000"
+      },
+      {
+        "source_row_index": 1813,
+        "open_time_ms": 1659571200000,
+        "open_price": "22816.91000000",
+        "high_price": "23223.32000000",
+        "low_price": "22400.00000000",
+        "close_price": "22622.98000000",
+        "volume": "154854.67016000"
+      },
+      {
+        "source_row_index": 1814,
+        "open_time_ms": 1659657600000,
+        "open_price": "22622.41000000",
+        "high_price": "23472.86000000",
+        "low_price": "22586.95000000",
+        "close_price": "23312.42000000",
+        "volume": "175251.69749000"
+      },
+      {
+        "source_row_index": 1815,
+        "open_time_ms": 1659744000000,
+        "open_price": "23313.56000000",
+        "high_price": "23354.36000000",
+        "low_price": "22909.52000000",
+        "close_price": "22954.21000000",
+        "volume": "83911.80307000"
+      },
+      {
+        "source_row_index": 1816,
+        "open_time_ms": 1659830400000,
+        "open_price": "22954.21000000",
+        "high_price": "23402.00000000",
+        "low_price": "22844.62000000",
+        "close_price": "23174.39000000",
+        "volume": "88890.00877000"
+      },
+      {
+        "source_row_index": 1817,
+        "open_time_ms": 1659916800000,
+        "open_price": "23174.39000000",
+        "high_price": "24245.00000000",
+        "low_price": "23154.25000000",
+        "close_price": "23810.00000000",
+        "volume": "170958.44152000"
+      },
+      {
+        "source_row_index": 1818,
+        "open_time_ms": 1660003200000,
+        "open_price": "23810.98000000",
+        "high_price": "23933.25000000",
+        "low_price": "22865.00000000",
+        "close_price": "23149.95000000",
+        "volume": "143182.50858000"
+      },
+      {
+        "source_row_index": 1819,
+        "open_time_ms": 1660089600000,
+        "open_price": "23151.32000000",
+        "high_price": "24226.00000000",
+        "low_price": "22664.69000000",
+        "close_price": "23954.05000000",
+        "volume": "208916.54953000"
+      },
+      {
+        "source_row_index": 1820,
+        "open_time_ms": 1660176000000,
+        "open_price": "23954.05000000",
+        "high_price": "24918.54000000",
+        "low_price": "23852.13000000",
+        "close_price": "23934.39000000",
+        "volume": "249759.79557000"
+      },
+      {
+        "source_row_index": 1821,
+        "open_time_ms": 1660262400000,
+        "open_price": "23933.09000000",
+        "high_price": "24456.50000000",
+        "low_price": "23583.00000000",
+        "close_price": "24403.68000000",
+        "volume": "174207.57040000"
+      },
+      {
+        "source_row_index": 1822,
+        "open_time_ms": 1660348800000,
+        "open_price": "24401.70000000",
+        "high_price": "24888.00000000",
+        "low_price": "24291.22000000",
+        "close_price": "24441.38000000",
+        "volume": "152852.25435000"
+      },
+      {
+        "source_row_index": 1823,
+        "open_time_ms": 1660435200000,
+        "open_price": "24443.06000000",
+        "high_price": "25047.56000000",
+        "low_price": "24144.00000000",
+        "close_price": "24305.24000000",
+        "volume": "151206.14473000"
+      },
+      {
+        "source_row_index": 1824,
+        "open_time_ms": 1660521600000,
+        "open_price": "24305.25000000",
+        "high_price": "25211.32000000",
+        "low_price": "23773.22000000",
+        "close_price": "24094.82000000",
+        "volume": "242539.54758000"
+      },
+      {
+        "source_row_index": 1825,
+        "open_time_ms": 1660608000000,
+        "open_price": "24093.04000000",
+        "high_price": "24247.49000000",
+        "low_price": "23671.22000000",
+        "close_price": "23854.74000000",
+        "volume": "179324.94821000"
+      },
+      {
+        "source_row_index": 1826,
+        "open_time_ms": 1660694400000,
+        "open_price": "23856.15000000",
+        "high_price": "24446.71000000",
+        "low_price": "23180.40000000",
+        "close_price": "23342.66000000",
+        "volume": "210668.68766000"
+      },
+      {
+        "source_row_index": 1827,
+        "open_time_ms": 1660780800000,
+        "open_price": "23342.66000000",
+        "high_price": "23600.00000000",
+        "low_price": "23111.04000000",
+        "close_price": "23191.20000000",
+        "volume": "144185.97011000"
+      },
+      {
+        "source_row_index": 1828,
+        "open_time_ms": 1660867200000,
+        "open_price": "23191.45000000",
+        "high_price": "23208.67000000",
+        "low_price": "20783.57000000",
+        "close_price": "20834.39000000",
+        "volume": "283995.87747000"
+      },
+      {
+        "source_row_index": 1829,
+        "open_time_ms": 1660953600000,
+        "open_price": "20834.39000000",
+        "high_price": "21382.85000000",
+        "low_price": "20761.90000000",
+        "close_price": "21140.07000000",
+        "volume": "183041.68363000"
+      },
+      {
+        "source_row_index": 1830,
+        "open_time_ms": 1661040000000,
+        "open_price": "21140.07000000",
+        "high_price": "21800.00000000",
+        "low_price": "21069.11000000",
+        "close_price": "21515.61000000",
+        "volume": "159200.68410000"
+      },
+      {
+        "source_row_index": 1831,
+        "open_time_ms": 1661126400000,
+        "open_price": "21516.70000000",
+        "high_price": "21548.71000000",
+        "low_price": "20890.18000000",
+        "close_price": "21399.83000000",
+        "volume": "222222.04526000"
+      },
+      {
+        "source_row_index": 1832,
+        "open_time_ms": 1661212800000,
+        "open_price": "21400.75000000",
+        "high_price": "21684.87000000",
+        "low_price": "20890.14000000",
+        "close_price": "21529.12000000",
+        "volume": "200967.77164000"
+      },
+      {
+        "source_row_index": 1833,
+        "open_time_ms": 1661299200000,
+        "open_price": "21529.11000000",
+        "high_price": "21900.00000000",
+        "low_price": "21145.00000000",
+        "close_price": "21368.08000000",
+        "volume": "174383.22046000"
+      },
+      {
+        "source_row_index": 1834,
+        "open_time_ms": 1661385600000,
+        "open_price": "21368.05000000",
+        "high_price": "21819.88000000",
+        "low_price": "21310.15000000",
+        "close_price": "21559.04000000",
+        "volume": "169915.78301000"
+      },
+      {
+        "source_row_index": 1835,
+        "open_time_ms": 1661472000000,
+        "open_price": "21559.04000000",
+        "high_price": "21886.77000000",
+        "low_price": "20107.90000000",
+        "close_price": "20241.05000000",
+        "volume": "273811.61955000"
+      },
+      {
+        "source_row_index": 1836,
+        "open_time_ms": 1661558400000,
+        "open_price": "20239.14000000",
+        "high_price": "20402.93000000",
+        "low_price": "19800.00000000",
+        "close_price": "20037.60000000",
+        "volume": "162582.46032000"
+      },
+      {
+        "source_row_index": 1837,
+        "open_time_ms": 1661644800000,
+        "open_price": "20037.60000000",
+        "high_price": "20171.18000000",
+        "low_price": "19520.00000000",
+        "close_price": "19555.61000000",
+        "volume": "139307.95976000"
+      },
+      {
+        "source_row_index": 1838,
+        "open_time_ms": 1661731200000,
+        "open_price": "19555.61000000",
+        "high_price": "20433.62000000",
+        "low_price": "19550.79000000",
+        "close_price": "20285.73000000",
+        "volume": "210509.49545000"
+      },
+      {
+        "source_row_index": 1839,
+        "open_time_ms": 1661817600000,
+        "open_price": "20287.20000000",
+        "high_price": "20576.25000000",
+        "low_price": "19540.00000000",
+        "close_price": "19811.66000000",
+        "volume": "256634.35529000"
+      },
+      {
+        "source_row_index": 1840,
+        "open_time_ms": 1661904000000,
+        "open_price": "19813.03000000",
+        "high_price": "20490.00000000",
+        "low_price": "19797.94000000",
+        "close_price": "20050.02000000",
+        "volume": "276946.60765000"
+      },
+      {
+        "source_row_index": 1841,
+        "open_time_ms": 1661990400000,
+        "open_price": "20048.44000000",
+        "high_price": "20208.37000000",
+        "low_price": "19565.66000000",
+        "close_price": "20131.46000000",
+        "volume": "245289.97263000"
+      },
+      {
+        "source_row_index": 1842,
+        "open_time_ms": 1662076800000,
+        "open_price": "20132.64000000",
+        "high_price": "20441.26000000",
+        "low_price": "19755.29000000",
+        "close_price": "19951.86000000",
+        "volume": "245986.60330000"
+      },
+      {
+        "source_row_index": 1843,
+        "open_time_ms": 1662163200000,
+        "open_price": "19950.98000000",
+        "high_price": "20055.93000000",
+        "low_price": "19652.72000000",
+        "close_price": "19831.90000000",
+        "volume": "146639.03204000"
+      },
+      {
+        "source_row_index": 1844,
+        "open_time_ms": 1662249600000,
+        "open_price": "19832.45000000",
+        "high_price": "20029.23000000",
+        "low_price": "19583.10000000",
+        "close_price": "20000.30000000",
+        "volume": "145588.77893000"
+      },
+      {
+        "source_row_index": 1845,
+        "open_time_ms": 1662336000000,
+        "open_price": "20000.30000000",
+        "high_price": "20057.27000000",
+        "low_price": "19633.83000000",
+        "close_price": "19796.84000000",
+        "volume": "222543.01057000"
+      },
+      {
+        "source_row_index": 1846,
+        "open_time_ms": 1662422400000,
+        "open_price": "19795.34000000",
+        "high_price": "20180.00000000",
+        "low_price": "18649.51000000",
+        "close_price": "18790.61000000",
+        "volume": "356315.05718000"
+      },
+      {
+        "source_row_index": 1847,
+        "open_time_ms": 1662508800000,
+        "open_price": "18790.61000000",
+        "high_price": "19464.06000000",
+        "low_price": "18510.77000000",
+        "close_price": "19292.84000000",
+        "volume": "287394.77880000"
+      },
+      {
+        "source_row_index": 1848,
+        "open_time_ms": 1662595200000,
+        "open_price": "19292.85000000",
+        "high_price": "19458.25000000",
+        "low_price": "19012.00000000",
+        "close_price": "19319.77000000",
+        "volume": "262813.28273000"
+      },
+      {
+        "source_row_index": 1849,
+        "open_time_ms": 1662681600000,
+        "open_price": "19320.54000000",
+        "high_price": "21597.22000000",
+        "low_price": "19291.75000000",
+        "close_price": "21360.11000000",
+        "volume": "428919.74652000"
+      },
+      {
+        "source_row_index": 1850,
+        "open_time_ms": 1662768000000,
+        "open_price": "21361.62000000",
+        "high_price": "21810.80000000",
+        "low_price": "21111.13000000",
+        "close_price": "21648.34000000",
+        "volume": "307997.33504000"
+      },
+      {
+        "source_row_index": 1851,
+        "open_time_ms": 1662854400000,
+        "open_price": "21647.21000000",
+        "high_price": "21860.00000000",
+        "low_price": "21350.00000000",
+        "close_price": "21826.87000000",
+        "volume": "280702.55149000"
+      },
+      {
+        "source_row_index": 1852,
+        "open_time_ms": 1662940800000,
+        "open_price": "21826.87000000",
+        "high_price": "22488.00000000",
+        "low_price": "21538.51000000",
+        "close_price": "22395.74000000",
+        "volume": "395395.61828000"
+      },
+      {
+        "source_row_index": 1853,
+        "open_time_ms": 1663027200000,
+        "open_price": "22395.44000000",
+        "high_price": "22799.00000000",
+        "low_price": "19860.00000000",
+        "close_price": "20173.57000000",
+        "volume": "431915.03333000"
+      },
+      {
+        "source_row_index": 1854,
+        "open_time_ms": 1663113600000,
+        "open_price": "20173.62000000",
+        "high_price": "20541.48000000",
+        "low_price": "19617.62000000",
+        "close_price": "20226.71000000",
+        "volume": "340826.40151000"
+      },
+      {
+        "source_row_index": 1855,
+        "open_time_ms": 1663200000000,
+        "open_price": "20227.17000000",
+        "high_price": "20330.24000000",
+        "low_price": "19497.00000000",
+        "close_price": "19701.88000000",
+        "volume": "333069.76076000"
+      },
+      {
+        "source_row_index": 1856,
+        "open_time_ms": 1663286400000,
+        "open_price": "19701.88000000",
+        "high_price": "19890.00000000",
+        "low_price": "19320.01000000",
+        "close_price": "19803.30000000",
+        "volume": "283791.07064000"
+      },
+      {
+        "source_row_index": 1857,
+        "open_time_ms": 1663372800000,
+        "open_price": "19803.30000000",
+        "high_price": "20189.00000000",
+        "low_price": "19748.08000000",
+        "close_price": "20113.62000000",
+        "volume": "179350.24338000"
+      },
+      {
+        "source_row_index": 1858,
+        "open_time_ms": 1663459200000,
+        "open_price": "20112.61000000",
+        "high_price": "20117.26000000",
+        "low_price": "19335.62000000",
+        "close_price": "19416.18000000",
+        "volume": "254217.46904000"
+      },
+      {
+        "source_row_index": 1859,
+        "open_time_ms": 1663545600000,
+        "open_price": "19417.45000000",
+        "high_price": "19686.20000000",
+        "low_price": "18232.56000000",
+        "close_price": "19537.02000000",
+        "volume": "380512.40306000"
+      },
+      {
+        "source_row_index": 1860,
+        "open_time_ms": 1663632000000,
+        "open_price": "19537.02000000",
+        "high_price": "19634.62000000",
+        "low_price": "18711.87000000",
+        "close_price": "18875.00000000",
+        "volume": "324098.32860000"
+      },
+      {
+        "source_row_index": 1861,
+        "open_time_ms": 1663718400000,
+        "open_price": "18874.31000000",
+        "high_price": "19956.00000000",
+        "low_price": "18125.98000000",
+        "close_price": "18461.36000000",
+        "volume": "385034.10021000"
+      },
+      {
+        "source_row_index": 1862,
+        "open_time_ms": 1663804800000,
+        "open_price": "18461.36000000",
+        "high_price": "19550.17000000",
+        "low_price": "18356.39000000",
+        "close_price": "19401.63000000",
+        "volume": "379321.72111000"
+      },
+      {
+        "source_row_index": 1863,
+        "open_time_ms": 1663891200000,
+        "open_price": "19401.63000000",
+        "high_price": "19500.00000000",
+        "low_price": "18531.42000000",
+        "close_price": "19289.91000000",
+        "volume": "385886.91829000"
+      },
+      {
+        "source_row_index": 1864,
+        "open_time_ms": 1663977600000,
+        "open_price": "19288.57000000",
+        "high_price": "19316.14000000",
+        "low_price": "18805.34000000",
+        "close_price": "18920.50000000",
+        "volume": "239496.56746000"
+      },
+      {
+        "source_row_index": 1865,
+        "open_time_ms": 1664064000000,
+        "open_price": "18921.99000000",
+        "high_price": "19180.21000000",
+        "low_price": "18629.20000000",
+        "close_price": "18807.38000000",
+        "volume": "191191.44920000"
+      },
+      {
+        "source_row_index": 1866,
+        "open_time_ms": 1664150400000,
+        "open_price": "18809.13000000",
+        "high_price": "19318.96000000",
+        "low_price": "18680.72000000",
+        "close_price": "19227.82000000",
+        "volume": "439239.21943000"
+      },
+      {
+        "source_row_index": 1867,
+        "open_time_ms": 1664236800000,
+        "open_price": "19226.68000000",
+        "high_price": "20385.86000000",
+        "low_price": "18816.32000000",
+        "close_price": "19079.13000000",
+        "volume": "593260.74161000"
+      },
+      {
+        "source_row_index": 1868,
+        "open_time_ms": 1664323200000,
+        "open_price": "19078.10000000",
+        "high_price": "19790.00000000",
+        "low_price": "18471.28000000",
+        "close_price": "19412.82000000",
+        "volume": "521385.45547000"
+      },
+      {
+        "source_row_index": 1869,
+        "open_time_ms": 1664409600000,
+        "open_price": "19412.82000000",
+        "high_price": "19645.52000000",
+        "low_price": "18843.01000000",
+        "close_price": "19591.51000000",
+        "volume": "406424.93256000"
+      },
+      {
+        "source_row_index": 1870,
+        "open_time_ms": 1664496000000,
+        "open_price": "19590.54000000",
+        "high_price": "20185.00000000",
+        "low_price": "19155.36000000",
+        "close_price": "19422.61000000",
+        "volume": "444322.95340000"
+      },
+      {
+        "source_row_index": 1871,
+        "open_time_ms": 1664582400000,
+        "open_price": "19422.61000000",
+        "high_price": "19484.00000000",
+        "low_price": "19159.42000000",
+        "close_price": "19310.95000000",
+        "volume": "165625.13959000"
+      },
+      {
+        "source_row_index": 1872,
+        "open_time_ms": 1664668800000,
+        "open_price": "19312.24000000",
+        "high_price": "19395.91000000",
+        "low_price": "18920.35000000",
+        "close_price": "19056.80000000",
+        "volume": "206812.47032000"
+      },
+      {
+        "source_row_index": 1873,
+        "open_time_ms": 1664755200000,
+        "open_price": "19057.74000000",
+        "high_price": "19719.10000000",
+        "low_price": "18959.68000000",
+        "close_price": "19629.08000000",
+        "volume": "293585.75212000"
+      },
+      {
+        "source_row_index": 1874,
+        "open_time_ms": 1664841600000,
+        "open_price": "19629.08000000",
+        "high_price": "20475.00000000",
+        "low_price": "19490.60000000",
+        "close_price": "20337.82000000",
+        "volume": "327012.00127000"
+      },
+      {
+        "source_row_index": 1875,
+        "open_time_ms": 1664928000000,
+        "open_price": "20337.82000000",
+        "high_price": "20365.60000000",
+        "low_price": "19730.00000000",
+        "close_price": "20158.26000000",
+        "volume": "312239.75224000"
+      },
+      {
+        "source_row_index": 1876,
+        "open_time_ms": 1665014400000,
+        "open_price": "20158.26000000",
+        "high_price": "20456.60000000",
+        "low_price": "19853.00000000",
+        "close_price": "19960.67000000",
+        "volume": "320122.17020000"
+      },
+      {
+        "source_row_index": 1877,
+        "open_time_ms": 1665100800000,
+        "open_price": "19960.67000000",
+        "high_price": "20068.82000000",
+        "low_price": "19320.00000000",
+        "close_price": "19530.09000000",
+        "volume": "220874.83913000"
+      },
+      {
+        "source_row_index": 1878,
+        "open_time_ms": 1665187200000,
+        "open_price": "19530.09000000",
+        "high_price": "19627.38000000",
+        "low_price": "19237.14000000",
+        "close_price": "19417.96000000",
+        "volume": "102480.09842000"
+      },
+      {
+        "source_row_index": 1879,
+        "open_time_ms": 1665273600000,
+        "open_price": "19416.52000000",
+        "high_price": "19558.00000000",
+        "low_price": "19316.04000000",
+        "close_price": "19439.02000000",
+        "volume": "113900.82681000"
+      },
+      {
+        "source_row_index": 1880,
+        "open_time_ms": 1665360000000,
+        "open_price": "19439.96000000",
+        "high_price": "19525.00000000",
+        "low_price": "19020.25000000",
+        "close_price": "19131.87000000",
+        "volume": "212509.09849000"
+      },
+      {
+        "source_row_index": 1881,
+        "open_time_ms": 1665446400000,
+        "open_price": "19131.87000000",
+        "high_price": "19268.09000000",
+        "low_price": "18860.00000000",
+        "close_price": "19060.00000000",
+        "volume": "243473.84286000"
+      },
+      {
+        "source_row_index": 1882,
+        "open_time_ms": 1665532800000,
+        "open_price": "19060.00000000",
+        "high_price": "19238.31000000",
+        "low_price": "18965.88000000",
+        "close_price": "19155.53000000",
+        "volume": "213826.26731000"
+      },
+      {
+        "source_row_index": 1883,
+        "open_time_ms": 1665619200000,
+        "open_price": "19155.10000000",
+        "high_price": "19513.79000000",
+        "low_price": "18190.00000000",
+        "close_price": "19375.13000000",
+        "volume": "399756.68337000"
+      },
+      {
+        "source_row_index": 1884,
+        "open_time_ms": 1665705600000,
+        "open_price": "19375.58000000",
+        "high_price": "19951.87000000",
+        "low_price": "19070.37000000",
+        "close_price": "19176.93000000",
+        "volume": "351634.32601000"
+      },
+      {
+        "source_row_index": 1885,
+        "open_time_ms": 1665792000000,
+        "open_price": "19176.93000000",
+        "high_price": "19227.68000000",
+        "low_price": "18975.18000000",
+        "close_price": "19069.39000000",
+        "volume": "113847.64232000"
+      },
+      {
+        "source_row_index": 1886,
+        "open_time_ms": 1665878400000,
+        "open_price": "19068.40000000",
+        "high_price": "19425.84000000",
+        "low_price": "19063.74000000",
+        "close_price": "19262.98000000",
+        "volume": "131894.61885000"
+      },
+      {
+        "source_row_index": 1887,
+        "open_time_ms": 1665964800000,
+        "open_price": "19262.98000000",
+        "high_price": "19676.96000000",
+        "low_price": "19152.03000000",
+        "close_price": "19549.86000000",
+        "volume": "222813.87634000"
+      },
+      {
+        "source_row_index": 1888,
+        "open_time_ms": 1666051200000,
+        "open_price": "19548.48000000",
+        "high_price": "19706.66000000",
+        "low_price": "19091.00000000",
+        "close_price": "19327.44000000",
+        "volume": "260313.07848000"
+      },
+      {
+        "source_row_index": 1889,
+        "open_time_ms": 1666137600000,
+        "open_price": "19327.44000000",
+        "high_price": "19360.16000000",
+        "low_price": "19065.97000000",
+        "close_price": "19123.97000000",
+        "volume": "186137.29538000"
+      },
+      {
+        "source_row_index": 1890,
+        "open_time_ms": 1666224000000,
+        "open_price": "19123.35000000",
+        "high_price": "19347.82000000",
+        "low_price": "18900.00000000",
+        "close_price": "19041.92000000",
+        "volume": "223530.13068000"
+      },
+      {
+        "source_row_index": 1891,
+        "open_time_ms": 1666310400000,
+        "open_price": "19041.92000000",
+        "high_price": "19250.00000000",
+        "low_price": "18650.00000000",
+        "close_price": "19164.37000000",
+        "volume": "269310.75769000"
+      },
+      {
+        "source_row_index": 1892,
+        "open_time_ms": 1666396800000,
+        "open_price": "19164.37000000",
+        "high_price": "19257.00000000",
+        "low_price": "19112.72000000",
+        "close_price": "19204.35000000",
+        "volume": "110403.90837000"
+      },
+      {
+        "source_row_index": 1893,
+        "open_time_ms": 1666483200000,
+        "open_price": "19204.29000000",
+        "high_price": "19695.00000000",
+        "low_price": "19070.11000000",
+        "close_price": "19570.40000000",
+        "volume": "167057.20184000"
+      },
+      {
+        "source_row_index": 1894,
+        "open_time_ms": 1666569600000,
+        "open_price": "19570.40000000",
+        "high_price": "19601.15000000",
+        "low_price": "19157.00000000",
+        "close_price": "19329.72000000",
+        "volume": "256168.14467000"
+      },
+      {
+        "source_row_index": 1895,
+        "open_time_ms": 1666656000000,
+        "open_price": "19330.60000000",
+        "high_price": "20415.87000000",
+        "low_price": "19237.00000000",
+        "close_price": "20080.07000000",
+        "volume": "326370.67061000"
+      },
+      {
+        "source_row_index": 1896,
+        "open_time_ms": 1666742400000,
+        "open_price": "20079.02000000",
+        "high_price": "21020.00000000",
+        "low_price": "20050.41000000",
+        "close_price": "20771.59000000",
+        "volume": "380492.69576000"
+      },
+      {
+        "source_row_index": 1897,
+        "open_time_ms": 1666828800000,
+        "open_price": "20771.61000000",
+        "high_price": "20872.21000000",
+        "low_price": "20200.00000000",
+        "close_price": "20295.11000000",
+        "volume": "328643.57791000"
+      },
+      {
+        "source_row_index": 1898,
+        "open_time_ms": 1666915200000,
+        "open_price": "20295.11000000",
+        "high_price": "20750.00000000",
+        "low_price": "20000.09000000",
+        "close_price": "20591.84000000",
+        "volume": "287039.94569000"
+      },
+      {
+        "source_row_index": 1899,
+        "open_time_ms": 1667001600000,
+        "open_price": "20591.84000000",
+        "high_price": "21085.00000000",
+        "low_price": "20554.01000000",
+        "close_price": "20809.67000000",
+        "volume": "254881.77755000"
+      },
+      {
+        "source_row_index": 1900,
+        "open_time_ms": 1667088000000,
+        "open_price": "20809.68000000",
+        "high_price": "20931.21000000",
+        "low_price": "20515.00000000",
+        "close_price": "20627.48000000",
+        "volume": "192795.60886000"
+      },
+      {
+        "source_row_index": 1901,
+        "open_time_ms": 1667174400000,
+        "open_price": "20627.48000000",
+        "high_price": "20845.92000000",
+        "low_price": "20237.95000000",
+        "close_price": "20490.74000000",
+        "volume": "303567.61628000"
+      },
+      {
+        "source_row_index": 1902,
+        "open_time_ms": 1667260800000,
+        "open_price": "20490.74000000",
+        "high_price": "20700.00000000",
+        "low_price": "20330.74000000",
+        "close_price": "20483.62000000",
+        "volume": "279932.43771000"
+      },
+      {
+        "source_row_index": 1903,
+        "open_time_ms": 1667347200000,
+        "open_price": "20482.81000000",
+        "high_price": "20800.00000000",
+        "low_price": "20048.04000000",
+        "close_price": "20151.84000000",
+        "volume": "373716.27299000"
+      },
+      {
+        "source_row_index": 1904,
+        "open_time_ms": 1667433600000,
+        "open_price": "20151.84000000",
+        "high_price": "20393.32000000",
+        "low_price": "20031.24000000",
+        "close_price": "20207.82000000",
+        "volume": "319185.15440000"
+      },
+      {
+        "source_row_index": 1905,
+        "open_time_ms": 1667520000000,
+        "open_price": "20207.12000000",
+        "high_price": "21302.05000000",
+        "low_price": "20180.96000000",
+        "close_price": "21148.52000000",
+        "volume": "453694.39165000"
+      },
+      {
+        "source_row_index": 1906,
+        "open_time_ms": 1667606400000,
+        "open_price": "21148.52000000",
+        "high_price": "21480.65000000",
+        "low_price": "21080.65000000",
+        "close_price": "21299.37000000",
+        "volume": "245621.98525000"
+      },
+      {
+        "source_row_index": 1907,
+        "open_time_ms": 1667692800000,
+        "open_price": "21299.37000000",
+        "high_price": "21365.27000000",
+        "low_price": "20886.13000000",
+        "close_price": "20905.58000000",
+        "volume": "230036.97217000"
+      },
+      {
+        "source_row_index": 1908,
+        "open_time_ms": 1667779200000,
+        "open_price": "20905.58000000",
+        "high_price": "21069.77000000",
+        "low_price": "20384.89000000",
+        "close_price": "20591.13000000",
+        "volume": "386977.60337000"
+      },
+      {
+        "source_row_index": 1909,
+        "open_time_ms": 1667865600000,
+        "open_price": "20590.67000000",
+        "high_price": "20700.88000000",
+        "low_price": "17166.83000000",
+        "close_price": "18547.23000000",
+        "volume": "760705.36278300"
+      },
+      {
+        "source_row_index": 1910,
+        "open_time_ms": 1667952000000,
+        "open_price": "18545.38000000",
+        "high_price": "18587.76000000",
+        "low_price": "15588.00000000",
+        "close_price": "15922.81000000",
+        "volume": "731926.92972900"
+      },
+      {
+        "source_row_index": 1911,
+        "open_time_ms": 1668038400000,
+        "open_price": "15922.68000000",
+        "high_price": "18199.00000000",
+        "low_price": "15754.26000000",
+        "close_price": "17601.15000000",
+        "volume": "608448.36432000"
+      },
+      {
+        "source_row_index": 1912,
+        "open_time_ms": 1668124800000,
+        "open_price": "17602.45000000",
+        "high_price": "17695.00000000",
+        "low_price": "16361.60000000",
+        "close_price": "17070.31000000",
+        "volume": "393552.86492000"
+      },
+      {
+        "source_row_index": 1913,
+        "open_time_ms": 1668211200000,
+        "open_price": "17069.98000000",
+        "high_price": "17119.10000000",
+        "low_price": "16631.39000000",
+        "close_price": "16812.08000000",
+        "volume": "167819.96035000"
+      },
+      {
+        "source_row_index": 1914,
+        "open_time_ms": 1668297600000,
+        "open_price": "16813.16000000",
+        "high_price": "16954.28000000",
+        "low_price": "16229.00000000",
+        "close_price": "16329.85000000",
+        "volume": "184960.78846000"
+      },
+      {
+        "source_row_index": 1915,
+        "open_time_ms": 1668384000000,
+        "open_price": "16331.78000000",
+        "high_price": "17190.00000000",
+        "low_price": "15815.21000000",
+        "close_price": "16619.46000000",
+        "volume": "380210.77750000"
+      },
+      {
+        "source_row_index": 1916,
+        "open_time_ms": 1668470400000,
+        "open_price": "16617.72000000",
+        "high_price": "17134.69000000",
+        "low_price": "16527.72000000",
+        "close_price": "16900.57000000",
+        "volume": "282461.84391000"
+      },
+      {
+        "source_row_index": 1917,
+        "open_time_ms": 1668556800000,
+        "open_price": "16900.57000000",
+        "high_price": "17015.92000000",
+        "low_price": "16378.61000000",
+        "close_price": "16662.76000000",
+        "volume": "261493.40809000"
+      },
+      {
+        "source_row_index": 1918,
+        "open_time_ms": 1668643200000,
+        "open_price": "16661.61000000",
+        "high_price": "16751.00000000",
+        "low_price": "16410.74000000",
+        "close_price": "16692.56000000",
+        "volume": "228038.97873000"
+      },
+      {
+        "source_row_index": 1919,
+        "open_time_ms": 1668729600000,
+        "open_price": "16692.56000000",
+        "high_price": "17011.00000000",
+        "low_price": "16546.04000000",
+        "close_price": "16700.45000000",
+        "volume": "214224.18184000"
+      },
+      {
+        "source_row_index": 1920,
+        "open_time_ms": 1668816000000,
+        "open_price": "16699.43000000",
+        "high_price": "16822.41000000",
+        "low_price": "16553.53000000",
+        "close_price": "16700.68000000",
+        "volume": "104963.15558000"
+      },
+      {
+        "source_row_index": 1921,
+        "open_time_ms": 1668902400000,
+        "open_price": "16700.68000000",
+        "high_price": "16753.33000000",
+        "low_price": "16180.00000000",
+        "close_price": "16280.23000000",
+        "volume": "154842.13478000"
+      },
+      {
+        "source_row_index": 1922,
+        "open_time_ms": 1668988800000,
+        "open_price": "16279.50000000",
+        "high_price": "16319.00000000",
+        "low_price": "15476.00000000",
+        "close_price": "15781.29000000",
+        "volume": "324096.99775300"
+      },
+      {
+        "source_row_index": 1923,
+        "open_time_ms": 1669075200000,
+        "open_price": "15781.29000000",
+        "high_price": "16315.00000000",
+        "low_price": "15616.63000000",
+        "close_price": "16226.94000000",
+        "volume": "239548.06623000"
+      },
+      {
+        "source_row_index": 1924,
+        "open_time_ms": 1669161600000,
+        "open_price": "16227.96000000",
+        "high_price": "16706.00000000",
+        "low_price": "16160.20000000",
+        "close_price": "16603.11000000",
+        "volume": "264927.70408000"
+      },
+      {
+        "source_row_index": 1925,
+        "open_time_ms": 1669248000000,
+        "open_price": "16603.11000000",
+        "high_price": "16812.63000000",
+        "low_price": "16458.05000000",
+        "close_price": "16598.95000000",
+        "volume": "206565.92346000"
+      },
+      {
+        "source_row_index": 1926,
+        "open_time_ms": 1669334400000,
+        "open_price": "16599.55000000",
+        "high_price": "16666.00000000",
+        "low_price": "16342.81000000",
+        "close_price": "16522.14000000",
+        "volume": "182089.49533000"
+      },
+      {
+        "source_row_index": 1927,
+        "open_time_ms": 1669420800000,
+        "open_price": "16521.35000000",
+        "high_price": "16701.99000000",
+        "low_price": "16385.00000000",
+        "close_price": "16458.57000000",
+        "volume": "181804.81666000"
+      },
+      {
+        "source_row_index": 1928,
+        "open_time_ms": 1669507200000,
+        "open_price": "16457.61000000",
+        "high_price": "16600.00000000",
+        "low_price": "16401.00000000",
+        "close_price": "16428.78000000",
+        "volume": "162025.47607000"
+      },
+      {
+        "source_row_index": 1929,
+        "open_time_ms": 1669593600000,
+        "open_price": "16428.77000000",
+        "high_price": "16487.04000000",
+        "low_price": "15995.27000000",
+        "close_price": "16212.91000000",
+        "volume": "252695.40367000"
+      },
+      {
+        "source_row_index": 1930,
+        "open_time_ms": 1669680000000,
+        "open_price": "16212.18000000",
+        "high_price": "16548.71000000",
+        "low_price": "16100.00000000",
+        "close_price": "16442.53000000",
+        "volume": "248106.25009000"
+      },
+      {
+        "source_row_index": 1931,
+        "open_time_ms": 1669766400000,
+        "open_price": "16442.91000000",
+        "high_price": "17249.00000000",
+        "low_price": "16428.30000000",
+        "close_price": "17163.64000000",
+        "volume": "303019.80719000"
+      },
+      {
+        "source_row_index": 1932,
+        "open_time_ms": 1669852800000,
+        "open_price": "17165.53000000",
+        "high_price": "17324.00000000",
+        "low_price": "16855.01000000",
+        "close_price": "16977.37000000",
+        "volume": "232818.18218000"
+      },
+      {
+        "source_row_index": 1933,
+        "open_time_ms": 1669939200000,
+        "open_price": "16978.00000000",
+        "high_price": "17105.73000000",
+        "low_price": "16787.85000000",
+        "close_price": "17092.74000000",
+        "volume": "202372.20620000"
+      },
+      {
+        "source_row_index": 1934,
+        "open_time_ms": 1670025600000,
+        "open_price": "17092.13000000",
+        "high_price": "17188.98000000",
+        "low_price": "16858.74000000",
+        "close_price": "16885.20000000",
+        "volume": "154542.57306000"
+      },
+      {
+        "source_row_index": 1935,
+        "open_time_ms": 1670112000000,
+        "open_price": "16885.20000000",
+        "high_price": "17202.84000000",
+        "low_price": "16878.25000000",
+        "close_price": "17105.70000000",
+        "volume": "178619.13387000"
+      },
+      {
+        "source_row_index": 1936,
+        "open_time_ms": 1670198400000,
+        "open_price": "17106.65000000",
+        "high_price": "17424.25000000",
+        "low_price": "16867.00000000",
+        "close_price": "16966.35000000",
+        "volume": "233703.29225000"
+      },
+      {
+        "source_row_index": 1937,
+        "open_time_ms": 1670284800000,
+        "open_price": "16966.35000000",
+        "high_price": "17107.01000000",
+        "low_price": "16906.37000000",
+        "close_price": "17088.96000000",
+        "volume": "218730.76883000"
+      },
+      {
+        "source_row_index": 1938,
+        "open_time_ms": 1670371200000,
+        "open_price": "17088.96000000",
+        "high_price": "17142.21000000",
+        "low_price": "16678.83000000",
+        "close_price": "16836.64000000",
+        "volume": "220657.41334000"
+      },
+      {
+        "source_row_index": 1939,
+        "open_time_ms": 1670457600000,
+        "open_price": "16836.64000000",
+        "high_price": "17299.00000000",
+        "low_price": "16733.49000000",
+        "close_price": "17224.10000000",
+        "volume": "236417.97804000"
+      },
+      {
+        "source_row_index": 1940,
+        "open_time_ms": 1670544000000,
+        "open_price": "17224.10000000",
+        "high_price": "17360.00000000",
+        "low_price": "17058.21000000",
+        "close_price": "17128.56000000",
+        "volume": "238422.06465000"
+      },
+      {
+        "source_row_index": 1941,
+        "open_time_ms": 1670630400000,
+        "open_price": "17128.56000000",
+        "high_price": "17227.72000000",
+        "low_price": "17092.00000000",
+        "close_price": "17127.49000000",
+        "volume": "140573.97937000"
+      },
+      {
+        "source_row_index": 1942,
+        "open_time_ms": 1670716800000,
+        "open_price": "17127.49000000",
+        "high_price": "17270.99000000",
+        "low_price": "17071.00000000",
+        "close_price": "17085.05000000",
+        "volume": "155286.47871000"
+      },
+      {
+        "source_row_index": 1943,
+        "open_time_ms": 1670803200000,
+        "open_price": "17085.05000000",
+        "high_price": "17241.89000000",
+        "low_price": "16871.85000000",
+        "close_price": "17209.83000000",
+        "volume": "226227.49694000"
+      },
+      {
+        "source_row_index": 1944,
+        "open_time_ms": 1670889600000,
+        "open_price": "17208.93000000",
+        "high_price": "18000.00000000",
+        "low_price": "17080.14000000",
+        "close_price": "17774.70000000",
+        "volume": "284462.91390000"
+      },
+      {
+        "source_row_index": 1945,
+        "open_time_ms": 1670976000000,
+        "open_price": "17775.82000000",
+        "high_price": "18387.95000000",
+        "low_price": "17660.94000000",
+        "close_price": "17803.15000000",
+        "volume": "266681.22209000"
+      },
+      {
+        "source_row_index": 1946,
+        "open_time_ms": 1671062400000,
+        "open_price": "17804.01000000",
+        "high_price": "17854.82000000",
+        "low_price": "17275.51000000",
+        "close_price": "17356.34000000",
+        "volume": "223701.96882000"
+      },
+      {
+        "source_row_index": 1947,
+        "open_time_ms": 1671148800000,
+        "open_price": "17356.96000000",
+        "high_price": "17531.73000000",
+        "low_price": "16527.32000000",
+        "close_price": "16632.12000000",
+        "volume": "253379.04116000"
+      },
+      {
+        "source_row_index": 1948,
+        "open_time_ms": 1671235200000,
+        "open_price": "16631.50000000",
+        "high_price": "16796.82000000",
+        "low_price": "16579.85000000",
+        "close_price": "16776.52000000",
+        "volume": "144825.66684000"
+      },
+      {
+        "source_row_index": 1949,
+        "open_time_ms": 1671321600000,
+        "open_price": "16777.54000000",
+        "high_price": "16863.26000000",
+        "low_price": "16663.07000000",
+        "close_price": "16738.21000000",
+        "volume": "112619.31646000"
+      },
+      {
+        "source_row_index": 1950,
+        "open_time_ms": 1671408000000,
+        "open_price": "16739.00000000",
+        "high_price": "16815.99000000",
+        "low_price": "16256.30000000",
+        "close_price": "16438.88000000",
+        "volume": "179094.28305000"
+      },
+      {
+        "source_row_index": 1951,
+        "open_time_ms": 1671494400000,
+        "open_price": "16438.88000000",
+        "high_price": "17061.27000000",
+        "low_price": "16397.20000000",
+        "close_price": "16895.56000000",
+        "volume": "248808.92324000"
+      },
+      {
+        "source_row_index": 1952,
+        "open_time_ms": 1671580800000,
+        "open_price": "16896.15000000",
+        "high_price": "16925.00000000",
+        "low_price": "16723.00000000",
+        "close_price": "16824.67000000",
+        "volume": "156810.96362000"
+      },
+      {
+        "source_row_index": 1953,
+        "open_time_ms": 1671667200000,
+        "open_price": "16824.68000000",
+        "high_price": "16868.52000000",
+        "low_price": "16559.85000000",
+        "close_price": "16821.43000000",
+        "volume": "176044.27235000"
+      },
+      {
+        "source_row_index": 1954,
+        "open_time_ms": 1671753600000,
+        "open_price": "16821.90000000",
+        "high_price": "16955.14000000",
+        "low_price": "16731.13000000",
+        "close_price": "16778.50000000",
+        "volume": "161612.00947000"
+      },
+      {
+        "source_row_index": 1955,
+        "open_time_ms": 1671840000000,
+        "open_price": "16778.52000000",
+        "high_price": "16869.99000000",
+        "low_price": "16776.62000000",
+        "close_price": "16836.12000000",
+        "volume": "100224.29096000"
+      },
+      {
+        "source_row_index": 1956,
+        "open_time_ms": 1671926400000,
+        "open_price": "16835.73000000",
+        "high_price": "16857.96000000",
+        "low_price": "16721.00000000",
+        "close_price": "16832.11000000",
+        "volume": "125441.07202000"
+      },
+      {
+        "source_row_index": 1957,
+        "open_time_ms": 1672012800000,
+        "open_price": "16832.11000000",
+        "high_price": "16944.52000000",
+        "low_price": "16791.00000000",
+        "close_price": "16919.39000000",
+        "volume": "124564.00656000"
+      },
+      {
+        "source_row_index": 1958,
+        "open_time_ms": 1672099200000,
+        "open_price": "16919.39000000",
+        "high_price": "16972.83000000",
+        "low_price": "16592.37000000",
+        "close_price": "16706.36000000",
+        "volume": "173749.58616000"
+      },
+      {
+        "source_row_index": 1959,
+        "open_time_ms": 1672185600000,
+        "open_price": "16706.06000000",
+        "high_price": "16785.19000000",
+        "low_price": "16465.33000000",
+        "close_price": "16547.31000000",
+        "volume": "193037.56577000"
+      },
+      {
+        "source_row_index": 1960,
+        "open_time_ms": 1672272000000,
+        "open_price": "16547.32000000",
+        "high_price": "16664.41000000",
+        "low_price": "16488.91000000",
+        "close_price": "16633.47000000",
+        "volume": "160998.47158000"
+      },
+      {
+        "source_row_index": 1961,
+        "open_time_ms": 1672358400000,
+        "open_price": "16633.47000000",
+        "high_price": "16677.35000000",
+        "low_price": "16333.00000000",
+        "close_price": "16607.48000000",
+        "volume": "164916.31174000"
+      },
+      {
+        "source_row_index": 1962,
+        "open_time_ms": 1672444800000,
+        "open_price": "16607.48000000",
+        "high_price": "16644.09000000",
+        "low_price": "16470.00000000",
+        "close_price": "16542.40000000",
+        "volume": "114490.42864000"
+      },
+      {
+        "source_row_index": 1963,
+        "open_time_ms": 1672531200000,
+        "open_price": "16541.77000000",
+        "high_price": "16628.00000000",
+        "low_price": "16499.01000000",
+        "close_price": "16616.75000000",
+        "volume": "96925.41374000"
+      },
+      {
+        "source_row_index": 1964,
+        "open_time_ms": 1672617600000,
+        "open_price": "16617.17000000",
+        "high_price": "16799.23000000",
+        "low_price": "16548.70000000",
+        "close_price": "16672.87000000",
+        "volume": "121888.57191000"
+      },
+      {
+        "source_row_index": 1965,
+        "open_time_ms": 1672704000000,
+        "open_price": "16672.78000000",
+        "high_price": "16778.40000000",
+        "low_price": "16605.28000000",
+        "close_price": "16675.18000000",
+        "volume": "159541.53733000"
+      },
+      {
+        "source_row_index": 1966,
+        "open_time_ms": 1672790400000,
+        "open_price": "16675.65000000",
+        "high_price": "16991.87000000",
+        "low_price": "16652.66000000",
+        "close_price": "16850.36000000",
+        "volume": "220362.18862000"
+      },
+      {
+        "source_row_index": 1967,
+        "open_time_ms": 1672876800000,
+        "open_price": "16850.36000000",
+        "high_price": "16879.82000000",
+        "low_price": "16753.00000000",
+        "close_price": "16831.85000000",
+        "volume": "163473.56641000"
+      },
+      {
+        "source_row_index": 1968,
+        "open_time_ms": 1672963200000,
+        "open_price": "16831.85000000",
+        "high_price": "17041.00000000",
+        "low_price": "16679.00000000",
+        "close_price": "16950.65000000",
+        "volume": "207401.28415000"
+      },
+      {
+        "source_row_index": 1969,
+        "open_time_ms": 1673049600000,
+        "open_price": "16950.31000000",
+        "high_price": "16981.91000000",
+        "low_price": "16908.00000000",
+        "close_price": "16943.57000000",
+        "volume": "104526.56880000"
+      },
+      {
+        "source_row_index": 1970,
+        "open_time_ms": 1673136000000,
+        "open_price": "16943.83000000",
+        "high_price": "17176.99000000",
+        "low_price": "16911.00000000",
+        "close_price": "17127.83000000",
+        "volume": "135155.89695000"
+      },
+      {
+        "source_row_index": 1971,
+        "open_time_ms": 1673222400000,
+        "open_price": "17127.83000000",
+        "high_price": "17398.80000000",
+        "low_price": "17104.66000000",
+        "close_price": "17178.26000000",
+        "volume": "266211.52723000"
+      },
+      {
+        "source_row_index": 1972,
+        "open_time_ms": 1673308800000,
+        "open_price": "17179.04000000",
+        "high_price": "17499.00000000",
+        "low_price": "17146.34000000",
+        "close_price": "17440.66000000",
+        "volume": "221382.42581000"
+      },
+      {
+        "source_row_index": 1973,
+        "open_time_ms": 1673395200000,
+        "open_price": "17440.64000000",
+        "high_price": "18000.00000000",
+        "low_price": "17315.60000000",
+        "close_price": "17943.26000000",
+        "volume": "262221.60653000"
+      },
+      {
+        "source_row_index": 1974,
+        "open_time_ms": 1673481600000,
+        "open_price": "17943.26000000",
+        "high_price": "19117.04000000",
+        "low_price": "17892.05000000",
+        "close_price": "18846.62000000",
+        "volume": "454568.32178000"
+      },
+      {
+        "source_row_index": 1975,
+        "open_time_ms": 1673568000000,
+        "open_price": "18846.62000000",
+        "high_price": "20000.00000000",
+        "low_price": "18714.12000000",
+        "close_price": "19930.01000000",
+        "volume": "368615.87823000"
+      },
+      {
+        "source_row_index": 1976,
+        "open_time_ms": 1673654400000,
+        "open_price": "19930.01000000",
+        "high_price": "21258.00000000",
+        "low_price": "19888.05000000",
+        "close_price": "20954.92000000",
+        "volume": "393913.74951000"
+      },
+      {
+        "source_row_index": 1977,
+        "open_time_ms": 1673740800000,
+        "open_price": "20952.76000000",
+        "high_price": "21050.74000000",
+        "low_price": "20551.01000000",
+        "close_price": "20871.50000000",
+        "volume": "178542.22549000"
+      },
+      {
+        "source_row_index": 1978,
+        "open_time_ms": 1673827200000,
+        "open_price": "20872.99000000",
+        "high_price": "21474.05000000",
+        "low_price": "20611.48000000",
+        "close_price": "21185.65000000",
+        "volume": "293078.08262000"
+      },
+      {
+        "source_row_index": 1979,
+        "open_time_ms": 1673913600000,
+        "open_price": "21185.65000000",
+        "high_price": "21647.45000000",
+        "low_price": "20841.31000000",
+        "close_price": "21134.81000000",
+        "volume": "275407.74409000"
+      },
+      {
+        "source_row_index": 1980,
+        "open_time_ms": 1674000000000,
+        "open_price": "21132.29000000",
+        "high_price": "21650.00000000",
+        "low_price": "20407.15000000",
+        "close_price": "20677.47000000",
+        "volume": "350916.01949000"
+      },
+      {
+        "source_row_index": 1981,
+        "open_time_ms": 1674086400000,
+        "open_price": "20677.47000000",
+        "high_price": "21192.00000000",
+        "low_price": "20659.19000000",
+        "close_price": "21071.59000000",
+        "volume": "251385.84925000"
+      },
+      {
+        "source_row_index": 1982,
+        "open_time_ms": 1674172800000,
+        "open_price": "21071.59000000",
+        "high_price": "22755.93000000",
+        "low_price": "20861.28000000",
+        "close_price": "22667.21000000",
+        "volume": "338079.13659000"
+      },
+      {
+        "source_row_index": 1983,
+        "open_time_ms": 1674259200000,
+        "open_price": "22666.00000000",
+        "high_price": "23371.80000000",
+        "low_price": "22422.00000000",
+        "close_price": "22783.55000000",
+        "volume": "346445.48432000"
+      },
+      {
+        "source_row_index": 1984,
+        "open_time_ms": 1674345600000,
+        "open_price": "22783.35000000",
+        "high_price": "23078.71000000",
+        "low_price": "22292.37000000",
+        "close_price": "22707.88000000",
+        "volume": "253577.75286000"
+      },
+      {
+        "source_row_index": 1985,
+        "open_time_ms": 1674432000000,
+        "open_price": "22706.02000000",
+        "high_price": "23180.00000000",
+        "low_price": "22500.00000000",
+        "close_price": "22916.45000000",
+        "volume": "293588.37938000"
+      },
+      {
+        "source_row_index": 1986,
+        "open_time_ms": 1674518400000,
+        "open_price": "22917.81000000",
+        "high_price": "23162.20000000",
+        "low_price": "22462.93000000",
+        "close_price": "22632.89000000",
+        "volume": "293158.78254000"
+      },
+      {
+        "source_row_index": 1987,
+        "open_time_ms": 1674604800000,
+        "open_price": "22631.94000000",
+        "high_price": "23816.73000000",
+        "low_price": "22300.00000000",
+        "close_price": "23060.94000000",
+        "volume": "346042.83223000"
+      },
+      {
+        "source_row_index": 1988,
+        "open_time_ms": 1674691200000,
+        "open_price": "23060.42000000",
+        "high_price": "23282.47000000",
+        "low_price": "22850.01000000",
+        "close_price": "23009.65000000",
+        "volume": "288924.43581000"
+      },
+      {
+        "source_row_index": 1989,
+        "open_time_ms": 1674777600000,
+        "open_price": "23009.65000000",
+        "high_price": "23500.00000000",
+        "low_price": "22534.88000000",
+        "close_price": "23074.16000000",
+        "volume": "280833.86315000"
+      },
+      {
+        "source_row_index": 1990,
+        "open_time_ms": 1674864000000,
+        "open_price": "23074.16000000",
+        "high_price": "23189.00000000",
+        "low_price": "22878.46000000",
+        "close_price": "23022.60000000",
+        "volume": "148115.71085000"
+      },
+      {
+        "source_row_index": 1991,
+        "open_time_ms": 1674950400000,
+        "open_price": "23021.40000000",
+        "high_price": "23960.54000000",
+        "low_price": "22967.76000000",
+        "close_price": "23742.30000000",
+        "volume": "295688.79204000"
+      },
+      {
+        "source_row_index": 1992,
+        "open_time_ms": 1675036800000,
+        "open_price": "23743.37000000",
+        "high_price": "23800.51000000",
+        "low_price": "22500.00000000",
+        "close_price": "22826.15000000",
+        "volume": "302405.90121000"
+      },
+      {
+        "source_row_index": 1993,
+        "open_time_ms": 1675123200000,
+        "open_price": "22827.38000000",
+        "high_price": "23320.00000000",
+        "low_price": "22714.77000000",
+        "close_price": "23125.13000000",
+        "volume": "264649.34909000"
+      },
+      {
+        "source_row_index": 1994,
+        "open_time_ms": 1675209600000,
+        "open_price": "23125.13000000",
+        "high_price": "23812.66000000",
+        "low_price": "22760.23000000",
+        "close_price": "23732.66000000",
+        "volume": "310790.42271000"
+      },
+      {
+        "source_row_index": 1995,
+        "open_time_ms": 1675296000000,
+        "open_price": "23731.41000000",
+        "high_price": "24255.00000000",
+        "low_price": "23363.27000000",
+        "close_price": "23488.94000000",
+        "volume": "364177.20751000"
+      },
+      {
+        "source_row_index": 1996,
+        "open_time_ms": 1675382400000,
+        "open_price": "23489.33000000",
+        "high_price": "23715.70000000",
+        "low_price": "23204.62000000",
+        "close_price": "23431.90000000",
+        "volume": "332571.02904000"
+      },
+      {
+        "source_row_index": 1997,
+        "open_time_ms": 1675468800000,
+        "open_price": "23431.90000000",
+        "high_price": "23587.78000000",
+        "low_price": "23253.96000000",
+        "close_price": "23326.84000000",
+        "volume": "166126.47295000"
+      },
+      {
+        "source_row_index": 1998,
+        "open_time_ms": 1675555200000,
+        "open_price": "23327.66000000",
+        "high_price": "23433.33000000",
+        "low_price": "22743.00000000",
+        "close_price": "22932.91000000",
+        "volume": "209251.33917000"
+      },
+      {
+        "source_row_index": 1999,
+        "open_time_ms": 1675641600000,
+        "open_price": "22932.91000000",
+        "high_price": "23158.25000000",
+        "low_price": "22628.13000000",
+        "close_price": "22762.52000000",
+        "volume": "265371.60690000"
+      },
+      {
+        "source_row_index": 2000,
+        "open_time_ms": 1675728000000,
+        "open_price": "22762.52000000",
+        "high_price": "23350.25000000",
+        "low_price": "22745.78000000",
+        "close_price": "23240.46000000",
+        "volume": "308006.72482000"
+      },
+      {
+        "source_row_index": 2001,
+        "open_time_ms": 1675814400000,
+        "open_price": "23242.42000000",
+        "high_price": "23452.00000000",
+        "low_price": "22665.85000000",
+        "close_price": "22963.00000000",
+        "volume": "280056.30717000"
+      },
+      {
+        "source_row_index": 2002,
+        "open_time_ms": 1675900800000,
+        "open_price": "22961.85000000",
+        "high_price": "23011.39000000",
+        "low_price": "21688.00000000",
+        "close_price": "21796.35000000",
+        "volume": "402894.69550000"
+      },
+      {
+        "source_row_index": 2003,
+        "open_time_ms": 1675987200000,
+        "open_price": "21797.83000000",
+        "high_price": "21938.16000000",
+        "low_price": "21451.00000000",
+        "close_price": "21625.19000000",
+        "volume": "338591.94247000"
+      },
+      {
+        "source_row_index": 2004,
+        "open_time_ms": 1676073600000,
+        "open_price": "21625.19000000",
+        "high_price": "21906.32000000",
+        "low_price": "21599.78000000",
+        "close_price": "21862.55000000",
+        "volume": "177021.58433000"
+      },
+      {
+        "source_row_index": 2005,
+        "open_time_ms": 1676160000000,
+        "open_price": "21862.02000000",
+        "high_price": "22090.00000000",
+        "low_price": "21630.00000000",
+        "close_price": "21783.54000000",
+        "volume": "204435.65163000"
+      },
+      {
+        "source_row_index": 2006,
+        "open_time_ms": 1676246400000,
+        "open_price": "21782.37000000",
+        "high_price": "21894.99000000",
+        "low_price": "21351.07000000",
+        "close_price": "21773.97000000",
+        "volume": "295730.76791000"
+      },
+      {
+        "source_row_index": 2007,
+        "open_time_ms": 1676332800000,
+        "open_price": "21774.63000000",
+        "high_price": "22319.08000000",
+        "low_price": "21532.77000000",
+        "close_price": "22199.84000000",
+        "volume": "361958.40109000"
+      },
+      {
+        "source_row_index": 2008,
+        "open_time_ms": 1676419200000,
+        "open_price": "22199.84000000",
+        "high_price": "24380.00000000",
+        "low_price": "22047.28000000",
+        "close_price": "24324.05000000",
+        "volume": "375669.16111000"
+      },
+      {
+        "source_row_index": 2009,
+        "open_time_ms": 1676505600000,
+        "open_price": "24322.87000000",
+        "high_price": "25250.00000000",
+        "low_price": "23505.25000000",
+        "close_price": "23517.72000000",
+        "volume": "450080.68366000"
+      },
+      {
+        "source_row_index": 2010,
+        "open_time_ms": 1676592000000,
+        "open_price": "23517.72000000",
+        "high_price": "25021.11000000",
+        "low_price": "23339.37000000",
+        "close_price": "24569.97000000",
+        "volume": "496813.21376000"
+      },
+      {
+        "source_row_index": 2011,
+        "open_time_ms": 1676678400000,
+        "open_price": "24568.24000000",
+        "high_price": "24877.00000000",
+        "low_price": "24430.00000000",
+        "close_price": "24631.95000000",
+        "volume": "216917.25213000"
+      },
+      {
+        "source_row_index": 2012,
+        "open_time_ms": 1676764800000,
+        "open_price": "24632.05000000",
+        "high_price": "25192.00000000",
+        "low_price": "24192.57000000",
+        "close_price": "24271.76000000",
+        "volume": "300395.99542000"
+      },
+      {
+        "source_row_index": 2013,
+        "open_time_ms": 1676851200000,
+        "open_price": "24272.51000000",
+        "high_price": "25121.23000000",
+        "low_price": "23840.83000000",
+        "close_price": "24842.20000000",
+        "volume": "346938.56997000"
+      },
+      {
+        "source_row_index": 2014,
+        "open_time_ms": 1676937600000,
+        "open_price": "24843.89000000",
+        "high_price": "25250.00000000",
+        "low_price": "24148.34000000",
+        "close_price": "24452.16000000",
+        "volume": "376000.82868000"
+      },
+      {
+        "source_row_index": 2015,
+        "open_time_ms": 1677024000000,
+        "open_price": "24450.67000000",
+        "high_price": "24476.05000000",
+        "low_price": "23574.69000000",
+        "close_price": "24182.21000000",
+        "volume": "379425.75365000"
+      },
+      {
+        "source_row_index": 2016,
+        "open_time_ms": 1677110400000,
+        "open_price": "24182.21000000",
+        "high_price": "24599.59000000",
+        "low_price": "23608.00000000",
+        "close_price": "23940.20000000",
+        "volume": "398400.45437000"
+      },
+      {
+        "source_row_index": 2017,
+        "open_time_ms": 1677196800000,
+        "open_price": "23940.20000000",
+        "high_price": "24132.35000000",
+        "low_price": "22841.19000000",
+        "close_price": "23185.29000000",
+        "volume": "343582.57453000"
+      },
+      {
+        "source_row_index": 2018,
+        "open_time_ms": 1677283200000,
+        "open_price": "23184.04000000",
+        "high_price": "23219.13000000",
+        "low_price": "22722.00000000",
+        "close_price": "23157.07000000",
+        "volume": "191311.81010000"
+      },
+      {
+        "source_row_index": 2019,
+        "open_time_ms": 1677369600000,
+        "open_price": "23157.07000000",
+        "high_price": "23689.99000000",
+        "low_price": "23059.18000000",
+        "close_price": "23554.85000000",
+        "volume": "202323.73623000"
+      },
+      {
+        "source_row_index": 2020,
+        "open_time_ms": 1677456000000,
+        "open_price": "23554.85000000",
+        "high_price": "23897.99000000",
+        "low_price": "23106.77000000",
+        "close_price": "23492.09000000",
+        "volume": "283706.08590000"
+      },
+      {
+        "source_row_index": 2021,
+        "open_time_ms": 1677542400000,
+        "open_price": "23492.09000000",
+        "high_price": "23600.00000000",
+        "low_price": "23020.97000000",
+        "close_price": "23141.57000000",
+        "volume": "264140.99894000"
+      },
+      {
+        "source_row_index": 2022,
+        "open_time_ms": 1677628800000,
+        "open_price": "23141.57000000",
+        "high_price": "24000.00000000",
+        "low_price": "23020.03000000",
+        "close_price": "23628.97000000",
+        "volume": "315287.41737000"
+      },
+      {
+        "source_row_index": 2023,
+        "open_time_ms": 1677715200000,
+        "open_price": "23629.76000000",
+        "high_price": "23796.93000000",
+        "low_price": "23195.90000000",
+        "close_price": "23465.32000000",
+        "volume": "239315.45219000"
+      },
+      {
+        "source_row_index": 2024,
+        "open_time_ms": 1677801600000,
+        "open_price": "23465.32000000",
+        "high_price": "23476.95000000",
+        "low_price": "21971.13000000",
+        "close_price": "22354.34000000",
+        "volume": "319954.19785000"
+      },
+      {
+        "source_row_index": 2025,
+        "open_time_ms": 1677888000000,
+        "open_price": "22354.34000000",
+        "high_price": "22410.00000000",
+        "low_price": "22157.08000000",
+        "close_price": "22346.57000000",
+        "volume": "121257.38132000"
+      }
+    ]
+  },
+  "expected_assertions": {
+    "entry_signal": {
+      "eth_signal_source_row_index": 1975,
+      "btc_signal_source_row_index": 1975,
+      "signal_close_time_ms": 1673654400000,
+      "eth_close": "1451.20000000",
+      "eth_sma50": 1249.7118,
+      "eth_active": true,
+      "btc_close": "19930.01000000",
+      "btc_sma200": 19514.26425,
+      "btc_active": true
+    },
+    "entry_open": {
+      "source_row_index": 1976,
+      "open_time_ms": 1673654400000,
+      "open_price": "1451.21000000"
+    },
+    "first_invalidation": {
+      "signal_candle_source_row_index": 2024,
+      "signal_close_time_ms": 1677888000000,
+      "eth_close": "1569.45000000",
+      "eth_sma50": 1607.6870000000001,
+      "eth_active": false,
+      "btc_close": "22354.34000000",
+      "btc_sma200": 19724.70355,
+      "btc_active": true
+    },
+    "exit_next_open": {
+      "source_row_index": 2025,
+      "open_time_ms": 1677888000000,
+      "open_price": "1569.45000000",
+      "hold_bars": 49
+    },
+    "ledger_row_id": 10224
+  }
+}
