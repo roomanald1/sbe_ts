@@ -76,6 +76,25 @@ it('queries bounded decision pages with UTC epoch boundaries and preserves unkno
           queryTruncated: false,
           missingSourceEvidence: false,
         },
+        gateEvidence: {
+          records: [
+            {
+              parentStage: 'strategy_evaluation',
+              gateId: 'strategy_evaluator:momentum',
+              label: 'Momentum evaluator',
+              evaluated: 3,
+              passed: 2,
+              failed: 1,
+              deferred: 0,
+              skipped: 0,
+              notApplicable: 0,
+              firstTerminalRejections: 1,
+            },
+          ],
+          missingEvidenceEventCount: 0,
+          coverage: 'unknown',
+          queryTruncated: false,
+        },
       });
     },
   );
@@ -90,6 +109,10 @@ it('queries bounded decision pages with UTC epoch boundaries and preserves unkno
     'unknown',
   );
   assert.equal(model.state$.value.decisionExplorer.page?.totalMatching, null);
+  assert.equal(
+    model.state$.value.decisionExplorer.gateEvidence?.records[0]?.failed,
+    1,
+  );
   model.stop();
 });
 

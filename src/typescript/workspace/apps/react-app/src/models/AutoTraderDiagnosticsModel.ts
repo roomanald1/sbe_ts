@@ -152,6 +152,18 @@ export type DecisionExplorerPage = {
   totalMatching: number | null;
   totalStatus: 'unknown' | 'known';
 };
+export type DecisionGateEvidenceRecord = {
+  parentStage: string;
+  gateId: string;
+  label: string;
+  evaluated: number;
+  passed: number;
+  failed: number;
+  deferred: number;
+  skipped: number;
+  notApplicable: number;
+  firstTerminalRejections: number;
+};
 export type DecisionExplorerState = {
   status: 'loading' | 'available' | 'unavailable';
   items: DecisionExplorerRow[];
@@ -161,6 +173,12 @@ export type DecisionExplorerState = {
     queryTruncated: boolean;
     missingSourceEvidence: boolean;
     scanCap?: boolean;
+  } | null;
+  gateEvidence: {
+    records: DecisionGateEvidenceRecord[];
+    missingEvidenceEventCount: number;
+    coverage: 'complete' | 'partial' | 'unknown';
+    queryTruncated: boolean;
   } | null;
   selectedRowId: string | null;
   error?: string;
@@ -2131,6 +2149,7 @@ export class AutoTraderDiagnosticsModel {
     items: [],
     page: null,
     completeness: null,
+    gateEvidence: null,
     selectedRowId: null,
   };
   private decisionExplorerRequest = 0;
@@ -2361,6 +2380,7 @@ export class AutoTraderDiagnosticsModel {
         items: [],
         page: null,
         completeness: null,
+        gateEvidence: null,
         selectedRowId: null,
         error:
           'Last Cycle decision boundary is not available from the recorded Read Service source.',
@@ -2377,6 +2397,7 @@ export class AutoTraderDiagnosticsModel {
       items: [],
       page: null,
       completeness: null,
+      gateEvidence: null,
       selectedRowId: this.decisionExplorer.selectedRowId,
     };
     this.state$.next(
@@ -2402,6 +2423,7 @@ export class AutoTraderDiagnosticsModel {
         items?: DecisionExplorerRow[];
         page?: DecisionExplorerPage;
         completeness?: DecisionExplorerState['completeness'];
+        gateEvidence?: DecisionExplorerState['gateEvidence'];
       };
       if (request !== this.decisionExplorerRequest) return;
       const items = Array.isArray(data.items) ? data.items : [];
@@ -2417,6 +2439,7 @@ export class AutoTraderDiagnosticsModel {
         items,
         page: data.page ?? null,
         completeness: data.completeness ?? null,
+        gateEvidence: data.gateEvidence ?? null,
         selectedRowId,
       };
     } catch (error) {
@@ -2426,6 +2449,7 @@ export class AutoTraderDiagnosticsModel {
         items: [],
         page: null,
         completeness: null,
+        gateEvidence: null,
         selectedRowId: this.decisionExplorer.selectedRowId,
         error: error instanceof Error ? error.message : String(error),
       };
@@ -2460,6 +2484,7 @@ export class AutoTraderDiagnosticsModel {
         items?: DecisionExplorerRow[];
         page?: DecisionExplorerPage;
         completeness?: DecisionExplorerState['completeness'];
+        gateEvidence?: DecisionExplorerState['gateEvidence'];
       };
       if (request !== this.decisionExplorerRequest) return;
       this.decisionExplorer = {
@@ -2467,6 +2492,7 @@ export class AutoTraderDiagnosticsModel {
         items: [...this.decisionExplorer.items, ...(data.items ?? [])],
         page: data.page ?? null,
         completeness: data.completeness ?? this.decisionExplorer.completeness,
+        gateEvidence: this.decisionExplorer.gateEvidence,
       };
     } catch (error) {
       if (request !== this.decisionExplorerRequest) return;

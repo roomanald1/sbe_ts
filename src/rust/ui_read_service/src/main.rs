@@ -615,7 +615,7 @@ struct AuditQuery {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct DecisionExplorerQuery {
     from_ms: i64,
     to_ms: i64,
@@ -2176,7 +2176,8 @@ mod tests {
             let payload = serde_json::json!({
                 "decision_id":id,"canonical_decision_id":id,"opportunity_id":format!("opp-{n:04}"),
                 "strategy":"momentum","symbol":"BTC-USDT","stage":"decision",
-                "gate":"range","outcome":"rejected","rejection_reason":"low_probability"
+                "outcome":"rejected","rejection_reason":"low_probability",
+                "canonical_gate_evaluations":[{"schemaVersion":1,"strategyId":"momentum","gateId":"range_probability_floor","gateLabel":"Range probability","parentStage":"strategy_evaluation","outcome":"failed"}]
             });
             connection.execute(
                 "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,'decision',?3,'BTC-USDT',?4)",
@@ -2219,6 +2220,64 @@ mod tests {
         // Includes the original fixture record as well as the 1,207 generated rows.
         assert_eq!(ids.len(), 1_207);
         assert_eq!(pages, 7);
+        let matching = DecisionExplorerQuery {
+            from_ms: timestamp,
+            to_ms: timestamp,
+            strategy: None,
+            symbol: None,
+            gate: Some("range_probability_floor".into()),
+            outcome: Some("failed".into()),
+            reason: None,
+            opportunity_id: None,
+            decision_id: None,
+            search: None,
+            cursor: None,
+            limit: Some(5),
+        };
+        let gated_page = load_decision_explorer_page(&path, &matching, 5).unwrap();
+        assert_eq!(gated_page["items"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            gated_page["items"][0]["event"]["canonical_gate_evaluations"][0]["gateId"],
+            "range_probability_floor"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn funnel_counts_only_versioned_canonical_gate_records_and_discloses_legacy_gaps() {
+        let path = test_db("canonical-gate-funnel");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let timestamp = unix_now_ms();
+        for (event_id, outcome, terminal) in [
+            ("gate-pass", "passed", false),
+            ("gate-fail", "failed", true),
+        ] {
+            let event = serde_json::json!({
+                "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
+                "canonical_decision_identity_version":1,"strategy":"momentum","symbol":"BTC-USDT",
+                "stage":"decision","status":outcome,
+                "canonical_gate_evaluations":[{"schemaVersion":1,"opportunityId":"strategy-episode:v1:one",
+                    "decisionId":event_id,"attemptId":event_id,"strategyId":"momentum","configurationVersion":2,
+                    "configurationHash":"profile-v2","gateId":"strategy_evaluator:momentum","gateLabel":"Momentum strategy evaluator",
+                    "parentStage":"strategy_evaluation","sequence":0,"outcome":outcome,"reasonCode":null,
+                    "eventTimestampMs":timestamp,"terminal":terminal}]
+            });
+            connection.execute(
+                "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,'decision',?3,'BTC-USDT',?4)",
+                rusqlite::params![event_id,event_id,timestamp,event.to_string()],
+            ).unwrap();
+        }
+        drop(connection);
+        let funnel = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
+        let evidence = &funnel["windows"][0]["gateEvidence"];
+        assert_eq!(evidence["observedRecordCount"], 2);
+        assert_eq!(evidence["records"][0]["evaluated"], 2);
+        assert_eq!(evidence["records"][0]["passed"], 1);
+        assert_eq!(evidence["records"][0]["failed"], 1);
+        assert_eq!(evidence["records"][0]["firstTerminalRejections"], 1);
+        assert!(evidence["missingEvidenceEventCount"].as_u64().unwrap() > 0);
+        assert_eq!(evidence["coverage"], "partial");
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2624,15 +2683,88 @@ fn load_decision_explorer_page(
     let mut last_scanned = None;
     let query_truncated = source_has_more;
     let mut extra_match = false;
+    let mut missing_gate_evidence_events = 0_u64;
+    let mut gate_counts = std::collections::BTreeMap::<(String, String, String), [u64; 6]>::new();
+    let mut terminal_decisions = std::collections::BTreeMap::<
+        String,
+        (u64, (String, String, String)),
+    >::new();
+    let mut breakdown_query = query.clone();
+    breakdown_query.gate = None;
+    breakdown_query.outcome = None;
     for (rowid, timestamp_ms, payload) in rows.into_iter().take(DECISION_EXPLORER_SCAN_CAP) {
         last_scanned = Some((timestamp_ms, rowid));
         let event: Value = serde_json::from_str(&payload)?;
+        if decision_event_matches(&event, &breakdown_query) {
+            let gates = event["canonical_gate_evaluations"].as_array();
+            if gates.is_none_or(Vec::is_empty) {
+                missing_gate_evidence_events = missing_gate_evidence_events.saturating_add(1);
+            } else if let Some(gates) = gates {
+                for gate in gates.iter().take(64) {
+                    if gate["schemaVersion"].as_u64() != Some(1) {
+                        continue;
+                    }
+                    let (Some(gate_id), Some(label), Some(parent_stage), Some(outcome)) = (
+                        gate["gateId"].as_str(),
+                        gate["gateLabel"].as_str(),
+                        gate["parentStage"].as_str(),
+                        gate["outcome"].as_str(),
+                    ) else {
+                        continue;
+                    };
+                    if gate_id.len() > 96 || label.len() > 128 || parent_stage.len() > 64 {
+                        continue;
+                    }
+                    let slot = match outcome {
+                        "passed" => 0,
+                        "failed" => 1,
+                        "deferred" => 2,
+                        "skipped" => 3,
+                        "not_applicable" => 4,
+                        _ => continue,
+                    };
+                    let key = (
+                        parent_stage.to_owned(),
+                        gate_id.to_owned(),
+                        label.to_owned(),
+                    );
+                    if !gate_counts.contains_key(&key) && gate_counts.len() >= 512 {
+                        continue;
+                    }
+                    let counts = gate_counts.entry(key.clone()).or_default();
+                    counts[slot] = counts[slot].saturating_add(1);
+                    if gate["terminal"].as_bool() == Some(true)
+                        && outcome == "failed"
+                        && let (Some(decision_id), Some(sequence)) = (
+                            gate["decisionId"].as_str(),
+                            gate["sequence"].as_u64(),
+                        )
+                        && decision_id.len() <= 256
+                    {
+                        let candidate = (sequence, key.clone());
+                        terminal_decisions
+                            .entry(decision_id.to_owned())
+                            .and_modify(|first| {
+                                if candidate.0 < first.0 {
+                                    *first = candidate.clone();
+                                }
+                            })
+                            .or_insert(candidate);
+                    }
+                }
+            }
+    for (_, key) in terminal_decisions.values() {
+        if let Some(counts) = gate_counts.get_mut(key) {
+            counts[5] = counts[5].saturating_add(1);
+        }
+    }
+        }
         if !decision_event_matches(&event, query) {
             continue;
         }
         if items.len() == page_limit {
             extra_match = true;
-            break;
+            continue;
         }
         items.push(serde_json::json!({"rowId":rowid,"timestampMs":timestamp_ms,"event":event}));
     }
@@ -2649,12 +2781,22 @@ fn load_decision_explorer_page(
     } else {
         None
     };
-    let missing = items.iter().any(|item| {
-        item["event"].get("gate_evaluations").is_none() && item["event"].get("gates").is_none()
-    });
+    let missing = missing_gate_evidence_events > 0;
+    let gate_summary = gate_counts
+        .iter()
+        .map(|((parent_stage, gate_id, label), counts)| {
+            serde_json::json!({"parentStage":parent_stage,"gateId":gate_id,"label":label,
+            "evaluated":counts[..5].iter().sum::<u64>(),"passed":counts[0],"failed":counts[1],
+            "deferred":counts[2],"skipped":counts[3],"notApplicable":counts[4],
+            "firstTerminalRejections":counts[5]})
+        })
+        .collect::<Vec<_>>();
     let page_size = items.len();
     Ok(serde_json::json!({
         "items":items,
+        "gateEvidence":{"records":gate_summary,"missingEvidenceEventCount":missing_gate_evidence_events,
+            "coverage":if missing_gate_evidence_events>0 || query_truncated {"partial"} else {"unknown"},
+            "queryTruncated":query_truncated},
         "page":{"pageSize":page_size,"hasMore":has_more,"nextCursor":next_cursor,"totalMatching":null,"totalStatus":"unknown"},
         "completeness":{"partial":query_truncated,"queryTruncated":query_truncated,"missingSourceEvidence":missing,"scanCap":DECISION_EXPLORER_SCAN_CAP},
         "sourceStatus":"available"
@@ -2680,10 +2822,32 @@ fn decision_event_matches(event: &Value, query: &DecisionExplorerQuery) -> bool 
             })
         })
     };
+    let gate_records = event["canonical_gate_evaluations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let gate_matches = query.gate.as_ref().is_none_or(|wanted| {
+        gate_records.iter().any(|gate| {
+            gate["gateId"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+        })
+    });
+    let outcome_matches = query.outcome.as_ref().is_none_or(|wanted| {
+        gate_records.iter().any(|gate| {
+            gate["outcome"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+        }) || (gate_records.is_empty()
+            && event
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(wanted)))
+    });
     text_matches(&query.strategy, &["strategy", "strategy_id"])
         && text_matches(&query.symbol, &["symbol"])
-        && text_matches(&query.gate, &["gate", "gate_name", "stage"])
-        && text_matches(&query.outcome, &["outcome", "result", "status"])
+        && gate_matches
+        && outcome_matches
         && text_matches(&query.reason, &["reason", "rejection_reason"])
         && text_matches(
             &query.opportunity_id,
@@ -2838,6 +3002,10 @@ fn load_auto_trader_funnel_snapshot(
         let mut missing_order_identity = 0_u64;
         let mut missing_fill_identity = 0_u64;
         let mut missing_rejection_identity = 0_u64;
+        let mut missing_gate_evidence_events = 0_u64;
+        let mut observed_gate_records = 0_u64;
+        let mut gate_counts =
+            std::collections::BTreeMap::<(String, String, String), [u64; 6]>::new();
         let mut event_bytes = 0_usize;
         let mut event_count = 0_usize;
         let mut capped = false;
@@ -2856,6 +3024,63 @@ fn load_auto_trader_funnel_snapshot(
                 continue;
             };
             let stage = event["stage"].as_str().unwrap_or("");
+            if matches!(stage, "decision" | "strategy_rejection") {
+                let gates = event["canonical_gate_evaluations"].as_array();
+                if gates.is_none_or(Vec::is_empty) {
+                    missing_gate_evidence_events = missing_gate_evidence_events.saturating_add(1);
+                } else if let Some(gates) = gates {
+                    for gate in gates.iter().take(64) {
+                        if gate["schemaVersion"].as_u64() != Some(1) {
+                            continue;
+                        }
+                        let (
+                            Some(gate_id),
+                            Some(label),
+                            Some(parent_stage),
+                            Some(strategy),
+                            Some(outcome),
+                        ) = (
+                            gate["gateId"].as_str(),
+                            gate["gateLabel"].as_str(),
+                            gate["parentStage"].as_str(),
+                            gate["strategyId"].as_str(),
+                            gate["outcome"].as_str(),
+                        )
+                        else {
+                            continue;
+                        };
+                        if gate_id.len() > 96
+                            || label.len() > 128
+                            || parent_stage.len() > 64
+                            || strategy.len() > 64
+                        {
+                            continue;
+                        }
+                        let slot = match outcome {
+                            "passed" => 0,
+                            "failed" => 1,
+                            "deferred" => 2,
+                            "skipped" => 3,
+                            "not_applicable" => 4,
+                            _ => continue,
+                        };
+                        let key = (
+                            parent_stage.to_owned(),
+                            gate_id.to_owned(),
+                            label.to_owned(),
+                        );
+                        if !gate_counts.contains_key(&key) && gate_counts.len() >= 512 {
+                            continue;
+                        }
+                        let counts = gate_counts.entry(key).or_default();
+                        counts[slot] = counts[slot].saturating_add(1);
+                        counts[5] = counts[5].saturating_add(u64::from(
+                            gate["terminal"].as_bool() == Some(true) && outcome == "failed",
+                        ));
+                        observed_gate_records = observed_gate_records.saturating_add(1);
+                    }
+                }
+            }
             let decision_id = event["canonical_decision_id"].as_str().filter(|id| {
                 event["canonical_decision_identity_version"].as_u64() == Some(1)
                     && id.starts_with("strategy-insight:v1:")
@@ -3032,6 +3257,7 @@ fn load_auto_trader_funnel_snapshot(
                 .is_some_and(|coverage| coverage <= start.max(0) as u64);
         let status = if queue_loss.is_some_and(|loss| loss > 0)
             || capped
+            || missing_gate_evidence_events > 0
             || missing_opportunity_identity > 0
             || missing_decision_identity > 0
             || missing_order_identity > 0
@@ -3051,6 +3277,14 @@ fn load_auto_trader_funnel_snapshot(
                 None
             }
         };
+        let gates = gate_counts.iter().map(|((parent_stage, gate_id, label), counts)| {
+            serde_json::json!({
+                "parentStage":parent_stage,"gateId":gate_id,"label":label,
+                "evaluated":counts[..5].iter().sum::<u64>(),"passed":counts[0],"failed":counts[1],
+                "deferred":counts[2],"skipped":counts[3],"notApplicable":counts[4],
+                "firstTerminalRejections":counts[5],
+            })
+        }).collect::<Vec<_>>();
         windows.push(serde_json::json!({
             "window":window_name,"windowStartMs":start.max(0),"windowEndMs":now.max(0),
             "completeness":{
@@ -3062,6 +3296,12 @@ fn load_auto_trader_funnel_snapshot(
                 "missingRejectionIdentityCount":missing_rejection_identity,
                 "queueLossCount":queue_loss,
                 "sourceRecordLimitReached":capped
+            },
+            "gateEvidence":{
+                "records":gates,
+                "observedRecordCount":observed_gate_records,
+                "missingEvidenceEventCount":missing_gate_evidence_events,
+                "coverage":if missing_gate_evidence_events>0 || capped {"partial"} else {"unknown"}
             },
             "metrics":{
                 "uniqueOpportunities":observed_or_unknown(opportunities.len()),

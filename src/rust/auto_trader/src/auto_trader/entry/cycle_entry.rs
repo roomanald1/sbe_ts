@@ -640,6 +640,80 @@ async fn evaluate_daily_strategy_signals(
         .collect()
 }
 
+fn record_daily_strategy_evaluation_gate(
+    signal: &mut Signal,
+    strategy: Strategy,
+    decision: Result<StrategyDecision, &str>,
+    timestamp_ms: u64,
+) {
+    use strategy::{GateEvaluationOutcome as Outcome, GateEvaluationRecord};
+    let decision_id = signal_decision_id(signal);
+
+    let (outcome, observed, reason_code, terminal) = match decision {
+        Ok(StrategyDecision::Enter) => (Outcome::Passed, "enter", None, false),
+        Ok(StrategyDecision::Reject) => {
+            (Outcome::Failed, "reject", Some("strategy_rejected"), true)
+        }
+        Ok(StrategyDecision::Hold) => (Outcome::NotApplicable, "hold", None, false),
+        Ok(StrategyDecision::Exit) => (Outcome::NotApplicable, "exit", None, false),
+        Ok(StrategyDecision::Rebalance) => (Outcome::NotApplicable, "rebalance", None, false),
+        Ok(StrategyDecision::Scout) => (Outcome::NotApplicable, "scout", None, false),
+        Err(_) => (
+            Outcome::Deferred,
+            "evaluation_error",
+            Some("strategy_evaluation_error"),
+            true,
+        ),
+    };
+    let opportunity_id = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|metadata| {
+            metadata
+                .get("canonical_opportunity_id")
+                .or_else(|| metadata.get("opportunity_id"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+        .map(str::to_owned);
+    let metadata = signal
+        .strategy_decision
+        .get_or_insert_with(|| serde_json::json!({}));
+    let Some(object) = metadata.as_object_mut() else {
+        return;
+    };
+    let configuration_version = object
+        .get("learning_profile_version")
+        .and_then(serde_json::Value::as_u64);
+    let configuration_hash = object
+        .get("learning_profile_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let record = GateEvaluationRecord {
+        schema_version: 1,
+        opportunity_id,
+        decision_id: decision_id.clone(),
+        attempt_id: decision_id,
+        strategy_id: strategy.as_str().to_owned(),
+        configuration_version,
+        configuration_hash,
+        gate_id: format!("daily_worker_result:{}", strategy.as_str()),
+        gate_label: format!("{} daily worker result", strategy.as_str()),
+        parent_stage: "candidate_eligibility".to_owned(),
+        sequence: 0,
+        outcome,
+        observed_value: Some(serde_json::Value::String(observed.to_owned())),
+        threshold: None,
+        reason_code: reason_code.map(str::to_owned),
+        event_timestamp_ms: timestamp_ms,
+        terminal,
+    };
+    object.insert(
+        "canonical_gate_evaluations".to_owned(),
+        serde_json::to_value([record]).unwrap_or_else(|_| serde_json::json!([])),
+    );
+}
+
 async fn attach_strategy_walk_forward_evidence(
     state: &AutoTraderState,
     signals: &mut [Signal],
@@ -1626,7 +1700,7 @@ async fn run_cycle_inner(
         let daily_decisions =
             evaluate_daily_strategy_signals(&dashboard.best, &strategy_settings.strategies).await;
         let mut retained = Vec::with_capacity(dashboard.best.len());
-        for (index, signal) in std::mem::take(&mut dashboard.best).into_iter().enumerate() {
+        for (index, mut signal) in std::mem::take(&mut dashboard.best).into_iter().enumerate() {
             if !signal.strategy_candidate {
                 continue;
             }
@@ -1645,13 +1719,29 @@ async fn run_cycle_inner(
             if is_scout_probe {
                 continue;
             }
-            match daily_decisions
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| Err("Daily strategy evaluation response was missing".to_owned()))
-            {
-                Ok(StrategyDecision::Enter) => retained.push(signal),
+            let evaluated = daily_decisions.get(index).cloned().unwrap_or_else(|| {
+                Err("Daily strategy evaluation response was missing".to_owned())
+            });
+            match evaluated.clone() {
+                Ok(StrategyDecision::Enter) => {
+                    record_daily_strategy_evaluation_gate(
+                        &mut signal,
+                        strategy,
+                        Ok(StrategyDecision::Enter),
+                        now.saturating_mul(1000),
+                    );
+                    retained.push(signal);
+                }
                 Ok(_) => {
+                    let decision = evaluated
+                        .clone()
+                        .expect("matched successful daily decision");
+                    record_daily_strategy_evaluation_gate(
+                        &mut signal,
+                        strategy,
+                        Ok(decision),
+                        now.saturating_mul(1000),
+                    );
                     strategy_rejected_count = strategy_rejected_count.saturating_add(1);
                     let timestamp_ms = now.saturating_mul(1000);
                     let reason = strategy_entry_rejection_reason(
@@ -1692,6 +1782,12 @@ async fn run_cycle_inner(
                     );
                 }
                 Err(error) => {
+                    record_daily_strategy_evaluation_gate(
+                        &mut signal,
+                        strategy,
+                        Err(error.as_str()),
+                        now.saturating_mul(1000),
+                    );
                     strategy_rejected_count = strategy_rejected_count.saturating_add(1);
                     let timestamp_ms = now.saturating_mul(1000);
                     let reason = format!("Strategy evaluation error: {error}");

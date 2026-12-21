@@ -1068,6 +1068,7 @@ impl LiveWorker {
                 },
             );
             apply_identity_to_report(&mut report, &identity);
+            record_strategy_evaluation_gate(&mut report);
             let callback_stage = if priority_callback {
                 "AutoTrader entry/position callback"
             } else {
@@ -1744,6 +1745,106 @@ impl LiveWorker {
             Err(error) => response.error = Some(error),
         }
         Ok(response)
+    }
+}
+
+fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionReport) {
+    use crate::{GateEvaluationOutcome as Outcome, GateEvaluationRecord};
+
+    let (outcome, terminal, reason_code) = match report.decision {
+        crate::LiveStrategyDecision::Enter => (Outcome::Passed, false, None),
+        crate::LiveStrategyDecision::Reject => {
+            (Outcome::Failed, true, Some("strategy_rejected".to_owned()))
+        }
+        crate::LiveStrategyDecision::Hold
+        | crate::LiveStrategyDecision::Exit
+        | crate::LiveStrategyDecision::Rebalance => (Outcome::NotApplicable, false, None),
+    };
+    let gate = GateEvaluationRecord {
+        schema_version: 1,
+        opportunity_id: report
+            .signal
+            .strategy_decision
+            .as_ref()
+            .and_then(|metadata| {
+                metadata
+                    .get("canonical_opportunity_id")
+                    .or_else(|| metadata.get("opportunity_id"))
+            })
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .map(str::to_owned),
+        decision_id: report.event_id.clone(),
+        attempt_id: report.event_id.clone(),
+        strategy_id: report.strategy.as_str().to_owned(),
+        configuration_version: Some(report.profile_version),
+        configuration_hash: (!report.parameter_hash.is_empty())
+            .then(|| report.parameter_hash.clone()),
+        gate_id: format!("strategy_evaluator:{}", report.strategy.as_str()),
+        gate_label: format!("{} strategy evaluator", report.strategy.as_str()),
+        parent_stage: "strategy_evaluation".to_owned(),
+        sequence: 0,
+        outcome,
+        observed_value: Some(
+            serde_json::to_value(report.decision).unwrap_or(serde_json::Value::Null),
+        ),
+        threshold: None,
+        reason_code,
+        event_timestamp_ms: report.event_time_ms,
+        terminal,
+    };
+    let metadata = report
+        .signal
+        .strategy_decision
+        .get_or_insert_with(|| serde_json::json!({}));
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert(
+            "canonical_gate_evaluations".to_owned(),
+            serde_json::to_value([gate]).unwrap_or_else(|_| serde_json::json!([])),
+        );
+    }
+}
+
+#[cfg(test)]
+mod canonical_gate_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn strategy_boundary_record_preserves_identity_and_actual_terminal_outcome() {
+        let mut report = crate::LiveStrategyDecisionReport {
+            contract_version: crate::LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "strategy-insight:v1:decision-17".into(),
+            event_identity_version: 1,
+            episode_id: "strategy-episode:v1:opportunity-8".into(),
+            strategy: Strategy::LiveMomentum,
+            symbol: "BTC-USDT".into(),
+            profile_id: "profile-1".into(),
+            profile_version: 7,
+            parameter_hash: "sha256:profile-1".into(),
+            event_time_ms: 1234,
+            decision: crate::LiveStrategyDecision::Reject,
+            reason: Some("actual evaluator rejection".into()),
+            walk_forward_evidence: None,
+            signal: crate::StrategyMarketSignal::default(),
+            structure_evidence: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        record_strategy_evaluation_gate(&mut report);
+        let gate =
+            &report.signal.strategy_decision.as_ref().unwrap()["canonical_gate_evaluations"][0];
+        assert_eq!(gate["schemaVersion"], 1);
+        assert_eq!(gate["opportunityId"], report.episode_id);
+        assert_eq!(gate["decisionId"], report.event_id);
+        assert_eq!(gate["attemptId"], report.event_id);
+        assert_eq!(gate["strategyId"], "live-momentum");
+        assert_eq!(gate["configurationVersion"], 7);
+        assert_eq!(gate["gateId"], "strategy_evaluator:live-momentum");
+        assert_eq!(gate["outcome"], "failed");
+        assert_eq!(gate["terminal"], true);
+        assert_eq!(gate["eventTimestampMs"], 1234);
+        assert!(gate["threshold"].is_null());
     }
 }
 

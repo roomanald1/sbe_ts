@@ -23,13 +23,10 @@ fn load_settings_for_active_paper_epoch(
     active_path: &PathBuf,
 ) -> anyhow::Result<Option<Settings>> {
     if let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
-        let (_, marker) = paper_account_epoch::state_path_for_marker(
-            base_path,
-            &PathBuf::from(marker_path),
-        )?;
+        let (_, marker) =
+            paper_account_epoch::state_path_for_marker(base_path, &PathBuf::from(marker_path))?;
         if let Some(marker) = marker {
-            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?
-                .parse::<f64>()?;
+            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
             marker.validate_configured_balance(configured_cash)?;
         }
     }
@@ -42,15 +39,13 @@ fn load_settings_for_active_paper_epoch(
         return read_settings_database(&active_database)
             .map_err(|error| anyhow::anyhow!("read AutoTrader Settings: {error}"));
     };
-    let (_, Some(epoch)) = paper_account_epoch::state_path_for_marker(
-        base_path,
-        &PathBuf::from(marker_path),
-    )? else {
+    let (_, Some(epoch)) =
+        paper_account_epoch::state_path_for_marker(base_path, &PathBuf::from(marker_path))?
+    else {
         return read_settings_database(&active_database)
             .map_err(|error| anyhow::anyhow!("read AutoTrader Settings: {error}"));
     };
-    let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?
-        .parse::<f64>()?;
+    let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
     epoch.validate_configured_balance(configured_cash)?;
     let previous = paper_account_epoch::prior_state_path(base_path, &epoch)?
         .context("active paper account epoch has no previous state path")?;
@@ -284,42 +279,119 @@ fn settings_database_path(json_path: &PathBuf) -> PathBuf {
     json_path.with_extension("sqlite")
 }
 
-
 const AUTO_TRADER_AUDIT_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1_000;
 const AUTO_TRADER_AUDIT_MAX_ROWS: i64 = 1_000_000;
 
-fn compact_auto_trader_audit_event(event: &serde_json::Value) -> anyhow::Result<(String, String, i64, String, String)> {
-    let decision_id = event.get("decision_id").and_then(serde_json::Value::as_str)
+fn compact_auto_trader_audit_event(
+    event: &serde_json::Value,
+) -> anyhow::Result<(String, String, i64, String, String)> {
+    let decision_id = event
+        .get("decision_id")
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("audit event missing decision_id"))?;
-    let stage = event.get("stage").and_then(serde_json::Value::as_str)
+    let stage = event
+        .get("stage")
+        .and_then(serde_json::Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("audit event missing stage"))?;
-    let timestamp_ms = event.get("timestamp").and_then(serde_json::Value::as_i64)
-        .or_else(|| event.get("timestamp").and_then(serde_json::Value::as_u64).map(|v| v as i64))
+    let timestamp_ms = event
+        .get("timestamp")
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            event
+                .get("timestamp")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as i64)
+        })
         .ok_or_else(|| anyhow::anyhow!("audit event missing timestamp"))?;
-    let symbol = event.get("symbol").and_then(serde_json::Value::as_str).unwrap_or("");
+    let symbol = event
+        .get("symbol")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     // Persist decision provenance and operational evidence, not the full repeated
     // live-feature vector. Execution fields are retained when present.
     const KEEP: &[&str] = &[
-        "record_schema_version", "event_id", "decision_id", "canonical_decision_id", "canonical_decision_identity_version", "source_event_id", "stage", "timestamp",
-        "signal_timestamp", "symbol", "direction", "strategy", "status", "reason",
-        "reason_code", "rejection_phase", "decision", "decision_source", "score", "strength",
-        "signal_strategy_candidate", "news_attribution", "learning_profile_id",
-        "learning_profile_version", "profile_id", "profile_version", "source_profile_id",
-        "source_profile_version", "source", "opportunity_id", "opportunity_identity_version", "episode_id", "trade_id",
-        "execution_mode", "entry_policy", "order_id", "client_order_id", "execution_order_id", "exchange_order_id", "fill_id",
-        "fills", "fill_ids", "quantity", "price", "fee", "fees", "commission", "fee_currency",
-        "realized_pnl", "realized_pnl_usd", "realized_net_pnl", "net_pnl",
-        "net_return_percent", "pnl", "market_regime", "market_context",
-        "exploratory", "stop_loss_percent", "take_profit_percent",
-        "queue_loss_watermark", "decision_audit_loss_watermark", "execution_audit_loss_watermark", "dropped_events", "coalesced_decisions",
-        "source_window_start_ms", "source_window_end_ms", "source_window_complete",
-        "source_window_history_truncated_through_ms", "retained_loss_history_capacity",
-        "retained_loss_history_truncated_through_ms", "source_timestamp_ms",
-        "observed_at_ms", "reason_class", "rejection_stage", "position_id",
+        "record_schema_version",
+        "event_id",
+        "decision_id",
+        "canonical_decision_id",
+        "canonical_decision_identity_version",
+        "canonical_gate_evaluations",
+        "source_event_id",
+        "stage",
+        "timestamp",
+        "signal_timestamp",
+        "symbol",
+        "direction",
+        "strategy",
+        "status",
+        "reason",
+        "reason_code",
+        "rejection_phase",
+        "decision",
+        "decision_source",
+        "score",
+        "strength",
+        "signal_strategy_candidate",
+        "news_attribution",
+        "learning_profile_id",
+        "learning_profile_version",
+        "profile_id",
+        "profile_version",
+        "source_profile_id",
+        "source_profile_version",
+        "source",
+        "opportunity_id",
+        "opportunity_identity_version",
+        "episode_id",
+        "trade_id",
+        "execution_mode",
+        "entry_policy",
+        "order_id",
+        "client_order_id",
+        "execution_order_id",
+        "exchange_order_id",
+        "fill_id",
+        "fills",
+        "fill_ids",
+        "quantity",
+        "price",
+        "fee",
+        "fees",
+        "commission",
+        "fee_currency",
+        "realized_pnl",
+        "realized_pnl_usd",
+        "realized_net_pnl",
+        "net_pnl",
+        "net_return_percent",
+        "pnl",
+        "market_regime",
+        "market_context",
+        "exploratory",
+        "stop_loss_percent",
+        "take_profit_percent",
+        "queue_loss_watermark",
+        "decision_audit_loss_watermark",
+        "execution_audit_loss_watermark",
+        "dropped_events",
+        "coalesced_decisions",
+        "source_window_start_ms",
+        "source_window_end_ms",
+        "source_window_complete",
+        "source_window_history_truncated_through_ms",
+        "retained_loss_history_capacity",
+        "retained_loss_history_truncated_through_ms",
+        "source_timestamp_ms",
+        "observed_at_ms",
+        "reason_class",
+        "rejection_stage",
+        "position_id",
     ];
     let mut compact = serde_json::Map::new();
     for key in KEEP {
-        if let Some(value) = event.get(*key) { compact.insert((*key).to_owned(), value.clone()); }
+        if let Some(value) = event.get(*key) {
+            compact.insert((*key).to_owned(), value.clone());
+        }
     }
     // Funnel identity is sourced from the Strategy event, not inferred from a
     // symbol/time bucket. Retain only that versioned identity tuple rather than
@@ -327,7 +399,10 @@ fn compact_auto_trader_audit_event(event: &serde_json::Value) -> anyhow::Result<
     if let Some(decision) = event.get("strategy_decision") {
         for (source, target) in [
             ("live_worker_event_id", "opportunity_id"),
-            ("live_worker_event_identity_version", "opportunity_identity_version"),
+            (
+                "live_worker_event_identity_version",
+                "opportunity_identity_version",
+            ),
         ] {
             if let Some(value) = decision.get(source) {
                 compact.insert(target.to_owned(), value.clone());
@@ -335,39 +410,72 @@ fn compact_auto_trader_audit_event(event: &serde_json::Value) -> anyhow::Result<
         }
     }
     if let Some(response) = event.get("execution_response") {
-        let exchange_order_id = response.get("order").and_then(|order| order.get("id"))
-            .or_else(|| response.get("id")).and_then(serde_json::Value::as_str);
-        let client_order_id = response.get("order").and_then(|order| order.get("client_order_id"))
-            .or_else(|| response.get("client_order_id")).and_then(serde_json::Value::as_str);
+        let exchange_order_id = response
+            .get("order")
+            .and_then(|order| order.get("id"))
+            .or_else(|| response.get("id"))
+            .and_then(serde_json::Value::as_str);
+        let client_order_id = response
+            .get("order")
+            .and_then(|order| order.get("client_order_id"))
+            .or_else(|| response.get("client_order_id"))
+            .and_then(serde_json::Value::as_str);
         if let Some(id) = exchange_order_id {
             compact.insert("exchange_order_id".into(), serde_json::json!(id));
         }
         if let Some(id) = client_order_id {
             compact.insert("client_order_id".into(), serde_json::json!(id));
         }
-        if let Some(raw_fills) = response.get("fill_evidence").and_then(serde_json::Value::as_array) {
-            let fill_ids = raw_fills.iter().filter_map(|fill| {
-                fill.get("fill_id").or_else(|| fill.get("id")).and_then(serde_json::Value::as_str)
-            }).collect::<Vec<_>>();
+        if let Some(raw_fills) = response
+            .get("fill_evidence")
+            .and_then(serde_json::Value::as_array)
+        {
+            let fill_ids = raw_fills
+                .iter()
+                .filter_map(|fill| {
+                    fill.get("fill_id")
+                        .or_else(|| fill.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .collect::<Vec<_>>();
             if !fill_ids.is_empty() {
                 compact.insert("fill_ids".into(), serde_json::json!(fill_ids));
             }
         }
     }
-    let event_leaf = event.get("event_id").and_then(serde_json::Value::as_str)
+    let event_leaf = event
+        .get("event_id")
+        .and_then(serde_json::Value::as_str)
         .or_else(|| event.get("fill_id").and_then(serde_json::Value::as_str))
         .or_else(|| event.get("order_id").and_then(serde_json::Value::as_str))
-        .or_else(|| event.get("client_order_id").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            event
+                .get("client_order_id")
+                .and_then(serde_json::Value::as_str)
+        })
         .unwrap_or("");
-    let event_key = event.get("event_id").and_then(serde_json::Value::as_str)
+    let event_key = event
+        .get("event_id")
+        .and_then(serde_json::Value::as_str)
         .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{decision_id}|{stage}|{timestamp_ms}|{event_leaf}"));
-    Ok((event_key, stage.to_owned(), timestamp_ms, symbol.to_owned(), serde_json::to_string(&compact)?))
+    Ok((
+        event_key,
+        stage.to_owned(),
+        timestamp_ms,
+        symbol.to_owned(),
+        serde_json::to_string(&compact)?,
+    ))
 }
 
-fn persist_auto_trader_audit_batch(database_path: &PathBuf, events: &[serde_json::Value]) -> anyhow::Result<()> {
-    if events.is_empty() { return Ok(()); }
+fn persist_auto_trader_audit_batch(
+    database_path: &PathBuf,
+    events: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
     anyhow::ensure!(events.len() <= 128, "audit batch exceeds 128 events");
     // Audit batches and settings snapshots share the AutoTrader SQLite file.
     // Serialize all in-process writers so snapshots cannot contend with the
@@ -393,11 +501,21 @@ fn persist_auto_trader_audit_batch(database_path: &PathBuf, events: &[serde_json
         for event in events {
             let (key, stage, timestamp, symbol, payload) = compact_auto_trader_audit_event(event)?;
             let decision_id = event["decision_id"].as_str().unwrap();
-            stmt.execute(rusqlite::params![key, decision_id, stage, timestamp, symbol, payload])?;
+            stmt.execute(rusqlite::params![
+                key,
+                decision_id,
+                stage,
+                timestamp,
+                symbol,
+                payload
+            ])?;
         }
     }
     let now_ms = crate::auto_trader::current_time_ms() as i64;
-    tx.execute("DELETE FROM auto_trader_audit_events WHERE timestamp_ms < ?1", [now_ms.saturating_sub(AUTO_TRADER_AUDIT_RETENTION_MS)])?;
+    tx.execute(
+        "DELETE FROM auto_trader_audit_events WHERE timestamp_ms < ?1",
+        [now_ms.saturating_sub(AUTO_TRADER_AUDIT_RETENTION_MS)],
+    )?;
     tx.execute(
         "DELETE FROM auto_trader_audit_events WHERE event_key IN (
             SELECT event_key FROM auto_trader_audit_events ORDER BY timestamp_ms DESC LIMIT -1 OFFSET ?1
@@ -419,16 +537,20 @@ fn load_auto_trader_audit_events(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_events')",
         [], |row| row.get(0)
     )?;
-    if !schema_exists { return Ok(Vec::new()); }
+    if !schema_exists {
+        return Ok(Vec::new());
+    }
     let mut statement = connection.prepare(
         "SELECT payload_json FROM auto_trader_audit_events
          WHERE (?1 IS NULL OR stage=?1) AND (?2 IS NULL OR timestamp_ms>=?2)
-         ORDER BY timestamp_ms DESC LIMIT ?3"
+         ORDER BY timestamp_ms DESC LIMIT ?3",
     )?;
-    let rows = statement.query_map(rusqlite::params![stage, since_ms, limit.clamp(1, 10_000) as i64], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(
+        rusqlite::params![stage, since_ms, limit.clamp(1, 10_000) as i64],
+        |row| row.get::<_, String>(0),
+    )?;
     rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
 }
-
 
 fn ensure_dated_carry_schema(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     connection.execute_batch(

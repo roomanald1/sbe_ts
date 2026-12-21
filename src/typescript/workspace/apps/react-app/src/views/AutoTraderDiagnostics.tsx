@@ -1933,6 +1933,7 @@ function DecisionFunnelPanelContent({
     items: [],
     page: null,
     completeness: null,
+    gateEvidence: null,
     selectedRowId: null,
   },
   onRefreshDecisionExplorer,
@@ -2013,49 +2014,30 @@ function DecisionFunnelPanelContent({
     return [...grouped.entries()].sort(([left], [right]) => left - right);
   }, [decisionExplorer.items]);
   const recordedGateCounts = useMemo(() => {
-    const groups = new Map<
-      string,
-      { passed: number; rejected: number; deferred: number; evaluated: number }
-    >();
-    for (const row of decisionExplorer.items) {
-      const gate = row.event.gate;
-      if (typeof gate !== 'string' || !gate.trim()) continue;
-      const counts = groups.get(gate) ?? {
-        passed: 0,
-        rejected: 0,
-        deferred: 0,
-        evaluated: 0,
-      };
-      counts.evaluated++;
-      const outcome = String(
-        row.event.outcome ?? row.event.status ?? '',
-      ).toLowerCase();
-      if (outcome === 'passed' || outcome === 'pass') counts.passed++;
-      else if (outcome === 'rejected' || outcome === 'reject')
-        counts.rejected++;
-      else if (
-        outcome === 'deferred' ||
-        outcome === 'skipped' ||
-        outcome === 'defer'
-      )
-        counts.deferred++;
-      groups.set(gate, counts);
-    }
-    return [...groups.entries()].sort(([left], [right]) =>
-      left.localeCompare(right),
+    return (decisionExplorer.gateEvidence?.records ?? []).map(
+      (record) =>
+        [
+          record.gateId,
+          {
+            passed: record.passed,
+            rejected: record.failed,
+            deferred: record.deferred + record.skipped,
+            evaluated: record.evaluated,
+            firstTerminalRejections: record.firstTerminalRejections,
+            label: record.label,
+            parentStage: record.parentStage,
+          },
+        ] as const,
     );
-  }, [decisionExplorer.items]);
-  const recordedReasons = useMemo(() => {
-    const groups = new Map<string, number>();
-    for (const row of decisionExplorer.items) {
-      const reason = row.event.reason;
-      if (typeof reason === 'string' && reason.trim())
-        groups.set(reason, (groups.get(reason) ?? 0) + 1);
+  }, [decisionExplorer.gateEvidence]);
+  const recordedGateStages = useMemo(() => {
+    const stages = new Map<string, typeof recordedGateCounts>();
+    for (const gate of recordedGateCounts) {
+      const gates = stages.get(gate[1].parentStage) ?? [];
+      stages.set(gate[1].parentStage, [...gates, gate]);
     }
-    return [...groups.entries()]
-      .sort((left, right) => right[1] - left[1])
-      .slice(0, 8);
-  }, [decisionExplorer.items]);
+    return [...stages.entries()];
+  }, [recordedGateCounts]);
   const controls: DecisionFunnelViewState = viewState ?? {
     tab: initialTab,
     dimension: 'strategy',
@@ -3851,55 +3833,122 @@ function DecisionFunnelPanelContent({
           className="decision-gate-evidence"
           aria-label="Recorded decision gate evidence"
         >
-          <h2>Decision gate evidence</h2>
-          <p>
-            Recorded populations remain separate. No opportunity-to-decision or
-            decision-to-execution conversion is inferred.
-          </p>
-          <div className="decision-gate-populations">
-            <article>
-              <strong>Evaluated decisions</strong>
-              <b>
-                {selectedPersistedWindow
-                  ? count(selectedPersistedWindow.metrics.evaluatedDecisions)
-                  : 'Unknown'}
-              </b>
-            </article>
-            <article>
-              <strong>Strategy rejection records</strong>
-              <b>
-                {selectedPersistedWindow
-                  ? count(selectedPersistedWindow.metrics.strategyRejections)
-                  : 'Unknown'}
-              </b>
-            </article>
-            <article>
-              <strong>Order attempts</strong>
-              <b>
-                {selectedPersistedWindow
-                  ? count(selectedPersistedWindow.metrics.orderAttempts)
-                  : 'Unknown'}
-              </b>
-            </article>
-            <article>
-              <strong>Actual fills</strong>
-              <b>
-                {selectedPersistedWindow
-                  ? count(selectedPersistedWindow.metrics.actualFills)
-                  : 'Unknown'}
-              </b>
-            </article>
-          </div>
-          <div className="decision-gate-unknown" role="status">
-            <strong>
-              Per-gate entered / passed / deferred counts: unavailable.
-            </strong>
-            <span>
-              The stored event source exposes rejection phase and reason but no
-              canonical per-gate evaluation sequence. Rejection phase is not
-              treated as a gate.
+          <div className="decision-gate-heading">
+            <div>
+              <h2>Decision gates</h2>
+              <p>
+                Expand a recorded lifecycle stage, then select a gate to inspect
+                its decisions.
+              </p>
+            </div>
+            <span className="decision-gate-population-summary">
+              Separate populations · evaluated{' '}
+              {selectedPersistedWindow
+                ? count(selectedPersistedWindow.metrics.evaluatedDecisions)
+                : '—'}{' '}
+              · orders{' '}
+              {selectedPersistedWindow
+                ? count(selectedPersistedWindow.metrics.orderAttempts)
+                : '—'}{' '}
+              · fills{' '}
+              {selectedPersistedWindow
+                ? count(selectedPersistedWindow.metrics.actualFills)
+                : '—'}
             </span>
           </div>
+          {recordedGateCounts.length ? (
+            <div
+              className="decision-gate-stages"
+              aria-label="Gate counts from bounded source scan"
+            >
+              {recordedGateStages.map(([stage, gates], index) => (
+                <details
+                  className="decision-gate-stage"
+                  key={stage}
+                  open={index === 0}
+                >
+                  <summary>
+                    <span className="decision-gate-stage-index">
+                      {String(index + 1).padStart(2, '0')}
+                    </span>
+                    <strong>{stage.replaceAll('_', ' ')}</strong>
+                    <span>
+                      {gates.length} recorded gate
+                      {gates.length === 1 ? '' : 's'}
+                    </span>
+                  </summary>
+                  <div className="decision-gate-evaluations">
+                    {gates.map(([gate, counts]) => (
+                      <button
+                        type="button"
+                        key={`${counts.parentStage}:${gate}`}
+                        onClick={() =>
+                          onRefreshDecisionExplorer?.({
+                            ...explorerFilters,
+                            gate,
+                          })
+                        }
+                      >
+                        <span className="decision-gate-name">
+                          <strong>{counts.label}</strong>
+                          <small>{gate}</small>
+                        </span>
+                        <span className="decision-gate-stat">
+                          <b>{counts.evaluated.toLocaleString()}</b>
+                          <small>evaluated</small>
+                        </span>
+                        <span className="decision-gate-stat is-pass">
+                          <b>{counts.passed.toLocaleString()}</b>
+                          <small>passed</small>
+                        </span>
+                        <span className="decision-gate-stat is-fail">
+                          <b>{counts.rejected.toLocaleString()}</b>
+                          <small>failed</small>
+                        </span>
+                        <span className="decision-gate-stat">
+                          <b>{counts.deferred.toLocaleString()}</b>
+                          <small>deferred / skipped</small>
+                        </span>
+                        <span className="decision-gate-terminal">
+                          <b>
+                            {counts.firstTerminalRejections.toLocaleString()}
+                          </b>
+                          <small>terminal rejects</small>
+                        </span>
+                        <span className="decision-gate-open">Inspect →</span>
+                      </button>
+                    ))}
+                  </div>
+                </details>
+              ))}
+              {decisionExplorer.gateEvidence?.coverage !== 'complete' && (
+                <p role="status">
+                  Gate evidence coverage is{' '}
+                  {decisionExplorer.gateEvidence?.coverage ?? 'unknown'};{' '}
+                  {decisionExplorer.gateEvidence?.missingEvidenceEventCount ??
+                    'unknown'}{' '}
+                  scanned events lack canonical gate records
+                  {decisionExplorer.gateEvidence?.queryTruncated
+                    ? ' and the source scan reached its bound'
+                    : ''}
+                  .
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="decision-gate-unknown" role="status">
+              <strong>
+                Per-gate entered / passed / failed / deferred counts:
+                unavailable for this interval.
+              </strong>
+              <span>
+                Only versioned records emitted at observed evaluation boundaries
+                count as gates. Historical records without canonical gate
+                evidence remain incomplete; rejection phase and reason are not
+                treated as gates.
+              </span>
+            </div>
+          )}
           {selectedPersistedWindow?.completeness.sourceRecordLimitReached && (
             <p role="status">
               Canonical summary reached its source-record limit; rejection
@@ -4032,66 +4081,6 @@ function DecisionFunnelPanelContent({
               </div>
             ) : (
               <p role="status">No returned event timestamps to histogram.</p>
-            )}
-          </section>
-          <section
-            className="decision-loaded-breakdown"
-            aria-label="Breakdown of loaded decision event records"
-          >
-            <h3>Loaded-page gate and rejection breakdown</h3>
-            <p>
-              These are counts from returned pages only. A gate is shown only
-              where the stored event carries a gate field; no funnel transitions
-              are inferred.
-            </p>
-            {recordedGateCounts.length ? (
-              <div>
-                {recordedGateCounts.map(([gate, counts]) => (
-                  <button
-                    type="button"
-                    key={gate}
-                    onClick={() =>
-                      onRefreshDecisionExplorer?.({ ...explorerFilters, gate })
-                    }
-                  >
-                    <strong>{gate}</strong>
-                    <span>
-                      evaluated {counts.evaluated} · passed {counts.passed} ·
-                      rejected {counts.rejected} · deferred/skipped{' '}
-                      {counts.deferred}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <p role="status">
-                No returned event has a recorded gate identity. Per-gate counts
-                unavailable.
-              </p>
-            )}
-            {recordedReasons.length > 0 && (
-              <>
-                <h4>Recorded reasons in loaded pages</h4>
-                <div>
-                  {recordedReasons.map(([reason, total]) => (
-                    <button
-                      type="button"
-                      key={reason}
-                      onClick={() =>
-                        onRefreshDecisionExplorer?.({
-                          ...explorerFilters,
-                          reason,
-                        })
-                      }
-                    >
-                      <span>{reason}</span>
-                      <small>
-                        {total} loaded record{total === 1 ? '' : 's'}
-                      </small>
-                    </button>
-                  ))}
-                </div>
-              </>
             )}
           </section>
           <p role="status">

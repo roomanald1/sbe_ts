@@ -140,10 +140,7 @@ async fn submit_and_record_selected_order(
                 "async_submission",
             );
         }
-        return Ok(skipped_for_signal(
-            signal,
-            rejection_reason,
-        ));
+        return Ok(skipped_for_signal(signal, rejection_reason));
     }
     let source_event_id = signal
         .strategy_decision
@@ -153,7 +150,10 @@ async fn submit_and_record_selected_order(
     // Persist the attempt before crossing the AutoTrader -> Position
     // Management boundary. Retries retain the persisted client order ID and
     // therefore deduplicate to the same canonical attempt.
-    let client_order_id = persisted_request.body.get("client_order_id").and_then(serde_json::Value::as_str);
+    let client_order_id = persisted_request
+        .body
+        .get("client_order_id")
+        .and_then(serde_json::Value::as_str);
     if let Some(client_order_id) = client_order_id {
         let mut attempt = signal_audit_payload(
             signal,
@@ -167,6 +167,9 @@ async fn submit_and_record_selected_order(
         );
         attempt["event_id"] = serde_json::json!(format!("order-attempt:v1:{client_order_id}"));
         attempt["client_order_id"] = serde_json::json!(client_order_id);
+        if let Some(gate) = attempt["canonical_gate_evaluations"][0].as_object_mut() {
+            gate.insert("attemptId".to_owned(), serde_json::json!(client_order_id));
+        }
         attempt["order_quantity"] = serde_json::json!(quantity);
         queue_auto_trader_audit(state, attempt);
     }
@@ -180,7 +183,10 @@ async fn submit_and_record_selected_order(
     {
         Ok(response) => response,
         Err(error) => {
-            if matches!(error.disposition, SubmissionFailureDisposition::DefinitiveRejection) {
+            if matches!(
+                error.disposition,
+                SubmissionFailureDisposition::DefinitiveRejection
+            ) {
                 if let Some(client_order_id) = client_order_id {
                     let mut rejection = signal_audit_payload(
                         signal,
@@ -192,8 +198,12 @@ async fn submit_and_record_selected_order(
                         counterfactual_stop_loss_percent,
                         counterfactual_take_profit_percent,
                     );
-                    rejection["event_id"] = serde_json::json!(format!("order-rejection:v1:{client_order_id}"));
+                    rejection["event_id"] =
+                        serde_json::json!(format!("order-rejection:v1:{client_order_id}"));
                     rejection["client_order_id"] = serde_json::json!(client_order_id);
+                    if let Some(gate) = rejection["canonical_gate_evaluations"][0].as_object_mut() {
+                        gate.insert("attemptId".to_owned(), serde_json::json!(client_order_id));
+                    }
                     queue_auto_trader_audit(state, rejection);
                 }
             }
@@ -246,6 +256,25 @@ async fn submit_and_record_selected_order(
             return Err((error.status, error.reason));
         }
     };
+    if let Some(client_order_id) = client_order_id {
+        let mut acceptance = signal_audit_payload(
+            signal,
+            "order_acceptance",
+            current_time_ms(),
+            "accepted",
+            None,
+            Some(exploratory),
+            counterfactual_stop_loss_percent,
+            counterfactual_take_profit_percent,
+        );
+        acceptance["event_id"] =
+            serde_json::json!(format!("order-acceptance:v1:{client_order_id}"));
+        acceptance["client_order_id"] = serde_json::json!(client_order_id);
+        if let Some(gate) = acceptance["canonical_gate_evaluations"][0].as_object_mut() {
+            gate.insert("attemptId".to_owned(), serde_json::json!(client_order_id));
+        }
+        queue_auto_trader_audit(state, acceptance);
+    }
     let submit_response_ms = response
         .get("client_response_headers_ms")
         .and_then(serde_json::Value::as_f64)

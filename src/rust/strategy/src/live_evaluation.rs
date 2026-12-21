@@ -294,6 +294,41 @@ pub struct LiveStrategyDecisionReport {
     pub dated_carry_settlement: Option<DatedCarrySettlementUpdate>,
 }
 
+/// A bounded source observation emitted at an actual gate boundary. Missing
+/// values and identities remain absent rather than being reconstructed from a
+/// rejection message. The containing audit record carries at most 64 records.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateEvaluationRecord {
+    pub schema_version: u16,
+    pub opportunity_id: Option<String>,
+    pub decision_id: String,
+    pub attempt_id: String,
+    pub strategy_id: String,
+    pub configuration_version: Option<u64>,
+    pub configuration_hash: Option<String>,
+    pub gate_id: String,
+    pub gate_label: String,
+    pub parent_stage: String,
+    pub sequence: u16,
+    pub outcome: GateEvaluationOutcome,
+    pub observed_value: Option<serde_json::Value>,
+    pub threshold: Option<serde_json::Value>,
+    pub reason_code: Option<String>,
+    pub event_timestamp_ms: u64,
+    pub terminal: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateEvaluationOutcome {
+    Passed,
+    Failed,
+    Deferred,
+    Skipped,
+    NotApplicable,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructureEvidenceStatus {

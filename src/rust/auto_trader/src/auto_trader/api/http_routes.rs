@@ -430,7 +430,9 @@ mod strategy_pause_snapshot_tests {
         let stale_new_identity = profile(1_298, 0.9);
         assert_ne!(previous.profile_id, stale_new_identity.profile_id);
         assert!(profile_identity_and_parameters_are_valid(&previous));
-        assert!(profile_identity_and_parameters_are_valid(&stale_new_identity));
+        assert!(profile_identity_and_parameters_are_valid(
+            &stale_new_identity
+        ));
         assert!(!should_apply_learned_profile_snapshot(
             Some(&previous),
             &stale_new_identity,
@@ -815,8 +817,10 @@ mod strategy_pause_snapshot_tests {
                 .unwrap()
         );
         let restored = read_settings_database(&path).unwrap().unwrap();
-        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, true)
-            .contains("trade:durable-before-send"));
+        assert!(
+            feedback_event_ids_after_committed_startup_snapshot(&restored, true)
+                .contains("trade:durable-before-send")
+        );
         assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, false).is_empty());
         let Some(FeedbackEvent::TradeOutcome {
             trade_id,
@@ -1000,10 +1004,7 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                         }
                         FeedbackDeliveryOutcome::PermanentRejection { status, reason } => {
                             let mut settings = publisher_state.settings.lock().await;
-                            rotate_feedback_event_to_back(
-                                &mut settings.feedback_outbox,
-                                &event_id,
-                            );
+                            rotate_feedback_event_to_back(&mut settings.feedback_outbox, &event_id);
                             drop(settings);
                             request_feedback_stats_persist_if_due(&publisher_state);
                         }
@@ -2517,13 +2518,15 @@ mod decision_audit_worker_tests {
     async fn auto_trader_owns_durable_batched_decision_audits() {
         const EVENT_COUNT: usize = 256;
         let database_path = std::env::temp_dir().join(format!(
-            "auto-trader-audit-owner-{}-{}.sqlite", std::process::id(), current_time_ms()
+            "auto-trader-audit-owner-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
         ));
         let queue = AuditQueue::new(512, 4 * 1024 * 1024);
         let health = Arc::new(AtomicU64::new(1));
         for index in 0..EVENT_COUNT {
             let event = serde_json::json!({
-                "record_schema_version": 3,
+                "record_schema_version": 4,
                 "decision_id": format!("decision:v1:owner:{index}"),
                 "stage": "decision",
                 "timestamp": current_time_ms(),
@@ -2533,65 +2536,121 @@ mod decision_audit_worker_tests {
                 "learning_profile_version": 4,
                 "status": "rejected",
                 "reason": "risk_gate",
+                "canonical_gate_evaluations": [{
+                    "schemaVersion": 1,
+                    "opportunityId": format!("strategy-episode:v1:opportunity-{index}"),
+                    "decisionId": format!("decision:v1:owner:{index}"),
+                    "attemptId": format!("decision:v1:owner:{index}"),
+                    "strategyId": "live-momentum",
+                    "configurationVersion": 4,
+                    "configurationHash": "profile:v1",
+                    "gateId": "strategy_evaluator:live-momentum",
+                    "gateLabel": "live-momentum strategy evaluator",
+                    "parentStage": "strategy_evaluation",
+                    "sequence": 0,
+                    "outcome": "failed",
+                    "reasonCode": "strategy_rejected",
+                    "eventTimestampMs": 1234,
+                    "terminal": true
+                }],
                 "signal_components": {"large": "redundant market vector"},
             });
             assert_eq!(queue.enqueue(event), AuditEnqueueResult::Queued);
         }
         let execution_queue = AuditQueue::new(8, 64 * 1024);
         let worker = spawn_decision_audit_worker(
-            database_path.clone(), queue.clone(), execution_queue, Arc::clone(&health),
+            database_path.clone(),
+            queue.clone(),
+            execution_queue,
+            Arc::clone(&health),
         );
         let records = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let records = tokio::task::spawn_blocking({
                     let path = database_path.clone();
-                    move || load_auto_trader_audit_events(&path, Some("decision"), None, EVENT_COUNT)
-                }).await.unwrap().unwrap();
-                if records.len() == EVENT_COUNT { break records; }
+                    move || {
+                        load_auto_trader_audit_events(&path, Some("decision"), None, EVENT_COUNT)
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                if records.len() == EVENT_COUNT {
+                    break records;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("audit worker must persist every queued decision");
-        let ids = records.iter().filter_map(|event| event["decision_id"].as_str()).collect::<std::collections::BTreeSet<_>>();
+        })
+        .await
+        .expect("audit worker must persist every queued decision");
+        let ids = records
+            .iter()
+            .filter_map(|event| event["decision_id"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(ids.len(), EVENT_COUNT);
-        assert!(records.iter().all(|event| event["learning_profile_id"] == "profile:v1"));
-        assert!(records.iter().all(|event| event.get("signal_components").is_none()));
+        assert!(
+            records
+                .iter()
+                .all(|event| event["learning_profile_id"] == "profile:v1")
+        );
+        assert!(
+            records
+                .iter()
+                .all(|event| event.get("signal_components").is_none())
+        );
+        assert!(
+            records
+                .iter()
+                .all(|event| event["canonical_gate_evaluations"][0]["gateId"]
+                    == "strategy_evaluator:live-momentum")
+        );
         assert_eq!(queue.depth(), 0);
         assert_eq!(health.load(Ordering::Relaxed) & 1, 1);
         worker.abort();
 
         let execution_queue = AuditQueue::new(8, 64 * 1024);
         let execution_worker = spawn_execution_audit_worker(
-            database_path.clone(), execution_queue.clone(), Arc::clone(&health),
+            database_path.clone(),
+            execution_queue.clone(),
+            Arc::clone(&health),
         );
-        assert_eq!(execution_queue.enqueue(serde_json::json!({
-            "decision_id": "decision:v1:owner:execution",
-            "stage": "entry_fill",
-            "timestamp": current_time_ms(),
-            "symbol": "BTC-USDT",
-            "trade_id": "trade-v1",
-            "fill_id": "fill-v1",
-            "fees": 0.12,
-            "reason": "confirmed fill",
-        })), AuditEnqueueResult::Queued);
+        assert_eq!(
+            execution_queue.enqueue(serde_json::json!({
+                "decision_id": "decision:v1:owner:execution",
+                "stage": "entry_fill",
+                "timestamp": current_time_ms(),
+                "symbol": "BTC-USDT",
+                "trade_id": "trade-v1",
+                "fill_id": "fill-v1",
+                "fees": 0.12,
+                "reason": "confirmed fill",
+            })),
+            AuditEnqueueResult::Queued
+        );
         let executions = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let path = database_path.clone();
-                let records = tokio::task::spawn_blocking(move || load_auto_trader_audit_events(&path, Some("entry_fill"), None, 10))
-                    .await.unwrap().unwrap();
-                if !records.is_empty() { break records; }
+                let records = tokio::task::spawn_blocking(move || {
+                    load_auto_trader_audit_events(&path, Some("entry_fill"), None, 10)
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                if !records.is_empty() {
+                    break records;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("execution evidence must be durable");
+        })
+        .await
+        .expect("execution evidence must be durable");
         assert_eq!(executions[0]["fill_id"], "fill-v1");
         assert_eq!(executions[0]["fees"], 0.12);
         assert_eq!(execution_queue.depth(), 0);
         execution_worker.abort();
         let _ = std::fs::remove_file(database_path);
     }
-
-
 }
-
 
 pub fn router() -> Router {
     router_with_socket().0
@@ -2676,16 +2735,14 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let base_state_file_path = base_settings_path();
     let state_file_path = settings_path();
     let settings_path = settings_database_path(&state_file_path);
-    let database_state = load_settings_for_active_paper_epoch(
-        &base_state_file_path,
-        &state_file_path,
-    )
-    .unwrap_or_else(|error| {
-        panic!(
-            "Could not initialize AutoTrader paper account epoch at {}: {error:#}",
-            settings_path.display()
-        )
-    });
+    let database_state =
+        load_settings_for_active_paper_epoch(&base_state_file_path, &state_file_path)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Could not initialize AutoTrader paper account epoch at {}: {error:#}",
+                    settings_path.display()
+                )
+            });
     let mut settings = database_state.unwrap_or_default();
     migrate_closed_trade_metrics(&mut settings);
     // The previous release defaulted this new cap to three, which can strand existing books above the cap.
@@ -2815,12 +2872,17 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let audit_health = Arc::new(AtomicU64::new(3));
     let audit_failure_latched = Arc::new(AtomicBool::new(false));
     let _execution_audit_worker = spawn_execution_audit_worker(
-        settings_path.clone(), execution_audit_tx.clone(), Arc::clone(&audit_health),
+        settings_path.clone(),
+        execution_audit_tx.clone(),
+        Arc::clone(&audit_health),
     );
     let decision_queue = audit_tx.clone();
     let decision_health = Arc::clone(&audit_health);
     let _decision_audit_worker = spawn_decision_audit_worker(
-        settings_path.clone(), decision_queue, execution_audit_tx.clone(), decision_health,
+        settings_path.clone(),
+        decision_queue,
+        execution_audit_tx.clone(),
+        decision_health,
     );
     let carry_legacy_path = std::env::var_os("POSITIONS_FILE")
         .map(PathBuf::from)
@@ -3223,7 +3285,9 @@ async fn get_learning_feedback_queue_status(
                     FeedbackEvent::ScoutOutcome { .. } => "scout_outcome",
                     FeedbackEvent::TradeOutcome { .. } => "trade_outcome",
                 };
-                if class != "trade_and_scout" && class != event_class { return None; }
+                if class != "trade_and_scout" && class != event_class {
+                    return None;
+                }
                 let observed_at = match event {
                     FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
                     | FeedbackEvent::TradeOutcome { observed_at_ms, .. } => *observed_at_ms,
@@ -3569,8 +3633,10 @@ mod durable_feedback_event_tests {
                 .unwrap()
         );
         let restored = read_settings_database(&path).unwrap().unwrap();
-        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, true)
-            .contains("trade:durable-before-send"));
+        assert!(
+            feedback_event_ids_after_committed_startup_snapshot(&restored, true)
+                .contains("trade:durable-before-send")
+        );
         assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, false).is_empty());
         let Some(FeedbackEvent::TradeOutcome {
             trade_id,

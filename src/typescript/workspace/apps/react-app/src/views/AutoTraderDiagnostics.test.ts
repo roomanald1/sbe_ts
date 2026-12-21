@@ -2763,6 +2763,25 @@ describe('BtcRegimeSourceLabel', () => {
         queryTruncated: false,
         missingSourceEvidence: true,
       },
+      gateEvidence: {
+        records: [
+          {
+            parentStage: 'strategy_evaluation',
+            gateId: 'range_probability_floor',
+            label: 'Range probability floor',
+            evaluated: 4,
+            passed: 1,
+            failed: 2,
+            deferred: 1,
+            skipped: 0,
+            notApplicable: 0,
+            firstTerminalRejections: 2,
+          },
+        ],
+        missingEvidenceEventCount: 12,
+        coverage: 'partial',
+        queryTruncated: false,
+      },
       selectedRowId: 'r-1',
     };
     const markup = renderToStaticMarkup(
@@ -2789,15 +2808,12 @@ describe('BtcRegimeSourceLabel', () => {
       /1 records returned on loaded pages · matching total not yet known/,
     );
     assert.match(markup, /Incomplete evidence: partial source coverage/);
-    assert.match(
-      markup,
-      /Per-gate entered \/ passed \/ deferred counts: unavailable/,
-    );
+    assert.match(markup, /Range probability floor/);
     assert.match(markup, /range_probability/);
-    assert.match(
-      markup,
-      /evaluated 1 · passed 0 · rejected 1 · deferred\/skipped 0/,
-    );
+    assert.match(markup, /class="decision-gate-stage"/);
+    assert.match(markup, /<b>4<\/b><small>evaluated<\/small>/);
+    assert.match(markup, /<b>1<\/b><small>passed<\/small>/);
+    assert.match(markup, /<b>2<\/b><small>failed<\/small>/);
     assert.match(markup, /Load next 100 records/);
     assert.match(markup, /decision-1/);
     assert.match(markup, /Observed below configured threshold/);

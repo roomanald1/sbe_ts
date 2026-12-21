@@ -1624,10 +1624,20 @@ fn signal_audit_payload(
     let canonical_source_id = signal
         .strategy_decision
         .as_ref()
-        .and_then(|decision| decision.get("live_worker_event_id").and_then(serde_json::Value::as_str))
-        .filter(|id| !id.is_empty() && id.starts_with("strategy-insight:v1:") && !id.chars().any(char::is_control));
+        .and_then(|decision| {
+            decision
+                .get("live_worker_event_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|id| {
+            !id.is_empty()
+                && id.starts_with("strategy-insight:v1:")
+                && !id.chars().any(char::is_control)
+        });
     let canonical_decision_identity_version = canonical_source_id.and_then(|_| {
-        signal.strategy_decision.as_ref()
+        signal
+            .strategy_decision
+            .as_ref()
             .and_then(|decision| decision.get("live_worker_event_identity_version"))
             .and_then(serde_json::Value::as_u64)
             .filter(|version| *version == 1)
@@ -1657,7 +1667,7 @@ fn signal_audit_payload(
         }
     }
     let mut payload = serde_json::json!({
-        "record_schema_version": 3,
+        "record_schema_version": 4,
         "decision_id": decision_id,
         "canonical_decision_id": canonical_decision_identity_version.map(|_| canonical_source_id.unwrap_or_default()),
         "canonical_decision_identity_version": canonical_decision_identity_version,
@@ -1688,6 +1698,14 @@ fn signal_audit_payload(
         "reason": reason,
     });
     if let Some(decision) = signal.strategy_decision.as_ref() {
+        if matches!(stage, "decision" | "strategy_rejection")
+            && let Some(gates) = decision
+                .get("canonical_gate_evaluations")
+                .and_then(serde_json::Value::as_array)
+                .filter(|gates| !gates.is_empty() && gates.len() <= 64)
+        {
+            payload["canonical_gate_evaluations"] = serde_json::Value::Array(gates.clone());
+        }
         payload["learning_profile_id"] = decision
             .get("learning_profile_id")
             .cloned()
@@ -1707,6 +1725,76 @@ fn signal_audit_payload(
     }
     if stage == "entry" || (stage == "decision" && matches!(status, "selected" | "scouted")) {
         payload["trade_id"] = serde_json::json!(decision_id);
+    }
+    if matches!(stage, "order_attempt" | "order_acceptance" | "order_rejection") {
+        let attempt_outcome = match stage {
+            "order_attempt" => strategy::GateEvaluationOutcome::Deferred,
+            "order_acceptance" => strategy::GateEvaluationOutcome::Passed,
+            _ => strategy::GateEvaluationOutcome::Failed,
+        };
+        let gate = strategy::GateEvaluationRecord {
+            schema_version: 1,
+            opportunity_id: signal
+                .strategy_decision
+                .as_ref()
+                .and_then(|metadata| {
+                    metadata
+                        .get("canonical_opportunity_id")
+                        .or_else(|| metadata.get("opportunity_id"))
+                })
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 256)
+                .map(str::to_owned),
+            decision_id: decision_id.clone(),
+            // The caller replaces this with the persisted client-order id as
+            // soon as it assigns the exact submission attempt identity.
+            attempt_id: decision_id,
+            strategy_id: signal
+                .strategy
+                .as_deref()
+                .unwrap_or("unattributed")
+                .to_owned(),
+            configuration_version: signal.strategy_decision.as_ref().and_then(|metadata| {
+                metadata
+                    .get("learning_profile_version")
+                    .and_then(serde_json::Value::as_u64)
+            }),
+            configuration_hash: signal
+                .strategy_decision
+                .as_ref()
+                .and_then(|metadata| {
+                    metadata
+                        .get("strategy_parameter_hash")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(str::to_owned),
+            gate_id: if stage == "order_attempt" {
+                "order_submission"
+            } else {
+                "order_acceptance"
+            }
+            .to_owned(),
+            gate_label: if stage == "order_attempt" {
+                "Order submission attempt"
+            } else {
+                "Order acceptance"
+            }
+            .to_owned(),
+            parent_stage: "execution_submission".to_owned(),
+            sequence: if stage == "order_attempt" { 1 } else { 2 },
+            outcome: attempt_outcome,
+            observed_value: Some(serde_json::Value::String(status.to_owned())),
+            threshold: None,
+            reason_code: match stage {
+                "order_attempt" => Some("awaiting_order_acceptance".to_owned()),
+                "order_acceptance" => None,
+                _ => Some("order_rejected".to_owned()),
+            },
+            event_timestamp_ms: timestamp,
+            terminal: stage == "order_rejection",
+        };
+        payload["canonical_gate_evaluations"] =
+            serde_json::to_value([gate]).unwrap_or_else(|_| serde_json::json!([]));
     }
     payload
 }
@@ -1736,7 +1824,10 @@ fn strategy_rejection_audit_payload(
     ));
     payload["rejection_phase"] = serde_json::json!(phase);
     if payload["canonical_decision_identity_version"].as_u64() == Some(1) {
-        if let Some(source_id) = payload["canonical_decision_id"].as_str().filter(|id| id.len() <= 160) {
+        if let Some(source_id) = payload["canonical_decision_id"]
+            .as_str()
+            .filter(|id| id.len() <= 160)
+        {
             payload["event_id"] = serde_json::json!(format!(
                 "strategy-rejection:v1:{source_id}:{strategy}:{phase}"
             ));
@@ -1887,6 +1978,72 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(payload["entry_gate"]["measurements"][0]["observed"], 0.35);
         assert_eq!(payload["entry_gate"]["measurements"][0]["required"], 0.70);
         assert_eq!(payload["entry_gate"]["measurements"][0]["status"], "failed");
+    }
+
+    #[test]
+    fn audit_payload_promotes_bounded_source_gate_records_without_reconstruction() {
+        let gate = serde_json::json!({
+            "schemaVersion": 1,
+            "opportunityId": "strategy-episode:v1:opportunity-8",
+            "decisionId": "strategy-insight:v1:decision-17",
+            "attemptId": "strategy-insight:v1:decision-17",
+            "strategyId": "live-momentum",
+            "configurationVersion": 7,
+            "configurationHash": "sha256:profile-1",
+            "gateId": "strategy_evaluator:live-momentum",
+            "gateLabel": "live-momentum strategy evaluator",
+            "parentStage": "strategy_evaluation",
+            "sequence": 0,
+            "outcome": "failed",
+            "reasonCode": "strategy_rejected",
+            "eventTimestampMs": 1234,
+            "terminal": true
+        });
+        let signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            strategy_decision: Some(serde_json::json!({
+                "canonical_gate_evaluations": [gate]
+            })),
+            ..strategy::Signal::default()
+        };
+        let payload =
+            signal_audit_payload(&signal, "decision", 1234, "selected", None, None, 1.0, 2.0);
+        assert_eq!(
+            payload["canonical_gate_evaluations"][0]["gateId"],
+            "strategy_evaluator:live-momentum"
+        );
+        assert_eq!(
+            payload["canonical_gate_evaluations"][0]["outcome"],
+            "failed"
+        );
+        assert_eq!(payload["record_schema_version"], 4);
+    }
+
+    #[test]
+    fn order_acceptance_record_is_passed_only_at_success_boundary() {
+        let signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            ..strategy::Signal::default()
+        };
+        let payload = signal_audit_payload(
+            &signal,
+            "order_acceptance",
+            5678,
+            "accepted",
+            None,
+            None,
+            1.0,
+            2.0,
+        );
+        let gate = &payload["canonical_gate_evaluations"][0];
+        assert_eq!(gate["gateId"], "order_acceptance");
+        assert_eq!(gate["outcome"], "passed");
+        assert_eq!(gate["parentStage"], "execution_submission");
+        assert_eq!(gate["eventTimestampMs"], 5678);
+        assert_eq!(gate["terminal"], false);
+        assert!(gate["reasonCode"].is_null());
     }
 
     #[test]
@@ -2090,7 +2247,10 @@ fn enqueue_strategy_rejection_audit(
 
 fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) {
     if payload.get("stage").and_then(serde_json::Value::as_str) == Some("strategy_rejection")
-        && payload.get("rejection_phase").and_then(serde_json::Value::as_str) == Some("neutral_probe")
+        && payload
+            .get("rejection_phase")
+            .and_then(serde_json::Value::as_str)
+            == Some("neutral_probe")
     {
         // Neutral score probes are exploratory no-signal diagnostics, not
         // actionable trading decisions. Aggregate before queue admission so
@@ -2103,7 +2263,10 @@ fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) 
     let payload = match compact_auto_trader_audit_event(&payload) {
         Ok((_, _, _, _, compact)) => serde_json::from_str(&compact).unwrap_or(payload),
         Err(error) => {
-            crate::service_log!("ERROR", "Could not compact AutoTrader audit event; retaining original diagnostics: {error}");
+            crate::service_log!(
+                "ERROR",
+                "Could not compact AutoTrader audit event; retaining original diagnostics: {error}"
+            );
             payload
         }
     };
@@ -2150,7 +2313,10 @@ async fn store_auto_trader_audit(database_path: &PathBuf, payload: &serde_json::
     store_auto_trader_audit_batch(database_path, std::slice::from_ref(payload)).await
 }
 
-async fn store_auto_trader_audit_batch(database_path: &PathBuf, payloads: &[serde_json::Value]) -> bool {
+async fn store_auto_trader_audit_batch(
+    database_path: &PathBuf,
+    payloads: &[serde_json::Value],
+) -> bool {
     let path = database_path.clone();
     let events = payloads.to_vec();
     tokio::task::spawn_blocking(move || persist_auto_trader_audit_batch(&path, &events))
@@ -2167,7 +2333,10 @@ async fn store_auto_trader_audit_batch_until_saved(
     let mut retry_delay = Duration::from_secs(1);
     while !store_auto_trader_audit_batch(database_path, payloads).await {
         if audit_health.fetch_and(!healthy_bit, Ordering::Relaxed) & healthy_bit != 0 {
-            crate::service_log!("ERROR", "Auto-trader local audit persistence unavailable; new signal entries are paused while queued batches retry");
+            crate::service_log!(
+                "ERROR",
+                "Auto-trader local audit persistence unavailable; new signal entries are paused while queued batches retry"
+            );
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -2180,7 +2349,13 @@ async fn store_execution_audit_until_saved(
     audit_health: &AtomicU64,
     healthy_bit: u64,
 ) {
-    store_auto_trader_audit_batch_until_saved(database_path, std::slice::from_ref(payload), audit_health, healthy_bit).await;
+    store_auto_trader_audit_batch_until_saved(
+        database_path,
+        std::slice::from_ref(payload),
+        audit_health,
+        healthy_bit,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -3083,7 +3258,10 @@ mod audit_retry_tests {
 
     #[tokio::test]
     async fn audit_persistence_is_idempotent_compact_and_preserves_execution_evidence() {
-        let path = std::env::temp_dir().join(format!("auto-trader-audit-compact-{}.sqlite", current_time_ms()));
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-audit-compact-{}.sqlite",
+            current_time_ms()
+        ));
         let payload = serde_json::json!({
             "record_schema_version": 3,
             "decision_id": "decision:v1:compact-test",

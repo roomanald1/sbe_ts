@@ -79,15 +79,15 @@ pub use input::{
     regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub use live_evaluation::{
-    DatedCarryScanUpdate, DatedCarrySettlementUpdate, LIVE_EVALUATION_CONTRACT_VERSION,
-    LIVE_STRATEGY_EVENT_ID_VERSION, LearningProfileUpdated, LearningProfileVersion,
-    LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput, LiveEvaluationRequest,
-    LiveEvaluationResponse, LivePositionContext, LiveStrategyDecision, LiveStrategyDecisionReport,
-    LiveStrategyEpisodeResetGeneration, LiveStrategyEventIdentity, LiveStrategyOpenPosition,
-    LiveStrategyProfile, LiveStrategyProfileSet, LiveStrategySocketRequest,
-    LiveStrategySocketResponse, LiveStrategyWorkerDiagnostic, STRATEGY_INSIGHT_UPDATE_VERSION,
-    StrategyInsightUpdate, StrategyStructureEvidence, StrategyStructureObservation,
-    StructureEvidenceStatus, strategy_structure_evidence,
+    DatedCarryScanUpdate, DatedCarrySettlementUpdate, GateEvaluationOutcome, GateEvaluationRecord,
+    LIVE_EVALUATION_CONTRACT_VERSION, LIVE_STRATEGY_EVENT_ID_VERSION, LearningProfileUpdated,
+    LearningProfileVersion, LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput,
+    LiveEvaluationRequest, LiveEvaluationResponse, LivePositionContext, LiveStrategyDecision,
+    LiveStrategyDecisionReport, LiveStrategyEpisodeResetGeneration, LiveStrategyEventIdentity,
+    LiveStrategyOpenPosition, LiveStrategyProfile, LiveStrategyProfileSet,
+    LiveStrategySocketRequest, LiveStrategySocketResponse, LiveStrategyWorkerDiagnostic,
+    STRATEGY_INSIGHT_UPDATE_VERSION, StrategyInsightUpdate, StrategyStructureEvidence,
+    StrategyStructureObservation, StructureEvidenceStatus, strategy_structure_evidence,
 };
 #[cfg(feature = "test-support")]
 pub use live_worker::serve_live_worker_with_clock_for_test;
