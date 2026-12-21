@@ -114,7 +114,21 @@ export type DecisionFunnelViewState = {
   dimension: 'strategy' | 'symbol' | 'pair';
   eligibilityMode: 'strictEligibility' | 'exploratoryEligibility';
   sourceMode: 'auto_trader' | 'scout';
-  timeRange: 'latest' | 'last_cycle' | '1h' | '24h' | '7d';
+  timeRange:
+    | 'latest'
+    | 'last_cycle'
+    | '5m'
+    | '15m'
+    | '30m'
+    | '1h'
+    | '3h'
+    | '6h'
+    | '12h'
+    | '24h'
+    | '7d'
+    | 'custom';
+  customFromMs?: number;
+  customToMs?: number;
   symbolFilter: string;
   strategyFilter: string;
   profileIdFilter: string;
@@ -124,6 +138,32 @@ export type DecisionFunnelViewState = {
   scoutDetailSource?: 'planner_candidates' | 'instances' | 'outcomes';
   scoutPage?: number;
   scoutSelectedStrategy?: string;
+};
+
+export type DecisionExplorerRow = {
+  rowId: string;
+  timestampMs: number;
+  event: Record<string, unknown>;
+};
+export type DecisionExplorerPage = {
+  pageSize: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+  totalMatching: number | null;
+  totalStatus: 'unknown' | 'known';
+};
+export type DecisionExplorerState = {
+  status: 'loading' | 'available' | 'unavailable';
+  items: DecisionExplorerRow[];
+  page: DecisionExplorerPage | null;
+  completeness: {
+    partial: boolean;
+    queryTruncated: boolean;
+    missingSourceEvidence: boolean;
+    scanCap?: boolean;
+  } | null;
+  selectedRowId: string | null;
+  error?: string;
 };
 
 export type FunnelPolicyFilter = 'all' | 'strict' | 'exploratory' | 'unknown';
@@ -1278,22 +1318,39 @@ export function filterFunnelCycles(
   nowMs: number,
 ): FunnelCycle[] {
   const latest = cycles.at(-1);
-  const cutoff =
-    timeRange === '1h'
-      ? nowMs - 60 * 60 * 1000
-      : timeRange === '24h'
-        ? nowMs - 24 * 60 * 60 * 1000
-        : timeRange === '7d'
-          ? nowMs - 7 * 24 * 60 * 60 * 1000
-          : undefined;
+  const durationMs: Record<string, number> = {
+    '5m': 300_000,
+    '15m': 900_000,
+    '30m': 1_800_000,
+    '1h': 3_600_000,
+    '3h': 10_800_000,
+    '6h': 21_600_000,
+    '12h': 43_200_000,
+    '24h': 86_400_000,
+    '7d': 604_800_000,
+  };
+  const cutoff = durationMs[timeRange]
+    ? nowMs - durationMs[timeRange]
+    : undefined;
   const selected =
     timeRange === 'latest'
       ? latest
         ? [latest]
         : []
-      : cycles.filter(
-          (cycle) => cycle.timestampMs >= cutoff! && cycle.timestampMs <= nowMs,
-        );
+      : timeRange === 'last_cycle'
+        ? latest
+          ? [latest]
+          : []
+        : timeRange === 'custom'
+          ? cycles.filter(
+              (cycle) => cycle.timestampMs >= 0 && cycle.timestampMs <= nowMs,
+            )
+          : cycles.filter(
+              (cycle) =>
+                cutoff !== undefined &&
+                cycle.timestampMs >= cutoff &&
+                cycle.timestampMs <= nowMs,
+            );
   return selected.map((cycle) => ({
     ...cycle,
     candidateDetails: (cycle.candidateDetails ?? []).filter(
@@ -1501,6 +1558,7 @@ export type AutoTraderDiagnosticsState = AutoTraderState & {
   availableFromApiCount: number;
   displayedCycleCount: number;
   funnelView: DecisionFunnelViewState;
+  decisionExplorer: DecisionExplorerState;
   downstreamRuntime: DownstreamRuntimeSummary;
   selectedActivityOrderFilter: ActivityOrderFilter | null;
   strategyRejectionAudit: StrategyRejectionAuditState;
@@ -2068,6 +2126,16 @@ export class AutoTraderDiagnosticsModel {
   ) => Promise<Response>;
   private readonly fetchPersistedDecisionAuditLossWatermark: () => Promise<Response>;
   private selectedActivityOrderFilter: ActivityOrderFilter | null = null;
+  private decisionExplorer: DecisionExplorerState = {
+    status: 'unavailable',
+    items: [],
+    page: null,
+    completeness: null,
+    selectedRowId: null,
+  };
+  private decisionExplorerRequest = 0;
+  private decisionExplorerFilters: Record<string, string> = {};
+  private readonly fetchDecisionExplorer: (path: string) => Promise<Response>;
 
   constructor(
     source: AutoTraderModel = new AutoTraderModel(),
@@ -2087,6 +2155,8 @@ export class AutoTraderDiagnosticsModel {
       uiReadRpc(
         '/autotrader/audit?stage=decision_queue_loss_watermark&limit=1',
       ),
+    fetchDecisionExplorer: (path: string) => Promise<Response> = (path) =>
+      uiReadRpc(path),
   ) {
     this.source = source;
     this.now = now;
@@ -2095,6 +2165,7 @@ export class AutoTraderDiagnosticsModel {
     this.scoutSource = scoutSource;
     this.fetchStrategyRejectionAudit = fetchStrategyRejectionAudit;
     this.fetchScoutDecisionFunnel = fetchScoutDecisionFunnel;
+    this.fetchDecisionExplorer = fetchDecisionExplorer;
     this.fetchPersistedFunnelSummary =
       fetchPersistedFunnelSummary ??
       (() =>
@@ -2121,11 +2192,15 @@ export class AutoTraderDiagnosticsModel {
     void this.refreshStrategyRejectionAudit();
     void this.refreshLearningEvidenceGains();
     void this.refreshPersistedDecisionAuditLossWatermark();
+    if (this.funnelView.sourceMode === 'auto_trader')
+      void this.refreshDecisionExplorer(this.decisionExplorerFilters);
     if (this.funnelView.sourceMode === 'scout')
       void this.refreshScoutDecisionFunnel();
     if (
       this.funnelView.sourceMode === 'auto_trader' &&
-      this.funnelView.timeRange !== 'latest'
+      (this.funnelView.timeRange === '1h' ||
+        this.funnelView.timeRange === '24h' ||
+        this.funnelView.timeRange === '7d')
     )
       void this.refreshPersistedAutoTraderFunnel();
     this.sourceSubscription = this.source.state$.subscribe((state) =>
@@ -2150,7 +2225,9 @@ export class AutoTraderDiagnosticsModel {
     this.persistedFunnelTimer = this.scheduleInterval(() => {
       if (
         this.funnelView.sourceMode === 'auto_trader' &&
-        this.funnelView.timeRange !== 'latest'
+        (this.funnelView.timeRange === '1h' ||
+          this.funnelView.timeRange === '24h' ||
+          this.funnelView.timeRange === '7d')
       )
         void this.refreshPersistedFunnelSummary(true);
     }, 30_000);
@@ -2244,8 +2321,9 @@ export class AutoTraderDiagnosticsModel {
       this.scoutFunnelRequestId++;
       this.scoutFunnelRefreshPending = false;
       if (
-        this.funnelView.timeRange !== 'latest' &&
-        this.funnelView.timeRange !== 'last_cycle'
+        this.funnelView.timeRange === '1h' ||
+        this.funnelView.timeRange === '24h' ||
+        this.funnelView.timeRange === '7d'
       )
         void this.refreshPersistedAutoTraderFunnel();
     }
@@ -2257,10 +2335,214 @@ export class AutoTraderDiagnosticsModel {
     });
     if (this.funnelView.sourceMode === 'scout')
       void this.refreshScoutDecisionFunnel();
-    else if (timeRange !== 'latest' && timeRange !== 'last_cycle') {
+    else if (timeRange === '1h' || timeRange === '24h' || timeRange === '7d') {
       void this.refreshPersistedAutoTraderFunnel();
       void this.refreshStrategyRejectionAudit();
     }
+    if (this.funnelView.sourceMode === 'auto_trader')
+      this.refreshExplorerForCurrentRange();
+  }
+
+  setFunnelCustomRange(fromMs: number, toMs: number) {
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs)
+      return;
+    this.updateFunnelView({
+      timeRange: 'custom',
+      customFromMs: Math.floor(fromMs),
+      customToMs: Math.floor(toMs),
+    });
+    this.refreshExplorerForCurrentRange();
+  }
+
+  async refreshDecisionExplorer(filters: Record<string, string> = {}) {
+    if (this.funnelView.timeRange === 'last_cycle') {
+      this.decisionExplorer = {
+        status: 'unavailable',
+        items: [],
+        page: null,
+        completeness: null,
+        selectedRowId: null,
+        error:
+          'Last Cycle decision boundary is not available from the recorded Read Service source.',
+      };
+      this.state$.next(
+        this.project(this.source.state$.value, this.scoutSource.state$.value),
+      );
+      return;
+    }
+    const request = ++this.decisionExplorerRequest;
+    this.decisionExplorerFilters = { ...filters };
+    this.decisionExplorer = {
+      status: 'loading',
+      items: [],
+      page: null,
+      completeness: null,
+      selectedRowId: this.decisionExplorer.selectedRowId,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    const { fromMs, toMs } = this.decisionRange();
+    const query = new URLSearchParams({
+      from_ms: String(fromMs),
+      to_ms: String(toMs),
+      limit: '100',
+    });
+    for (const [key, value] of Object.entries(filters))
+      if (value) query.set(key, value);
+    try {
+      const response = await this.fetchDecisionExplorer(
+        `/autotrader/decisions?${query.toString()}`,
+      );
+      if (!response.ok)
+        throw new Error(
+          `Decision explorer request failed (${response.status})`,
+        );
+      const data = (await response.json()) as {
+        items?: DecisionExplorerRow[];
+        page?: DecisionExplorerPage;
+        completeness?: DecisionExplorerState['completeness'];
+      };
+      if (request !== this.decisionExplorerRequest) return;
+      const items = Array.isArray(data.items) ? data.items : [];
+      let selectedRowId = this.decisionExplorer.selectedRowId;
+      if (
+        selectedRowId &&
+        !items.some((item) => item.rowId === selectedRowId) &&
+        (filters.decision_id || filters.opportunity_id)
+      )
+        selectedRowId = items[0]?.rowId ?? null;
+      this.decisionExplorer = {
+        status: 'available',
+        items,
+        page: data.page ?? null,
+        completeness: data.completeness ?? null,
+        selectedRowId,
+      };
+    } catch (error) {
+      if (request !== this.decisionExplorerRequest) return;
+      this.decisionExplorer = {
+        status: 'unavailable',
+        items: [],
+        page: null,
+        completeness: null,
+        selectedRowId: this.decisionExplorer.selectedRowId,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  async loadMoreDecisionExplorer() {
+    const cursor = this.decisionExplorer.page?.nextCursor;
+    if (!cursor || this.decisionExplorer.status !== 'available') return;
+    const request = ++this.decisionExplorerRequest;
+    const { fromMs, toMs } = this.decisionRange();
+    const query = new URLSearchParams({
+      from_ms: String(fromMs),
+      to_ms: String(toMs),
+      limit: '100',
+      cursor,
+    });
+    for (const [key, value] of Object.entries(this.decisionExplorerFilters))
+      if (value) query.set(key, value);
+    try {
+      const response = await this.fetchDecisionExplorer(
+        `/autotrader/decisions?${query.toString()}`,
+      );
+      if (!response.ok)
+        throw new Error(
+          `Decision explorer request failed (${response.status})`,
+        );
+      const data = (await response.json()) as {
+        items?: DecisionExplorerRow[];
+        page?: DecisionExplorerPage;
+        completeness?: DecisionExplorerState['completeness'];
+      };
+      if (request !== this.decisionExplorerRequest) return;
+      this.decisionExplorer = {
+        ...this.decisionExplorer,
+        items: [...this.decisionExplorer.items, ...(data.items ?? [])],
+        page: data.page ?? null,
+        completeness: data.completeness ?? this.decisionExplorer.completeness,
+      };
+    } catch (error) {
+      if (request !== this.decisionExplorerRequest) return;
+      this.decisionExplorer = {
+        ...this.decisionExplorer,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  selectDecisionExplorerRow(rowId: string | null) {
+    this.decisionExplorer = { ...this.decisionExplorer, selectedRowId: rowId };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    if (rowId) {
+      const row = this.decisionExplorer.items.find(
+        (item) => item.rowId === rowId,
+      );
+      if (row) {
+        const decisionId = row.event.decision_id ?? row.event.decisionId;
+        const opportunityId =
+          row.event.opportunity_id ?? row.event.opportunityId;
+        if (typeof decisionId === 'string' && decisionId)
+          void this.refreshDecisionExplorer({ decision_id: decisionId });
+        else if (typeof opportunityId === 'string' && opportunityId)
+          void this.refreshDecisionExplorer({ opportunity_id: opportunityId });
+      }
+    }
+  }
+
+  private decisionRange() {
+    const now = this.now();
+    const durations: Record<string, number> = {
+      '5m': 300_000,
+      '15m': 900_000,
+      '30m': 1_800_000,
+      '1h': 3_600_000,
+      '3h': 10_800_000,
+      '6h': 21_600_000,
+      '12h': 43_200_000,
+      '24h': 86_400_000,
+      '7d': 604_800_000,
+    };
+    if (
+      this.funnelView.timeRange === 'custom' &&
+      this.funnelView.customFromMs !== undefined &&
+      this.funnelView.customToMs !== undefined
+    )
+      return {
+        fromMs: this.funnelView.customFromMs,
+        toMs: this.funnelView.customToMs,
+      };
+    const duration = durations[this.funnelView.timeRange] ?? 86_400_000;
+    return { fromMs: now - duration, toMs: now };
+  }
+
+  private refreshExplorerForCurrentRange() {
+    const { fromMs, toMs } = this.decisionRange();
+    const selected = this.decisionExplorer.items.find(
+      (row) => row.rowId === this.decisionExplorer.selectedRowId,
+    );
+    if (
+      selected &&
+      (selected.timestampMs < fromMs || selected.timestampMs > toMs)
+    ) {
+      this.decisionExplorer = { ...this.decisionExplorer, selectedRowId: null };
+      const filters = { ...this.decisionExplorerFilters };
+      delete filters.decision_id;
+      delete filters.opportunity_id;
+      this.decisionExplorerFilters = filters;
+    }
+    void this.refreshDecisionExplorer(this.decisionExplorerFilters);
   }
 
   setScoutFunnelDetailSource(
@@ -2470,8 +2752,9 @@ export class AutoTraderDiagnosticsModel {
         this.rejectionAuditRefreshPending ||
         this.funnelView.timeRange !== requestedRange;
       const selectedRangeSupportsAudit =
-        this.funnelView.timeRange !== 'latest' &&
-        this.funnelView.timeRange !== 'last_cycle';
+        this.funnelView.timeRange === '1h' ||
+        this.funnelView.timeRange === '24h' ||
+        this.funnelView.timeRange === '7d';
       this.rejectionAuditRefreshPending = false;
       if (
         this.rejectionAuditRunning &&
@@ -2797,6 +3080,7 @@ export class AutoTraderDiagnosticsModel {
       availableFromApiCount: state.entryDiagnosticHistory.length,
       displayedCycleCount: funnelHistory.length,
       funnelView: { ...this.funnelView },
+      decisionExplorer: { ...this.decisionExplorer },
       selectedActivityOrderFilter: this.selectedActivityOrderFilter,
       strategyRejectionAudit: this.strategyRejectionAudit,
       strategyRejectionAuditExpanded: this.strategyRejectionAuditExpanded,

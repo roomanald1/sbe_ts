@@ -12,6 +12,7 @@ import type {
   LearningEvidenceGainState,
   PersistedDecisionAuditLossWatermarkState,
   DecisionFunnelViewState,
+  DecisionExplorerState,
 } from '../models/AutoTraderDiagnosticsModel';
 import { projectDownstreamRuntime } from '../models/AutoTraderDiagnosticsModel';
 
@@ -2732,5 +2733,73 @@ describe('BtcRegimeSourceLabel', () => {
     );
     assert.match(markup, /latest completed daily close/);
     assert.match(markup, /2027-01-15T08:00:00\.000Z/);
+  });
+
+  it('renders recorded pages separately from unknown total and exposes selected stored evidence', () => {
+    const explorer: DecisionExplorerState = {
+      status: 'available',
+      items: [
+        {
+          rowId: 'r-1',
+          timestampMs: Date.UTC(2026, 11, 21, 8, 15),
+          event: {
+            decision_id: 'decision-1',
+            opportunity_id: 'opportunity-1',
+            gate: 'range_probability',
+            outcome: 'rejected',
+            reason: 'Observed below configured threshold',
+          },
+        },
+      ],
+      page: {
+        pageSize: 1,
+        hasMore: true,
+        nextCursor: 'opaque-next',
+        totalMatching: null,
+        totalStatus: 'unknown',
+      },
+      completeness: {
+        partial: true,
+        queryTruncated: false,
+        missingSourceEvidence: true,
+      },
+      selectedRowId: 'r-1',
+    };
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: {
+          tab: 'funnel',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'auto_trader',
+          timeRange: '5m',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+        decisionExplorer: explorer,
+      }),
+    );
+    assert.match(
+      markup,
+      /1 records returned on loaded pages · matching total not yet known/,
+    );
+    assert.match(markup, /Incomplete evidence: partial source coverage/);
+    assert.match(
+      markup,
+      /Per-gate entered \/ passed \/ deferred counts: unavailable/,
+    );
+    assert.match(markup, /range_probability/);
+    assert.match(
+      markup,
+      /evaluated 1 · passed 0 · rejected 1 · deferred\/skipped 0/,
+    );
+    assert.match(markup, /Load next 100 records/);
+    assert.match(markup, /decision-1/);
+    assert.match(markup, /Observed below configured threshold/);
   });
 });

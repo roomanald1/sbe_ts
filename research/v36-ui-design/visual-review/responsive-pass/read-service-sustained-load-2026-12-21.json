@@ -1,0 +1,215 @@
+{
+  "startedAt": "2026-12-21T08:36:33.539Z",
+  "completedAt": "2026-12-21T08:46:42.255Z",
+  "durationSeconds": 609,
+  "viewport": {
+    "innerWidth": 1440,
+    "innerHeight": 900,
+    "clientWidth": 1440,
+    "clientHeight": 900
+  },
+  "widgetComposition": [
+    "auto-trader",
+    "auto-trader-strategy-performance",
+    "auto-trader-diagnostics",
+    "learning-evidence",
+    "auto-trader-scout-positions"
+  ],
+  "layoutVerified": true,
+  "fullReloads": 7,
+  "cycles": 57,
+  "successfulRangeSwitches": 19,
+  "failedRangeSwitches": 1,
+  "requestsByRoute": {
+    "/api/ui/v1/position-management/portfolio-risk-metrics": {
+      "count": 1,
+      "statuses": {
+        "200": 1
+      },
+      "p50Ms": 56.2,
+      "p95Ms": 56.2,
+      "maxMs": 56.2
+    },
+    "/api/ui/v1/learning/evidence-gains": {
+      "count": 15,
+      "statuses": {
+        "200": 15
+      },
+      "p50Ms": 31.4,
+      "p95Ms": 2957.6,
+      "maxMs": 2957.6
+    },
+    "/api/ui/v1/autotrader/audit": {
+      "count": 224,
+      "statuses": {
+        "200": 222,
+        "504": 2
+      },
+      "p50Ms": 91,
+      "p95Ms": 1388.2,
+      "maxMs": 5492.2
+    },
+    "/api/ui/v1/autotrader/learning-summary": {
+      "count": 149,
+      "statuses": {
+        "200": 149
+      },
+      "p50Ms": 9.5,
+      "p95Ms": 251.9,
+      "maxMs": 3265.1
+    },
+    "/api/ui/v1/scout/outcomes": {
+      "count": 15,
+      "statuses": {
+        "200": 15
+      },
+      "p50Ms": 350.1,
+      "p95Ms": 9458.5,
+      "maxMs": 9458.5
+    },
+    "/api/ui/v1/autotrader/funnel?window=24h": {
+      "count": 24,
+      "statuses": {
+        "200": 22,
+        "504": 2
+      },
+      "p50Ms": 883.5,
+      "p95Ms": 4267.2,
+      "maxMs": 6264.1
+    },
+    "/api/ui/v1/autotrader/funnel?window=1h": {
+      "count": 36,
+      "statuses": {
+        "200": 32,
+        "504": 4
+      },
+      "p50Ms": 598.6,
+      "p95Ms": 4206.7,
+      "maxMs": 4603.1
+    }
+  },
+  "browserAborts": [
+    {
+      "at": "2026-12-21T08:41:28.158Z",
+      "route": "/api/ui/v1/autotrader/learning-summary",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.515Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.515Z",
+      "route": "/api/ui/v1/autotrader/funnel?window=1h",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.517Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.517Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.519Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.519Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.520Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    },
+    {
+      "at": "2026-12-21T08:41:28.520Z",
+      "route": "/api/ui/v1/autotrader/audit",
+      "error": "net::ERR_ABORTED"
+    }
+  ],
+  "stageDiagnostics": {
+    "routes": {
+      "position.risk_metrics": {
+        "starts": 16,
+        "completed": 16,
+        "maxAdmissionWaitMs": 0,
+        "maxPoolQueueMs": 0,
+        "maxSemaphoreWaitMs": 0,
+        "maxPermitHoldMs": 1994,
+        "maxReadMaterializeMs": 1994,
+        "failures": 0
+      },
+      "autotrader.learning_summary": {
+        "starts": 242,
+        "completed": 242,
+        "maxAdmissionWaitMs": 1586,
+        "maxPoolQueueMs": 116,
+        "maxSemaphoreWaitMs": 199,
+        "maxPermitHoldMs": 12627,
+        "maxReadMaterializeMs": 12627,
+        "failures": 0
+      },
+      "scout.outcomes": {
+        "starts": 1834,
+        "completed": 1834,
+        "maxAdmissionWaitMs": 1812,
+        "maxPoolQueueMs": 1201,
+        "maxSemaphoreWaitMs": 1218,
+        "maxPermitHoldMs": 2608,
+        "maxReadMaterializeMs": 2608,
+        "failures": 0
+      },
+      "autotrader.audit": {
+        "starts": 415,
+        "completed": 415,
+        "maxAdmissionWaitMs": 2221,
+        "maxPoolQueueMs": 1448,
+        "maxSemaphoreWaitMs": 1482,
+        "maxPermitHoldMs": 18277,
+        "maxReadMaterializeMs": 18277,
+        "failures": 4
+      },
+      "learning.evidence_gains": {
+        "starts": 65,
+        "completed": 65,
+        "maxAdmissionWaitMs": 2208,
+        "maxPoolQueueMs": 20,
+        "maxSemaphoreWaitMs": 0,
+        "maxPermitHoldMs": 1799,
+        "maxReadMaterializeMs": 1799,
+        "failures": 0
+      },
+      "autotrader.funnel": {
+        "starts": 143,
+        "completed": 143,
+        "maxAdmissionWaitMs": 1697,
+        "maxPoolQueueMs": 92,
+        "maxSemaphoreWaitMs": 1111,
+        "maxPermitHoldMs": 4478,
+        "maxReadMaterializeMs": 4478,
+        "failures": 15
+      }
+    },
+    "totalLines": 5430,
+    "capacityTimeouts": 0,
+    "readFailures": 19
+  },
+  "logCapture": {
+    "exitCode": 0,
+    "stderrCaptured": true
+  },
+  "limits": {
+    "readPermits": 6,
+    "blockingTaskPermits": 6,
+    "sqliteQueryDeadlineMs": 3000,
+    "capacityWaitMs": 10000
+  }
+}

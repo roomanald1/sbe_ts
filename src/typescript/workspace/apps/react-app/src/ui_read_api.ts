@@ -11,8 +11,10 @@ let requestUiRead: UiReadRequester = (url, signal) =>
     headers: { accept: 'application/json' },
     signal,
   });
+const inFlightUiReads = new Map<string, Promise<Response>>();
 
 export function setUiReadRequesterForTests(requester?: UiReadRequester) {
+  inFlightUiReads.clear();
   requestUiRead =
     requester ??
     ((url, signal) =>
@@ -27,6 +29,29 @@ export function setUiReadRequesterForTests(requester?: UiReadRequester) {
 export function uiReadRpc(
   path: string,
   timeoutMs = UI_READ_REQUEST_TIMEOUT_MS,
+  signal?: AbortSignal,
+): Promise<Response> {
+  // Dashboard widgets can mount more than one model for the same persisted
+  // read. Share only identical, non-cancellable GETs while they are in flight;
+  // never reuse a completed response or couple callers with independent abort
+  // signals. Each consumer gets its own readable Response clone.
+  if (!signal) {
+    const key = `${timeoutMs}:${API_ROOT}${path}`;
+    const pending = inFlightUiReads.get(key);
+    if (pending) return pending.then((response) => response.clone());
+
+    const shared = startUiRead(path, timeoutMs).finally(() => {
+      if (inFlightUiReads.get(key) === shared) inFlightUiReads.delete(key);
+    });
+    inFlightUiReads.set(key, shared);
+    return shared.then((response) => response.clone());
+  }
+  return startUiRead(path, timeoutMs, signal);
+}
+
+function startUiRead(
+  path: string,
+  timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<Response> {
   const controller = new AbortController();

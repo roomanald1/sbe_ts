@@ -41,6 +41,200 @@ afterEach(() => {
   setScoutWorkerRpcRequesterForTests();
 });
 
+it('queries bounded decision pages with UTC epoch boundaries and preserves unknown totals', async () => {
+  const calls: string[] = [];
+  const model = new AutoTraderDiagnosticsModel(
+    undefined,
+    () => 1_800_000_000_000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (path) => {
+      calls.push(path);
+      return Response.json({
+        items: [
+          {
+            rowId: 'row-1',
+            timestampMs: 1_799_999_999_000,
+            event: { decision_id: 'decision-1' },
+          },
+        ],
+        page: {
+          pageSize: 1,
+          hasMore: false,
+          nextCursor: null,
+          totalMatching: null,
+          totalStatus: 'unknown',
+        },
+        completeness: {
+          partial: false,
+          queryTruncated: false,
+          missingSourceEvidence: false,
+        },
+      });
+    },
+  );
+  model.setFunnelTimeRange('5m');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some((path) => /from_ms=1799999700000/.test(path)));
+  assert.ok(calls.some((path) => /to_ms=1800000000000/.test(path)));
+  assert.ok(calls.some((path) => /limit=100/.test(path)));
+  assert.equal(model.state$.value.decisionExplorer.items.length, 1);
+  assert.equal(
+    model.state$.value.decisionExplorer.page?.totalStatus,
+    'unknown',
+  );
+  assert.equal(model.state$.value.decisionExplorer.page?.totalMatching, null);
+  model.stop();
+});
+
+it('keeps cursor pagination bounded and uses the applied custom UTC interval', async () => {
+  const calls: string[] = [];
+  const model = new AutoTraderDiagnosticsModel(
+    undefined,
+    () => 1_800_000_000_000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (path) => {
+      calls.push(path);
+      const page =
+        calls.length === 1
+          ? {
+              pageSize: 100,
+              hasMore: true,
+              nextCursor: 'opaque-2',
+              totalMatching: null,
+              totalStatus: 'unknown',
+            }
+          : {
+              pageSize: 1,
+              hasMore: false,
+              nextCursor: null,
+              totalMatching: null,
+              totalStatus: 'unknown',
+            };
+      return Response.json({
+        items: [],
+        page,
+        completeness: {
+          partial: false,
+          queryTruncated: false,
+          missingSourceEvidence: false,
+        },
+      });
+    },
+  );
+  model.setFunnelCustomRange(1_799_999_000_000, 1_799_999_060_000);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await model.loadMoreDecisionExplorer();
+  assert.equal(calls.length, 2);
+  assert.ok(
+    calls.every(
+      (path) =>
+        path.includes('from_ms=1799999000000') &&
+        path.includes('to_ms=1799999060000'),
+    ),
+  );
+  assert.ok(calls[0].includes('limit=100'));
+  assert.ok(calls[1].includes('cursor=opaque-2'));
+  model.stop();
+});
+
+it('preserves filters across ranges and cursor-paginates recorded exact decision evidence', async () => {
+  const calls: string[] = [];
+  let callNumber = 0;
+  const model = new AutoTraderDiagnosticsModel(
+    undefined,
+    () => 1_800_000_000_000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (path) => {
+      calls.push(path);
+      callNumber++;
+      const isIdentityRead = path.includes('decision_id=decision-7');
+      const items =
+        callNumber === 1
+          ? [
+              {
+                rowId: 'source-row',
+                timestampMs: 1_799_999_999_000,
+                event: {
+                  decision_id: 'decision-7',
+                  opportunity_id: 'opportunity-4',
+                },
+              },
+            ]
+          : isIdentityRead && callNumber === 2
+            ? [
+                {
+                  rowId: 'decision-a',
+                  timestampMs: 1_799_999_998_000,
+                  event: {
+                    decision_id: 'decision-7',
+                    gate: 'signal',
+                    outcome: 'passed',
+                  },
+                },
+              ]
+            : [
+                {
+                  rowId: 'decision-b',
+                  timestampMs: 1_799_999_997_000,
+                  event: {
+                    decision_id: 'decision-7',
+                    gate: 'risk',
+                    outcome: 'rejected',
+                  },
+                },
+              ];
+      return Response.json({
+        items,
+        page: {
+          pageSize: items.length,
+          hasMore: callNumber === 2,
+          nextCursor: callNumber === 2 ? 'identity-next' : null,
+          totalMatching: null,
+          totalStatus: 'unknown',
+        },
+        completeness: {
+          partial: false,
+          queryTruncated: false,
+          missingSourceEvidence: false,
+        },
+      });
+    },
+  );
+  await model.refreshDecisionExplorer({ strategy: 'alpha' });
+  model.selectDecisionExplorerRow('source-row');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.some((path) => path.includes('decision_id=decision-7')));
+  await model.loadMoreDecisionExplorer();
+  assert.ok(calls.at(-1)?.includes('cursor=identity-next'));
+  assert.ok(calls.at(-1)?.includes('decision_id=decision-7'));
+  model.setFunnelTimeRange('15m');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(calls.at(-1)?.includes('from_ms=1799999100000'));
+  assert.ok(calls.at(-1)?.includes('decision_id=decision-7'));
+  model.stop();
+});
+
 function evidenceGainRecord(overrides: Record<string, unknown> = {}) {
   return {
     schema_version: 3,
@@ -1109,6 +1303,7 @@ describe('AutoTraderDiagnosticsModel', () => {
       async () => new Response('{}'),
       async () => new Response('{}'),
       undefined,
+      async () => new Response(JSON.stringify({ items: [] })),
       async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();

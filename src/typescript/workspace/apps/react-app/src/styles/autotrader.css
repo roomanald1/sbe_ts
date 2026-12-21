@@ -2120,6 +2120,50 @@
 .decision-funnel-reasons-by-strategy {
   margin-top: 10px;
 }
+.decision-explorer {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+.decision-gate-evidence { display: grid; gap: 10px; margin-top: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-raised); }
+.decision-gate-evidence h2, .decision-gate-evidence p { margin: 0; }
+.decision-gate-populations { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.decision-gate-populations article { display: grid; gap: 5px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.decision-gate-populations strong { color: var(--muted); font-size: 12px; }
+.decision-gate-populations b { font-size: 18px; }
+.decision-gate-unknown { display: grid; gap: 4px; padding: 10px; border-left: 3px solid var(--warning); background: var(--surface-inset); }
+.decision-gate-unknown span { color: var(--muted); }
+.decision-explorer h2 { margin: 0; font-size: 18px; }
+.decision-explorer header p, .decision-explorer > p { margin: 0; color: var(--muted); }
+.decision-explorer-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.decision-explorer-controls label { display: grid; gap: 4px; min-width: 150px; color: var(--muted); font-size: 12px; }
+.decision-explorer-controls input, .decision-explorer-controls select { min-height: 34px; }
+.decision-explorer-list { display: grid; gap: 4px; max-height: min(42vh, 420px); overflow: auto; }
+.decision-explorer-list button { display: grid; grid-template-columns: minmax(100px, .7fr) minmax(100px, 1fr) minmax(150px, 1fr); gap: 8px; align-items: center; text-align: left; overflow-wrap: anywhere; }
+.decision-explorer-inspector { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.decision-timeline { display: grid; gap: 6px; min-width: 0; }
+.decision-timeline h3, .decision-timeline p { margin: 0; }
+.decision-timeline > p { color: var(--muted); font-size: 12px; }
+.decision-timeline-bars { display: flex; align-items: end; gap: 3px; max-width: 100%; min-height: 84px; overflow-x: auto; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+.decision-timeline-bars button { display: flex; flex: 0 0 42px; height: 68px; flex-direction: column; align-items: stretch; justify-content: end; gap: 3px; padding: 0; border: 0; background: transparent; color: var(--muted); font-size: 10px; cursor: pointer; }
+.decision-timeline-bars button span { min-height: 3px; background: var(--accent); }
+.decision-timeline-bars button small { white-space: nowrap; }
+.decision-loaded-breakdown { display: grid; gap: 6px; }
+.decision-loaded-breakdown h3, .decision-loaded-breakdown h4, .decision-loaded-breakdown p { margin: 0; }
+.decision-loaded-breakdown > p { color: var(--muted); font-size: 12px; }
+.decision-loaded-breakdown > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 6px; }
+.decision-loaded-breakdown button { display: grid; gap: 4px; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-inset); color: var(--ink); text-align: left; overflow-wrap: anywhere; }
+.decision-loaded-breakdown button span, .decision-loaded-breakdown button small { color: var(--muted); }
+@media (max-width: 600px) {
+  .decision-gate-populations { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .decision-explorer-list button { grid-template-columns: 1fr; }
+  .decision-explorer-controls > * { width: 100%; }
+}
 .decision-funnel-strategy-reason-groups {
   display: grid;
   gap: 12px;
@@ -5340,6 +5384,13 @@
 .operator-decision-funnel {
   container-name: decision-funnel;
   container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.operator-decision-funnel > .decision-gate-evidence {
+  order: -1;
 }
 
 .v35-strategy-performance {
@@ -5521,11 +5572,11 @@
   .decision-funnel-source-note {
     max-width: 100%;
     margin: 0;
-    overflow: hidden;
+    overflow: visible;
     font-size: 9px;
     line-height: 1.2;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    text-overflow: clip;
+    white-space: normal;
   }
 
   .decision-funnel-window-heading h3 {

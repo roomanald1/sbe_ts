@@ -1,0 +1,241 @@
+{
+  "startedAt": "2026-12-21T09:15:34.686Z",
+  "completedAt": "2026-12-21T09:25:45.717Z",
+  "durationSeconds": 611,
+  "viewport": {
+    "innerWidth": 1440,
+    "innerHeight": 900
+  },
+  "widgetComposition": [
+    "Controls & Safety",
+    "Strategy Performance",
+    "Decision Funnel",
+    "Learning & Evidence Acquisition",
+    "Scout outcomes"
+  ],
+  "requestsByRoute": {
+    "/api/ui/v1/position-management/portfolio-risk-metrics": {
+      "requests": 25,
+      "statuses": {
+        "200": 25
+      },
+      "latencyMs": {
+        "p50": 182,
+        "p95": 1467,
+        "max": 1549
+      }
+    },
+    "/api/ui/v1/scout/outcomes": {
+      "requests": 14,
+      "statuses": {
+        "200": 14
+      },
+      "latencyMs": {
+        "p50": 201,
+        "p95": 2251,
+        "max": 2251
+      }
+    },
+    "/api/ui/v1/autotrader/audit": {
+      "requests": 194,
+      "statuses": {
+        "200": 189,
+        "failed": 5
+      },
+      "latencyMs": {
+        "p50": 114,
+        "p95": 1418,
+        "max": 2687
+      }
+    },
+    "/api/ui/v1/autotrader/learning-summary": {
+      "requests": 136,
+      "statuses": {
+        "200": 136
+      },
+      "latencyMs": {
+        "p50": 23,
+        "p95": 149,
+        "max": 1557
+      }
+    },
+    "/api/ui/v1/learning/evidence-gains": {
+      "requests": 15,
+      "statuses": {
+        "200": 15
+      },
+      "latencyMs": {
+        "p50": 124,
+        "p95": 1200,
+        "max": 1200
+      }
+    },
+    "/api/ui/v1/autotrader/decisions": {
+      "requests": 15,
+      "statuses": {
+        "200": 11,
+        "failed": 4
+      },
+      "latencyMs": {
+        "p50": 277,
+        "p95": 1458,
+        "max": 1458
+      }
+    },
+    "/api/ui/v1/autotrader/funnel?window=24h": {
+      "requests": 16,
+      "statuses": {
+        "200": 15,
+        "failed": 1
+      },
+      "latencyMs": {
+        "p50": 1098,
+        "p95": 3204,
+        "max": 3204
+      }
+    },
+    "/api/ui/v1/autotrader/funnel?window=1h": {
+      "requests": 15,
+      "statuses": {
+        "200": 11,
+        "failed": 3,
+        "pending": 1
+      },
+      "latencyMs": {
+        "p50": 677,
+        "p95": 994,
+        "max": 994
+      }
+    }
+  },
+  "browserAborts": 16,
+  "abortReasons": {
+    "net::ERR_ABORTED": 16
+  },
+  "stageDiagnostics": {
+    "capturedLines": 7215,
+    "requestRecords": 913,
+    "stageRecords": 6302,
+    "maxAdmissionWaitMs": 681,
+    "maxPoolQueueMs": 91,
+    "maxSemaphoreWaitMs": 681,
+    "maxPermitHoldMs": 3400,
+    "maxReadMaterializeMs": 3400,
+    "queryVsMaterializeSeparated": false,
+    "serializationStageSeparated": false
+  },
+  "limits": {
+    "readPermits": 6,
+    "blockingTaskPermits": 6
+  },
+  "serverReadService": {
+    "requestsByRoute": {
+      "/api/ui/v1/autotrader/audit": {
+        "requests": 377,
+        "statuses": {
+          "200": 377
+        },
+        "latencyMs": {
+          "p50": 16,
+          "p95": 603,
+          "max": 2298
+        }
+      },
+      "/api/ui/v1/autotrader/funnel": {
+        "requests": 111,
+        "statuses": {
+          "200": 111
+        },
+        "latencyMs": {
+          "p50": 617,
+          "p95": 1629,
+          "max": 3034
+        }
+      },
+      "/api/ui/v1/autotrader/decisions": {
+        "requests": 12,
+        "statuses": {
+          "200": 12
+        },
+        "latencyMs": {
+          "p50": 147,
+          "p95": 1113,
+          "max": 1113
+        }
+      },
+      "/api/ui/v1/autotrader/learning-summary": {
+        "requests": 205,
+        "statuses": {
+          "200": 205
+        },
+        "latencyMs": {
+          "p50": 1,
+          "p95": 45,
+          "max": 495
+        }
+      },
+      "/api/ui/v1/scout/outcomes": {
+        "requests": 98,
+        "statuses": {
+          "200": 98
+        },
+        "latencyMs": {
+          "p50": 88,
+          "p95": 426,
+          "max": 2262
+        }
+      },
+      "/api/ui/v1/position-management/portfolio-risk-metrics": {
+        "requests": 22,
+        "statuses": {
+          "200": 22
+        },
+        "latencyMs": {
+          "p50": 74,
+          "p95": 873,
+          "max": 918
+        }
+      },
+      "/api/ui/v1/learning/evidence-gains": {
+        "requests": 68,
+        "statuses": {
+          "200": 68
+        },
+        "latencyMs": {
+          "p50": 2,
+          "p95": 165,
+          "max": 500
+        }
+      }
+    },
+    "requestCount": 893,
+    "allLoggedStatuses200": true,
+    "stageStarted": 2574,
+    "stageCompleted": 2573,
+    "capacityTimeouts": 0,
+    "readFailureReasons": 0,
+    "maxAdmissionWaitMs": 681,
+    "maxPoolQueueMs": 91,
+    "maxSemaphoreWaitMs": 681,
+    "maxSqliteConnectionSetupMs": 220,
+    "maxReadMaterializationCombinedMs": 3400,
+    "maxPermitHoldMs": 3400,
+    "maxRouteWorkMs": 3400,
+    "queryExecutionSeparated": false,
+    "materializationSeparated": false,
+    "serializationSeparated": false,
+    "correlationIdsAvailable": false
+  },
+  "browserObservationNotes": {
+    "browserRequests": 430,
+    "httpResponses200": 416,
+    "browserAbortCount": 16,
+    "allBrowserAbortErrors": "net::ERR_ABORTED",
+    "pendingAtFinalSample": 1,
+    "http503Observed": 0,
+    "http504Observed": 0,
+    "scheduledFullReloads": 4,
+    "rangeSwitches": 10,
+    "caveat": "Browser aborts are not server HTTP failures; no correlation IDs are available to match individual aborted browser requests to server request logs."
+  }
+}

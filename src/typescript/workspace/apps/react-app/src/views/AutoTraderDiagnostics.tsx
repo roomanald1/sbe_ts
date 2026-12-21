@@ -50,6 +50,7 @@ import {
   type FunnelCandidate,
   type LearningEvidenceGainState,
   type PersistedDecisionAuditLossWatermarkState,
+  type DecisionExplorerState,
   filterFunnelCycles,
 } from '../models/AutoTraderDiagnosticsModel';
 
@@ -1233,7 +1234,7 @@ function PersistedAutoTraderFunnelContent({
   onCloseStrategyRejectionAudit,
 }: {
   state: PersistedAutoTraderFunnelState;
-  windowName: PersistedFunnelWindowName | 'latest' | 'last_cycle';
+  windowName: DecisionFunnelViewState['timeRange'];
   onRefresh: () => void;
   strategyRejectionAudit?: StrategyRejectionAuditState;
   strategyRejectionAuditExpanded?: boolean;
@@ -1927,6 +1928,17 @@ function DecisionFunnelPanelContent({
     fetchedAtMs: null,
   },
   onRefreshPersistedAutoTraderFunnel,
+  decisionExplorer = {
+    status: 'unavailable',
+    items: [],
+    page: null,
+    completeness: null,
+    selectedRowId: null,
+  },
+  onRefreshDecisionExplorer,
+  onLoadMoreDecisionExplorer,
+  onSelectDecisionExplorerRow,
+  onSetCustomRange,
 }: {
   cycles: readonly FunnelCycle[];
   availableFromApiCount?: number;
@@ -1976,7 +1988,74 @@ function DecisionFunnelPanelContent({
   learningEvidenceGains?: LearningEvidenceGainState;
   persistedDecisionAuditLossWatermark?: PersistedDecisionAuditLossWatermarkState;
   onRefreshPersistedAutoTraderFunnel?: () => void;
+  decisionExplorer?: DecisionExplorerState;
+  onRefreshDecisionExplorer?: (filters?: Record<string, string>) => void;
+  onLoadMoreDecisionExplorer?: () => void;
+  onSelectDecisionExplorerRow?: (rowId: string | null) => void;
+  onSetCustomRange?: (fromMs: number, toMs: number) => void;
 }) {
+  const [decisionSearch, setDecisionSearch] = useState('');
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
+  const [explorerFilters, setExplorerFilters] = useState({
+    strategy: '',
+    symbol: '',
+    gate: '',
+    outcome: '',
+    reason: '',
+  });
+  const timelineBuckets = useMemo(() => {
+    const grouped = new Map<number, number>();
+    for (const row of decisionExplorer.items) {
+      const start = Math.floor(row.timestampMs / 300_000) * 300_000;
+      grouped.set(start, (grouped.get(start) ?? 0) + 1);
+    }
+    return [...grouped.entries()].sort(([left], [right]) => left - right);
+  }, [decisionExplorer.items]);
+  const recordedGateCounts = useMemo(() => {
+    const groups = new Map<
+      string,
+      { passed: number; rejected: number; deferred: number; evaluated: number }
+    >();
+    for (const row of decisionExplorer.items) {
+      const gate = row.event.gate;
+      if (typeof gate !== 'string' || !gate.trim()) continue;
+      const counts = groups.get(gate) ?? {
+        passed: 0,
+        rejected: 0,
+        deferred: 0,
+        evaluated: 0,
+      };
+      counts.evaluated++;
+      const outcome = String(
+        row.event.outcome ?? row.event.status ?? '',
+      ).toLowerCase();
+      if (outcome === 'passed' || outcome === 'pass') counts.passed++;
+      else if (outcome === 'rejected' || outcome === 'reject')
+        counts.rejected++;
+      else if (
+        outcome === 'deferred' ||
+        outcome === 'skipped' ||
+        outcome === 'defer'
+      )
+        counts.deferred++;
+      groups.set(gate, counts);
+    }
+    return [...groups.entries()].sort(([left], [right]) =>
+      left.localeCompare(right),
+    );
+  }, [decisionExplorer.items]);
+  const recordedReasons = useMemo(() => {
+    const groups = new Map<string, number>();
+    for (const row of decisionExplorer.items) {
+      const reason = row.event.reason;
+      if (typeof reason === 'string' && reason.trim())
+        groups.set(reason, (groups.get(reason) ?? 0) + 1);
+    }
+    return [...groups.entries()]
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 8);
+  }, [decisionExplorer.items]);
   const controls: DecisionFunnelViewState = viewState ?? {
     tab: initialTab,
     dimension: 'strategy',
@@ -2014,6 +2093,16 @@ function DecisionFunnelPanelContent({
           (window) => window.window === timeRange,
         ) ?? null)
       : null;
+  const selectedDecisionEvent =
+    decisionExplorer.items.find(
+      (row) => row.rowId === decisionExplorer.selectedRowId,
+    ) ?? null;
+  const identityLinkedInspector = Boolean(
+    selectedDecisionEvent?.event.decision_id ??
+      selectedDecisionEvent?.event.decisionId ??
+      selectedDecisionEvent?.event.opportunity_id ??
+      selectedDecisionEvent?.event.opportunityId,
+  );
   const shouldProcessCycleRows =
     sourceMode === 'auto_trader' && (!persistedMode || tab === 'heatmap');
   const orderedCycles = useMemo(
@@ -2714,14 +2803,31 @@ function DecisionFunnelPanelContent({
                 )
               }
             >
-              <option value={sourceMode === 'scout' ? 'latest' : 'last_cycle'}>
-                {sourceMode === 'scout' ? 'Latest per source' : 'Last Cycle'}
-              </option>
+              {sourceMode === 'scout' && (
+                <option value="latest">Latest per source</option>
+              )}
+              {sourceMode === 'auto_trader' && (
+                <>
+                  <option value="last_cycle" disabled>
+                    Last Cycle · boundary unavailable
+                  </option>
+                  <option value="5m">5 minutes</option>
+                  <option value="15m">15 minutes</option>
+                  <option value="30m">30 minutes</option>
+                </>
+              )}
               <option value="1h">
                 {sourceMode === 'scout'
                   ? '1h source window'
                   : '1h stored audit events'}
               </option>
+              {sourceMode === 'auto_trader' && (
+                <>
+                  <option value="3h">3 hours</option>
+                  <option value="6h">6 hours</option>
+                  <option value="12h">12 hours</option>
+                </>
+              )}
               <option value="24h">
                 {sourceMode === 'scout'
                   ? '24h source window'
@@ -2732,6 +2838,9 @@ function DecisionFunnelPanelContent({
                   ? '7d source window'
                   : '7d stored audit events'}
               </option>
+              {sourceMode === 'auto_trader' && (
+                <option value="custom">Custom interval</option>
+              )}
             </select>
           </label>
           {!persistedMode && (
@@ -3737,6 +3846,355 @@ function DecisionFunnelPanelContent({
           </details>
         )}
       </OperatorPanel>
+      {sourceMode === 'auto_trader' && (
+        <section
+          className="decision-gate-evidence"
+          aria-label="Recorded decision gate evidence"
+        >
+          <h2>Decision gate evidence</h2>
+          <p>
+            Recorded populations remain separate. No opportunity-to-decision or
+            decision-to-execution conversion is inferred.
+          </p>
+          <div className="decision-gate-populations">
+            <article>
+              <strong>Evaluated decisions</strong>
+              <b>
+                {selectedPersistedWindow
+                  ? count(selectedPersistedWindow.metrics.evaluatedDecisions)
+                  : 'Unknown'}
+              </b>
+            </article>
+            <article>
+              <strong>Strategy rejection records</strong>
+              <b>
+                {selectedPersistedWindow
+                  ? count(selectedPersistedWindow.metrics.strategyRejections)
+                  : 'Unknown'}
+              </b>
+            </article>
+            <article>
+              <strong>Order attempts</strong>
+              <b>
+                {selectedPersistedWindow
+                  ? count(selectedPersistedWindow.metrics.orderAttempts)
+                  : 'Unknown'}
+              </b>
+            </article>
+            <article>
+              <strong>Actual fills</strong>
+              <b>
+                {selectedPersistedWindow
+                  ? count(selectedPersistedWindow.metrics.actualFills)
+                  : 'Unknown'}
+              </b>
+            </article>
+          </div>
+          <div className="decision-gate-unknown" role="status">
+            <strong>
+              Per-gate entered / passed / deferred counts: unavailable.
+            </strong>
+            <span>
+              The stored event source exposes rejection phase and reason but no
+              canonical per-gate evaluation sequence. Rejection phase is not
+              treated as a gate.
+            </span>
+          </div>
+          {selectedPersistedWindow?.completeness.sourceRecordLimitReached && (
+            <p role="status">
+              Canonical summary reached its source-record limit; rejection
+              reasons and event detail are incomplete. Page counts below are not
+              population totals.
+            </p>
+          )}
+        </section>
+      )}
+      {sourceMode === 'auto_trader' && (
+        <section
+          className="decision-explorer"
+          aria-label="Complete recorded decision explorer"
+        >
+          <header>
+            <h2>Recorded decision explorer</h2>
+            <p>
+              Event records are paged by the Read Service. The current page is
+              not the total population; missing lifecycle evidence is not
+              reconstructed.
+            </p>
+          </header>
+          <div className="decision-explorer-controls">
+            {timeRange === 'custom' && (
+              <>
+                <label>
+                  Start · local time
+                  <input
+                    aria-label="Custom interval start local time"
+                    type="datetime-local"
+                    step="60"
+                    value={customFrom}
+                    onChange={(event) => setCustomFrom(event.target.value)}
+                  />
+                </label>
+                <label>
+                  End · local time
+                  <input
+                    aria-label="Custom interval end local time"
+                    type="datetime-local"
+                    step="60"
+                    value={customTo}
+                    onChange={(event) => setCustomTo(event.target.value)}
+                  />
+                </label>
+                <span>
+                  Times are converted to UTC epoch milliseconds for the query.
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSetCustomRange?.(
+                      new Date(customFrom).getTime(),
+                      new Date(customTo).getTime(),
+                    )
+                  }
+                >
+                  Apply custom interval
+                </button>
+              </>
+            )}
+            <label>
+              Exact decision / opportunity ID
+              <input
+                value={decisionSearch}
+                onChange={(event) => setDecisionSearch(event.target.value)}
+              />
+            </label>
+            {(['strategy', 'symbol', 'gate', 'outcome', 'reason'] as const).map(
+              (key) => (
+                <label key={key}>
+                  {key[0].toUpperCase() + key.slice(1)}
+                  <input
+                    value={explorerFilters[key]}
+                    onChange={(event) =>
+                      setExplorerFilters({
+                        ...explorerFilters,
+                        [key]: event.target.value,
+                      })
+                    }
+                  />
+                </label>
+              ),
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                onRefreshDecisionExplorer?.({
+                  ...explorerFilters,
+                  ...(decisionSearch ? { search: decisionSearch } : {}),
+                })
+              }
+            >
+              Search recorded decisions
+            </button>
+          </div>
+          <section
+            className="decision-timeline"
+            aria-label="Timeline histogram of loaded decision event records"
+          >
+            <h3>Timeline · loaded event-page records</h3>
+            <p>
+              Bars count only loaded Read Service rows in five-minute UTC
+              buckets, not the full event population. Select a bucket to query
+              that exact interval.
+            </p>
+            {timelineBuckets.length ? (
+              <div className="decision-timeline-bars">
+                {timelineBuckets.map(([start, value]) => (
+                  <button
+                    type="button"
+                    key={start}
+                    aria-label={`Filter to five-minute bucket ${new Date(start).toISOString()}, ${value} loaded records`}
+                    title={`${new Date(start).toLocaleString()} · ${value} loaded records`}
+                    onClick={() => onSetCustomRange?.(start, start + 300_000)}
+                  >
+                    <span
+                      style={{
+                        height: `${Math.max(4, Math.min(100, value * 12))}%`,
+                      }}
+                    />
+                    <small>
+                      {new Date(start).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </small>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p role="status">No returned event timestamps to histogram.</p>
+            )}
+          </section>
+          <section
+            className="decision-loaded-breakdown"
+            aria-label="Breakdown of loaded decision event records"
+          >
+            <h3>Loaded-page gate and rejection breakdown</h3>
+            <p>
+              These are counts from returned pages only. A gate is shown only
+              where the stored event carries a gate field; no funnel transitions
+              are inferred.
+            </p>
+            {recordedGateCounts.length ? (
+              <div>
+                {recordedGateCounts.map(([gate, counts]) => (
+                  <button
+                    type="button"
+                    key={gate}
+                    onClick={() =>
+                      onRefreshDecisionExplorer?.({ ...explorerFilters, gate })
+                    }
+                  >
+                    <strong>{gate}</strong>
+                    <span>
+                      evaluated {counts.evaluated} · passed {counts.passed} ·
+                      rejected {counts.rejected} · deferred/skipped{' '}
+                      {counts.deferred}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p role="status">
+                No returned event has a recorded gate identity. Per-gate counts
+                unavailable.
+              </p>
+            )}
+            {recordedReasons.length > 0 && (
+              <>
+                <h4>Recorded reasons in loaded pages</h4>
+                <div>
+                  {recordedReasons.map(([reason, total]) => (
+                    <button
+                      type="button"
+                      key={reason}
+                      onClick={() =>
+                        onRefreshDecisionExplorer?.({
+                          ...explorerFilters,
+                          reason,
+                        })
+                      }
+                    >
+                      <span>{reason}</span>
+                      <small>
+                        {total} loaded record{total === 1 ? '' : 's'}
+                      </small>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </section>
+          <p role="status">
+            {decisionExplorer.status === 'loading'
+              ? 'Loading recorded decisions…'
+              : decisionExplorer.status === 'unavailable'
+                ? (decisionExplorer.error ?? 'Decision records unavailable.')
+                : `${decisionExplorer.items.length} records returned on loaded pages${decisionExplorer.page?.totalStatus === 'known' && decisionExplorer.page.totalMatching !== null ? ` · ${decisionExplorer.page.totalMatching.toLocaleString()} matching` : ' · matching total not yet known'}.`}
+          </p>
+          {decisionExplorer.completeness &&
+            (decisionExplorer.completeness.partial ||
+              decisionExplorer.completeness.queryTruncated ||
+              decisionExplorer.completeness.missingSourceEvidence ||
+              decisionExplorer.completeness.scanCap) && (
+              <p role="status">
+                Incomplete evidence:{' '}
+                {decisionExplorer.completeness.partial
+                  ? 'partial source coverage · '
+                  : ''}
+                {decisionExplorer.completeness.queryTruncated
+                  ? 'bounded query truncated · '
+                  : ''}
+                {decisionExplorer.completeness.scanCap
+                  ? 'server scan cap reached · '
+                  : ''}
+                {decisionExplorer.completeness.missingSourceEvidence
+                  ? 'some source evidence missing'
+                  : ''}
+              </p>
+            )}
+          <div className="decision-explorer-list">
+            {decisionExplorer.items.map((row) => (
+              <button
+                type="button"
+                key={row.rowId}
+                aria-pressed={decisionExplorer.selectedRowId === row.rowId}
+                onClick={() =>
+                  onSelectDecisionExplorerRow?.(
+                    decisionExplorer.selectedRowId === row.rowId
+                      ? null
+                      : row.rowId,
+                  )
+                }
+              >
+                <time dateTime={new Date(row.timestampMs).toISOString()}>
+                  {new Date(row.timestampMs).toLocaleString()}
+                </time>
+                <code>
+                  {String(
+                    row.event.decision_id ??
+                      row.event.decisionId ??
+                      'Decision ID unavailable',
+                  )}
+                </code>
+                <span>
+                  {String(row.event.strategy ?? 'Strategy unavailable')} ·{' '}
+                  {String(row.event.symbol ?? 'Symbol unavailable')}
+                </span>
+              </button>
+            ))}
+          </div>
+          {decisionExplorer.page?.hasMore && (
+            <button type="button" onClick={onLoadMoreDecisionExplorer}>
+              Load next 100 records
+            </button>
+          )}
+          {decisionExplorer.selectedRowId && (
+            <section
+              className="decision-explorer-inspector"
+              aria-label="Recorded decision evidence"
+            >
+              <h3>Decision journey · recorded evidence only</h3>
+              <p>
+                {identityLinkedInspector
+                  ? 'Exact canonical identity filter applied; every event shown below was stored under that identity.'
+                  : 'This event has no canonical decision or opportunity identity to link other records.'}{' '}
+                {!decisionExplorer.completeness ||
+                decisionExplorer.page?.hasMore ||
+                decisionExplorer.completeness.partial ||
+                decisionExplorer.completeness.queryTruncated ||
+                decisionExplorer.completeness.missingSourceEvidence
+                  ? 'Evidence is incomplete or still paginated; missing lifecycle stages are not inferred.'
+                  : 'No further matching page or source incompleteness was reported.'}
+              </p>
+              <p>
+                Order, fill, position or gate evidence appears only if recorded
+                in these event payloads; absent evidence remains unavailable.
+              </p>
+              <pre>
+                {JSON.stringify(
+                  decisionExplorer.items.map((row) => ({
+                    rowId: row.rowId,
+                    timestampMs: row.timestampMs,
+                    event: row.event,
+                  })),
+                  null,
+                  2,
+                )}
+              </pre>
+            </section>
+          )}
+        </section>
+      )}
     </div>
   );
 }
@@ -4989,6 +5447,17 @@ export function AutoTraderDiagnostics() {
           }
           strategyRejectionAuditTab={state.strategyRejectionAuditTab}
           scoutDecisionFunnel={state.scoutDecisionFunnel}
+          decisionExplorer={state.decisionExplorer}
+          onRefreshDecisionExplorer={(filters) =>
+            model.refreshDecisionExplorer(filters)
+          }
+          onLoadMoreDecisionExplorer={() => model.loadMoreDecisionExplorer()}
+          onSelectDecisionExplorerRow={(rowId) =>
+            model.selectDecisionExplorerRow(rowId)
+          }
+          onSetCustomRange={(fromMs, toMs) =>
+            model.setFunnelCustomRange(fromMs, toMs)
+          }
         />
         <details className="auto-trader-diagnostics-block">
           <summary className="auto-trader-diagnostics-heading">

@@ -71,6 +71,16 @@ fn should_publish_scout_profile_snapshot(observation_only: bool, baseline_publis
     !observation_only || !baseline_published
 }
 
+fn snapshot_publisher_turn_enabled(publish_pending: &mut bool, learning_enabled: bool) -> bool {
+    if !learning_enabled {
+        // Runtime-control updates notify state_updates. Mark this turn as
+        // drained so the publisher waits for a change instead of spinning.
+        *publish_pending = false;
+        return false;
+    }
+    true
+}
+
 fn ensure_candidate_receipt_source_event_column(
     connection: &rusqlite::Connection,
 ) -> anyhow::Result<()> {
@@ -1188,6 +1198,14 @@ impl ScoutCoordinator {
                     // during the coalescing window.
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
+                let runtime_control =
+                    crate::load_runtime_control(&snapshot_publisher.state.path).unwrap_or_default();
+                if !snapshot_publisher_turn_enabled(
+                    &mut publish_pending,
+                    runtime_control.learning_enabled,
+                ) {
+                    continue;
+                }
                 let mut snapshot = crate::profiles::get_decision_snapshot(axum::extract::State(
                     snapshot_publisher.state.clone(),
                 ))
@@ -1196,11 +1214,6 @@ impl ScoutCoordinator {
                 .snapshot;
                 let scout_snapshot =
                     serde_json::to_value(&snapshot).unwrap_or(serde_json::Value::Null);
-                let runtime_control =
-                    crate::load_runtime_control(&snapshot_publisher.state.path).unwrap_or_default();
-                if !runtime_control.learning_enabled {
-                    continue;
-                }
                 let observation_only = runtime_control.observation_only
                     || runtime_control.promotion_approval_mode != "automatic";
                 if should_publish_scout_profile_snapshot(observation_only, scout_baseline_published)
@@ -6243,6 +6256,16 @@ mod tests {
         assert!(should_publish_scout_profile_snapshot(true, false));
         assert!(!should_publish_scout_profile_snapshot(true, true));
         assert!(should_publish_scout_profile_snapshot(false, true));
+    }
+
+    #[test]
+    fn runtime_learning_off_drains_snapshot_publisher_and_skips_snapshot_work() {
+        let mut publish_pending = true;
+
+        assert!(!snapshot_publisher_turn_enabled(&mut publish_pending, false));
+        assert!(!publish_pending);
+        assert!(snapshot_publisher_turn_enabled(&mut publish_pending, true));
+        assert!(!publish_pending);
     }
 
     #[tokio::test]

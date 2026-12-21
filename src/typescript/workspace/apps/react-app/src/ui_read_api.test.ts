@@ -46,4 +46,49 @@ describe('uiReadRpc', () => {
     controller.abort();
     await assert.rejects(pending, { name: 'AbortError' });
   });
+
+  it('coalesces identical in-flight reads but does not cache completed reads', async () => {
+    let calls = 0;
+    let release!: (response: Response) => void;
+    setUiReadRequesterForTests(() => {
+      calls += 1;
+      if (calls > 1) return Promise.resolve(new Response('{"count":12}'));
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    });
+
+    const first = uiReadRpc('/autotrader/funnel?window=24h');
+    const second = uiReadRpc('/autotrader/funnel?window=24h');
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    release(new Response('{"count":12}'));
+    assert.deepEqual(
+      await Promise.all(
+        [first, second].map(async (pendingResponse) =>
+          (await pendingResponse).json(),
+        ),
+      ),
+      [{ count: 12 }, { count: 12 }],
+    );
+
+    await uiReadRpc('/autotrader/funnel?window=24h');
+    assert.equal(calls, 2);
+  });
+
+  it('does not coalesce callers with independent cancellation signals', async () => {
+    let calls = 0;
+    setUiReadRequesterForTests(async () => {
+      calls += 1;
+      return new Response('{"ok":true}');
+    });
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+
+    await Promise.all([
+      uiReadRpc('/autotrader/funnel?window=1h', 1000, firstController.signal),
+      uiReadRpc('/autotrader/funnel?window=1h', 1000, secondController.signal),
+    ]);
+    assert.equal(calls, 2);
+  });
 });

@@ -1,0 +1,96 @@
+{
+  "capturedAtUtc": "2026-12-20T23:05:34.153Z",
+  "runtime": {
+    "webContainer": "sbe-system-web-1",
+    "webStatus": "running",
+    "webPortMapping": "0.0.0.0:5174->5173/tcp",
+    "readServiceContainer": "sbe-system-ui-read-service-1",
+    "readServiceStatus": "running/healthy",
+    "restartCount": 0,
+    "freshWebHttp": { "status": 200, "durationMs": 8 }
+  },
+  "dashboardLoads": [
+    {
+      "startedAtUtc": "2026-12-20T23:05:13.547Z",
+      "completedAtUtc": "2026-12-20T23:05:20.463Z",
+      "cssViewportAndClient": [1440, 900, 1440, 900],
+      "decisionOverviewRendered": true,
+      "resources": [
+        { "route": "/api/ui/v1/scout/outcomes?since_ms=0&source=live&status=all&page=0&page_size=50&learning_symbol=all&sort_by=openedAt&sort_direction=desc", "status": 200, "durationMs": 47 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=strategy_rejection&limit=1000&since=1797721513923", "status": 200, "durationMs": 226 },
+        { "route": "/api/ui/v1/learning/evidence-gains?limit=25", "status": 200, "durationMs": 266 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=decision_queue_loss_watermark&limit=1", "status": 200, "durationMs": 308 },
+        { "route": "/api/ui/v1/autotrader/funnel?window=24h", "status": 200, "durationMs": 831 }
+      ]
+    },
+    {
+      "startedAtUtc": "2026-12-20T23:05:20.466Z",
+      "completedAtUtc": "2026-12-20T23:05:27.042Z",
+      "cssViewportAndClient": [1440, 900, 1440, 900],
+      "decisionOverviewRendered": true,
+      "resources": [
+        { "route": "/api/ui/v1/scout/outcomes?since_ms=0&source=live&status=all&page=0&page_size=50&learning_symbol=all&sort_by=openedAt&sort_direction=desc", "status": 200, "durationMs": 124 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=strategy_rejection&limit=1000&since=1797721520540", "status": 200, "durationMs": 282 },
+        { "route": "/api/ui/v1/learning/evidence-gains?limit=25", "status": 200, "durationMs": 317 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=decision_queue_loss_watermark&limit=1", "status": 200, "durationMs": 319 },
+        { "route": "/api/ui/v1/autotrader/funnel?window=24h", "status": 200, "durationMs": 930 }
+      ]
+    },
+    {
+      "startedAtUtc": "2026-12-20T23:05:27.045Z",
+      "completedAtUtc": "2026-12-20T23:05:34.153Z",
+      "cssViewportAndClient": [1440, 900, 1440, 900],
+      "decisionOverviewRendered": true,
+      "resources": [
+        { "route": "/api/ui/v1/scout/outcomes?since_ms=0&source=live&status=all&page=0&page_size=50&learning_symbol=all&sort_by=openedAt&sort_direction=desc", "status": 200, "durationMs": 214 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=strategy_rejection&limit=1000&since=1797721527653", "status": 200, "durationMs": 216 },
+        { "route": "/api/ui/v1/learning/evidence-gains?limit=25", "status": 200, "durationMs": 317 },
+        { "route": "/api/ui/v1/autotrader/audit?stage=decision_queue_loss_watermark&limit=1", "status": 200, "durationMs": 316 },
+        { "route": "/api/ui/v1/autotrader/funnel?window=24h", "status": 200, "durationMs": 1344 }
+      ]
+    }
+  ],
+  "freshReportingRequests": [
+    { "route": "/api/ui/v1/autotrader/funnel?window=1h", "status": 200, "durationMs": 557, "sourceStatus": "available", "recordCap": "counts remain lower bounds where cap reached" },
+    { "route": "/api/ui/v1/autotrader/funnel?window=24h", "status": 200, "durationMs": 962, "sourceStatus": "available", "recordCap": "counts remain lower bounds where cap reached" },
+    { "route": "/api/ui/v1/autotrader/learning-summary", "status": 200, "durationMs": 92, "statusField": "empty" },
+    { "route": "/api/ui/v1/scout/outcomes?page=0&page_size=20", "status": 200, "durationMs": 305, "coverage": "complete 18/18; no live outcome rows" }
+  ],
+  "readServiceLogWindow": {
+    "durationSeconds": 90,
+    "routeAcquisitions": {
+      "autotrader.learning_summary": 12,
+      "autotrader.funnel": 16,
+      "autotrader.audit": 36,
+      "learning.evidence_gains": 12,
+      "scout.outcomes": 15
+    },
+    "maxSemaphoreWaitMs": 0,
+    "maxFunnelQueryMs": 1177,
+    "unavailableOrFailedSlotRecords": 0
+  },
+  "uiReadClient": {
+    "timeoutMs": 15000,
+    "change": "coalesces only identical in-flight requests without caller abort signals; no response cache",
+    "historicalLongHolderCause": "unresolved; existing logs cannot distinguish Tokio blocking-pool delay from SQLite wait"
+  },
+  "navigationCheck": {
+    "sequence": ["1h", "24h", "Last Cycle", "1h"],
+    "dialogStayedOpen": true,
+    "timelineTabPreservedAcrossRollingWindows": true,
+    "validSelectedDecisionPreservedAcrossRollingWindows": true,
+    "lastCycleUnavailableReason": "persisted completed-cycle boundary/audit identity mapping unavailable",
+    "selectedWindowDataRefreshed": true
+  },
+  "screenshot": {
+    "path": "final-current-build/decision-funnel-live-inspector-timeline-1024x768-2026-12-20.png",
+    "cssViewportAndClient": [1024, 768, 1024, 768],
+    "state": "persisted 1h rejection; Timeline inspector open"
+  },
+  "populatedFunnelScreenshot": {
+    "path": "final-current-build/decision-funnel-live-populated-1024x768-2026-12-20.png",
+    "cssViewportAndClient": [1024, 768, 1024, 768],
+    "state": "persisted 1h funnel population counts and capped rejection-reason sample; no dialog"
+  },
+  "acceptance": "not complete; historical long-holder mechanism remains unproven and V36 remains open"
+}
