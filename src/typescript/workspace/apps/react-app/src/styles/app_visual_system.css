@@ -1,0 +1,150 @@
+/* Shared finishing layer for the trading, learning, scout and portfolio areas.
+   Components keep their existing data and interaction contracts; these rules
+   only provide a consistent navy surface, blue hierarchy and control language. */
+
+:is(
+    .learning-evidence-widget,
+    .scout-outcomes,
+    .portfolio-reconciliation-widget,
+    .auto-trader-execution-quality,
+    .auto-trader-section,
+    .v35-strategy-performance
+  ) {
+  background:
+    radial-gradient(ellipse at 96% 0, rgb(67 136 245 / 9%), transparent 38%),
+    linear-gradient(155deg, var(--surface-raised), var(--surface) 46%, var(--surface-inset));
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--line));
+  box-shadow:
+    0 14px 34px rgb(0 0 0 / 22%),
+    inset 0 1px rgb(255 255 255 / 3%);
+}
+
+:is(
+    .learning-evidence-widget-heading,
+    .portfolio-section-heading,
+    .scout-funnel__section-heading,
+    .orders-positions-heading,
+    .auto-trader-widget-heading
+  ) {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+}
+
+:is(
+    .learning-evidence-widget,
+    .portfolio-reconciliation-widget,
+    .orders-positions-redesign,
+    .v35-strategy-performance
+  )
+  .operator-metric {
+  background:
+    linear-gradient(145deg, color-mix(in srgb, var(--blue) 10%, var(--surface-raised)), var(--surface-raised) 72%);
+  border-color: color-mix(in srgb, var(--blue) 18%, var(--line));
+  border-radius: 9px;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    transform 150ms ease;
+}
+
+.auto-trader-execution-quality .operator-metric {
+  background: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--blue) 10%, var(--surface-raised)),
+    var(--surface-raised) 72%
+  );
+  border-color: color-mix(in srgb, var(--blue) 18%, var(--line));
+  border-radius: 9px;
+}
+
+:is(
+    .learning-evidence-widget,
+    .portfolio-reconciliation-widget,
+    .orders-positions-redesign,
+    .v35-strategy-performance
+  )
+  .operator-metric:hover {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--line));
+}
+
+.auto-trader-execution-quality .operator-metric:hover {
+  border-color: color-mix(in srgb, var(--blue) 48%, var(--line));
+}
+
+:is(.learning-evidence-widget, .portfolio-reconciliation-widget, .orders-positions-redesign)
+  :is(button, select, input, textarea) {
+  border-radius: 7px;
+}
+
+.v35-strategy-performance__controls :is(button, select, input) {
+  border-radius: 7px;
+}
+
+:is(.learning-evidence-widget, .portfolio-reconciliation-widget, .orders-positions-redesign)
+  .operator-tabs__item[aria-pressed='true'] {
+  box-shadow: inset 0 -2px var(--blue), 0 5px 16px rgb(25 54 95 / 28%);
+}
+
+.v35-strategy-performance > .operator-tabs {
+  background: linear-gradient(90deg, var(--surface-inset), var(--surface));
+  border-color: color-mix(in srgb, var(--blue) 26%, var(--line));
+}
+
+.v35-strategy-performance > .operator-tabs > .operator-tabs__item[aria-pressed='true'] {
+  box-shadow: inset 0 -2px var(--blue), 0 5px 16px rgb(25 54 95 / 28%);
+}
+
+:is(.learning-evidence-widget, .scout-outcomes, .portfolio-reconciliation-widget)
+  :is(.operator-compact-table, table:not([role='grid']))
+  tbody
+  tr:hover {
+  background: color-mix(in srgb, var(--blue-wash) 55%, var(--surface));
+}
+
+.scout-funnel__stage-list li.is-reported {
+  border-color: color-mix(in srgb, var(--blue) 28%, var(--line));
+  background:
+    linear-gradient(105deg, color-mix(in srgb, var(--blue) 11%, var(--surface-raised)), var(--surface-raised) 68%);
+}
+
+.scout-funnel__coverage[data-state='partial'],
+.scout-funnel__coverage[data-state='unknown'],
+.learning-evidence-data-state.is-warning {
+  background: color-mix(in srgb, var(--amber-wash) 70%, transparent);
+  border-color: color-mix(in srgb, var(--amber) 30%, var(--line));
+}
+
+.portfolio-reconciliation-banner,
+.learning-evidence-blocker,
+.portfolio-widget-message,
+.learning-evidence-errors {
+  border-radius: 8px;
+}
+
+.dashboard-view-menu-item[aria-current='page'] {
+  background:
+    linear-gradient(100deg, color-mix(in srgb, var(--accent) 25%, var(--surface)), var(--surface) 76%);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--line));
+  box-shadow: inset 3px 0 var(--accent), 0 7px 18px rgb(0 0 0 / 20%);
+}
+
+@media (max-width: 640px) {
+  :is(
+      .learning-evidence-widget,
+      .portfolio-reconciliation-widget,
+      .orders-positions-redesign,
+      .scout-outcomes,
+      .auto-trader-execution-quality,
+      .auto-trader-section,
+      .v35-strategy-performance
+    )
+    .operator-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.learning-evidence-widget, .portfolio-reconciliation-widget, .orders-positions-redesign)
+    .operator-metric {
+    transition: none;
+  }
+}
