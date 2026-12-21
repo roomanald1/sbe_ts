@@ -3243,26 +3243,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             get(get_daily_strategy_parameters),
         )
         .route(
-            "/internal/strategy/configured-candidates",
-            axum::routing::post(publish_approved_candidate_configuration),
-        )
-        .route(
-            "/internal/strategy/configured-candidates/observations",
-            get(get_configured_candidate_observations),
-        )
-        .route(
-            "/internal/strategy/configured-candidates/paper-parity-gate",
-            axum::routing::post(enable_candidate_paper_parity_gate),
-        )
-        .route(
-            "/internal/strategy/configured-candidates/rollback",
-            axum::routing::post(rollback_approved_candidate_configuration),
-        )
-        .route(
-            "/internal/strategy/configured-candidates/rollback",
-            axum::routing::post(rollback_approved_candidate_configuration),
-        )
-        .route(
             "/internal/scout-execution-assignment",
             axum::routing::post(post_scout_execution_assignment),
         )
@@ -3283,8 +3263,8 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         .route(
             "/internal/learning-feedback-queues",
             get(get_learning_feedback_queue_status),
-        )
-        .with_state(state);
+        );
+    let router = register_configured_candidate_routes(router).with_state(state);
     (router, socket_api)
 }
 
@@ -3315,7 +3295,13 @@ pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router
 /// registers the production handlers without exposing the full service router.
 #[cfg(test)]
 pub(super) fn configured_candidate_router_for_test(state: AutoTraderState) -> Router {
-    Router::new()
+    register_configured_candidate_routes(Router::new()).with_state(state)
+}
+
+fn register_configured_candidate_routes(
+    router: Router<AutoTraderState>,
+) -> Router<AutoTraderState> {
+    router
         .route(
             "/internal/strategy/configured-candidates",
             axum::routing::post(publish_approved_candidate_configuration),
@@ -3332,7 +3318,16 @@ pub(super) fn configured_candidate_router_for_test(state: AutoTraderState) -> Ro
             "/internal/strategy/configured-candidates/observations",
             get(get_configured_candidate_observations),
         )
-        .with_state(state)
+}
+
+#[cfg(test)]
+mod configured_candidate_route_registration_tests {
+    use super::*;
+
+    #[test]
+    fn configured_candidate_route_set_is_unique_and_constructible() {
+        let _router = register_configured_candidate_routes(Router::new());
+    }
 }
 
 async fn get_learning_feedback_queue_status(
