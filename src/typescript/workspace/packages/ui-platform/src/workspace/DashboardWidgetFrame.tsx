@@ -11,6 +11,7 @@ type Props = {
   description: string;
   dragging: boolean;
   connected: boolean;
+  screenTheme?: string;
   children: ReactNode;
   onDragStart: (widget: DashboardWidget) => void;
   onDragEnd: () => void;
@@ -30,6 +31,7 @@ export function DashboardWidgetFrame(props: Props) {
     description,
     dragging,
     connected,
+    screenTheme,
     children,
     onDragStart,
     onDragEnd,
@@ -112,6 +114,7 @@ export function DashboardWidgetFrame(props: Props) {
       }}
       data-dragging={dragging || undefined}
       data-collapsed={widget.collapsed || undefined}
+      data-screen-theme={screenTheme}
     >
       <div
         className="dashboard-widget-header"

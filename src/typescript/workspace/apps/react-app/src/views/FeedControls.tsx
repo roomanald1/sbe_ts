@@ -16,6 +16,11 @@ import {
   type DashboardWidgetType,
 } from '../dashboard/widget_catalog';
 import {
+  DASHBOARD_SCREEN_DEFINITIONS,
+  getDashboardScreenTheme,
+  type DashboardScreenTheme,
+} from '../dashboard/screen_visual_theme';
+import {
   DEFAULT_WIDGET_HEIGHT,
   DEFAULT_WIDGET_WIDTH,
 } from '@workspace/ui-platform';
@@ -27,6 +32,7 @@ type FeedControlsProps = {
 const EMPTY_CANDLE_ANALYSES: CandlestickAnalysis[] = [];
 const DASHBOARD_VIEW_MODE_KEY = 'market-dashboard-view-mode';
 const DASHBOARD_SELECTED_WIDGET_KEY = 'market-dashboard-selected-widget';
+const DASHBOARD_SELECTED_SCREEN_KEY = 'market-dashboard-selected-screen';
 
 function loadSingleWidgetView(): boolean {
   try {
@@ -44,6 +50,18 @@ function loadSelectedWidgetId(): string {
   }
 }
 
+function loadSelectedScreen(): DashboardScreenTheme | null {
+  try {
+    const saved = window.localStorage.getItem(DASHBOARD_SELECTED_SCREEN_KEY);
+    return (
+      DASHBOARD_SCREEN_DEFINITIONS.find((screen) => screen.theme === saved)
+        ?.theme ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
 export function FeedControls({
   connection,
   connectionState,
@@ -56,6 +74,7 @@ export function FeedControls({
     useState(loadSingleWidgetView);
   const [selectedWidgetId, setSelectedWidgetId] =
     useState(loadSelectedWidgetId);
+  const [selectedScreen, setSelectedScreen] = useState(loadSelectedScreen);
   const dropPreviewRef = useRef<HTMLDivElement>(null);
   const layout = useDashboardLayout('', WORKSPACE_LAYOUT_CONFIG);
   const {
@@ -89,6 +108,26 @@ export function FeedControls({
   const selectedWidget =
     dashboardWidgets.find((widget) => widget.id === selectedWidgetId) ??
     dashboardWidgets[0];
+  const selectedScreenTheme =
+    selectedScreen ??
+    (selectedWidget
+      ? getDashboardScreenTheme(selectedWidget.type)
+      : 'overview');
+  const screenDefinition = DASHBOARD_SCREEN_DEFINITIONS.find(
+    (screen) => screen.theme === selectedScreenTheme,
+  )!;
+  const screenWidget = dashboardWidgets.find(
+    (widget) => getDashboardScreenTheme(widget.type) === selectedScreenTheme,
+  ) ?? {
+    id: `single-screen-${selectedScreenTheme}`,
+    type: screenDefinition.primaryWidgetType,
+    symbol: '',
+    x: 0,
+    y: 0,
+    w: DEFAULT_WIDGET_WIDTH,
+    h: DEFAULT_WIDGET_HEIGHT,
+    collapsed: false,
+  };
   const candlestickAnalyses = (activeLayout?.candlestickAnalyses ??
     EMPTY_CANDLE_ANALYSES) as CandlestickAnalysis[];
   const updateCandlestickWidgetConfig = (
@@ -124,6 +163,18 @@ export function FeedControls({
     } catch {
       /* Browser storage is optional. */
     }
+  };
+  const chooseScreen = (theme: DashboardScreenTheme) => {
+    setSelectedScreen(theme);
+    try {
+      window.localStorage.setItem(DASHBOARD_SELECTED_SCREEN_KEY, theme);
+    } catch {
+      /* Browser storage is optional. */
+    }
+    const existing = dashboardWidgets.find(
+      (widget) => getDashboardScreenTheme(widget.type) === theme,
+    );
+    if (existing) chooseWidget(existing.id);
   };
 
   const renderWidget = (
@@ -169,6 +220,7 @@ export function FeedControls({
         onRemove={removeWidget}
         onResize={resizeWidget}
         onResizePreview={setResizePreview}
+        screenTheme={getDashboardScreenTheme(widget.type)}
       >
         {content}
       </DashboardWidgetFrame>
@@ -203,6 +255,7 @@ export function FeedControls({
 
       <div
         className={`market-dashboard${singleWidgetView ? ' dashboard-single-view' : ''}`}
+        data-screen-theme={singleWidgetView ? selectedScreenTheme : undefined}
         onContextMenu={(event) => {
           if (singleWidgetView) return;
           const target = event.target as HTMLElement;
@@ -349,20 +402,17 @@ export function FeedControls({
         {singleWidgetView ? (
           <>
             <DashboardViewNavigation
-              widgets={dashboardWidgets}
-              selectedWidgetId={selectedWidget?.id ?? ''}
-              onChoose={chooseWidget}
+              selectedTheme={selectedScreenTheme}
+              onChoose={chooseScreen}
             />
             <section
               className="dashboard-single-content"
-              aria-label="Selected dashboard widget"
+              data-screen-theme={selectedScreenTheme}
+              aria-label="Selected dashboard screen"
             >
-              {selectedWidget ? (
-                <div
-                  className="dashboard-widget-content"
-                  key={selectedWidget.id}
-                >
-                  {renderWidget(selectedWidget, false)}
+              {screenWidget ? (
+                <div className="dashboard-widget-content" key={screenWidget.id}>
+                  {renderWidget(screenWidget, false)}
                 </div>
               ) : (
                 <div className="dashboard-empty-state">

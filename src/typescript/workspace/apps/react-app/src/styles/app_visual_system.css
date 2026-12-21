@@ -148,3 +148,118 @@
     transition: none;
   }
 }
+
+/* The approved eight-screen reference uses a restrained accent per screen. */
+.terminal:has(.market-dashboard[data-screen-theme='overview']),
+.market-dashboard[data-screen-theme='overview'],
+.dashboard-widget[data-screen-theme='overview'],
+.dashboard-view-menu[data-screen-theme='overview'],
+.dashboard-view-menu-item[data-screen-theme='overview'] {
+  --accent: #2dd2b1;
+  --accent-soft: #14544d;
+  --accent-glow: rgb(45 210 177 / 18%);
+  --blue: #2dd2b1;
+  --blue-wash: #16433f;
+  --blue-bright: #a3f0df;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='decisions']),
+.market-dashboard[data-screen-theme='decisions'],
+.dashboard-widget[data-screen-theme='decisions'],
+.dashboard-view-menu[data-screen-theme='decisions'],
+.dashboard-view-menu-item[data-screen-theme='decisions'] {
+  --accent: #398dff;
+  --accent-soft: #173f78;
+  --accent-glow: rgb(57 141 255 / 20%);
+  --blue: #398dff;
+  --blue-wash: #193a68;
+  --blue-bright: #a9ceff;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='market']),
+.market-dashboard[data-screen-theme='market'],
+.dashboard-widget[data-screen-theme='market'],
+.dashboard-view-menu[data-screen-theme='market'],
+.dashboard-view-menu-item[data-screen-theme='market'] {
+  --accent: #38c4df;
+  --accent-soft: #15546a;
+  --accent-glow: rgb(56 196 223 / 18%);
+  --blue: #38c4df;
+  --blue-wash: #174453;
+  --blue-bright: #a4edf4;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='strategies']),
+.market-dashboard[data-screen-theme='strategies'],
+.dashboard-widget[data-screen-theme='strategies'],
+.dashboard-view-menu[data-screen-theme='strategies'],
+.dashboard-view-menu-item[data-screen-theme='strategies'] {
+  --accent: #9c8cff;
+  --accent-soft: #3b3266;
+  --accent-glow: rgb(156 140 255 / 20%);
+  --blue: #9c8cff;
+  --blue-wash: #30294f;
+  --blue-bright: #d4caff;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='portfolio']),
+.market-dashboard[data-screen-theme='portfolio'],
+.dashboard-widget[data-screen-theme='portfolio'],
+.dashboard-view-menu[data-screen-theme='portfolio'],
+.dashboard-view-menu-item[data-screen-theme='portfolio'] {
+  --accent: #39c7b2;
+  --accent-soft: #15544b;
+  --accent-glow: rgb(57 199 178 / 18%);
+  --blue: #39c7b2;
+  --blue-wash: #17473f;
+  --blue-bright: #a4eee1;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='history']),
+.market-dashboard[data-screen-theme='history'],
+.dashboard-widget[data-screen-theme='history'],
+.dashboard-view-menu[data-screen-theme='history'],
+.dashboard-view-menu-item[data-screen-theme='history'] {
+  --accent: #f0a35d;
+  --accent-soft: #593b24;
+  --accent-glow: rgb(240 163 93 / 18%);
+  --blue: #f0a35d;
+  --blue-wash: #49331f;
+  --blue-bright: #ffd5aa;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='learning']),
+.market-dashboard[data-screen-theme='learning'],
+.dashboard-widget[data-screen-theme='learning'],
+.dashboard-view-menu[data-screen-theme='learning'],
+.dashboard-view-menu-item[data-screen-theme='learning'] {
+  --accent: #b48cff;
+  --accent-soft: #453061;
+  --accent-glow: rgb(180 140 255 / 19%);
+  --blue: #b48cff;
+  --blue-wash: #38294f;
+  --blue-bright: #e0caff;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='scouts']),
+.market-dashboard[data-screen-theme='scouts'],
+.dashboard-widget[data-screen-theme='scouts'],
+.dashboard-view-menu[data-screen-theme='scouts'],
+.dashboard-view-menu-item[data-screen-theme='scouts'] {
+  --accent: #8f9bff;
+  --accent-soft: #343c70;
+  --accent-glow: rgb(143 155 255 / 19%);
+  --blue: #8f9bff;
+  --blue-wash: #2d345c;
+  --blue-bright: #c6ccff;
+}
+
+.dashboard-view-menu-item[data-screen-theme]:hover,
+.dashboard-view-menu-item[data-screen-theme][aria-current='page'] {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+}
+
+.dashboard-single-content[data-screen-theme] :is(button, select, input):focus-visible,
+.dashboard-widget[data-screen-theme] :is(button, select, input):focus-visible {
+  outline-color: var(--accent);
+}

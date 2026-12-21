@@ -1,59 +1,51 @@
-import type { DashboardWidget } from '@workspace/ui-platform';
 import {
-  WIDGET_LABELS,
-  type DashboardWidgetType,
-} from '../dashboard/widget_catalog';
+  DASHBOARD_SCREEN_DEFINITIONS,
+  type DashboardScreenTheme,
+} from '../dashboard/screen_visual_theme';
 
 type Props = {
-  widgets: DashboardWidget<DashboardWidgetType>[];
-  selectedWidgetId: string;
-  onChoose: (id: string) => void;
+  selectedTheme: DashboardScreenTheme;
+  onChoose: (theme: DashboardScreenTheme) => void;
 };
 
 /** Full navigation on roomier layouts; compact selector avoids a multi-row menu. */
-export function DashboardViewNavigation({
-  widgets,
-  selectedWidgetId,
-  onChoose,
-}: Props) {
-  const activeWidgetId = widgets.some(
-    (widget) => widget.id === selectedWidgetId,
-  )
-    ? selectedWidgetId
-    : (widgets[0]?.id ?? '');
-
+export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
   return (
     <>
-      <nav className="dashboard-view-menu" aria-label="Dashboard views">
-        {widgets.map((widget) => {
-          const label =
-            WIDGET_LABELS[widget.type] ?? `Unavailable widget · ${widget.type}`;
+      <nav
+        className="dashboard-view-menu"
+        aria-label="Dashboard views"
+        data-screen-theme={selectedTheme}
+      >
+        {DASHBOARD_SCREEN_DEFINITIONS.map((screen) => {
           return (
             <button
               type="button"
-              key={widget.id}
+              key={screen.theme}
               className="dashboard-view-menu-item"
-              aria-current={activeWidgetId === widget.id ? 'page' : undefined}
-              title={label}
-              onClick={() => onChoose(widget.id)}
+              data-screen-theme={screen.theme}
+              aria-current={selectedTheme === screen.theme ? 'page' : undefined}
+              title={screen.label}
+              onClick={() => onChoose(screen.theme)}
             >
-              {label}
+              {screen.label}
             </button>
           );
         })}
       </nav>
       <label className="dashboard-view-select-wrap">
-        <span>Widget</span>
+        <span>View</span>
         <select
-          aria-label="Choose dashboard widget"
+          aria-label="Choose dashboard screen"
           className="dashboard-view-select"
-          value={activeWidgetId}
-          onChange={(event) => onChoose(event.target.value)}
+          value={selectedTheme}
+          onChange={(event) =>
+            onChoose(event.target.value as DashboardScreenTheme)
+          }
         >
-          {widgets.map((widget) => (
-            <option key={widget.id} value={widget.id}>
-              {WIDGET_LABELS[widget.type] ??
-                `Unavailable widget · ${widget.type}`}
+          {DASHBOARD_SCREEN_DEFINITIONS.map((screen) => (
+            <option key={screen.theme} value={screen.theme}>
+              {screen.label}
             </option>
           ))}
         </select>
