@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use strategy::{
-    evaluate_candidate_entry, evaluate_candidate_exit, CandidateMarketData,
-    CandidatePositionSnapshot, CandidateRiskSettings, CandidateSource, ComponentConfiguration,
-    ComponentParameter, ComponentPredicate, ConditionExpression, ConfiguredCandle, ExitComponent,
-    ExitPolicy, ExitRule, MarketDefinition, ResearchProvenance, SignalTiming,
-    SimultaneousExitResolution, StrategyComponent, StrategyConfiguration, TradeDirection,
-    STRATEGY_CONFIGURATION_SCHEMA_VERSION,
+    CandidateMarketData, CandidatePositionSnapshot, CandidateRiskSettings, CandidateSource,
+    ComponentConfiguration, ComponentParameter, ComponentPredicate, ConditionExpression,
+    ConfiguredCandle, ExitComponent, ExitPolicy, ExitRule, MarketDefinition, ResearchProvenance,
+    STRATEGY_CONFIGURATION_SCHEMA_VERSION, SignalTiming, SimultaneousExitResolution,
+    StrategyComponent, StrategyConfiguration, TradeDirection, evaluate_candidate_entry,
+    evaluate_candidate_exit,
 };
 
 const FIXTURE: &str = include_str!("fixtures/qepr_v1/de008_xrp_atr_bracket_event_9856.json");
@@ -95,6 +95,7 @@ fn configuration(fixture: &Value) -> StrategyConfiguration {
                     ("multiplier".to_owned(), ComponentParameter::Number(1.0)),
                 ]),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // Evaluation-only sentinel values. They are not research sizing/risk
@@ -143,14 +144,14 @@ fn de008_sma50_entry_and_first_atr_stop_match_exploratory_source_event() {
     let event = &fixture["source_provenance"]["unified_ledger_event"];
     let entry_ms = expected["entry_ms"].as_u64().expect("entry time");
     let decision_ms = expected["decision_ms"].as_u64().expect("decision time");
-    let first_source_index = fixture["source_provenance"]["fixture_window"]
-        ["first_aggregated_row_index"]
-        .as_u64()
-        .expect("first source index") as usize;
-    let signal_source_index = fixture["source_provenance"]["fixture_window"]
-        ["entry_signal_row_index"]
-        .as_u64()
-        .expect("signal index") as usize;
+    let first_source_index =
+        fixture["source_provenance"]["fixture_window"]["first_aggregated_row_index"]
+            .as_u64()
+            .expect("first source index") as usize;
+    let signal_source_index =
+        fixture["source_provenance"]["fixture_window"]["entry_signal_row_index"]
+            .as_u64()
+            .expect("signal index") as usize;
     let signal_index = signal_source_index - first_source_index;
     let entry_index = signal_index + 1;
     let exit_source_index = fixture["source_provenance"]["fixture_window"]["exit_bar_row_index"]

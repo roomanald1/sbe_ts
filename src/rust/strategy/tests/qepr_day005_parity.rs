@@ -63,6 +63,7 @@ fn configuration() -> StrategyConfiguration {
                 component: ExitComponent::SignalInvalidation,
                 parameters: BTreeMap::new(),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // These zeros are evaluator-test sentinels, not sourced DAY005 risk

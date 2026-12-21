@@ -218,6 +218,13 @@ pub struct ExitPolicy {
     /// Ordered rules define deterministic precedence. When more than one rule
     /// triggers on a candle, `simultaneous_resolution` is applied explicitly.
     pub ordered_rules: Vec<ExitRule>,
+    /// Positive condition that must remain true while a position is open for
+    /// a `signal_invalidation` rule. When absent, the entry condition is used
+    /// for backwards compatibility. This supports source strategies whose
+    /// entry is a one-time breakout but whose holding state continues under a
+    /// distinct trailing/maintenance condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_invalidation_condition: Option<ConditionExpression>,
     pub simultaneous_resolution: SimultaneousExitResolution,
 }
 
@@ -662,6 +669,7 @@ fn executable_component_schemas() -> BTreeMap<StrategyComponent, BTreeSet<u16>> 
         StrategyComponent::VolatilityContraction,
         StrategyComponent::EfficientTrend,
         StrategyComponent::Range,
+        StrategyComponent::RangeReversal,
         StrategyComponent::Sideways,
     ]
     .into_iter()
@@ -933,6 +941,27 @@ pub fn validate_candidate(
             &mut issues,
         );
     }
+    if let Some(invalidation_condition) = &config.exits.signal_invalidation_condition {
+        if !config
+            .exits
+            .ordered_rules
+            .iter()
+            .any(|rule| rule.component == ExitComponent::SignalInvalidation)
+        {
+            add!(
+                "configuration.exits.signalInvalidationCondition",
+                "a signal invalidation condition requires a signal_invalidation exit rule"
+            );
+        }
+        validate_condition(
+            invalidation_condition,
+            "configuration.exits.signalInvalidationCondition",
+            market.direction,
+            &market.reference_markets,
+            context,
+            &mut issues,
+        );
+    }
     validate_exit_policy(&config.exits, context, &mut issues);
 
     let risk = &config.risk;
@@ -1146,7 +1175,10 @@ fn supports_predicate(component: StrategyComponent, predicate: ComponentPredicat
             P::PriceAbove | P::PriceBelow | P::CrossAbove | P::CrossBelow | P::Rising | P::Falling
         ),
         StrategyComponent::SmaCrossover => {
-            matches!(predicate, P::CrossAbove | P::CrossBelow | P::Positive | P::Negative)
+            matches!(
+                predicate,
+                P::CrossAbove | P::CrossBelow | P::Positive | P::Negative
+            )
         }
         StrategyComponent::DonchianBreakout => {
             matches!(predicate, P::BreakoutUp | P::BreakoutDown)
@@ -1245,16 +1277,34 @@ fn validate_component_parameters(
             &["lookback", "minimum_ratio"],
         ),
         StrategyComponent::SynchronizedUniverseEligibility => (
-            &["minimum_symbols", "warmup_bars", "require_btc"],
-            &["minimum_symbols", "warmup_bars", "require_btc"],
+            &[
+                "minimum_symbols",
+                "warmup_bars",
+                "require_btc",
+                "require_primary_warmup",
+            ],
+            &[
+                "minimum_symbols",
+                "warmup_bars",
+                "require_btc",
+                "require_primary_warmup",
+            ],
         ),
         StrategyComponent::RangeReversal => (
             &["lookback", "range_fraction"],
             &["lookback", "range_fraction"],
         ),
-        StrategyComponent::RelativeStrengthRanking | StrategyComponent::CrossSectionalRotation => {
-            (&["lookback", "top_n"], &["lookback", "top_n", "universe"])
-        }
+        StrategyComponent::RelativeStrengthRanking | StrategyComponent::CrossSectionalRotation => (
+            &["lookback", "top_n"],
+            &[
+                "lookback",
+                "top_n",
+                "universe",
+                "eligible_asset_trend_lookback",
+                "allow_partial_universe",
+                "rank_minimum_warmup_bars",
+            ],
+        ),
         StrategyComponent::StructuralPattern => {
             (&["pattern_id"], &["pattern_id", "detector_version"])
         }
@@ -1333,11 +1383,22 @@ fn validate_component_parameters(
             continue;
         }
         let valid_type = match key.as_str() {
-            "lookback" | "fast_lookback" | "slow_lookback" | "top_n" | "minimum_assets"
-            | "minimum_symbols" | "warmup_bars" | "baseline_lookback" | "detector_version" => {
+            "lookback"
+            | "fast_lookback"
+            | "slow_lookback"
+            | "top_n"
+            | "minimum_assets"
+            | "minimum_symbols"
+            | "warmup_bars"
+            | "baseline_lookback"
+            | "detector_version"
+            | "eligible_asset_trend_lookback"
+            | "rank_minimum_warmup_bars" => {
                 matches!(value, ComponentParameter::Integer(_))
             }
-            "require_btc" => matches!(value, ComponentParameter::Boolean(_)),
+            "require_btc" | "require_primary_warmup" | "allow_partial_universe" => {
+                matches!(value, ComponentParameter::Boolean(_))
+            }
             "universe" | "pattern_id" | "price_field" | "timeframe" | "reference_symbol" => {
                 matches!(value, ComponentParameter::Text(_))
             }
@@ -1775,6 +1836,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                 }],
+                signal_invalidation_condition: None,
                 simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
             },
             risk: CandidateRiskSettings {

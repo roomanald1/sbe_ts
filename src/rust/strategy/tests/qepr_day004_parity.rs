@@ -78,6 +78,7 @@ fn configuration(fixture: &Value) -> StrategyConfiguration {
                 component: ExitComponent::SignalInvalidation,
                 parameters: BTreeMap::new(),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // Evaluator-only sentinels; DAY004 has no source-authoritative

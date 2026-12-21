@@ -80,6 +80,7 @@ fn configuration(fixture: &Value) -> StrategyConfiguration {
                 component: ExitComponent::FixedHoldingPeriod,
                 parameters: BTreeMap::from([("bars".into(), ComponentParameter::Integer(16))]),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // Evaluation-only values; these do not imply candidate admission or readiness.

@@ -1,12 +1,12 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 use strategy::{
-    evaluate_candidate_entry, evaluate_candidate_exit, CandidateMarketData,
-    CandidatePositionSnapshot, CandidateRiskSettings, CandidateSource, ComponentConfiguration,
-    ComponentParameter, ComponentPredicate, ConditionExpression, ConfiguredCandle,
-    ConfiguredEvaluationError, ExitComponent, ExitPolicy, ExitRule, MarketDefinition,
-    ResearchProvenance, SignalTiming, SimultaneousExitResolution, StrategyComponent,
-    StrategyConfiguration, TradeDirection, STRATEGY_CONFIGURATION_SCHEMA_VERSION,
+    CandidateMarketData, CandidatePositionSnapshot, CandidateRiskSettings, CandidateSource,
+    ComponentConfiguration, ComponentParameter, ComponentPredicate, ConditionExpression,
+    ConfiguredCandle, ConfiguredEvaluationError, ExitComponent, ExitPolicy, ExitRule,
+    MarketDefinition, ResearchProvenance, STRATEGY_CONFIGURATION_SCHEMA_VERSION, SignalTiming,
+    SimultaneousExitResolution, StrategyComponent, StrategyConfiguration, TradeDirection,
+    evaluate_candidate_entry, evaluate_candidate_exit,
 };
 
 const FIXTURE: &str = include_str!("fixtures/qepr_v1/de010_doge_dual_sma_event_6296.json");
@@ -120,6 +120,7 @@ fn configuration(fixture: &Value) -> StrategyConfiguration {
                     parameters: BTreeMap::from([("bars".into(), ComponentParameter::Integer(16))]),
                 },
             ],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // Evaluator-only sentinel values; the candidate is not execution-ready.

@@ -49,6 +49,10 @@
               "top_n": {
                 "type": "integer",
                 "value": 3
+              },
+              "eligible_asset_trend_lookback": {
+                "type": "integer",
+                "value": 200
               }
             }
           }
@@ -98,7 +102,7 @@
     "simultaneousResolution": "first_in_order"
   },
   "provenance": {
-    "reference": "DAY010 source-defined 16-symbol universe, 90-bar relative top-three, asset and BTC SMA200 gates; event parity outstanding",
+    "reference": "DAY010 source-defined 16-symbol universe, 90-bar relative top-three ranked only across positive-return assets above SMA200, with BTC SMA200 gate",
     "artifactHashes": {
       "portfolio_daily.py": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
     }

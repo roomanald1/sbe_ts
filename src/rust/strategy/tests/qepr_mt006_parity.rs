@@ -99,6 +99,7 @@ fn configuration() -> StrategyConfiguration {
                 component: ExitComponent::FixedHoldingPeriod,
                 parameters: BTreeMap::from([("bars".to_owned(), ComponentParameter::Integer(16))]),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // The evaluator does not read risk settings. These are test-harness

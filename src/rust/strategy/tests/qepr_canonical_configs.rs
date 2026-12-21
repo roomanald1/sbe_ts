@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use strategy::{
     CandidateSource, ConfigurationHardLimits, ConfigurationValidationContext,
-    ConfigurationValidationMode, ConfiguredCandidate, STRATEGY_CONFIGURATION_SCHEMA_VERSION,
-    StrategyConfiguration, validate_candidate,
+    ConfigurationValidationMode, ConfigurationValidationState, ConfiguredCandidate, PromotionState,
+    STRATEGY_CONFIGURATION_SCHEMA_VERSION, StrategyConfiguration, validate_candidate,
 };
 
 const CONFIGS: &[(&str, &str)] = &[
@@ -125,6 +125,32 @@ fn schema_context() -> ConfigurationValidationContext {
     )
 }
 
+fn strategy_execution_context() -> ConfigurationValidationContext {
+    // This is an evaluator/catalogue contract fixture, not live or exchange
+    // account evidence. PM still supplies trusted instrument/account context.
+    ConfigurationValidationContext::for_execution(
+        [
+            "BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "SOLUSDT", "DOGEUSDT",
+            "LTCUSDT", "TRXUSDT", "LINKUSDT", "BCHUSDT", "XLMUSDT", "ETCUSDT", "FILUSDT",
+            "AVAXUSDT", "DOTUSDT",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>(),
+        ["1h", "2h", "4h", "12h", "1d"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        BTreeSet::new(),
+        ConfigurationHardLimits {
+            supports_short_execution: true,
+            maximum_allocation_fraction: 0.25,
+            maximum_position_notional_usd: 2_500.0,
+            maximum_stop_risk_usd: 250.0,
+        },
+    )
+}
+
 #[test]
 fn canonical_qepr_configs_validate_roundtrip_and_remain_non_executable() {
     assert_eq!(
@@ -133,6 +159,7 @@ fn canonical_qepr_configs_validate_roundtrip_and_remain_non_executable() {
         "catalog registers twenty-three source-defined candidates"
     );
     let context = schema_context();
+    let execution_context = strategy_execution_context();
     assert_eq!(
         context.validation_mode,
         ConfigurationValidationMode::SchemaOnly
@@ -176,5 +203,25 @@ fn canonical_qepr_configs_validate_roundtrip_and_remain_non_executable() {
             candidate.validation_state,
             strategy::ConfigurationValidationState::ExecutionReady
         );
+
+        // Under an explicit Strategy evaluator/catalogue context, every
+        // source-defined config is executable by the configured evaluator.
+        // This must not activate it or enable automatic Learning promotion.
+        let mut executable =
+            ConfiguredCandidate::new(roundtrip).expect("canonical configuration identity hashes");
+        executable
+            .submit_for_approval(&execution_context)
+            .unwrap_or_else(|issues| panic!("{expected_candidate_id}: {issues:?}"));
+        assert_eq!(
+            executable.validation_state,
+            ConfigurationValidationState::ExecutionReady,
+            "{expected_candidate_id} evaluator contract"
+        );
+        assert_eq!(executable.promotion_state, PromotionState::PendingApproval);
+        assert!(
+            !executable.enabled,
+            "{expected_candidate_id} stays disabled"
+        );
+        assert!(!executable.automatic_promotion);
     }
 }

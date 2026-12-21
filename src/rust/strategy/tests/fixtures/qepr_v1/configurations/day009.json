@@ -22,41 +22,18 @@
       "operator": "all",
       "conditions": [
         {
-          "operator": "all",
-          "conditions": [
-            {
-              "operator": "component",
-              "conditions": {
-                "component": "donchian_breakout",
-                "version": 1,
-                "predicate": "breakout_up",
-                "parameters": {
-                  "lookback": {
-                    "type": "integer",
-                    "value": 55
-                  }
-                }
-              }
-            },
-            {
-              "operator": "component",
-              "conditions": {
-                "component": "sma",
-                "version": 1,
-                "predicate": "price_above",
-                "parameters": {
-                  "lookback": {
-                    "type": "integer",
-                    "value": 50
-                  },
-                  "price_field": {
-                    "type": "text",
-                    "value": "close"
-                  }
-                }
+          "operator": "component",
+          "conditions": {
+            "component": "donchian_breakout",
+            "version": 1,
+            "predicate": "breakout_up",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 55
               }
             }
-          ]
+          }
         },
         {
           "operator": "component",
@@ -112,10 +89,40 @@
         "parameters": {}
       }
     ],
+    "signalInvalidationCondition": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "sma",
+            "version": 1,
+            "predicate": "price_above",
+            "parameters": {
+              "lookback": { "type": "integer", "value": 50 },
+              "price_field": { "type": "text", "value": "close" }
+            }
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "sma",
+            "version": 1,
+            "predicate": "price_above",
+            "parameters": {
+              "lookback": { "type": "integer", "value": 200 },
+              "price_field": { "type": "text", "value": "close" },
+              "reference_symbol": { "type": "text", "value": "BTCUSDT" }
+            }
+          }
+        }
+      ]
+    },
     "simultaneousResolution": "first_in_order"
   },
   "provenance": {
-    "reference": "DAY009 descriptor: Donchian55 + BTC SMA200 gate + SMA50 signal invalidation; stateful continuation parity remains separate",
+    "reference": "DAY009 source: rising Donchian55 breakout while BTC SMA200 is positive; hold while asset SMA50 and BTC SMA200 remain positive",
     "artifactHashes": {
       "portfolio_daily.py": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
     }

@@ -35,25 +35,6 @@
       }
     }
   },
-  "regime": {
-    "operator": "component",
-    "conditions": {
-      "component": "higher_timeframe_trend",
-      "version": 1,
-      "predicate": "bear_trend",
-      "parameters": {
-        "lookback": {
-          "type": "integer",
-          "value": 50
-        },
-        "timeframe": {
-          "type": "text",
-          "value": "1d"
-        }
-      },
-      "direction": "short"
-    }
-  },
   "exits": {
     "orderedRules": [
       {
@@ -86,7 +67,7 @@
     "simultaneousResolution": "first_in_order"
   },
   "provenance": {
-    "reference": "DE008 frozen selected candidate: XRPUSDT 12h short, SMA50 source entry, original gate, ATR14 1x stop/2x target with fixed 16-base-bar cap; stop/target evaluated with conservative gap and stop-first ordering.",
+    "reference": "DE008 frozen selected candidate: XRPUSDT 12h short, SMA50 transition with the original unfiltered gate, ATR14 1x stop/2x target with fixed 16-base-bar cap; stop/target evaluated with conservative gap and stop-first ordering.",
     "artifactHashes": {
       "dynamic_exit_research.py": "249b557337b2d50cfecfa6647d2f82cef19fd74d843a00783e791fcf8e0b809d",
       "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",

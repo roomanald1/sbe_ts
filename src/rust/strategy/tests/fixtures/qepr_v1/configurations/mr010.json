@@ -46,6 +46,10 @@
               "require_btc": {
                 "type": "boolean",
                 "value": true
+              },
+              "require_primary_warmup": {
+                "type": "boolean",
+                "value": true
               }
             }
           }
@@ -94,6 +98,10 @@
               "value": 201
             },
             "require_btc": {
+              "type": "boolean",
+              "value": true
+            },
+            "require_primary_warmup": {
               "type": "boolean",
               "value": true
             }

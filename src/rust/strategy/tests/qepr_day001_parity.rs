@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use strategy::{
     CandidateMarketData, CandidatePositionSnapshot, CandidateRiskSettings, CandidateSource,
-    ComponentConfiguration, ComponentParameter, ComponentPredicate, ConfiguredCandle,
-    ConditionExpression, ExitComponent, ExitPolicy, ExitRule, MarketDefinition, ResearchProvenance,
-    SignalTiming, SimultaneousExitResolution, StrategyComponent, StrategyConfiguration,
-    TradeDirection, STRATEGY_CONFIGURATION_SCHEMA_VERSION, ConfiguredEvaluationError,
+    ComponentConfiguration, ComponentParameter, ComponentPredicate, ConditionExpression,
+    ConfiguredCandle, ConfiguredEvaluationError, ExitComponent, ExitPolicy, ExitRule,
+    MarketDefinition, ResearchProvenance, STRATEGY_CONFIGURATION_SCHEMA_VERSION, SignalTiming,
+    SimultaneousExitResolution, StrategyComponent, StrategyConfiguration, TradeDirection,
     evaluate_candidate_entry, evaluate_candidate_exit,
 };
 
@@ -63,6 +63,7 @@ fn configuration() -> StrategyConfiguration {
                 component: ExitComponent::SignalInvalidation,
                 parameters: BTreeMap::new(),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // The evaluator does not read risk settings. These zeros are test-harness
@@ -77,13 +78,11 @@ fn configuration() -> StrategyConfiguration {
             artifact_hashes: BTreeMap::from([
                 (
                     "BTCUSDT-1d.json".to_owned(),
-                    "22a6ed249eabb3e0f337709a30be9b35296d2b5140d3ce18645c369596c6f36b"
-                        .to_owned(),
+                    "22a6ed249eabb3e0f337709a30be9b35296d2b5140d3ce18645c369596c6f36b".to_owned(),
                 ),
                 (
                     "portfolio_daily.py".to_owned(),
-                    "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
-                        .to_owned(),
+                    "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050".to_owned(),
                 ),
             ]),
         }),

@@ -64,6 +64,10 @@
                 "require_btc": {
                   "type": "boolean",
                   "value": true
+                },
+                "require_primary_warmup": {
+                  "type": "boolean",
+                  "value": true
                 }
               }
             }
@@ -86,6 +90,14 @@
                 "universe": {
                   "type": "text",
                   "value": "configured"
+                },
+                "allow_partial_universe": {
+                  "type": "boolean",
+                  "value": true
+                },
+                "rank_minimum_warmup_bars": {
+                  "type": "integer",
+                  "value": 201
                 }
               },
               "direction": "long"
@@ -116,6 +128,10 @@
             "require_btc": {
               "type": "boolean",
               "value": true
+            },
+            "require_primary_warmup": {
+              "type": "boolean",
+              "value": true
             }
           }
         }
@@ -138,6 +154,14 @@
             "universe": {
               "type": "text",
               "value": "configured"
+            },
+            "allow_partial_universe": {
+              "type": "boolean",
+              "value": true
+            },
+            "rank_minimum_warmup_bars": {
+              "type": "integer",
+              "value": 201
             }
           },
           "direction": "long"

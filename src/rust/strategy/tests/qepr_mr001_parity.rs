@@ -73,6 +73,7 @@ fn configuration() -> StrategyConfiguration {
                 component: ExitComponent::FixedHoldingPeriod,
                 parameters: BTreeMap::from([("bars".into(), ComponentParameter::Integer(16))]),
             }],
+            signal_invalidation_condition: None,
             simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
         },
         // These are test-only sentinels. MR001 has no authoritative paper

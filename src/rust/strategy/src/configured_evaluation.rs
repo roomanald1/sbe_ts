@@ -290,7 +290,13 @@ pub fn evaluate_candidate_exit(
         return Ok(None);
     };
     let configured_universe = configured_market_universe(configuration);
-    let invalidation_condition = without_transition_edges(&configuration.entry);
+    let invalidation_condition = without_transition_edges(
+        configuration
+            .exits
+            .signal_invalidation_condition
+            .as_ref()
+            .unwrap_or(&configuration.entry),
+    );
     let mut triggered = Vec::new();
     for (rule_index, rule) in configuration.exits.ordered_rules.iter().enumerate() {
         let trigger = match rule.component {
@@ -523,12 +529,12 @@ pub fn evaluate_candidate_exit(
 fn without_transition_edges(expression: &ConditionExpression) -> ConditionExpression {
     match expression {
         ConditionExpression::RisingEdge(child) => without_transition_edges(child),
-        ConditionExpression::All(children) => ConditionExpression::All(
-            children.iter().map(without_transition_edges).collect(),
-        ),
-        ConditionExpression::Any(children) => ConditionExpression::Any(
-            children.iter().map(without_transition_edges).collect(),
-        ),
+        ConditionExpression::All(children) => {
+            ConditionExpression::All(children.iter().map(without_transition_edges).collect())
+        }
+        ConditionExpression::Any(children) => {
+            ConditionExpression::Any(children.iter().map(without_transition_edges).collect())
+        }
         ConditionExpression::Not(child) => {
             ConditionExpression::Not(Box::new(without_transition_edges(child)))
         }
@@ -683,9 +689,20 @@ fn evaluate_expression(
                         return Err(ConfiguredEvaluationError::MissingParameter("require_btc"));
                     }
                 };
+                let require_primary_warmup =
+                    match component.parameters.get("require_primary_warmup") {
+                        Some(ComponentParameter::Boolean(value)) => *value,
+                        Some(_) => {
+                            return Err(ConfiguredEvaluationError::InvalidParameter(
+                                "require_primary_warmup",
+                            ));
+                        }
+                        None => false,
+                    };
                 let target_close_time_ms = candles[index].close_time_ms;
                 let mut warmed_symbols = 0_usize;
                 let mut warmed_btc = false;
+                let mut warmed_primary = false;
                 for symbol in configured_universe {
                     let series =
                         match market_data.completed_series(symbol, timeframe, target_close_time_ms)
@@ -714,9 +731,12 @@ fn evaluate_expression(
                         warmed_symbols += 1;
                         warmed_btc |= symbol.eq_ignore_ascii_case("BTCUSDT")
                             || symbol.eq_ignore_ascii_case("BTC-USDT");
+                        warmed_primary |= symbol.eq_ignore_ascii_case(primary_symbol);
                     }
                 }
-                return Ok(warmed_symbols >= minimum_symbols && (!require_btc || warmed_btc));
+                return Ok(warmed_symbols >= minimum_symbols
+                    && (!require_btc || warmed_btc)
+                    && (!require_primary_warmup || warmed_primary));
             }
             if component.component == StrategyComponent::MarketBreadth {
                 let minimum_assets =
@@ -775,6 +795,36 @@ fn evaluate_expression(
             if component.component == StrategyComponent::RelativeStrengthRanking {
                 let lookback = integer_parameter(&component.parameters, "lookback")? as usize;
                 let top_n = integer_parameter(&component.parameters, "top_n")? as usize;
+                let eligible_asset_trend_lookback = component
+                    .parameters
+                    .get("eligible_asset_trend_lookback")
+                    .map(|value| match value {
+                        ComponentParameter::Integer(value) if *value > 0 => Ok(*value as usize),
+                        _ => Err(ConfiguredEvaluationError::InvalidParameter(
+                            "eligible_asset_trend_lookback",
+                        )),
+                    })
+                    .transpose()?;
+                let allow_partial_universe =
+                    match component.parameters.get("allow_partial_universe") {
+                        Some(ComponentParameter::Boolean(value)) => *value,
+                        Some(_) => {
+                            return Err(ConfiguredEvaluationError::InvalidParameter(
+                                "allow_partial_universe",
+                            ));
+                        }
+                        None => false,
+                    };
+                let rank_minimum_warmup_bars = component
+                    .parameters
+                    .get("rank_minimum_warmup_bars")
+                    .map(|value| match value {
+                        ComponentParameter::Integer(value) if *value > 0 => Ok(*value as usize),
+                        _ => Err(ConfiguredEvaluationError::InvalidParameter(
+                            "rank_minimum_warmup_bars",
+                        )),
+                    })
+                    .transpose()?;
                 if configured_universe.is_empty() || top_n == 0 {
                     return Err(ConfiguredEvaluationError::InvalidParameter("top_n"));
                 }
@@ -782,14 +832,29 @@ fn evaluate_expression(
                 let mut scores = Vec::with_capacity(configured_universe.len());
                 for (universe_index, symbol) in configured_universe.iter().enumerate() {
                     let series =
-                        market_data.completed_series(symbol, timeframe, target_close_time_ms)?;
+                        match market_data.completed_series(symbol, timeframe, target_close_time_ms)
+                        {
+                            Ok(series) => series,
+                            Err(ConfiguredEvaluationError::MissingSeries { .. })
+                                if allow_partial_universe =>
+                            {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        };
                     let Some((series_index, last)) = series.iter().enumerate().next_back() else {
+                        if allow_partial_universe {
+                            continue;
+                        }
                         return Err(ConfiguredEvaluationError::InsufficientWarmup {
                             required: lookback + 1,
                             available: 0,
                         });
                     };
                     if last.close_time_ms != target_close_time_ms {
+                        if allow_partial_universe {
+                            continue;
+                        }
                         return Err(ConfiguredEvaluationError::CrossSectionalMarketNotAligned {
                             symbol: symbol.clone(),
                             target_close_time_ms,
@@ -797,10 +862,40 @@ fn evaluate_expression(
                         });
                     }
                     if series_index < lookback {
+                        if allow_partial_universe {
+                            continue;
+                        }
                         return Err(ConfiguredEvaluationError::InsufficientWarmup {
                             required: lookback + 1,
                             available: series_index + 1,
                         });
+                    }
+                    if let Some(minimum_warmup_bars) = rank_minimum_warmup_bars {
+                        if series_index + 1 < minimum_warmup_bars {
+                            continue;
+                        }
+                        let warmup_start = series_index + 1 - minimum_warmup_bars;
+                        if !series[warmup_start..=series_index]
+                            .windows(2)
+                            .all(|pair| pair[0].close_time_ms == pair[1].open_time_ms)
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(trend_lookback) = eligible_asset_trend_lookback {
+                        if series_index + 1 < trend_lookback {
+                            continue;
+                        }
+                        let trend_start = series_index + 1 - trend_lookback;
+                        if !series[trend_start..=series_index]
+                            .windows(2)
+                            .all(|pair| pair[0].close_time_ms == pair[1].open_time_ms)
+                        {
+                            continue;
+                        }
+                        if last.close <= sma(series, series_index, trend_lookback)? {
+                            continue;
+                        }
                     }
                     let score = last.close / series[series_index - lookback].close - 1.0;
                     scores.push((symbol, score, universe_index));
@@ -892,6 +987,21 @@ fn evaluate_expression(
                         target_close_time_ms,
                         actual_close_time_ms: Some(higher_candle.close_time_ms),
                     });
+                }
+                // A higher-timeframe moving average is undefined when its
+                // lookback crosses a source-data gap. Treat that gate as
+                // unavailable/inactive, matching the research `aligned`
+                // contract instead of computing SMA over a sparse window.
+                let lookback = integer_parameter(&component.parameters, "lookback")? as usize;
+                if higher_index + 1 < lookback {
+                    return Ok(false);
+                }
+                let first_index = higher_index + 1 - lookback;
+                let expected_first_open = higher_candle
+                    .open_time_ms
+                    .saturating_sub((lookback.saturating_sub(1) as u64) * higher_timeframe_ms);
+                if higher[first_index].open_time_ms != expected_first_open {
+                    return Ok(false);
                 }
                 // `completed_series` excludes future candles; fail closed if
                 // the latest causal higher-timeframe candle is stale.
@@ -1713,6 +1823,7 @@ mod tests {
             regime: None,
             exits: ExitPolicy {
                 ordered_rules: exits,
+                signal_invalidation_condition: None,
                 simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
             },
             risk: CandidateRiskSettings {
@@ -2144,6 +2255,37 @@ mod tests {
             evaluate_candidate_entry(&configuration, "BTC-USDT", &stale, 43_200_000),
             Err(ConfiguredEvaluationError::InvalidParameter("timeframe"))
         ));
+    }
+
+    #[test]
+    fn higher_timeframe_trend_rejects_gaps_inside_its_lookback() {
+        let mut configuration = base_configuration(sma_entry(2), vec![]);
+        configuration.market.signal_timeframe = "1h".into();
+        configuration.regime = Some(higher_timeframe_regime("4h"));
+
+        let mut data = CandidateMarketData::default();
+        data.insert(
+            "BTC-USDT",
+            "1h",
+            (0..12)
+                .map(|index| {
+                    let close = 100.0 + index as f64;
+                    candle_with_duration(index, 3_600_000, close, close + 1.0, close - 1.0, close)
+                })
+                .collect(),
+        );
+        // The latest bar is fresh and the moving average has two observed
+        // rows, but the source interval contains a missing 4h bar.
+        data.insert(
+            "BTC-USDT",
+            "4h",
+            vec![four_hour_candle(0, 100.0), four_hour_candle(2, 110.0)],
+        );
+        let evaluated = evaluate_candidate_entry(&configuration, "BTC-USDT", &data, 43_200_000)
+            .expect("a source gap disables the gate without corrupting the evaluation");
+        assert!(evaluated.entry_conditions_met);
+        assert!(!evaluated.regime_conditions_met);
+        assert!(!evaluated.eligible);
     }
 
     #[test]
