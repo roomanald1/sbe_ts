@@ -1,6 +1,7 @@
 fn validate_candidate_execution_context(
     request: &NewOrder,
     context: Option<&VerifiedCandidateExecutionContext>,
+    now_ms: u64,
 ) -> Result<(), (StatusCode, String)> {
     let is_qepr_candidate = request
         .lifecycle
@@ -21,6 +22,26 @@ fn validate_candidate_execution_context(
             "QEPR entry rejected: verified OKX instrument and account execution context is unavailable".into(),
         ));
     };
+
+    if context.instrument_source_id.trim().is_empty()
+        || context.account_source_id.trim().is_empty()
+        || context.instrument_observed_at_ms > now_ms
+        || context.account_observed_at_ms > now_ms
+        || context.instrument_valid_until_ms < now_ms
+        || context.account_valid_until_ms < now_ms
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QEPR entry rejected: trusted OKX execution context source or freshness is invalid"
+                .into(),
+        ));
+    }
+    if context.account_mode.is_none() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QEPR entry rejected: verified OKX account mode is unavailable".into(),
+        ));
+    }
 
     // Public instrument filters do not prove account mode, position effect,
     // or side permissions. The trusted context must independently supply all

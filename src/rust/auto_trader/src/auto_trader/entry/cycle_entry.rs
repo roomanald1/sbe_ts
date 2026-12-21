@@ -3157,6 +3157,7 @@ mod parallel_daily_cycle_tests {
                     parameters: Default::default(),
                 }],
                 simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
+                signal_invalidation_condition: None,
             },
             // Test-only values satisfy the shared envelope; portfolio research
             // does not define position sizing or hard execution risk limits.

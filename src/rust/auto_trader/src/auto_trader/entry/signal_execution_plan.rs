@@ -1131,6 +1131,20 @@ fn configured_candidate_allocation_key(signal: &Signal) -> Option<(String, Strin
     ))
 }
 
+fn same_allocation_candidate(left: &Signal, right: &Signal) -> bool {
+    match (
+        configured_candidate_allocation_key(left),
+        configured_candidate_allocation_key(right),
+    ) {
+        (Some(left), Some(right)) => left == right,
+        // Preserve the existing symbol/strategy matching for legacy signals,
+        // but never let a missing QEPR identity authorize a different QEPR
+        // candidate that happens to share the symbol and timeframe.
+        (None, None) => left.strategy.as_deref() != Some("qepr_candidate"),
+        _ => false,
+    }
+}
+
 fn allocation_equity_series(
     signal: &Signal,
     settings: &impl EntryDecisionSettings,
@@ -1287,16 +1301,12 @@ fn shared_candidate_allocations(
             allowed
                 && selected.symbol == signal.symbol
                 && selected.strategy == signal.strategy
-                && (configured_candidate_allocation_key(selected).is_none()
-                    || configured_candidate_allocation_key(selected)
-                        == configured_candidate_allocation_key(signal))
+                && same_allocation_candidate(selected, signal)
         });
         let selected_current = selected_candidate.is_some_and(|(selected, _)| {
             selected.symbol == signal.symbol
                 && selected.strategy == signal.strategy
-                && (configured_candidate_allocation_key(selected).is_none()
-                    || configured_candidate_allocation_key(selected)
-                        == configured_candidate_allocation_key(signal))
+                && same_allocation_candidate(selected, signal)
         });
         let entry_gate_mode = signal
             .entry_gate
@@ -4392,6 +4402,54 @@ mod signal_execution_budget_tests {
         "contentHash":format!("sha256:{}", "b".repeat(64))
         });
         assert_ne!(configured_candidate_allocation_key(&candidate), Some(key));
+    }
+
+    #[test]
+    fn malformed_selected_qepr_identity_cannot_authorize_another_candidate() {
+        let now_ms = 2_000_000_000_000;
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: "DAY001".into(),
+            configuration_version: 3,
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+        };
+        let valid = Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            score: 1.0,
+            timestamp: now_ms,
+            stale: false,
+            strategy_candidate: true,
+            strategy: Some("qepr_candidate".into()),
+            strategy_decision: Some(serde_json::json!({
+                "candidate_configuration_identity": identity,
+                "configured_candidate_evaluation": {"timeframe":"1d"}
+            })),
+            ..Signal::default()
+        };
+        let selected_without_identity = Signal {
+            symbol: valid.symbol.clone(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            score: 1.0,
+            timestamp: now_ms,
+            stale: false,
+            strategy_candidate: true,
+            strategy: Some("qepr_candidate".into()),
+            ..Signal::default()
+        };
+        let settings = Settings::default();
+        let dashboard = dashboard(vec![valid.clone()]);
+
+        assert!(
+            shared_candidate_allocations(
+                &settings,
+                &dashboard,
+                now_ms,
+                Some((&selected_without_identity, true)),
+            )
+            .is_empty()
+        );
     }
 
     fn context_return_key(signal: &Signal) -> String {

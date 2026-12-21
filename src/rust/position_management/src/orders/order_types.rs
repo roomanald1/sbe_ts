@@ -1008,10 +1008,15 @@ mod position_trade_fee_migration_tests {
         );
         assert_eq!(linked.fill_id, None);
         let mut legacy_lifecycle = value.clone();
+        // Legacy rows predate both identity and immutable configuration snapshots.
         legacy_lifecycle["lifecycle"]
             .as_object_mut()
             .unwrap()
             .remove("candidate_configuration_identity");
+        legacy_lifecycle["lifecycle"]
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_configuration_snapshot");
         let legacy_linked: PositionTrade = serde_json::from_value(legacy_lifecycle).unwrap();
         assert_eq!(
             legacy_linked
@@ -1538,7 +1543,19 @@ pub enum CandidatePositionEffect {
 pub struct VerifiedCandidateExecutionContext {
     pub approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType,
     pub filters: feed_handlers::okx::connectivity::OkxInstrumentFilters,
-    pub account_mode: OkxAccountMode,
+    /// Stable identity of the trusted instrument-filter publisher.
+    pub instrument_source_id: String,
+    /// Observation time of the instrument filter snapshot, in Unix ms.
+    pub instrument_observed_at_ms: u64,
+    /// Expiry supplied by the trusted instrument source (not a local guess).
+    pub instrument_valid_until_ms: u64,
+    /// Stable identity of the authenticated account-capability publisher.
+    pub account_source_id: String,
+    /// Observation time of the account capability snapshot, in Unix ms.
+    pub account_observed_at_ms: u64,
+    /// Expiry supplied by the trusted account source (not a local guess).
+    pub account_valid_until_ms: u64,
+    pub account_mode: Option<OkxAccountMode>,
     pub position_mode: Option<OkxPositionMode>,
     pub position_effect: CandidatePositionEffect,
     pub side: TradeSide,

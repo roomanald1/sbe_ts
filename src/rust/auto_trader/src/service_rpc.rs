@@ -3,7 +3,7 @@
 //! operational tooling.
 
 use anyhow::Context;
-use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
+use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -841,33 +841,39 @@ mod tests {
     #[test]
     fn configured_candle_validation_rejects_stale_incomplete_and_gapped_series() {
         let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(vec![candle(0, "old")], 900_100),
-            &canonical,
-            "15m",
-            900_000,
-            400_000,
-        )
-        .is_err());
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(vec![candle(0, "incomplete")], 899_999),
-            &canonical,
-            "15m",
-            900_000,
-            900_100,
-        )
-        .is_err());
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(
-                vec![candle(0, "first"), candle(1_800_000, "gap")],
-                2_000_000
-            ),
-            &canonical,
-            "15m",
-            900_000,
-            2_000_000,
-        )
-        .is_err());
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(vec![candle(0, "old")], 900_100),
+                &canonical,
+                "15m",
+                900_000,
+                400_000,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(vec![candle(0, "incomplete")], 899_999),
+                &canonical,
+                "15m",
+                900_000,
+                900_100,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(
+                    vec![candle(0, "first"), candle(1_800_000, "gap")],
+                    2_000_000
+                ),
+                &canonical,
+                "15m",
+                900_000,
+                2_000_000,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -910,16 +916,18 @@ mod tests {
         aligned
             .candles
             .insert("ETHUSDT".to_owned(), vec![candle(900_000, "eth-1")]);
-        assert!(validate_configured_candle_envelope(
-            aligned, &canonical, "15m", 900_000, 1_800_100,
-        )
-        .is_err());
+        assert!(
+            validate_configured_candle_envelope(aligned, &canonical, "15m", 900_000, 1_800_100,)
+                .is_err()
+        );
     }
 
     #[test]
     fn configured_weekly_interval_alignment_uses_binance_thursday_anchor() {
         let interval_ms = configured_interval_ms("1w").unwrap();
-        let thursday = 4 * 24 * 60 * 60 * 1_000;
+        // Use the second Thursday after the Unix epoch so the preceding
+        // Thursday is representable as an unsigned timestamp.
+        let thursday = 4 * 24 * 60 * 60 * 1_000 + interval_ms;
         assert_eq!(
             configured_interval_open_at_or_before(thursday + 123, "1w", interval_ms),
             thursday

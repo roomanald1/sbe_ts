@@ -35,14 +35,8 @@ async fn submit_order_with_context(
     verified_candidate_execution: Option<VerifiedCandidateExecutionContext>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
     let paper_exchange_endpoint = store.paper_exchange_endpoint();
-    let mut response = submit_order_inner(
-        store,
-        request,
-        None,
-        verified_candidate_execution,
-        None,
-    )
-    .await?;
+    let mut response =
+        submit_order_inner(store, request, None, verified_candidate_execution, None).await?;
     attach_exact_settled_fee_evidence(&mut response.fill_evidence, &paper_exchange_endpoint).await;
     response.unknown_fee_fills = response
         .fill_evidence
@@ -125,7 +119,23 @@ async fn submit_order_inner(
     }
     // The production HTTP route has no trusted account-capability provider,
     // so candidate entry orders remain fail-closed at admission.
-    validate_candidate_execution_context(&request, verified_candidate_execution.as_ref())?;
+    let execution_context_now_ms = if !request.reduce_only
+        && request
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.candidate_configuration_identity.as_ref())
+            .is_some()
+        && verified_candidate_execution.is_some()
+    {
+        store.now_ms().map_err(internal_error)?
+    } else {
+        0
+    };
+    validate_candidate_execution_context(
+        &request,
+        verified_candidate_execution.as_ref(),
+        execution_context_now_ms,
+    )?;
     if matches!(
         &request.order_type,
         OrderType::Barrier | OrderType::StopMarket | OrderType::StopLimit | OrderType::TrailingStop
@@ -921,7 +931,13 @@ mod order_ledger_contention_tests {
         VerifiedCandidateExecutionContext {
             approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
             filters,
-            account_mode: OkxAccountMode::Cash,
+            instrument_source_id: "feed_handlers:okx-public-instruments:v1".into(),
+            instrument_observed_at_ms: 0,
+            instrument_valid_until_ms: u64::MAX,
+            account_source_id: "okx:authenticated-account-config:v1".into(),
+            account_observed_at_ms: 0,
+            account_valid_until_ms: u64::MAX,
+            account_mode: Some(OkxAccountMode::Cash),
             position_mode: None,
             position_effect,
             side,
@@ -1160,6 +1176,46 @@ mod order_ledger_contention_tests {
     }
 
     #[tokio::test]
+    async fn qepr_entry_rejects_stale_or_incomplete_trusted_context() {
+        let cases = [
+            "stale-instrument",
+            "missing-account-mode",
+            "missing-instrument-source",
+        ];
+        for name in cases {
+            let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
+            let mut request = order_request("market", None, &format!("qepr-{name}"));
+            request.reduce_only = false;
+            request.lifecycle = Some(qepr_lifecycle());
+            let mut context = verified_candidate_context(
+                published_spot_filters("live", "0.1", "0.1", "0.01"),
+                CandidatePositionEffect::OpenLong,
+                TradeSide::Buy,
+            );
+            match name {
+                "stale-instrument" => context.instrument_valid_until_ms = 0,
+                "missing-account-mode" => context.account_mode = None,
+                "missing-instrument-source" => context.instrument_source_id.clear(),
+                _ => unreachable!(),
+            }
+            let result = submit_order_inner(
+                Arc::clone(&store),
+                request,
+                Some(prepared_match(0.5, 0.0)),
+                Some(context),
+                None,
+            )
+            .await;
+            let Err((status, message)) = result else {
+                panic!("{name} context must fail closed before matching");
+            };
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert!(message.contains("context") || message.contains("account mode"));
+            assert!(store.market_mark_pollers.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn qepr_derivative_entry_requires_published_contract_metadata() {
         let store = Arc::new(response_store(Ledger::default(), PathBuf::new()));
         let mut request = order_request("market", None, "qepr-swap-missing-contract-fields");
@@ -1171,7 +1227,7 @@ mod order_ledger_contention_tests {
             verified_candidate_context(filters, CandidatePositionEffect::OpenLong, TradeSide::Buy);
         context.approved_instrument_type =
             feed_handlers::okx::connectivity::OkxInstrumentType::Swap;
-        context.account_mode = OkxAccountMode::Cross;
+        context.account_mode = Some(OkxAccountMode::Cross);
         context.position_mode = Some(OkxPositionMode::Net);
 
         let result = submit_order_inner(

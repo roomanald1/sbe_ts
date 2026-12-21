@@ -4438,7 +4438,14 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     );
 
     let mut state = benchmark_precomputed_ingress_state("lifecycle");
-    let dashboard = versioned_lifecycle_dashboard(fixture_index, "source-700001");
+    let mut dashboard = versioned_lifecycle_dashboard(fixture_index, "source-700001");
+    // Bind fixture freshness to this state clock rather than the independent
+    // wall-clock read in the dashboard builder.
+    let fixture_now_ms = state.now_ms();
+    dashboard.best[0].timestamp = fixture_now_ms;
+    if let Some(market) = Arc::make_mut(&mut dashboard.markets).get_mut("BTC-USDT") {
+        market["updated_at_ms"] = serde_json::json!(fixture_now_ms);
+    }
     state.settings_path = unique_path("state");
     state.dated_carry_path = unique_path("dated-carry");
     // This lifecycle installs a local Learning responder and uses its
@@ -9668,6 +9675,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                 parameters: BTreeMap::new(),
             }],
             simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
+            signal_invalidation_condition: None,
         },
         // DAY001 has no authoritative per-candidate sizing parameters. The
         // shared AutoTrader allocation and platform hard controls remain the
@@ -9792,7 +9800,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                 base_currency: Some("BTC".into()),
                 quote_currency: Some("USDT".into()),
             },
-            account_mode: position_management::positions::OkxAccountMode::Cash,
+            instrument_source_id: "feed_handlers:okx-public-instruments:v1".into(),
+            instrument_observed_at_ms: 0,
+            instrument_valid_until_ms: u64::MAX,
+            account_source_id: "test:explicit-account-capability:v1".into(),
+            account_observed_at_ms: 0,
+            account_valid_until_ms: u64::MAX,
+            account_mode: Some(position_management::positions::OkxAccountMode::Cash),
             position_mode: None,
             position_effect: position_management::positions::CandidatePositionEffect::OpenLong,
             side: position_management::positions::TradeSide::Buy,

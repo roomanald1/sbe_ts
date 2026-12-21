@@ -56,11 +56,15 @@ async fn publish_approved_candidate_configuration(
     let loaded_at_ms;
     {
         let mut settings = state.settings.lock().await;
-        if settings.approved_candidate_configurations.iter().any(|(stored_key, stored)| {
-            stored_key != &key
-                && stored.configuration.candidate_id == identity.candidate_id
-                && stored.configuration.configuration_version == identity.configuration_version
-        }) {
+        if settings
+            .approved_candidate_configurations
+            .iter()
+            .any(|(stored_key, stored)| {
+                stored_key != &key
+                    && stored.configuration.candidate_id == identity.candidate_id
+                    && stored.configuration.configuration_version == identity.configuration_version
+            })
+        {
             return Err((
                 StatusCode::CONFLICT,
                 "candidate id/version is already registered with a different approved hash".into(),
@@ -71,7 +75,12 @@ async fn publish_approved_candidate_configuration(
                 let loaded_at_ms = *settings
                     .approved_candidate_loaded_at_ms
                     .get(&key)
-                    .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "loaded candidate receipt timestamp is missing".into()))?;
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "loaded candidate receipt timestamp is missing".into(),
+                        )
+                    })?;
                 return Ok(Json(CandidateConfigurationLoadReceipt {
                     candidate_configuration_identity: identity.clone(),
                     loaded: CandidateConfigurationLoad {
@@ -92,13 +101,21 @@ async fn publish_approved_candidate_configuration(
             ));
         }
         if settings.approved_candidate_configurations.len() >= 512 {
-            return Err((StatusCode::PAYLOAD_TOO_LARGE, "candidate registry is full".into()));
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "candidate registry is full".into(),
+            ));
         }
         if loaded_candidate_identity(&candidate).as_ref() != Ok(&identity) {
-            return Err((StatusCode::CONFLICT, "candidate load changed identity or enabled state".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "candidate load changed identity or enabled state".into(),
+            ));
         }
         loaded_at_ms = state.now_ms();
-        settings.approved_candidate_configurations.insert(key, candidate);
+        settings
+            .approved_candidate_configurations
+            .insert(key, candidate);
         settings.approved_candidate_loaded_at_ms.insert(
             candidate_configuration_registry_key(&identity),
             loaded_at_ms,
@@ -135,7 +152,10 @@ async fn rollback_approved_candidate_configuration(
 ) -> Result<Json<CandidateConfigurationRollbackReceipt>, (StatusCode, String)> {
     let identity = request.candidate_configuration_identity;
     if request.reason.trim().is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "rollback reason is required".into()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "rollback reason is required".into(),
+        ));
     }
     let key = candidate_configuration_registry_key(&identity);
     {
@@ -144,19 +164,30 @@ async fn rollback_approved_candidate_configuration(
         let candidate = settings
             .approved_candidate_configurations
             .get_mut(&key)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "candidate identity is not registered".into()))?;
-        let recomputed_hash = candidate
-            .configuration
-            .content_hash()
-            .map_err(|_| (StatusCode::CONFLICT, "registered candidate hash is invalid".into()))?;
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "candidate identity is not registered".into(),
+                )
+            })?;
+        let recomputed_hash = candidate.configuration.content_hash().map_err(|_| {
+            (
+                StatusCode::CONFLICT,
+                "registered candidate hash is invalid".into(),
+            )
+        })?;
         if candidate.identity() != identity || candidate.content_hash != recomputed_hash {
-            return Err((StatusCode::CONFLICT, "registered candidate identity/hash is stale".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "registered candidate identity/hash is stale".into(),
+            ));
         }
-        if candidate.promotion_state == strategy::PromotionState::RolledBack
-            && !candidate.enabled
-        {
+        if candidate.promotion_state == strategy::PromotionState::RolledBack && !candidate.enabled {
             let rollback = candidate.rollback.clone().ok_or_else(|| {
-                (StatusCode::CONFLICT, "revoked candidate is missing its historical receipt".into())
+                (
+                    StatusCode::CONFLICT,
+                    "revoked candidate is missing its historical receipt".into(),
+                )
             })?;
             return Ok(Json(CandidateConfigurationRollbackReceipt {
                 candidate_configuration_identity: identity,
@@ -164,7 +195,10 @@ async fn rollback_approved_candidate_configuration(
             }));
         }
         if loaded_candidate_identity(candidate).as_ref() != Ok(&identity) {
-            return Err((StatusCode::CONFLICT, "only the exact loaded, disabled candidate can be revoked".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "only the exact loaded, disabled candidate can be revoked".into(),
+            ));
         }
         let rolled_back_at_ms = state.now_ms().max(
             loaded_at_ms
@@ -181,10 +215,21 @@ async fn rollback_approved_candidate_configuration(
     }
     persist_settings_snapshot_durable(&state).await?;
     let settings = state.settings.lock().await;
-    let candidate = settings.approved_candidate_configurations.get(&key)
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "rolled-back candidate disappeared".into()))?;
-    let rollback = candidate.rollback.clone()
-        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "rollback receipt was not persisted".into()))?;
+    let candidate = settings
+        .approved_candidate_configurations
+        .get(&key)
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rolled-back candidate disappeared".into(),
+            )
+        })?;
+    let rollback = candidate.rollback.clone().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rollback receipt was not persisted".into(),
+        )
+    })?;
     Ok(Json(CandidateConfigurationRollbackReceipt {
         candidate_configuration_identity: identity,
         rollback,
@@ -229,7 +274,8 @@ async fn enable_candidate_paper_parity_gate(
     {
         return Err((
             StatusCode::BAD_REQUEST,
-            "paper/parity gate requires an approver, evidence IDs and sha256 evidence hashes".into(),
+            "paper/parity gate requires an approver, evidence IDs and sha256 evidence hashes"
+                .into(),
         ));
     }
     let key = candidate_configuration_registry_key(&identity);
@@ -264,7 +310,8 @@ async fn enable_candidate_paper_parity_gate(
             }
             return Err((
                 StatusCode::CONFLICT,
-                "candidate paper/parity gate receipt is immutable; load a new candidate version".into(),
+                "candidate paper/parity gate receipt is immutable; load a new candidate version"
+                    .into(),
             ));
         }
         settings
@@ -313,7 +360,10 @@ fn manually_approved_candidate_identity(
         || !valid_approval
         || candidate.activation.is_some()
     {
-        return Err("candidate must be manually approved for the exact current hash and remain unactivated".into());
+        return Err(
+            "candidate must be manually approved for the exact current hash and remain unactivated"
+                .into(),
+        );
     }
     Ok(candidate.identity())
 }
@@ -327,9 +377,17 @@ async fn get_learning_control(
         None,
     )
     .await
-    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Learning control read failed: {error}")))?;
+    .map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Learning control read failed: {error}"),
+        )
+    })?;
     if !(200..300).contains(&response.status) {
-        return Err((StatusCode::BAD_GATEWAY, format!("Learning control read returned {}", response.status)));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!("Learning control read returned {}", response.status),
+        ));
     }
     Ok(Json(response.body))
 }
@@ -338,8 +396,14 @@ async fn set_learning_control(
     State(state): State<AutoTraderState>,
     Json(request): Json<LearningControlRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    if !matches!(request.promotion_approval_mode.as_str(), "manual" | "automatic") {
-        return Err((StatusCode::BAD_REQUEST, "promotion_approval_mode must be manual or automatic".into()));
+    if !matches!(
+        request.promotion_approval_mode.as_str(),
+        "manual" | "automatic"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "promotion_approval_mode must be manual or automatic".into(),
+        ));
     }
     let timestamp = state.now_ms();
     let before = {
@@ -366,9 +430,20 @@ async fn set_learning_control(
         })),
     )
     .await
-    .map_err(|error| (StatusCode::BAD_GATEWAY, format!("Learning control propagation failed; AutoTrader remains fail-closed: {error}")))?;
+    .map_err(|error| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Learning control propagation failed; AutoTrader remains fail-closed: {error}"),
+        )
+    })?;
     if !(200..300).contains(&response.status) {
-        return Err((StatusCode::BAD_GATEWAY, format!("Learning control propagation returned {}; AutoTrader remains fail-closed", response.status)));
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Learning control propagation returned {}; AutoTrader remains fail-closed",
+                response.status
+            ),
+        ));
     }
     let timestamp = timestamp.max(response.body["updated_at_ms"].as_u64().unwrap_or_default());
     {
@@ -397,7 +472,8 @@ async fn set_learning_control(
                 "observation_only": request.observation_only,
                 "promotion_approval_mode": request.promotion_approval_mode,
             })),
-        ).await;
+        )
+        .await;
         state.settings.lock().await.learning_enabled = false;
         return Err(error);
     }
@@ -833,10 +909,7 @@ mod configured_candidate_registry_tests {
                 version: 1,
                 predicate: strategy::ComponentPredicate::PriceAbove,
                 parameters: [
-                    (
-                        "lookback".into(),
-                        strategy::ComponentParameter::Integer(50),
-                    ),
+                    ("lookback".into(), strategy::ComponentParameter::Integer(50)),
                     (
                         "price_field".into(),
                         strategy::ComponentParameter::Text("close".into()),
@@ -855,6 +928,7 @@ mod configured_candidate_registry_tests {
                         .collect(),
                 }],
                 simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
+                signal_invalidation_condition: None,
             },
             risk: strategy::CandidateRiskSettings {
                 allocation_fraction: 0.1,
@@ -900,21 +974,34 @@ mod configured_candidate_registry_tests {
             candidate_configuration_registry_key(&identity),
             candidate.clone(),
         );
-        settings.approved_candidate_loaded_at_ms.insert(
-            candidate_configuration_registry_key(&identity),
-            101,
-        );
+        settings
+            .approved_candidate_loaded_at_ms
+            .insert(candidate_configuration_registry_key(&identity), 101);
         let serialized = serde_json::to_vec(&settings).unwrap();
         let restored: Settings = serde_json::from_slice(&serialized).unwrap();
         assert_eq!(
             resolve_loaded_candidate_configuration(&restored, &identity),
             Some(&candidate)
         );
-        assert!(resolve_approved_candidate_configuration(&restored, &identity).is_none(),
-            "a loaded candidate must not resolve for entry");
-        assert!(!restored.approved_candidate_configurations[&candidate_configuration_registry_key(&identity)].enabled);
-        assert!(restored.approved_candidate_configurations[&candidate_configuration_registry_key(&identity)].activation.is_none());
-        assert!(!restored.enabled, "candidate registry publication cannot enable trading");
+        assert!(
+            resolve_approved_candidate_configuration(&restored, &identity).is_none(),
+            "a loaded candidate must not resolve for entry"
+        );
+        assert!(
+            !restored.approved_candidate_configurations
+                [&candidate_configuration_registry_key(&identity)]
+                .enabled
+        );
+        assert!(
+            restored.approved_candidate_configurations
+                [&candidate_configuration_registry_key(&identity)]
+                .activation
+                .is_none()
+        );
+        assert!(
+            !restored.enabled,
+            "candidate registry publication cannot enable trading"
+        );
         let mut stale = identity;
         stale.content_hash = format!("sha256:{}", "f".repeat(64));
         assert!(resolve_approved_candidate_configuration(&restored, &stale).is_none());
@@ -925,13 +1012,17 @@ mod configured_candidate_registry_tests {
         let candidate = candidate();
         let identity = loaded_candidate_identity(&candidate).unwrap();
         let mut settings = Settings::default();
-        settings.approved_candidate_configurations.insert(
-            candidate_configuration_registry_key(&identity),
-            candidate,
-        );
+        settings
+            .approved_candidate_configurations
+            .insert(candidate_configuration_registry_key(&identity), candidate);
         let key = candidate_configuration_registry_key(&identity);
-        settings.approved_candidate_loaded_at_ms.insert(key.clone(), 101);
-        let candidate = settings.approved_candidate_configurations.get_mut(&key).unwrap();
+        settings
+            .approved_candidate_loaded_at_ms
+            .insert(key.clone(), 101);
+        let candidate = settings
+            .approved_candidate_configurations
+            .get_mut(&key)
+            .unwrap();
         candidate.enabled = false;
         candidate.promotion_state = strategy::PromotionState::RolledBack;
         candidate.rollback = Some(strategy::ConfigurationRollback {
@@ -940,9 +1031,15 @@ mod configured_candidate_registry_tests {
         });
         assert_eq!(candidate.identity(), identity);
         assert!(!candidate.enabled);
-        assert_eq!(candidate.promotion_state, strategy::PromotionState::RolledBack);
+        assert_eq!(
+            candidate.promotion_state,
+            strategy::PromotionState::RolledBack
+        );
         assert_eq!(candidate.rollback.as_ref().unwrap().rolled_back_at_ms, 102);
-        assert!(!settings.enabled, "rollback must not enable or disable global trading");
+        assert!(
+            !settings.enabled,
+            "rollback must not enable or disable global trading"
+        );
 
         let serialized = serde_json::to_vec(&settings).unwrap();
         let restored: Settings = serde_json::from_slice(&serialized).unwrap();
@@ -951,11 +1048,20 @@ mod configured_candidate_registry_tests {
             .get(&candidate_configuration_registry_key(&identity))
             .unwrap();
         assert_eq!(restored_candidate.identity(), identity);
-        assert_eq!(restored_candidate.promotion_state, strategy::PromotionState::RolledBack);
-        assert_eq!(restored_candidate.rollback.as_ref().unwrap().reason, "operator revoked candidate");
+        assert_eq!(
+            restored_candidate.promotion_state,
+            strategy::PromotionState::RolledBack
+        );
+        assert_eq!(
+            restored_candidate.rollback.as_ref().unwrap().reason,
+            "operator revoked candidate"
+        );
         assert!(resolve_approved_candidate_configuration(&restored, &identity).is_none());
         assert!(resolve_loaded_candidate_configuration(&restored, &identity).is_none());
-        assert_eq!(restored.approved_candidate_loaded_at_ms.get(&key), Some(&101));
+        assert_eq!(
+            restored.approved_candidate_loaded_at_ms.get(&key),
+            Some(&101)
+        );
         assert!(!restored.enabled);
     }
 
@@ -965,7 +1071,9 @@ mod configured_candidate_registry_tests {
         let identity = loaded_candidate_identity(&candidate).unwrap();
         let key = candidate_configuration_registry_key(&identity);
         let mut settings = Settings::default();
-        settings.approved_candidate_configurations.insert(key.clone(), candidate);
+        settings
+            .approved_candidate_configurations
+            .insert(key.clone(), candidate);
         assert!(!candidate_paper_parity_gate_enabled(&settings, &identity));
         settings.candidate_paper_parity_gates.insert(
             key,

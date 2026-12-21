@@ -797,6 +797,7 @@ mod tests {
                         .collect(),
                 }],
                 simultaneous_resolution: SimultaneousExitResolution::FirstInOrder,
+                signal_invalidation_condition: None,
             },
             risk: CandidateRiskSettings {
                 allocation_fraction: 0.01,
