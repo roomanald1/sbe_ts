@@ -1,5 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { AgGridReact } from 'ag-grid-react';
 import {
   ClientSideRowModelModule,
@@ -32,8 +31,6 @@ import {
   candidateFunnelRecords,
   filterCandidateFunnelRecords,
   groupCandidateFunnelRecords,
-  STRATEGY_REJECTION_AUDIT_LIMIT,
-  STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
   type DecisionFunnelViewState,
   type FunnelCycle,
   type CandidateFunnelRecord,
@@ -1222,656 +1219,163 @@ function PersistedAutoTraderFunnelContent({
   state,
   windowName,
   onRefresh,
-  strategyRejectionAudit,
-  strategyRejectionAuditExpanded = false,
-  strategyRejectionAuditVisibleLimit = STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
-  selectedStrategyRejectionAuditRecord = null,
-  strategyRejectionAuditTab = 'checks',
-  onToggleStrategyRejectionAudit,
-  onLoadMoreStrategyRejectionAudit,
-  onSelectStrategyRejectionAuditRecord,
-  onSetStrategyRejectionAuditTab,
-  onCloseStrategyRejectionAudit,
 }: {
   state: PersistedAutoTraderFunnelState;
   windowName: DecisionFunnelViewState['timeRange'];
   onRefresh: () => void;
-  strategyRejectionAudit?: StrategyRejectionAuditState;
-  strategyRejectionAuditExpanded?: boolean;
-  strategyRejectionAuditVisibleLimit?: number;
-  selectedStrategyRejectionAuditRecord?: StrategyRejectionAuditRecord | null;
-  strategyRejectionAuditTab?: StrategyRejectionAuditTab;
-  onToggleStrategyRejectionAudit?: () => void;
-  onLoadMoreStrategyRejectionAudit?: () => void;
-  onSelectStrategyRejectionAuditRecord?: (recordKey: string) => void;
-  onSetStrategyRejectionAuditTab?: (tab: StrategyRejectionAuditTab) => void;
-  onCloseStrategyRejectionAudit?: () => void;
 }) {
-  const [routineDetailsOpen, setRoutineDetailsOpen] = useState(false);
-  // Persisted audit currently has rolling windows, not completed-cycle history.
-  // Do not substitute the live status diagnostic or a rolling window here.
   const window =
     windowName === 'latest' || windowName === 'last_cycle'
       ? undefined
       : state.data?.windows.find((row) => row.window === windowName);
-  const routineWindow = state.data?.routineDiagnostics?.find(
-    (row) => row.window === windowName,
-  );
-  const audit = strategyRejectionAudit ?? {
-    status: 'unavailable' as const,
-    records: [],
-    fetchedAtMs: null,
-    capped: false,
-  };
-  const currentRangeAudit = windowName === 'last_cycle' ? null : audit;
-  const dialogRecords =
-    currentRangeAudit?.status === 'available' ||
-    currentRangeAudit?.status === 'stale'
-      ? currentRangeAudit.records
-      : [];
-  const dialogSelectionReady =
-    currentRangeAudit?.status === 'available' ||
-    currentRangeAudit?.status === 'stale';
-  const dialogAudit: StrategyRejectionAuditState = currentRangeAudit ?? {
-    status: 'unavailable',
-    records: [],
-    fetchedAtMs: null,
-    capped: false,
-  };
-  const metrics = window?.metrics;
-  const formatCount = (value: number | null | undefined) => {
-    return value === null || value === undefined
-      ? 'Unknown'
-      : value.toLocaleString();
-  };
-  const primaryMetrics = [
-    ['Unique opportunities', metrics?.uniqueOpportunities],
-    ['Evaluated decisions', metrics?.evaluatedDecisions],
-    ['Order attempts', metrics?.orderAttempts],
-    ['Accepted orders', metrics?.acceptedOrders],
-    ['Actual fills', metrics?.actualFills],
+  const populations = [
+    ['Unique opportunities', window?.metrics.uniqueOpportunities],
+    ['Evaluated decisions', window?.metrics.evaluatedDecisions],
+    ['Order attempts', window?.metrics.orderAttempts],
+    ['Accepted orders', window?.metrics.acceptedOrders],
+    ['Actual fills', window?.metrics.actualFills],
   ] as const;
-  const noDecisionsReported = metrics?.evaluatedDecisions === 0;
-  const detailLabels = [
-    ...primaryMetrics,
-    ['Partially filled orders', metrics?.partiallyFilledOrders],
-    ['Strategy rejections (separate population)', metrics?.strategyRejections],
-    ['Order rejections (separate population)', metrics?.orderRejections],
-  ] as const;
-  const completeness = window?.completeness;
-  const missingIdentityDetails = [
-    ['opportunity', completeness?.missingOpportunityIdentityCount],
-    ['decision', completeness?.missingDecisionIdentityCount],
-    ['order', completeness?.missingOrderIdentityCount],
-    ['fill', completeness?.missingFillIdentityCount],
-    ['rejection', completeness?.missingRejectionIdentityCount],
-  ].flatMap(([label, value]) =>
-    typeof value === 'number' && value > 0
-      ? [`${formatCount(value)} ${label} identities missing`]
-      : [],
-  );
-  const incompleteCoverageExplanation =
-    completeness?.status === 'partial'
-      ? [
-          'Counts are lower bounds for this reporting window.',
-          ...missingIdentityDetails,
-          completeness.sourceRecordLimitReached
-            ? 'The Read Service record limit was reached; older matching events may be omitted.'
-            : '',
-          completeness.queueLossCount === null
-            ? 'Queue-loss evidence is unavailable.'
-            : completeness.queueLossCount > 0
-              ? `${formatCount(completeness.queueLossCount)} audit events were dropped or coalesced.`
-              : '',
-          missingIdentityDetails.length === 0 &&
-          !completeness.sourceRecordLimitReached &&
-          completeness.queueLossCount === 0
-            ? 'The Read Service marked this window incomplete but did not provide a specific cause.'
-            : '',
-          'This describes reporting completeness, not AutoTrader’s current safety or operating state.',
-        ]
-          .filter(Boolean)
-          .join(' ')
-      : completeness?.status === 'unknown'
-        ? 'The source cannot confirm whether all records for this window are present; unknown counts are not zero.'
-        : 'Counts are complete for the reported source window.';
+  const formatCount = (value: number | null | undefined) =>
+    value === null || value === undefined ? 'Unknown' : value.toLocaleString();
+  const supportedWindow =
+    windowName === '1h' || windowName === '24h' || windowName === '7d';
   const strategyRejectionRate =
-    completeness?.status === 'complete' &&
-    typeof metrics?.evaluatedDecisions === 'number' &&
-    metrics.evaluatedDecisions > 0 &&
-    typeof metrics.strategyRejections === 'number'
-      ? (metrics.strategyRejections / metrics.evaluatedDecisions) * 100
+    window?.completeness.status === 'complete' &&
+    typeof window.metrics.evaluatedDecisions === 'number' &&
+    window.metrics.evaluatedDecisions > 0 &&
+    typeof window.metrics.strategyRejections === 'number'
+      ? (window.metrics.strategyRejections /
+          window.metrics.evaluatedDecisions) *
+        100
       : null;
-  return (
-    <>
-      <section
-        aria-label={`${windowName === 'last_cycle' ? 'Last Cycle' : windowName} AutoTrader funnel`}
-      >
-        {!window && (
-          <>
-            <div className="decision-funnel-window-heading">
-              <h3>
-                Decision overview{' '}
-                <span>
-                  · {windowName === 'last_cycle' ? 'Last Cycle' : windowName}
-                </span>
-              </h3>
-              <span
-                className="decision-funnel-coverage-badge is-unknown"
-                role="status"
-              >
-                {state.status === 'loading' && windowName !== 'last_cycle'
-                  ? 'Loading coverage'
-                  : 'Coverage unavailable'}
-              </span>
-            </div>
-            <p
-              role={
-                state.status === 'loading' && windowName !== 'last_cycle'
-                  ? 'status'
-                  : 'note'
-              }
-            >
-              {windowName === 'last_cycle'
-                ? 'No completed cycle with persisted start/end boundaries is available. Counts and cycle-scoped decisions are unknown, not zero.'
-                : state.status === 'loading'
-                  ? 'Loading AutoTrader funnel…'
-                  : `AutoTrader funnel unavailable${state.error ? ` · ${state.error}` : ''}. Counts are unknown, not zero.`}
-            </p>
-            <p className="decision-funnel-coverage-note" role="note">
-              {windowName === 'last_cycle'
-                ? 'Last Cycle counts are unavailable because persisted cycle evidence is not present.'
-                : `Counts are unavailable because persisted ${windowName} funnel evidence is not present.`}
-            </p>
-            <div
-              className="decision-funnel-count-grid"
-              aria-label={`${windowName === 'last_cycle' ? 'Last Cycle' : windowName} reported source populations`}
-            >
-              {[
-                'Unique opportunities',
-                'Evaluated decisions',
-                'Order attempts',
-                'Accepted orders',
-                'Actual fills',
-              ].map((label) => (
-                <div className="decision-funnel-count-card" key={label}>
-                  <span>{label}</span>
-                  <strong>Unknown</strong>
-                </div>
-              ))}
-            </div>
-            <section
-              className="decision-funnel-rejection-summary"
-              aria-label="Rejection overview"
-            >
-              <div>
-                <h4>Rejections</h4>
-                <p>
-                  Cycle rejection totals and rates are unavailable without
-                  persisted cycle boundaries.
-                </p>
-              </div>
-              <div className="decision-funnel-rejection-counts">
-                <div>
-                  <span>Strategy</span>
-                  <strong>Unknown</strong>
-                </div>
-                <div>
-                  <span>Order</span>
-                  <strong>Unknown</strong>
-                </div>
-              </div>
-            </section>
-            <section
-              className="decision-funnel-rejection-audit"
-              aria-label="Durable strategy rejection audit"
-            >
-              <div className="decision-funnel-rejection-heading">
-                <h3>Rejection reasons</h3>
-                <span>Last Cycle · source boundary unavailable</span>
-              </div>
-              <p role="status">
-                Cycle-specific rejection reasons are unavailable because
-                persisted audit events do not retain cycle boundaries.
-              </p>
-              <details className="decision-funnel-details decision-funnel-technical-details">
-                <summary>Audit coverage details</summary>
-                <p role="note">
-                  No rejection records are attributed to Last Cycle because no
-                  completed-cycle start and end timestamps are persisted.
-                </p>
-              </details>
-              <button type="button" disabled aria-disabled="true">
-                View decisions
-              </button>
-            </section>
-            <details className="decision-funnel-details">
-              <summary>
-                Coverage, identity definitions & execution detail
-              </summary>
-              <p>
-                Last Cycle requires an authoritative completed-cycle record. The
-                available persisted source provides rolling 1h, 24h and 7d
-                windows only.
-              </p>
-            </details>
-            <details className="decision-funnel-details">
-              <summary>Routine diagnostics (transient) · unavailable</summary>
-              <p role="note">
-                No cycle-scoped routine diagnostic window is available for the
-                selected completed cycle.
-              </p>
-            </details>
-          </>
-        )}
-        {window && (
-          <>
-            <div className="decision-funnel-window-heading">
-              <h3>
-                Decision overview <span>· {windowName}</span>
-              </h3>
-              <span
-                className={`decision-funnel-coverage-badge is-${window.completeness.status}`}
-                role="status"
-              >
-                {window.completeness.status === 'complete'
-                  ? 'Complete coverage'
-                  : window.completeness.status === 'partial'
-                    ? 'Reporting incomplete'
-                    : 'Reporting status unknown'}
-              </span>
-            </div>
-            {state.status === 'stale' && (
-              <p role="alert">
-                Showing retained AutoTrader counts from{' '}
-                {state.fetchedAtMs === null
-                  ? 'an unknown time'
-                  : new Date(state.fetchedAtMs).toLocaleString()}
-                ; the latest refresh failed, so the values may be stale.
-              </p>
-            )}
-            <p className="decision-funnel-coverage-note" role="note">
-              {incompleteCoverageExplanation}
-            </p>
-            <div
-              className="decision-funnel-count-grid"
-              aria-label={`${windowName} reported source populations`}
-            >
-              {primaryMetrics.map(([label, count]) => (
-                <div className="decision-funnel-count-card" key={label}>
-                  <span>{label}</span>
-                  <strong>{formatCount(count)}</strong>
-                </div>
-              ))}
-            </div>
-            {noDecisionsReported && (
-              <p className="decision-funnel-zero-warning" role="alert">
-                No evaluated decisions were recorded in this window. This is not
-                a healthy or successful funnel state.
-              </p>
-            )}
-            <section
-              className="decision-funnel-rejection-summary"
-              aria-label="Rejection overview"
-            >
-              <div>
-                <h4>Rejections</h4>
-                <p>
-                  Separate event populations. Strategy rejection share:{' '}
-                  {strategyRejectionRate === null
-                    ? 'unavailable until this window is complete'
-                    : `${strategyRejectionRate.toFixed(1)}% of evaluated strategy decisions`}
-                  . Order-stage rates are unavailable because stored order
-                  counts are not linked as one shared cohort.
-                </p>
-              </div>
-              <div className="decision-funnel-rejection-counts">
-                <div>
-                  <span>Strategy</span>
-                  <strong>{formatCount(metrics?.strategyRejections)}</strong>
-                </div>
-                <div>
-                  <span>Order</span>
-                  <strong>{formatCount(metrics?.orderRejections)}</strong>
-                </div>
-              </div>
-            </section>
-            <StrategyRejectionAuditPanel
-              timeRangeLabel={
-                windowName === 'last_cycle' ? 'Last Cycle' : windowName
-              }
-              audit={strategyRejectionAudit}
-              expanded={strategyRejectionAuditExpanded}
-              visibleLimit={strategyRejectionAuditVisibleLimit}
-              selectedRecord={selectedStrategyRejectionAuditRecord}
-              selectedTab={strategyRejectionAuditTab}
-              onToggle={onToggleStrategyRejectionAudit}
-              onLoadMore={onLoadMoreStrategyRejectionAudit}
-              onSelectRecord={onSelectStrategyRejectionAuditRecord}
-              onSelectTab={onSetStrategyRejectionAuditTab}
-              onClose={onCloseStrategyRejectionAudit}
-              renderDialog={false}
-            />
-            <details className="decision-funnel-details">
-              <summary>
-                Coverage, identity definitions & execution detail
-              </summary>
-              <p role="note">
-                The summary uses separate source populations. Only strategy
-                rejections share the evaluated-decision identity denominator;
-                order stages do not expose linked cohort identities for a rate.
-                The event read cap was{' '}
-                {window.completeness.sourceRecordLimitReached === undefined
-                  ? 'not reported'
-                  : window.completeness.sourceRecordLimitReached
-                    ? 'reached'
-                    : 'not reached'}
-                .
-              </p>
-              <CompactTable
-                label={`${windowName} AutoTrader causal funnel counts`}
-              >
-                <thead>
-                  <tr>
-                    <th scope="col">Population</th>
-                    <th scope="col">Observed count</th>
-                    <th scope="col">Identity / evidence unit</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {detailLabels.map(([label, count]) => (
-                    <tr key={label}>
-                      <th scope="row">{label}</th>
-                      <td>{formatCount(count)}</td>
-                      <td>
-                        {label === 'Unique opportunities'
-                          ? 'Unique versioned Strategy source opportunities'
-                          : label === 'Evaluated decisions'
-                            ? 'Unique AutoTrader decision identity'
-                            : label === 'Order attempts'
-                              ? 'Unique submitted order-attempt identity'
-                              : label === 'Accepted orders'
-                                ? 'Exchange-acknowledged orders'
-                                : label === 'Actual fills'
-                                  ? 'Unique exchange fill identity'
-                                  : label === 'Partially filled orders'
-                                    ? 'Distinct orders partially filled at observation time'
-                                    : label ===
-                                        'Strategy rejections (separate population)'
-                                      ? 'Unique strategy rejection audit event IDs'
-                                      : 'Orders rejected by an authoritative execution response'}
-                      </td>
-                    </tr>
-                  ))}
-                  <tr>
-                    <th scope="row">Missing opportunity identity</th>
-                    <td>
-                      {formatCount(
-                        window.completeness.missingOpportunityIdentityCount,
-                      )}
-                    </td>
-                    <td>
-                      Events that cannot be assigned to a canonical opportunity
-                    </td>
-                  </tr>
-                  {[
-                    [
-                      'Missing decision identity',
-                      window.completeness.missingDecisionIdentityCount,
-                    ],
-                    [
-                      'Missing order identity',
-                      window.completeness.missingOrderIdentityCount,
-                    ],
-                    [
-                      'Missing fill identity',
-                      window.completeness.missingFillIdentityCount,
-                    ],
-                    [
-                      'Missing rejection identity',
-                      window.completeness.missingRejectionIdentityCount,
-                    ],
-                  ].map(([label, count]) => (
-                    <tr key={label as string}>
-                      <th scope="row">{label}</th>
-                      <td>{formatCount(count as number | null | undefined)}</td>
-                      <td>
-                        Stored events without the canonical ID needed for this
-                        population
-                      </td>
-                    </tr>
-                  ))}
-                  <tr>
-                    <th scope="row">Audit queue loss</th>
-                    <td>{formatCount(window.completeness.queueLossCount)}</td>
-                    <td>
-                      Known dropped audit events in the observation window
-                    </td>
-                  </tr>
-                </tbody>
-              </CompactTable>
-              <p role="note">
-                Window (UTC): {new Date(window.windowStartMs).toISOString()} →{' '}
-                {new Date(window.windowEndMs).toISOString()} ·{' '}
-                {window.completeness.status}.
-              </p>
-            </details>
-            <details
-              className="decision-funnel-details"
-              onToggle={(event) =>
-                setRoutineDetailsOpen(event.currentTarget.open)
-              }
-            >
-              <summary>
-                Routine diagnostics (transient) ·{' '}
-                {routineWindow
-                  ? `${routineWindow.metrics.routineEvaluations.toLocaleString()} evaluations · ${routineWindow.completeness.status} · ${routineWindow.completeness.droppedAggregateCount.toLocaleString()} dropped`
-                  : 'unavailable'}
-              </summary>
-              {routineDetailsOpen && routineWindow ? (
-                <>
-                  <p className="decision-funnel-caveat" role="note">
-                    These are bounded, transient in-memory aggregates grouped by
-                    symbol, strategy, phase and minute. They are not durable
-                    Learning or trading-decision evidence. Coverage starts at{' '}
-                    {new Date(routineWindow.coverageStartMs).toLocaleString()};
-                    missing identities, aggregate-cap drops or process restart
-                    gaps make the counts partial.
-                  </p>
-                  <CompactTable
-                    label={`${windowName} routine AutoTrader diagnostics`}
-                  >
-                    <thead>
-                      <tr>
-                        <th scope="col">Aggregate</th>
-                        <th scope="col">Observed count</th>
-                        <th scope="col">Meaning</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <th scope="row">Routine evaluations</th>
-                        <td>
-                          {routineWindow.metrics.routineEvaluations.toLocaleString()}
-                          {routineWindow.completeness.status === 'partial'
-                            ? ' · partial coverage'
-                            : ''}
-                        </td>
-                        <td>
-                          Repeated no-signal diagnostic evaluations; not unique
-                          opportunities
-                        </td>
-                      </tr>
-                      <tr>
-                        <th scope="row">Unique opportunities</th>
-                        <td>
-                          {routineWindow.metrics.uniqueOpportunities === null
-                            ? 'Unknown'
-                            : `${routineWindow.metrics.uniqueOpportunities.toLocaleString()}${routineWindow.completeness.missingOpportunityIdentityCount + routineWindow.completeness.identityOverflowCount > 0 ? ' observed · incomplete identity' : ''}`}
-                        </td>
-                        <td>
-                          Distinct versioned source identities observed by the
-                          aggregate
-                        </td>
-                      </tr>
-                      <tr>
-                        <th scope="row">Repeated evaluations</th>
-                        <td>
-                          {routineWindow.metrics.repeatedEvaluations === null
-                            ? 'Unknown'
-                            : routineWindow.metrics.repeatedEvaluations.toLocaleString()}
-                        </td>
-                        <td>
-                          Evaluations beyond distinct opportunity identities;
-                          unknown if identity coverage is incomplete
-                        </td>
-                      </tr>
-                      <tr>
-                        <th scope="row">Durable rows suppressed at producer</th>
-                        <td>
-                          {routineWindow.metrics.durableRowsSuppressed.toLocaleString()}
-                        </td>
-                        <td>
-                          Routine events aggregated before queue or SQLite
-                          admission
-                        </td>
-                      </tr>
-                      <tr>
-                        <th scope="row">
-                          Missing identities / identity overflow / aggregate
-                          drops
-                        </th>
-                        <td>
-                          {routineWindow.completeness.missingOpportunityIdentityCount.toLocaleString()}{' '}
-                          /{' '}
-                          {routineWindow.completeness.identityOverflowCount.toLocaleString()}{' '}
-                          /{' '}
-                          {routineWindow.completeness.droppedAggregateCount.toLocaleString()}
-                        </td>
-                        <td>
-                          Missing or untracked identities cannot be
-                          deduplicated; cap drops are not counted as zero
-                        </td>
-                      </tr>
-                    </tbody>
-                  </CompactTable>
-                  {routineWindow.groups.length > 0 && (
-                    <CompactTable
-                      label={`${windowName} routine diagnostic groups`}
-                    >
-                      <thead>
-                        <tr>
-                          <th scope="col">Minute</th>
-                          <th scope="col">Symbol</th>
-                          <th scope="col">Strategy / phase</th>
-                          <th scope="col">Evaluations</th>
-                          <th scope="col">Unique opportunities</th>
-                          <th scope="col">Repeated evaluations</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {routineWindow.groups.map((group) => (
-                          <tr
-                            key={`${group.bucketStartMs}:${group.symbol}:${group.strategy}:${group.phase}`}
-                          >
-                            <td>
-                              {new Date(group.bucketStartMs).toLocaleString()}
-                            </td>
-                            <td>{group.symbol}</td>
-                            <td>
-                              {group.strategy} · {group.phase}
-                            </td>
-                            <td>{group.evaluationCount.toLocaleString()}</td>
-                            <td>
-                              {group.uniqueOpportunities.toLocaleString()}
-                            </td>
-                            <td>
-                              {group.repeatedEvaluations === null
-                                ? 'Unknown'
-                                : group.repeatedEvaluations.toLocaleString()}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </CompactTable>
-                  )}
-                </>
-              ) : routineDetailsOpen ? (
-                <p role="status">
-                  Routine no-signal aggregates are unavailable, not zero; no
-                  current-process aggregate snapshot was returned.
-                </p>
-              ) : null}
-            </details>
-          </>
-        )}
-        <button type="button" onClick={onRefresh}>
-          Refresh AutoTrader funnel
-        </button>
-      </section>
-      {strategyRejectionAuditExpanded && (
-        <StrategyRejectionAuditDialog
-          timeRangeLabel={
-            windowName === 'last_cycle' ? 'Last Cycle' : windowName
-          }
-          audit={dialogAudit}
-          records={dialogRecords}
-          visibleRecords={dialogRecords.slice(
-            0,
-            strategyRejectionAuditVisibleLimit,
-          )}
-          selectedRecord={
-            dialogSelectionReady ? selectedStrategyRejectionAuditRecord : null
-          }
-          selectedTab={strategyRejectionAuditTab}
-          unavailableMessage={
-            windowName === 'last_cycle'
-              ? 'Cycle-scoped decisions and rejection reasons are unavailable because persisted completed-cycle boundaries are not available.'
-              : dialogAudit.status === 'loading'
-                ? `Refreshing decision records for the selected ${windowName} window…`
-                : undefined
-          }
-          onSelectRecord={onSelectStrategyRejectionAuditRecord}
-          onSelectTab={onSetStrategyRejectionAuditTab}
-          onLoadMore={onLoadMoreStrategyRejectionAudit}
-          onBackToRecords={() =>
-            selectedStrategyRejectionAuditRecord &&
-            onSelectStrategyRejectionAuditRecord?.(
-              selectedStrategyRejectionAuditRecord.recordKey,
-            )
-          }
-          onClose={onCloseStrategyRejectionAudit ?? (() => {})}
-        />
-      )}
-    </>
-  );
-}
 
-export function drillCandidateHeatmapCell(
-  cell: {
-    symbol: string | null;
-    strategy: string | null;
-    sourceBacked: boolean;
-  },
-  actions: {
-    onSetSymbolFilter?: (symbol: string) => void;
-    onSetStrategyFilter?: (strategy: string) => void;
-    onSetTab?: (tab: DecisionFunnelViewState['tab']) => void;
-  },
-): boolean {
-  if (
-    !cell.sourceBacked ||
-    !cell.symbol ||
-    !cell.strategy ||
-    !actions.onSetSymbolFilter ||
-    !actions.onSetStrategyFilter ||
-    !actions.onSetTab
-  )
-    return false;
-  actions.onSetSymbolFilter(cell.symbol);
-  actions.onSetStrategyFilter(cell.strategy);
-  actions.onSetTab('funnel');
-  return true;
+  return (
+    <section
+      className="decision-overview"
+      aria-label={`${windowName} AutoTrader decision populations`}
+    >
+      <header className="decision-overview-heading">
+        <div>
+          <h2>Recorded decision populations</h2>
+          <p>
+            {windowName === 'last_cycle'
+              ? 'Last Cycle requires authoritative cycle boundaries.'
+              : `${windowName} · separate source populations; counts are not converted into a linear funnel.`}
+          </p>
+        </div>
+        <span
+          className={`decision-funnel-coverage-badge is-${state.status === 'stale' ? 'partial' : (window?.completeness.status ?? 'unknown')}`}
+          role="status"
+        >
+          {state.status === 'loading' && window
+            ? 'Refreshing summary'
+            : state.status === 'stale'
+              ? 'Stale summary'
+              : window?.completeness.status === 'complete'
+                ? 'Complete coverage'
+                : window?.completeness.status === 'partial'
+                  ? 'Reporting incomplete'
+                  : window?.completeness.status === 'unknown'
+                    ? 'Reporting status unknown'
+                    : state.status === 'loading'
+                      ? 'Loading summary'
+                      : 'Summary unavailable'}
+        </span>
+      </header>
+      {window ? (
+        <>
+          <div className="decision-overview-populations">
+            {populations.map(([label, value]) => (
+              <article key={label}>
+                <span>{label}</span>
+                <strong>{formatCount(value)}</strong>
+              </article>
+            ))}
+          </div>
+          {window.metrics.evaluatedDecisions === 0 && (
+            <p className="decision-overview-coverage" role="alert">
+              No evaluated decisions were recorded in this window. This is not a
+              healthy or successful funnel state.
+            </p>
+          )}
+          <p className="decision-overview-footnote">
+            Strategy rejection share:{' '}
+            {strategyRejectionRate === null
+              ? 'unavailable until reporting is complete'
+              : `${strategyRejectionRate.toFixed(1)}% of evaluated strategy decisions`}
+            . Order-stage conversion is unavailable because order identities are
+            not one verified cohort.
+          </p>
+          {window.completeness.status !== 'complete' && (
+            <p className="decision-overview-coverage" role="status">
+              {window.completeness.status === 'partial'
+                ? `Counts are lower bounds. ${window.completeness.sourceRecordLimitReached ? 'The source record cap was reached. ' : ''}${window.completeness.queueLossCount === null ? 'Queue-loss evidence is unknown.' : window.completeness.queueLossCount > 0 ? `${formatCount(window.completeness.queueLossCount)} queued audit events were lost or coalesced.` : 'Some source identities or records are missing.'}`
+                : 'Source completeness is unknown; unknown counts are not zero.'}
+            </p>
+          )}
+          {state.status === 'stale' && (
+            <p className="decision-overview-coverage" role="alert">
+              Showing the last retained summary; the latest Read Service refresh
+              failed.
+            </p>
+          )}
+          <details className="decision-overview-advanced">
+            <summary>Reporting and identity detail</summary>
+            <p>
+              Window (UTC): {new Date(window.windowStartMs).toISOString()} →{' '}
+              {new Date(window.windowEndMs).toISOString()}
+            </p>
+            <p>
+              Source record limit:{' '}
+              {window.completeness.sourceRecordLimitReached === undefined
+                ? 'not reported'
+                : window.completeness.sourceRecordLimitReached
+                  ? 'reached'
+                  : 'not reached'}{' '}
+              · queue loss: {formatCount(window.completeness.queueLossCount)} ·
+              missing opportunity IDs:{' '}
+              {formatCount(window.completeness.missingOpportunityIdentityCount)}{' '}
+              · missing decision IDs:{' '}
+              {formatCount(window.completeness.missingDecisionIdentityCount)}
+            </p>
+            <p>
+              Opportunities, decisions, orders and fills remain separate
+              identities. No cross-population conversion is inferred.
+            </p>
+          </details>
+        </>
+      ) : (
+        <div
+          className="decision-overview-empty"
+          role={
+            state.status === 'loading' && supportedWindow ? 'status' : 'note'
+          }
+        >
+          <strong>
+            {state.status === 'loading' && supportedWindow
+              ? 'Loading persisted AutoTrader summary…'
+              : windowName === 'last_cycle'
+                ? 'Cycle-scoped totals unavailable'
+                : supportedWindow
+                  ? 'Persisted summary unavailable'
+                  : 'Population totals unavailable for this interval'}
+          </strong>
+          <p>
+            {windowName === 'last_cycle'
+              ? 'The source does not provide authoritative cycle boundaries. No rolling duration is substituted.'
+              : supportedWindow
+                ? `${state.error ? `Read Service error: ${state.error}. ` : ''}Summary counts are unknown, not zero.`
+                : 'This summary endpoint provides only rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
+          </p>
+          {supportedWindow && state.status !== 'loading' && (
+            <button type="button" onClick={onRefresh}>
+              Retry summary
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
 
 function DecisionFunnelPanelContent({
@@ -1896,16 +1400,6 @@ function DecisionFunnelPanelContent({
   downstreamRuntime,
   selectedActivityOrderFilter = null,
   onSelectActivityOrderFilter,
-  strategyRejectionAudit,
-  strategyRejectionAuditExpanded = false,
-  strategyRejectionAuditVisibleLimit = STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
-  selectedStrategyRejectionAuditRecord = null,
-  strategyRejectionAuditTab = 'checks',
-  onToggleStrategyRejectionAudit,
-  onLoadMoreStrategyRejectionAudit,
-  onSelectStrategyRejectionAuditRecord,
-  onSetStrategyRejectionAuditTab,
-  onCloseStrategyRejectionAudit,
   scoutDecisionFunnel,
   onSetScoutFunnelDetailSource,
   onSetScoutFunnelPage,
@@ -2972,24 +2466,6 @@ function DecisionFunnelPanelContent({
                 state={persistedAutoTraderFunnel}
                 windowName={timeRange}
                 onRefresh={() => onRefreshPersistedAutoTraderFunnel?.()}
-                strategyRejectionAudit={strategyRejectionAudit}
-                strategyRejectionAuditExpanded={strategyRejectionAuditExpanded}
-                strategyRejectionAuditVisibleLimit={
-                  strategyRejectionAuditVisibleLimit
-                }
-                selectedStrategyRejectionAuditRecord={
-                  selectedStrategyRejectionAuditRecord
-                }
-                strategyRejectionAuditTab={strategyRejectionAuditTab}
-                onToggleStrategyRejectionAudit={onToggleStrategyRejectionAudit}
-                onLoadMoreStrategyRejectionAudit={
-                  onLoadMoreStrategyRejectionAudit
-                }
-                onSelectStrategyRejectionAuditRecord={
-                  onSelectStrategyRejectionAuditRecord
-                }
-                onSetStrategyRejectionAuditTab={onSetStrategyRejectionAuditTab}
-                onCloseStrategyRejectionAudit={onCloseStrategyRejectionAudit}
               />
             ) : (
               <>
@@ -3493,20 +2969,6 @@ function DecisionFunnelPanelContent({
                     </button>
                   </section>
                 </div>
-                {sourceMode === 'auto_trader' && (
-                  <StrategyRejectionAuditPanel
-                    audit={strategyRejectionAudit}
-                    expanded={strategyRejectionAuditExpanded}
-                    visibleLimit={strategyRejectionAuditVisibleLimit}
-                    selectedRecord={selectedStrategyRejectionAuditRecord}
-                    selectedTab={strategyRejectionAuditTab}
-                    onToggle={onToggleStrategyRejectionAudit}
-                    onLoadMore={onLoadMoreStrategyRejectionAudit}
-                    onSelectRecord={onSelectStrategyRejectionAuditRecord}
-                    onSelectTab={onSetStrategyRejectionAuditTab}
-                    onClose={onCloseStrategyRejectionAudit}
-                  />
-                )}
                 <details className="decision-funnel-details">
                   <summary>
                     Candidate decisions · {records.length.toLocaleString()}{' '}
@@ -3636,28 +3098,29 @@ function DecisionFunnelPanelContent({
         )}
 
         {tab === 'funnel' && sourceMode === 'auto_trader' && (
-          <>
-            <details className="decision-funnel-details decision-funnel-technical-details">
-              <summary>Audit queue diagnostics & provenance</summary>
-              <DecisionAuditLossWatermarkPanel
-                watermark={
-                  downstreamRuntime?.decisionAuditLossWatermark ?? null
-                }
-                timeRange={timeRange}
-                refreshError={autoTraderStatusRefreshError}
+          <details className="decision-funnel-details decision-funnel-technical-details">
+            <summary>
+              Advanced diagnostics · audit provenance · Learning · runtime
+            </summary>
+            <DecisionAuditLossWatermarkPanel
+              watermark={downstreamRuntime?.decisionAuditLossWatermark ?? null}
+              timeRange={timeRange}
+              refreshError={autoTraderStatusRefreshError}
+            />
+            <PersistedDecisionAuditLossWatermarkPanel
+              period={
+                timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h'
+              }
+              state={persistedDecisionAuditLossWatermark}
+            />
+            <LearningEvidenceGainPanel state={learningEvidenceGains} />
+            {downstreamRuntime && (
+              <DownstreamRuntimeSection
+                sourceMode={sourceMode}
+                runtime={downstreamRuntime}
               />
-              <PersistedDecisionAuditLossWatermarkPanel
-                period={
-                  timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h'
-                }
-                state={persistedDecisionAuditLossWatermark}
-              />
-            </details>
-            <details className="decision-funnel-details decision-funnel-technical-details">
-              <summary>Learning evidence gains</summary>
-              <LearningEvidenceGainPanel state={learningEvidenceGains} />
-            </details>
-          </>
+            )}
+          </details>
         )}
 
         {tab === 'heatmap' && sourceMode === 'auto_trader' && (
@@ -3751,9 +3214,9 @@ function DecisionFunnelPanelContent({
                               : 'This cell cannot drill into an exact candidate population.');
                         const selectCell = () =>
                           drillCandidateHeatmapCell(cell, {
-                            onSetSymbolFilter,
-                            onSetStrategyFilter,
-                            onSetTab,
+                            onSetSymbolFilter: onSetSymbolFilter!,
+                            onSetStrategyFilter: onSetStrategyFilter!,
+                            onSetTab: onSetTab!,
                           });
                         return (
                           <span
@@ -3817,15 +3280,6 @@ function DecisionFunnelPanelContent({
               </p>
             )}
           </div>
-        )}
-        {downstreamRuntime && sourceMode === 'auto_trader' && (
-          <details className="decision-funnel-details">
-            <summary>Downstream runtime snapshots · separate sources</summary>
-            <DownstreamRuntimeSection
-              sourceMode={sourceMode}
-              runtime={downstreamRuntime}
-            />
-          </details>
         )}
       </OperatorPanel>
       {sourceMode === 'auto_trader' && (
@@ -4188,610 +3642,6 @@ function DecisionFunnelPanelContent({
   );
 }
 
-function StrategyRejectionAuditPanel({
-  timeRangeLabel = 'Latest',
-  audit,
-  expanded,
-  visibleLimit,
-  selectedRecord,
-  selectedTab = 'checks',
-  onToggle,
-  onLoadMore,
-  onSelectRecord,
-  onSelectTab,
-  onClose = () => {},
-  renderDialog = true,
-}: {
-  timeRangeLabel?: string;
-  audit?: StrategyRejectionAuditState;
-  expanded: boolean;
-  visibleLimit: number;
-  selectedRecord: StrategyRejectionAuditRecord | null;
-  selectedTab?: StrategyRejectionAuditTab;
-  onToggle?: () => void;
-  onLoadMore?: () => void;
-  onSelectRecord?: (recordKey: string) => void;
-  onSelectTab?: (tab: StrategyRejectionAuditTab) => void;
-  onClose?: () => void;
-  renderDialog?: boolean;
-}) {
-  const records = audit?.records ?? [];
-  const cycleScopedUnavailable = timeRangeLabel === 'Last Cycle';
-  const visibleRecords = records.slice(0, visibleLimit);
-  const uniqueAuditIds = new Set(
-    records
-      .map((record) => record.decisionId)
-      .filter((decisionId): decisionId is string => decisionId !== null),
-  ).size;
-  const reasonGroups = new Map<string, StrategyRejectionAuditRecord[]>();
-  records.forEach((record) => {
-    const reason = record.reason?.trim();
-    if (!reason) return;
-    reasonGroups.set(reason, [...(reasonGroups.get(reason) ?? []), record]);
-  });
-  const commonReasons = [...reasonGroups.entries()]
-    .sort((left, right) => right[1].length - left[1].length)
-    .slice(0, 5);
-  const reasonsByStrategy = new Map<
-    string,
-    Map<string, StrategyRejectionAuditRecord[]>
-  >();
-  for (const record of records) {
-    if (!record.reason?.trim()) continue;
-    const strategy = record.strategy?.trim() || 'Strategy unavailable';
-    const strategyReasons = reasonsByStrategy.get(strategy) ?? new Map();
-    strategyReasons.set(record.reason, [
-      ...(strategyReasons.get(record.reason) ?? []),
-      record,
-    ]);
-    reasonsByStrategy.set(strategy, strategyReasons);
-  }
-  const orderedStrategyReasons = [...reasonsByStrategy.entries()].sort(
-    ([left], [right]) => left.localeCompare(right),
-  );
-  const latestTimestamp = (reasonRecords: StrategyRejectionAuditRecord[]) =>
-    reasonRecords.reduce<number | null>(
-      (latest, record) =>
-        record.timestampMs === null
-          ? latest
-          : Math.max(latest ?? record.timestampMs, record.timestampMs),
-      null,
-    );
-  return (
-    <>
-      <section
-        className="decision-funnel-rejection-audit"
-        aria-label="Durable strategy rejection audit"
-      >
-        <div className="decision-funnel-rejection-heading">
-          <h3>
-            Rejection reasons
-            {cycleScopedUnavailable
-              ? ' · unavailable for Last Cycle'
-              : audit?.capped
-                ? ' · capped sample'
-                : ''}
-          </h3>
-          <span>
-            {timeRangeLabel} window ·{' '}
-            {audit?.capped
-              ? 'first 1,000 returned records'
-              : `${records.length.toLocaleString()} ${records.length === 1 ? 'record' : 'records'} returned`}
-          </span>
-        </div>
-        {cycleScopedUnavailable ? (
-          <p role="status">
-            Cycle-scoped rejection reasons are unavailable because the Read
-            Service does not provide persisted completed-cycle boundaries or
-            cycle identity for these audit records.
-          </p>
-        ) : !audit || audit.status === 'unavailable' ? (
-          <p role="status">
-            Strategy rejection audit unavailable
-            {audit?.error ? ` · ${audit.error}` : ''}
-          </p>
-        ) : audit.status === 'loading' ? (
-          <p role="status">Loading durable rejection audit…</p>
-        ) : (
-          <>
-            <p className="decision-funnel-rejection-coverage" role="status">
-              {audit.status === 'stale' ? 'Stale snapshot · ' : ''}
-              {audit.records.length.toLocaleString()} matching records returned
-              {audit.capped ? ' · result capped' : ''}
-              {` · selected ${timeRangeLabel} window`}
-              {audit.error ? ` · refresh failed: ${audit.error}` : ''}
-            </p>
-            {commonReasons.length > 0 && (
-              <div
-                className="decision-funnel-reason-list"
-                aria-label={
-                  audit.capped
-                    ? 'Most common rejection reasons in the returned sample'
-                    : 'Most common rejection reasons'
-                }
-              >
-                {commonReasons.map(([reason, reasonRecords]) => (
-                  <button
-                    type="button"
-                    key={reason}
-                    onClick={() => onSelectRecord?.(reasonRecords[0].recordKey)}
-                    title="Open an individual rejection inspector"
-                  >
-                    <span>{reason}</span>
-                    <strong>{reasonRecords.length.toLocaleString()}</strong>
-                    <small>
-                      {latestTimestamp(reasonRecords) === null
-                        ? 'Timestamp unavailable'
-                        : `Latest ${new Date(latestTimestamp(reasonRecords)!).toISOString()} UTC`}{' '}
-                      · Inspect →
-                    </small>
-                  </button>
-                ))}
-              </div>
-            )}
-            {orderedStrategyReasons.length > 0 && (
-              <details className="decision-funnel-details decision-funnel-reasons-by-strategy">
-                <summary>
-                  All rejection reasons by strategy · returned records
-                </summary>
-                <p role="note">
-                  Each row shows the stored strategy and latest event timestamp
-                  in this {timeRangeLabel} result. The audit source has no
-                  persisted cycle identity, so per-cycle grouping is
-                  unavailable.
-                  {audit.capped
-                    ? ' Results are limited to 1,000 records; counts below are sample counts, not complete totals.'
-                    : ''}
-                </p>
-                <div className="decision-funnel-strategy-reason-groups">
-                  {orderedStrategyReasons.map(([strategy, strategyReasons]) => (
-                    <section key={strategy}>
-                      <h4>{strategy}</h4>
-                      <ul>
-                        {[...strategyReasons.entries()]
-                          .sort(
-                            (left, right) => right[1].length - left[1].length,
-                          )
-                          .map(([reason, reasonRecords]) => {
-                            const latest = latestTimestamp(reasonRecords);
-                            const inspectRecord = reasonRecords.reduce(
-                              (selected, record) =>
-                                selected.timestampMs === null ||
-                                (record.timestampMs !== null &&
-                                  record.timestampMs > selected.timestampMs)
-                                  ? record
-                                  : selected,
-                              reasonRecords[0]!,
-                            );
-                            return (
-                              <li key={`${strategy}:${reason}`}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onSelectRecord?.(inspectRecord.recordKey)
-                                  }
-                                >
-                                  <span>{reason}</span>
-                                  <strong>
-                                    {reasonRecords.length.toLocaleString()}{' '}
-                                    {audit.capped
-                                      ? 'sample records'
-                                      : 'records'}
-                                  </strong>
-                                  <small>
-                                    {latest === null
-                                      ? 'Event timestamp unavailable'
-                                      : `${new Date(latest).toISOString()} UTC`}
-                                  </small>
-                                  <small>Inspect decision →</small>
-                                </button>
-                              </li>
-                            );
-                          })}
-                      </ul>
-                    </section>
-                  ))}
-                </div>
-              </details>
-            )}
-            <details className="decision-funnel-details decision-funnel-technical-details">
-              <summary>Audit coverage details</summary>
-              <p role="note">
-                {uniqueAuditIds.toLocaleString()} distinct stored audit IDs ·
-                affected opportunities are not deduplicated · records are
-                filtered to the selected {timeRangeLabel} window
-                {audit.fetchedAtMs === null
-                  ? ''
-                  : ` · refreshed ${new Date(audit.fetchedAtMs).toLocaleTimeString()}`}
-                {audit.capped
-                  ? ` · response limit ${STRATEGY_REJECTION_AUDIT_LIMIT.toLocaleString()} reached; total may be higher`
-                  : ''}
-              </p>
-            </details>
-            {audit.records.length > 0 ? (
-              <button type="button" aria-expanded={expanded} onClick={onToggle}>
-                {expanded ? 'Hide' : 'View decisions'}{' '}
-                {audit.records.length.toLocaleString()} records
-              </button>
-            ) : (
-              <p>
-                No rejection records were returned by the selected{' '}
-                {timeRangeLabel} source.
-              </p>
-            )}
-          </>
-        )}
-      </section>
-      {renderDialog &&
-        expanded &&
-        audit &&
-        audit.status !== 'unavailable' &&
-        records.length > 0 && (
-          <StrategyRejectionAuditDialog
-            timeRangeLabel={timeRangeLabel}
-            audit={audit}
-            records={records}
-            visibleRecords={visibleRecords}
-            selectedRecord={selectedRecord}
-            selectedTab={selectedTab}
-            onSelectRecord={onSelectRecord}
-            onSelectTab={onSelectTab}
-            onLoadMore={onLoadMore}
-            onBackToRecords={() =>
-              selectedRecord && onSelectRecord?.(selectedRecord.recordKey)
-            }
-            onClose={onClose}
-          />
-        )}
-    </>
-  );
-}
-
-function StrategyRejectionAuditDialog({
-  timeRangeLabel,
-  audit,
-  records,
-  visibleRecords,
-  selectedRecord,
-  selectedTab,
-  onSelectRecord,
-  onSelectTab,
-  onLoadMore,
-  onBackToRecords,
-  onClose,
-  unavailableMessage,
-}: {
-  timeRangeLabel: string;
-  audit: StrategyRejectionAuditState;
-  records: StrategyRejectionAuditRecord[];
-  visibleRecords: StrategyRejectionAuditRecord[];
-  selectedRecord: StrategyRejectionAuditRecord | null;
-  selectedTab: StrategyRejectionAuditTab;
-  onSelectRecord?: (recordKey: string) => void;
-  onSelectTab?: (tab: StrategyRejectionAuditTab) => void;
-  onLoadMore?: () => void;
-  onBackToRecords: () => void;
-  onClose: () => void;
-  unavailableMessage?: string;
-}) {
-  const [filter, setFilter] = useState('');
-  const normalizedFilter = filter.trim().toLocaleLowerCase();
-  const matchingRecords = normalizedFilter
-    ? records.filter((record) =>
-        [record.symbol, record.strategy, record.reason, record.decisionId].some(
-          (value) => value?.toLocaleLowerCase().includes(normalizedFilter),
-        ),
-      )
-    : records;
-  const visibleMatchingRecords = matchingRecords.slice(
-    0,
-    visibleRecords.length,
-  );
-  const dialogRef = useRef<HTMLElement | null>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    const previouslyFocused = document.activeElement;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCloseRef.current();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      if (previouslyFocused instanceof HTMLElement) previouslyFocused.focus();
-    };
-  }, []);
-  useEffect(() => {
-    dialogRef.current?.focus();
-  }, [selectedRecord?.recordKey]);
-
-  const dialog = (
-    <div
-      className="trade-popup-backdrop"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <section
-        ref={dialogRef}
-        className="trade-popup auto-trader-strategy-rejection-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Durable strategy rejection audit details"
-        tabIndex={-1}
-      >
-        <header>
-          <div>
-            <span>
-              DECISION RECORDS · {timeRangeLabel.toUpperCase()} WINDOW
-            </span>
-            <h2>
-              {unavailableMessage
-                ? 'Cycle-scoped decision records unavailable'
-                : selectedRecord
-                  ? `${selectedRecord.symbol ?? 'Symbol unavailable'} · ${selectedRecord.strategy ?? 'Strategy unavailable'}`
-                  : `${records.length.toLocaleString()} returned audit records`}
-            </h2>
-          </div>
-          <button
-            type="button"
-            aria-label="Close rejection details"
-            onClick={onClose}
-          >
-            ×
-          </button>
-        </header>
-        <p className="decision-funnel-caveat">
-          {unavailableMessage
-            ? 'The selected cycle has no persisted boundary or audit identity mapping, so this view cannot report cycle-scoped record counts.'
-            : `${audit.status === 'stale' ? 'Stale snapshot · ' : ''}${uniqueAuditIdCount(records).toLocaleString()} distinct stored audit IDs · affected distinct opportunities unavailable (phase rows are not deduplicated) · filtered to selected ${timeRangeLabel} window${audit.capped ? ' · response limit reached; total may be higher' : ''}`}
-        </p>
-        {unavailableMessage ? (
-          <>
-            <label className="decision-funnel-audit-filter">
-              Filter decisions
-              <input
-                type="search"
-                aria-label="Filter decisions"
-                placeholder="Symbol, strategy, reason or ID"
-                value={filter}
-                onChange={(event) => setFilter(event.target.value)}
-              />
-            </label>
-            <p role="status">{unavailableMessage}</p>
-          </>
-        ) : selectedRecord ? (
-          <>
-            <p>
-              {selectedRecord.timestampMs === null
-                ? 'Timestamp unavailable'
-                : new Date(selectedRecord.timestampMs).toISOString()}
-              {' · '}
-              {selectedRecord.reason ?? 'Rejection reason unavailable'}
-            </p>
-            <p>
-              Exact stored audit ID:{' '}
-              <code>{selectedRecord.decisionId ?? 'Unavailable'}</code>
-            </p>
-            <OperatorTabBar
-              label="Decision rejection inspector views"
-              tabs={[
-                { id: 'checks', label: 'Checks' },
-                { id: 'timeline', label: 'Timeline' },
-                { id: 'market', label: 'Market' },
-                { id: 'evidence', label: 'Evidence' },
-              ]}
-              selectedId={selectedTab}
-              onSelect={(id) => onSelectTab?.(id as StrategyRejectionAuditTab)}
-            />
-            {selectedTab === 'checks' && (
-              <section aria-label="Recorded rejection checks">
-                <h3>Observed, required and checks</h3>
-                {selectedRecord.entryGate ? (
-                  <pre>{JSON.stringify(selectedRecord.entryGate, null, 2)}</pre>
-                ) : (
-                  <p role="status">
-                    Gate measurements unavailable in this record.
-                  </p>
-                )}
-              </section>
-            )}
-            {selectedTab === 'timeline' && (
-              <section aria-label="Recorded decision timeline">
-                <h3>Recorded timeline evidence</h3>
-                <ol>
-                  <li>
-                    {selectedRecord.timestampMs === null
-                      ? 'Timestamp unavailable'
-                      : new Date(selectedRecord.timestampMs).toISOString()}
-                    {' · '}
-                    Strategy rejection recorded
-                    {selectedRecord.reason ? ' · ' + selectedRecord.reason : ''}
-                  </li>
-                </ol>
-                <p role="status">
-                  This source records the rejection event only. Signal,
-                  intermediate gate, order, fill and position events are not
-                  included and are not inferred.
-                </p>
-              </section>
-            )}
-            {selectedTab === 'market' && (
-              <section aria-label="Decision market context">
-                {selectedRecord.symbol &&
-                selectedRecord.timestampMs !== null ? (
-                  <TradeCandleInspector
-                    sourceLabel="Decision rejection audit"
-                    timestampLabel="Stored audit timestamp"
-                    timeViewLabel="Audit-time"
-                    outcome={{
-                      rowId: selectedRecord.recordKey,
-                      decisionId: selectedRecord.decisionId,
-                      symbol: selectedRecord.symbol,
-                      decisionAt: selectedRecord.timestampMs,
-                    }}
-                  />
-                ) : (
-                  <p role="status">
-                    Market candles unavailable: the stored rejection has no
-                    symbol or timestamp anchor.
-                  </p>
-                )}
-              </section>
-            )}
-            {selectedTab === 'evidence' && (
-              <section aria-label="Decision evidence provenance">
-                <h3>Stored evidence and coverage</h3>
-                <dl>
-                  <dt>Source</dt>
-                  <dd>AutoTrader durable strategy-rejection audit</dd>
-                  <dt>Stored audit ID</dt>
-                  <dd>{selectedRecord.decisionId ?? 'Unavailable'}</dd>
-                  <dt>Symbol</dt>
-                  <dd>{selectedRecord.symbol ?? 'Unavailable'}</dd>
-                  <dt>Strategy</dt>
-                  <dd>{selectedRecord.strategy ?? 'Unavailable'}</dd>
-                  <dt>Event timestamp</dt>
-                  <dd>
-                    {selectedRecord.timestampMs === null
-                      ? 'Unavailable'
-                      : new Date(selectedRecord.timestampMs).toISOString()}
-                  </dd>
-                  <dt>Gate evidence</dt>
-                  <dd>
-                    {selectedRecord.entryGate
-                      ? 'Recorded'
-                      : 'Unavailable · no entry-gate payload on this record'}
-                  </dd>
-                  <dt>Retention</dt>
-                  <dd>
-                    Filtered to the selected {timeRangeLabel} window
-                    {audit.capped
-                      ? ' · response limit reached; additional matching records may be omitted'
-                      : ''}
-                  </dd>
-                </dl>
-                <p role="status">
-                  This record does not provide profile/configuration version,
-                  audit acknowledgement, linked order/fill/fee/position IDs or
-                  raw-evidence URL. Those fields are unavailable, not inferred.
-                </p>
-              </section>
-            )}
-            <button type="button" onClick={onBackToRecords}>
-              Back to rejection records
-            </button>
-          </>
-        ) : (
-          <>
-            <label className="decision-funnel-audit-filter">
-              Filter decisions
-              <input
-                type="search"
-                aria-label="Filter decisions"
-                placeholder="Symbol, strategy, reason or ID"
-                value={filter}
-                onChange={(event) => setFilter(event.target.value)}
-              />
-            </label>
-            <p>
-              Showing {visibleMatchingRecords.length.toLocaleString()} of{' '}
-              {matchingRecords.length.toLocaleString()} returned records.
-            </p>
-            <CompactTable
-              label={`Strategy rejection decision records for ${timeRangeLabel}`}
-            >
-              <thead>
-                <tr>
-                  <th scope="col">Timestamp (UTC)</th>
-                  <th scope="col">Symbol</th>
-                  <th scope="col">Strategy</th>
-                  <th scope="col">Reported rejection reason</th>
-                  <th scope="col">Audit record</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleMatchingRecords.map((record) => (
-                  <StrategyRejectionAuditRow
-                    key={record.recordKey}
-                    record={record}
-                    selected={false}
-                    onSelect={onSelectRecord}
-                  />
-                ))}
-              </tbody>
-            </CompactTable>
-            {matchingRecords.length === 0 && (
-              <p role="status">No decisions match this filter.</p>
-            )}
-            {visibleMatchingRecords.length < matchingRecords.length && (
-              <p>
-                <button type="button" onClick={onLoadMore}>
-                  Show next{' '}
-                  {Math.min(
-                    STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
-                    matchingRecords.length - visibleMatchingRecords.length,
-                  ).toLocaleString()}{' '}
-                  records
-                </button>
-              </p>
-            )}
-          </>
-        )}
-      </section>
-    </div>
-  );
-  return typeof document === 'undefined'
-    ? dialog
-    : createPortal(dialog, document.body);
-}
-
-function uniqueAuditIdCount(records: readonly StrategyRejectionAuditRecord[]) {
-  return new Set(
-    records
-      .map((record) => record.decisionId)
-      .filter((decisionId): decisionId is string => decisionId !== null),
-  ).size;
-}
-
-function StrategyRejectionAuditRow({
-  record,
-  selected,
-  onSelect,
-}: {
-  record: StrategyRejectionAuditRecord;
-  selected: boolean;
-  onSelect?: (recordKey: string) => void;
-}) {
-  return (
-    <tr>
-      <td>
-        {record.timestampMs === null
-          ? 'Unavailable'
-          : new Date(record.timestampMs).toISOString()}
-      </td>
-      <td>{record.symbol ?? 'Unavailable'}</td>
-      <td>{record.strategy ?? 'Unavailable'}</td>
-      <td>{record.reason ?? 'Unavailable'}</td>
-      <td>
-        <button
-          type="button"
-          aria-label={`Inspect audit record ${record.decisionId ?? 'unavailable'}`}
-          aria-pressed={selected}
-          onClick={() => onSelect?.(record.recordKey)}
-        >
-          {record.decisionId ? compactDecisionId(record.decisionId) : 'Inspect'}
-        </button>
-      </td>
-    </tr>
-  );
-}
-
-function compactDecisionId(value: string): string {
-  return value.length > 22 ? `${value.slice(0, 11)}…${value.slice(-8)}` : value;
-}
-
 function DownstreamRuntimeSection({
   sourceMode,
   runtime,
@@ -5146,6 +3996,25 @@ function equalDecisionFunnelValue(left: unknown, right: unknown): boolean {
   );
 }
 
+export function drillCandidateHeatmapCell(
+  cell: {
+    symbol: string | null;
+    strategy: string | null;
+    sourceBacked: boolean;
+  },
+  actions: {
+    onSetSymbolFilter: (symbol: string) => void;
+    onSetStrategyFilter: (strategy: string) => void;
+    onSetTab: (tab: DecisionFunnelViewState['tab']) => void;
+  },
+): boolean {
+  if (!cell.sourceBacked || !cell.symbol || !cell.strategy) return false;
+  actions.onSetSymbolFilter(cell.symbol);
+  actions.onSetStrategyFilter(cell.strategy);
+  actions.onSetTab('funnel');
+  return true;
+}
+
 export const DecisionFunnelPanel = memo(
   DecisionFunnelPanelContent,
   (previous, next) => {
@@ -5426,15 +4295,6 @@ export function AutoTraderDiagnostics() {
             state.persistedDecisionAuditLossWatermark
           }
           selectedActivityOrderFilter={state.selectedActivityOrderFilter}
-          strategyRejectionAudit={state.strategyRejectionAudit}
-          strategyRejectionAuditExpanded={state.strategyRejectionAuditExpanded}
-          strategyRejectionAuditVisibleLimit={
-            state.strategyRejectionAuditVisibleLimit
-          }
-          selectedStrategyRejectionAuditRecord={
-            state.selectedStrategyRejectionAuditRecord
-          }
-          strategyRejectionAuditTab={state.strategyRejectionAuditTab}
           scoutDecisionFunnel={state.scoutDecisionFunnel}
           decisionExplorer={state.decisionExplorer}
           onRefreshDecisionExplorer={(filters) =>

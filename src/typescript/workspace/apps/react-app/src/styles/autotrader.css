@@ -4866,6 +4866,71 @@
   color: var(--vscode-descriptionForeground);
 }
 
+/* V36 evidence-first summary: distinct populations, no decorative conversion. */
+.decision-overview {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid color-mix(in srgb, var(--blue) 34%, var(--line));
+  border-radius: 12px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--blue) 9%, var(--surface-raised)), var(--surface-raised) 55%);
+}
+.decision-overview-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.decision-overview-heading > div { display: grid; gap: 4px; }
+.decision-overview-heading h2 { margin: 0; font-size: 18px; line-height: 1.25; }
+.decision-overview-heading p { margin: 0; color: var(--vscode-descriptionForeground); }
+.decision-overview-populations {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.decision-overview-populations article {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--surface-raised) 88%, var(--blue));
+}
+.decision-overview-populations article:nth-child(1) { border-top: 3px solid var(--blue); }
+.decision-overview-populations article:nth-child(2) { border-top: 3px solid color-mix(in srgb, var(--blue) 75%, var(--green)); }
+.decision-overview-populations article:nth-child(3) { border-top: 3px solid color-mix(in srgb, var(--blue) 45%, var(--green)); }
+.decision-overview-populations article:nth-child(4) { border-top: 3px solid color-mix(in srgb, var(--green) 60%, var(--blue)); }
+.decision-overview-populations article:nth-child(5) { border-top: 3px solid var(--green); }
+.decision-overview-populations span { color: var(--vscode-descriptionForeground); font-size: 12px; }
+.decision-overview-populations strong { font-size: clamp(18px, 2vw, 25px); font-variant-numeric: tabular-nums; }
+.decision-overview-coverage { margin: 0; padding: 9px 11px; border-left: 3px solid var(--amber); background: var(--amber-wash); }
+.decision-overview-footnote { margin: 0; padding: 0 2px; color: var(--vscode-descriptionForeground); font-size: 12px; }
+.decision-overview-advanced { border-top: 1px solid var(--line); padding-top: 8px; }
+.decision-overview-advanced summary { cursor: pointer; color: var(--vscode-descriptionForeground); font-size: 12px; }
+.decision-overview-advanced p { margin: 8px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.decision-overview-empty {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border: 1px dashed var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--surface-raised) 90%, var(--blue));
+}
+.decision-overview-empty p { margin: 0; color: var(--vscode-descriptionForeground); }
+.decision-overview-empty button { justify-self: start; }
+@media (max-width: 900px) {
+  .decision-overview-populations { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .decision-overview { padding: 10px; }
+  .decision-overview-populations { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .decision-overview-populations article { padding: 9px; }
+}
+
 @media (max-width: 560px) {
   .decision-funnel-stage-bar {
     grid-template-columns: minmax(6rem, 1fr) minmax(3rem, 1fr) minmax(
