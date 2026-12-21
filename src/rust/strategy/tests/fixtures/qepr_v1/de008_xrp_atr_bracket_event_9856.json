@@ -1,0 +1,1950 @@
+{
+  "candidate_id": "DE008",
+  "symbol": "XRPUSDT",
+  "timeframe": "12h",
+  "source_provenance": {
+    "research_input": "/home/ronnie/qepr/market_data/XRPUSDT/candles_15m.csv",
+    "research_input_sha256": "cf7d45a674fb060ccb732c4241af5e87dabbeca937e79b6484af4cd36a4534a5",
+    "research_input_manifest": "/home/ronnie/qepr/market_data/XRPUSDT/manifest.json",
+    "dynamic_exit_script": "/home/ronnie/qepr/tools/dynamic_exit_research.py",
+    "dynamic_exit_script_sha256": "249b557337b2d50cfecfa6647d2f82cef19fd74d843a00783e791fcf8e0b809d",
+    "multitimeframe_script": "/home/ronnie/qepr/tools/multitimeframe_research.py",
+    "multitimeframe_script_sha256": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+    "frozen_candidate_descriptor": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv",
+    "dynamic_exit_manifest": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json",
+    "dynamic_exit_manifest_sha256": "b5966f40a1e0de6b5502e2c80f40fb24dface0dc88214d55eacd2e9d9bc52d52",
+    "unified_ledger": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv",
+    "unified_ledger_sha256": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6",
+    "unified_ledger_event": {
+      "family": "all",
+      "cost_bps": "20",
+      "candidate_id": "DE008",
+      "symbol": "XRPUSDT",
+      "tf_minutes": "720",
+      "side": "-1",
+      "hold_bars": "16",
+      "gate": "original",
+      "entry": "SMA50",
+      "decision_ms": "1645488000000",
+      "entry_ms": "1645488000000",
+      "exit_ms": "1645833600000",
+      "entry_open": "0.7018",
+      "exit_open": "0.7510357142857143",
+      "base_net_return": "-0.07445506533908643",
+      "exit_policy": "bracket",
+      "source": "dynamic-exit-v1",
+      "exit_timestamp_convention": "bar_end_conservative",
+      "id": "9856",
+      "notional": "981.5041040231201",
+      "pnl": "-75.04096040366913"
+    },
+    "aggregation": "multitimeframe_research.aggregate(raw, 48), complete aligned contiguous 15m bars only",
+    "fixture_window": {
+      "first_aggregated_row_index": 2135,
+      "last_aggregated_row_index": 2343,
+      "entry_signal_row_index": 2335,
+      "entry_open_row_index": 2336,
+      "exit_bar_row_index": 2343
+    }
+  },
+  "expected": {
+    "decision_ms": 1645488000000,
+    "entry_ms": 1645488000000,
+    "entry_open": "0.7018",
+    "exit_bar_close_ms": 1645833600000,
+    "exit_trigger_price": "0.7510357142857143",
+    "exit_reason": "atr_stop",
+    "atr_period": 14,
+    "stop_multiplier": 1,
+    "hold_bars_cap": 16,
+    "entry_sma50_short": true,
+    "entry_transition_from_not_short": true,
+    "first_stop_offset_bars": 8,
+    "atr_target_multiple": 2,
+    "source_stop_first_when_ambiguous": true,
+    "source_gap_stop_fills_at_open": true
+  },
+  "source_aggregated_bars": [
+    {
+      "aggregated_row_index": 2135,
+      "open_time_ms": 1636804800000,
+      "open": "1.1789",
+      "high": "1.2039",
+      "low": "1.167",
+      "close": "1.1892",
+      "volume": "126344942.0"
+    },
+    {
+      "aggregated_row_index": 2136,
+      "open_time_ms": 1636848000000,
+      "open": "1.1894",
+      "high": "1.1995",
+      "low": "1.1721",
+      "close": "1.1923",
+      "volume": "82936329.0"
+    },
+    {
+      "aggregated_row_index": 2137,
+      "open_time_ms": 1636891200000,
+      "open": "1.1923",
+      "high": "1.1955",
+      "low": "1.1675",
+      "close": "1.1879",
+      "volume": "109086978.0"
+    },
+    {
+      "aggregated_row_index": 2138,
+      "open_time_ms": 1636934400000,
+      "open": "1.1879",
+      "high": "1.2198",
+      "low": "1.1879",
+      "close": "1.2062",
+      "volume": "144185684.0"
+    },
+    {
+      "aggregated_row_index": 2139,
+      "open_time_ms": 1636977600000,
+      "open": "1.2062",
+      "high": "1.21",
+      "low": "1.1651",
+      "close": "1.172",
+      "volume": "122607716.0"
+    },
+    {
+      "aggregated_row_index": 2140,
+      "open_time_ms": 1637020800000,
+      "open": "1.172",
+      "high": "1.1721",
+      "low": "1.0418",
+      "close": "1.0907",
+      "volume": "410583974.0"
+    },
+    {
+      "aggregated_row_index": 2141,
+      "open_time_ms": 1637064000000,
+      "open": "1.0907",
+      "high": "1.1165",
+      "low": "1.0645",
+      "close": "1.0877",
+      "volume": "188960200.0"
+    },
+    {
+      "aggregated_row_index": 2142,
+      "open_time_ms": 1637107200000,
+      "open": "1.0877",
+      "high": "1.1097",
+      "low": "1.0588",
+      "close": "1.1065",
+      "volume": "254358265.0"
+    },
+    {
+      "aggregated_row_index": 2143,
+      "open_time_ms": 1637150400000,
+      "open": "1.1065",
+      "high": "1.113",
+      "low": "1.0749",
+      "close": "1.0953",
+      "volume": "129128967.0"
+    },
+    {
+      "aggregated_row_index": 2144,
+      "open_time_ms": 1637193600000,
+      "open": "1.0953",
+      "high": "1.17",
+      "low": "1.077",
+      "close": "1.0844",
+      "volume": "387298692.0"
+    },
+    {
+      "aggregated_row_index": 2145,
+      "open_time_ms": 1637236800000,
+      "open": "1.0845",
+      "high": "1.0951",
+      "low": "1.015",
+      "close": "1.0406",
+      "volume": "311365959.0"
+    },
+    {
+      "aggregated_row_index": 2146,
+      "open_time_ms": 1637280000000,
+      "open": "1.0406",
+      "high": "1.0654",
+      "low": "1.0174",
+      "close": "1.0531",
+      "volume": "186618999.0"
+    },
+    {
+      "aggregated_row_index": 2147,
+      "open_time_ms": 1637323200000,
+      "open": "1.0532",
+      "high": "1.103",
+      "low": "1.0493",
+      "close": "1.0892",
+      "volume": "162468575.0"
+    },
+    {
+      "aggregated_row_index": 2148,
+      "open_time_ms": 1637366400000,
+      "open": "1.0892",
+      "high": "1.0996",
+      "low": "1.0762",
+      "close": "1.0966",
+      "volume": "110695278.0"
+    },
+    {
+      "aggregated_row_index": 2149,
+      "open_time_ms": 1637409600000,
+      "open": "1.0965",
+      "high": "1.1015",
+      "low": "1.0594",
+      "close": "1.0965",
+      "volume": "141084638.0"
+    },
+    {
+      "aggregated_row_index": 2150,
+      "open_time_ms": 1637452800000,
+      "open": "1.0965",
+      "high": "1.0974",
+      "low": "1.065",
+      "close": "1.0716",
+      "volume": "109790732.0"
+    },
+    {
+      "aggregated_row_index": 2151,
+      "open_time_ms": 1637496000000,
+      "open": "1.0715",
+      "high": "1.0856",
+      "low": "1.0544",
+      "close": "1.0569",
+      "volume": "118273399.0"
+    },
+    {
+      "aggregated_row_index": 2152,
+      "open_time_ms": 1637539200000,
+      "open": "1.0571",
+      "high": "1.0592",
+      "low": "1.0251",
+      "close": "1.0473",
+      "volume": "146678180.0"
+    },
+    {
+      "aggregated_row_index": 2153,
+      "open_time_ms": 1637582400000,
+      "open": "1.0474",
+      "high": "1.071",
+      "low": "1.0271",
+      "close": "1.0354",
+      "volume": "160462248.0"
+    },
+    {
+      "aggregated_row_index": 2154,
+      "open_time_ms": 1637625600000,
+      "open": "1.0354",
+      "high": "1.0619",
+      "low": "1.0192",
+      "close": "1.0351",
+      "volume": "194852192.0"
+    },
+    {
+      "aggregated_row_index": 2155,
+      "open_time_ms": 1637668800000,
+      "open": "1.0352",
+      "high": "1.0715",
+      "low": "1.032",
+      "close": "1.0661",
+      "volume": "146555405.0"
+    },
+    {
+      "aggregated_row_index": 2156,
+      "open_time_ms": 1637712000000,
+      "open": "1.0662",
+      "high": "1.0735",
+      "low": "1.0304",
+      "close": "1.0355",
+      "volume": "164000614.0"
+    },
+    {
+      "aggregated_row_index": 2157,
+      "open_time_ms": 1637755200000,
+      "open": "1.0355",
+      "high": "1.0384",
+      "low": "1.0068",
+      "close": "1.0326",
+      "volume": "180750066.0"
+    },
+    {
+      "aggregated_row_index": 2158,
+      "open_time_ms": 1637798400000,
+      "open": "1.0325",
+      "high": "1.0519",
+      "low": "1.0215",
+      "close": "1.0381",
+      "volume": "165234338.0"
+    },
+    {
+      "aggregated_row_index": 2159,
+      "open_time_ms": 1637841600000,
+      "open": "1.0381",
+      "high": "1.0647",
+      "low": "1.037",
+      "close": "1.0438",
+      "volume": "146977188.0"
+    },
+    {
+      "aggregated_row_index": 2160,
+      "open_time_ms": 1637884800000,
+      "open": "1.0439",
+      "high": "1.0467",
+      "low": "0.9108",
+      "close": "0.934",
+      "volume": "467058400.0"
+    },
+    {
+      "aggregated_row_index": 2161,
+      "open_time_ms": 1637928000000,
+      "open": "0.9341",
+      "high": "0.9618",
+      "low": "0.9271",
+      "close": "0.9394",
+      "volume": "192924217.0"
+    },
+    {
+      "aggregated_row_index": 2162,
+      "open_time_ms": 1637971200000,
+      "open": "0.9392",
+      "high": "0.9656",
+      "low": "0.9355",
+      "close": "0.9506",
+      "volume": "131424289.0"
+    },
+    {
+      "aggregated_row_index": 2163,
+      "open_time_ms": 1638014400000,
+      "open": "0.9507",
+      "high": "0.9612",
+      "low": "0.9336",
+      "close": "0.9452",
+      "volume": "93422024.0"
+    },
+    {
+      "aggregated_row_index": 2164,
+      "open_time_ms": 1638057600000,
+      "open": "0.9453",
+      "high": "0.9465",
+      "low": "0.8825",
+      "close": "0.9356",
+      "volume": "165335995.0"
+    },
+    {
+      "aggregated_row_index": 2165,
+      "open_time_ms": 1638100800000,
+      "open": "0.9356",
+      "high": "0.9692",
+      "low": "0.8868",
+      "close": "0.9687",
+      "volume": "171000734.0"
+    },
+    {
+      "aggregated_row_index": 2166,
+      "open_time_ms": 1638144000000,
+      "open": "0.9687",
+      "high": "0.9955",
+      "low": "0.9631",
+      "close": "0.9702",
+      "volume": "156520154.0"
+    },
+    {
+      "aggregated_row_index": 2167,
+      "open_time_ms": 1638187200000,
+      "open": "0.9701",
+      "high": "1.0019",
+      "low": "0.9687",
+      "close": "0.9898",
+      "volume": "146873251.0"
+    },
+    {
+      "aggregated_row_index": 2168,
+      "open_time_ms": 1638230400000,
+      "open": "0.9899",
+      "high": "1.015",
+      "low": "0.97",
+      "close": "0.9991",
+      "volume": "174785649.0"
+    },
+    {
+      "aggregated_row_index": 2169,
+      "open_time_ms": 1638273600000,
+      "open": "0.9991",
+      "high": "1.0304",
+      "low": "0.9839",
+      "close": "0.9983",
+      "volume": "165231760.0"
+    },
+    {
+      "aggregated_row_index": 2170,
+      "open_time_ms": 1638316800000,
+      "open": "0.9984",
+      "high": "1.0173",
+      "low": "0.993",
+      "close": "1.0026",
+      "volume": "113125384.0"
+    },
+    {
+      "aggregated_row_index": 2171,
+      "open_time_ms": 1638360000000,
+      "open": "1.0026",
+      "high": "1.0173",
+      "low": "0.9799",
+      "close": "0.9899",
+      "volume": "137166224.0"
+    },
+    {
+      "aggregated_row_index": 2172,
+      "open_time_ms": 1638403200000,
+      "open": "0.9898",
+      "high": "0.9901",
+      "low": "0.9545",
+      "close": "0.9702",
+      "volume": "115211398.0"
+    },
+    {
+      "aggregated_row_index": 2173,
+      "open_time_ms": 1638446400000,
+      "open": "0.9702",
+      "high": "0.9842",
+      "low": "0.9636",
+      "close": "0.9716",
+      "volume": "97960852.0"
+    },
+    {
+      "aggregated_row_index": 2174,
+      "open_time_ms": 1638489600000,
+      "open": "0.9715",
+      "high": "0.9825",
+      "low": "0.9586",
+      "close": "0.9764",
+      "volume": "96377871.0"
+    },
+    {
+      "aggregated_row_index": 2175,
+      "open_time_ms": 1638532800000,
+      "open": "0.9764",
+      "high": "0.9838",
+      "low": "0.89",
+      "close": "0.9211",
+      "volume": "200794322.0"
+    },
+    {
+      "aggregated_row_index": 2176,
+      "open_time_ms": 1638576000000,
+      "open": "0.9211",
+      "high": "0.9245",
+      "low": "0.6",
+      "close": "0.7626",
+      "volume": "1073351438.04"
+    },
+    {
+      "aggregated_row_index": 2177,
+      "open_time_ms": 1638619200000,
+      "open": "0.7626",
+      "high": "0.8576",
+      "low": "0.7626",
+      "close": "0.8449",
+      "volume": "284614459.0"
+    },
+    {
+      "aggregated_row_index": 2178,
+      "open_time_ms": 1638662400000,
+      "open": "0.8452",
+      "high": "0.862",
+      "low": "0.8134",
+      "close": "0.8213",
+      "volume": "181536249.0"
+    },
+    {
+      "aggregated_row_index": 2179,
+      "open_time_ms": 1638705600000,
+      "open": "0.8213",
+      "high": "0.8348",
+      "low": "0.769",
+      "close": "0.8045",
+      "volume": "337231111.0"
+    },
+    {
+      "aggregated_row_index": 2180,
+      "open_time_ms": 1638748800000,
+      "open": "0.8045",
+      "high": "0.807",
+      "low": "0.7485",
+      "close": "0.7759",
+      "volume": "290769676.0"
+    },
+    {
+      "aggregated_row_index": 2181,
+      "open_time_ms": 1638792000000,
+      "open": "0.7759",
+      "high": "0.8303",
+      "low": "0.7651",
+      "close": "0.8255",
+      "volume": "217874579.0"
+    },
+    {
+      "aggregated_row_index": 2182,
+      "open_time_ms": 1638835200000,
+      "open": "0.8256",
+      "high": "0.8467",
+      "low": "0.8215",
+      "close": "0.8401",
+      "volume": "141335600.0"
+    },
+    {
+      "aggregated_row_index": 2183,
+      "open_time_ms": 1638878400000,
+      "open": "0.84",
+      "high": "0.8437",
+      "low": "0.8042",
+      "close": "0.8154",
+      "volume": "178168945.0"
+    },
+    {
+      "aggregated_row_index": 2184,
+      "open_time_ms": 1638921600000,
+      "open": "0.8154",
+      "high": "0.8499",
+      "low": "0.8026",
+      "close": "0.8128",
+      "volume": "183544367.0"
+    },
+    {
+      "aggregated_row_index": 2185,
+      "open_time_ms": 1638964800000,
+      "open": "0.8129",
+      "high": "0.8844",
+      "low": "0.8043",
+      "close": "0.8622",
+      "volume": "231460213.0"
+    },
+    {
+      "aggregated_row_index": 2186,
+      "open_time_ms": 1639008000000,
+      "open": "0.8623",
+      "high": "0.9361",
+      "low": "0.8319",
+      "close": "0.9044",
+      "volume": "337099175.0"
+    },
+    {
+      "aggregated_row_index": 2187,
+      "open_time_ms": 1639051200000,
+      "open": "0.9043",
+      "high": "0.9273",
+      "low": "0.8433",
+      "close": "0.8583",
+      "volume": "347631130.0"
+    },
+    {
+      "aggregated_row_index": 2188,
+      "open_time_ms": 1639094400000,
+      "open": "0.8583",
+      "high": "0.8829",
+      "low": "0.8255",
+      "close": "0.8485",
+      "volume": "276540301.0"
+    },
+    {
+      "aggregated_row_index": 2189,
+      "open_time_ms": 1639137600000,
+      "open": "0.8485",
+      "high": "0.8678",
+      "low": "0.7914",
+      "close": "0.7992",
+      "volume": "219972278.0"
+    },
+    {
+      "aggregated_row_index": 2190,
+      "open_time_ms": 1639180800000,
+      "open": "0.7992",
+      "high": "0.8437",
+      "low": "0.7844",
+      "close": "0.8304",
+      "volume": "176175257.0"
+    },
+    {
+      "aggregated_row_index": 2191,
+      "open_time_ms": 1639224000000,
+      "open": "0.8304",
+      "high": "0.8445",
+      "low": "0.8208",
+      "close": "0.8392",
+      "volume": "108770157.0"
+    },
+    {
+      "aggregated_row_index": 2192,
+      "open_time_ms": 1639267200000,
+      "open": "0.8391",
+      "high": "0.8421",
+      "low": "0.8088",
+      "close": "0.8239",
+      "volume": "124620950.0"
+    },
+    {
+      "aggregated_row_index": 2193,
+      "open_time_ms": 1639310400000,
+      "open": "0.8239",
+      "high": "0.8572",
+      "low": "0.8204",
+      "close": "0.8393",
+      "volume": "99829953.0"
+    },
+    {
+      "aggregated_row_index": 2194,
+      "open_time_ms": 1639353600000,
+      "open": "0.8394",
+      "high": "0.8444",
+      "low": "0.8163",
+      "close": "0.8283",
+      "volume": "120586423.0"
+    },
+    {
+      "aggregated_row_index": 2195,
+      "open_time_ms": 1639396800000,
+      "open": "0.8284",
+      "high": "0.832",
+      "low": "0.7601",
+      "close": "0.7818",
+      "volume": "257860507.0"
+    },
+    {
+      "aggregated_row_index": 2196,
+      "open_time_ms": 1639440000000,
+      "open": "0.782",
+      "high": "0.8142",
+      "low": "0.7717",
+      "close": "0.8081",
+      "volume": "181703884.0"
+    },
+    {
+      "aggregated_row_index": 2197,
+      "open_time_ms": 1639483200000,
+      "open": "0.8082",
+      "high": "0.8214",
+      "low": "0.788",
+      "close": "0.8103",
+      "volume": "170989588.0"
+    },
+    {
+      "aggregated_row_index": 2198,
+      "open_time_ms": 1639526400000,
+      "open": "0.8102",
+      "high": "0.8177",
+      "low": "0.8013",
+      "close": "0.8055",
+      "volume": "132381688.0"
+    },
+    {
+      "aggregated_row_index": 2199,
+      "open_time_ms": 1639569600000,
+      "open": "0.8055",
+      "high": "0.84",
+      "low": "0.777",
+      "close": "0.8262",
+      "volume": "221734492.0"
+    },
+    {
+      "aggregated_row_index": 2200,
+      "open_time_ms": 1639612800000,
+      "open": "0.8262",
+      "high": "0.8364",
+      "low": "0.8187",
+      "close": "0.8309",
+      "volume": "103753487.0"
+    },
+    {
+      "aggregated_row_index": 2201,
+      "open_time_ms": 1639656000000,
+      "open": "0.8308",
+      "high": "0.8325",
+      "low": "0.8028",
+      "close": "0.8051",
+      "volume": "102379689.0"
+    },
+    {
+      "aggregated_row_index": 2202,
+      "open_time_ms": 1639699200000,
+      "open": "0.8053",
+      "high": "0.8322",
+      "low": "0.8014",
+      "close": "0.8051",
+      "volume": "108201202.0"
+    },
+    {
+      "aggregated_row_index": 2203,
+      "open_time_ms": 1639742400000,
+      "open": "0.8051",
+      "high": "0.8111",
+      "low": "0.7754",
+      "close": "0.7966",
+      "volume": "151906941.0"
+    },
+    {
+      "aggregated_row_index": 2204,
+      "open_time_ms": 1639785600000,
+      "open": "0.7967",
+      "high": "0.8347",
+      "low": "0.791",
+      "close": "0.8285",
+      "volume": "99180683.0"
+    },
+    {
+      "aggregated_row_index": 2205,
+      "open_time_ms": 1639828800000,
+      "open": "0.8286",
+      "high": "0.8318",
+      "low": "0.8149",
+      "close": "0.8262",
+      "volume": "71490679.0"
+    },
+    {
+      "aggregated_row_index": 2206,
+      "open_time_ms": 1639872000000,
+      "open": "0.8263",
+      "high": "0.84",
+      "low": "0.819",
+      "close": "0.8272",
+      "volume": "73000053.0"
+    },
+    {
+      "aggregated_row_index": 2207,
+      "open_time_ms": 1639915200000,
+      "open": "0.8272",
+      "high": "0.8485",
+      "low": "0.8233",
+      "close": "0.835",
+      "volume": "90876217.0"
+    },
+    {
+      "aggregated_row_index": 2208,
+      "open_time_ms": 1639958400000,
+      "open": "0.835",
+      "high": "0.915",
+      "low": "0.8241",
+      "close": "0.8551",
+      "volume": "335244455.0"
+    },
+    {
+      "aggregated_row_index": 2209,
+      "open_time_ms": 1640001600000,
+      "open": "0.8552",
+      "high": "0.889",
+      "low": "0.8263",
+      "close": "0.8798",
+      "volume": "220191369.0"
+    },
+    {
+      "aggregated_row_index": 2210,
+      "open_time_ms": 1640044800000,
+      "open": "0.8799",
+      "high": "0.9139",
+      "low": "0.8527",
+      "close": "0.8946",
+      "volume": "248721772.0"
+    },
+    {
+      "aggregated_row_index": 2211,
+      "open_time_ms": 1640088000000,
+      "open": "0.8946",
+      "high": "0.961",
+      "low": "0.8849",
+      "close": "0.9467",
+      "volume": "222596241.0"
+    },
+    {
+      "aggregated_row_index": 2212,
+      "open_time_ms": 1640131200000,
+      "open": "0.9466",
+      "high": "0.9738",
+      "low": "0.9314",
+      "close": "0.9535",
+      "volume": "213884562.0"
+    },
+    {
+      "aggregated_row_index": 2213,
+      "open_time_ms": 1640174400000,
+      "open": "0.9535",
+      "high": "0.9674",
+      "low": "0.923",
+      "close": "0.9537",
+      "volume": "187522489.0"
+    },
+    {
+      "aggregated_row_index": 2214,
+      "open_time_ms": 1640217600000,
+      "open": "0.9538",
+      "high": "1.0162",
+      "low": "0.9372",
+      "close": "0.963",
+      "volume": "278238327.0"
+    },
+    {
+      "aggregated_row_index": 2215,
+      "open_time_ms": 1640260800000,
+      "open": "0.9631",
+      "high": "1.0167",
+      "low": "0.963",
+      "close": "0.9941",
+      "volume": "201197903.0"
+    },
+    {
+      "aggregated_row_index": 2216,
+      "open_time_ms": 1640304000000,
+      "open": "0.9941",
+      "high": "0.9966",
+      "low": "0.9536",
+      "close": "0.9766",
+      "volume": "194734065.0"
+    },
+    {
+      "aggregated_row_index": 2217,
+      "open_time_ms": 1640347200000,
+      "open": "0.9766",
+      "high": "0.9779",
+      "low": "0.8964",
+      "close": "0.9115",
+      "volume": "372366917.0"
+    },
+    {
+      "aggregated_row_index": 2218,
+      "open_time_ms": 1640390400000,
+      "open": "0.9114",
+      "high": "0.9315",
+      "low": "0.8981",
+      "close": "0.9195",
+      "volume": "158839580.0"
+    },
+    {
+      "aggregated_row_index": 2219,
+      "open_time_ms": 1640433600000,
+      "open": "0.9195",
+      "high": "0.935",
+      "low": "0.9083",
+      "close": "0.9252",
+      "volume": "91235365.0"
+    },
+    {
+      "aggregated_row_index": 2220,
+      "open_time_ms": 1640476800000,
+      "open": "0.9252",
+      "high": "0.9334",
+      "low": "0.9052",
+      "close": "0.9136",
+      "volume": "81674321.0"
+    },
+    {
+      "aggregated_row_index": 2221,
+      "open_time_ms": 1640520000000,
+      "open": "0.9136",
+      "high": "0.9247",
+      "low": "0.911",
+      "close": "0.92",
+      "volume": "81764180.0"
+    },
+    {
+      "aggregated_row_index": 2222,
+      "open_time_ms": 1640563200000,
+      "open": "0.92",
+      "high": "0.9283",
+      "low": "0.9141",
+      "close": "0.9216",
+      "volume": "90804212.0"
+    },
+    {
+      "aggregated_row_index": 2223,
+      "open_time_ms": 1640606400000,
+      "open": "0.9217",
+      "high": "0.956",
+      "low": "0.9179",
+      "close": "0.9269",
+      "volume": "145458383.0"
+    },
+    {
+      "aggregated_row_index": 2224,
+      "open_time_ms": 1640649600000,
+      "open": "0.9269",
+      "high": "0.9269",
+      "low": "0.8663",
+      "close": "0.891",
+      "volume": "180164397.0"
+    },
+    {
+      "aggregated_row_index": 2225,
+      "open_time_ms": 1640692800000,
+      "open": "0.891",
+      "high": "0.8956",
+      "low": "0.8456",
+      "close": "0.8515",
+      "volume": "141101684.0"
+    },
+    {
+      "aggregated_row_index": 2226,
+      "open_time_ms": 1640736000000,
+      "open": "0.8516",
+      "high": "0.8645",
+      "low": "0.8357",
+      "close": "0.8494",
+      "volume": "130363103.0"
+    },
+    {
+      "aggregated_row_index": 2227,
+      "open_time_ms": 1640779200000,
+      "open": "0.8494",
+      "high": "0.85",
+      "low": "0.81",
+      "close": "0.8171",
+      "volume": "176157777.0"
+    },
+    {
+      "aggregated_row_index": 2228,
+      "open_time_ms": 1640822400000,
+      "open": "0.8172",
+      "high": "0.8417",
+      "low": "0.802",
+      "close": "0.8408",
+      "volume": "127524896.0"
+    },
+    {
+      "aggregated_row_index": 2229,
+      "open_time_ms": 1640865600000,
+      "open": "0.8409",
+      "high": "0.86",
+      "low": "0.8309",
+      "close": "0.8386",
+      "volume": "135146763.0"
+    },
+    {
+      "aggregated_row_index": 2230,
+      "open_time_ms": 1640908800000,
+      "open": "0.8385",
+      "high": "0.8545",
+      "low": "0.8276",
+      "close": "0.8453",
+      "volume": "121816349.0"
+    },
+    {
+      "aggregated_row_index": 2231,
+      "open_time_ms": 1640952000000,
+      "open": "0.8454",
+      "high": "0.847",
+      "low": "0.8025",
+      "close": "0.8297",
+      "volume": "118013585.0"
+    },
+    {
+      "aggregated_row_index": 2232,
+      "open_time_ms": 1640995200000,
+      "open": "0.8298",
+      "high": "0.8528",
+      "low": "0.8297",
+      "close": "0.8388",
+      "volume": "76752904.0"
+    },
+    {
+      "aggregated_row_index": 2233,
+      "open_time_ms": 1641038400000,
+      "open": "0.8387",
+      "high": "0.8557",
+      "low": "0.8386",
+      "close": "0.8507",
+      "volume": "60223826.0"
+    },
+    {
+      "aggregated_row_index": 2234,
+      "open_time_ms": 1641081600000,
+      "open": "0.8508",
+      "high": "0.8511",
+      "low": "0.8372",
+      "close": "0.8453",
+      "volume": "48979879.0"
+    },
+    {
+      "aggregated_row_index": 2235,
+      "open_time_ms": 1641124800000,
+      "open": "0.8452",
+      "high": "0.8667",
+      "low": "0.8418",
+      "close": "0.8586",
+      "volume": "80708153.0"
+    },
+    {
+      "aggregated_row_index": 2236,
+      "open_time_ms": 1641168000000,
+      "open": "0.8586",
+      "high": "0.8587",
+      "low": "0.8335",
+      "close": "0.8448",
+      "volume": "78612273.0"
+    },
+    {
+      "aggregated_row_index": 2237,
+      "open_time_ms": 1641211200000,
+      "open": "0.8448",
+      "high": "0.8462",
+      "low": "0.8213",
+      "close": "0.8324",
+      "volume": "100006344.0"
+    },
+    {
+      "aggregated_row_index": 2238,
+      "open_time_ms": 1641254400000,
+      "open": "0.8324",
+      "high": "0.8373",
+      "low": "0.7794",
+      "close": "0.8358",
+      "volume": "99038536.0"
+    },
+    {
+      "aggregated_row_index": 2239,
+      "open_time_ms": 1641297600000,
+      "open": "0.8359",
+      "high": "0.8456",
+      "low": "0.815",
+      "close": "0.8228",
+      "volume": "115377208.0"
+    },
+    {
+      "aggregated_row_index": 2240,
+      "open_time_ms": 1641340800000,
+      "open": "0.8227",
+      "high": "0.8372",
+      "low": "0.8211",
+      "close": "0.8257",
+      "volume": "78729267.0"
+    },
+    {
+      "aggregated_row_index": 2241,
+      "open_time_ms": 1641384000000,
+      "open": "0.8256",
+      "high": "0.8308",
+      "low": "0.7092",
+      "close": "0.7726",
+      "volume": "291883243.0"
+    },
+    {
+      "aggregated_row_index": 2242,
+      "open_time_ms": 1641427200000,
+      "open": "0.7725",
+      "high": "0.7788",
+      "low": "0.7377",
+      "close": "0.7489",
+      "volume": "180726019.0"
+    },
+    {
+      "aggregated_row_index": 2243,
+      "open_time_ms": 1641470400000,
+      "open": "0.7488",
+      "high": "0.7909",
+      "low": "0.7421",
+      "close": "0.7791",
+      "volume": "126476258.0"
+    },
+    {
+      "aggregated_row_index": 2244,
+      "open_time_ms": 1641513600000,
+      "open": "0.779",
+      "high": "0.7808",
+      "low": "0.7287",
+      "close": "0.7576",
+      "volume": "192114076.0"
+    },
+    {
+      "aggregated_row_index": 2245,
+      "open_time_ms": 1641556800000,
+      "open": "0.7577",
+      "high": "0.7784",
+      "low": "0.7339",
+      "close": "0.7634",
+      "volume": "180812686.0"
+    },
+    {
+      "aggregated_row_index": 2246,
+      "open_time_ms": 1641600000000,
+      "open": "0.7634",
+      "high": "0.7768",
+      "low": "0.7613",
+      "close": "0.7645",
+      "volume": "79672028.0"
+    },
+    {
+      "aggregated_row_index": 2247,
+      "open_time_ms": 1641643200000,
+      "open": "0.7646",
+      "high": "0.7687",
+      "low": "0.7222",
+      "close": "0.7452",
+      "volume": "173356543.0"
+    },
+    {
+      "aggregated_row_index": 2248,
+      "open_time_ms": 1641686400000,
+      "open": "0.7452",
+      "high": "0.7583",
+      "low": "0.7403",
+      "close": "0.7504",
+      "volume": "75030520.0"
+    },
+    {
+      "aggregated_row_index": 2249,
+      "open_time_ms": 1641729600000,
+      "open": "0.7505",
+      "high": "0.7667",
+      "low": "0.7381",
+      "close": "0.753",
+      "volume": "76490879.0"
+    },
+    {
+      "aggregated_row_index": 2250,
+      "open_time_ms": 1641772800000,
+      "open": "0.753",
+      "high": "0.7589",
+      "low": "0.7397",
+      "close": "0.7417",
+      "volume": "72999555.0"
+    },
+    {
+      "aggregated_row_index": 2251,
+      "open_time_ms": 1641816000000,
+      "open": "0.7418",
+      "high": "0.7445",
+      "low": "0.6967",
+      "close": "0.7399",
+      "volume": "240080599.0"
+    },
+    {
+      "aggregated_row_index": 2252,
+      "open_time_ms": 1641859200000,
+      "open": "0.7399",
+      "high": "0.7568",
+      "low": "0.7306",
+      "close": "0.7399",
+      "volume": "123819790.0"
+    },
+    {
+      "aggregated_row_index": 2253,
+      "open_time_ms": 1641902400000,
+      "open": "0.7397",
+      "high": "0.7768",
+      "low": "0.7308",
+      "close": "0.7703",
+      "volume": "130245285.0"
+    },
+    {
+      "aggregated_row_index": 2254,
+      "open_time_ms": 1641945600000,
+      "open": "0.7702",
+      "high": "0.78",
+      "low": "0.757",
+      "close": "0.7713",
+      "volume": "128883006.0"
+    },
+    {
+      "aggregated_row_index": 2255,
+      "open_time_ms": 1641988800000,
+      "open": "0.7711",
+      "high": "0.816",
+      "low": "0.7706",
+      "close": "0.7987",
+      "volume": "166818904.0"
+    },
+    {
+      "aggregated_row_index": 2256,
+      "open_time_ms": 1642032000000,
+      "open": "0.7986",
+      "high": "0.8024",
+      "low": "0.7834",
+      "close": "0.7837",
+      "volume": "99997306.0"
+    },
+    {
+      "aggregated_row_index": 2257,
+      "open_time_ms": 1642075200000,
+      "open": "0.7837",
+      "high": "0.7985",
+      "low": "0.7604",
+      "close": "0.768",
+      "volume": "127836528.0"
+    },
+    {
+      "aggregated_row_index": 2258,
+      "open_time_ms": 1642118400000,
+      "open": "0.7677",
+      "high": "0.8",
+      "low": "0.7537",
+      "close": "0.757",
+      "volume": "127998535.0"
+    },
+    {
+      "aggregated_row_index": 2259,
+      "open_time_ms": 1642161600000,
+      "open": "0.757",
+      "high": "0.79",
+      "low": "0.7513",
+      "close": "0.7732",
+      "volume": "93105677.0"
+    },
+    {
+      "aggregated_row_index": 2260,
+      "open_time_ms": 1642204800000,
+      "open": "0.7733",
+      "high": "0.7805",
+      "low": "0.7691",
+      "close": "0.7767",
+      "volume": "63466843.0"
+    },
+    {
+      "aggregated_row_index": 2261,
+      "open_time_ms": 1642248000000,
+      "open": "0.7767",
+      "high": "0.79",
+      "low": "0.768",
+      "close": "0.7791",
+      "volume": "74976176.0"
+    },
+    {
+      "aggregated_row_index": 2262,
+      "open_time_ms": 1642291200000,
+      "open": "0.7791",
+      "high": "0.7843",
+      "low": "0.7725",
+      "close": "0.7764",
+      "volume": "55413638.0"
+    },
+    {
+      "aggregated_row_index": 2263,
+      "open_time_ms": 1642334400000,
+      "open": "0.7765",
+      "high": "0.7884",
+      "low": "0.768",
+      "close": "0.7784",
+      "volume": "69654443.0"
+    },
+    {
+      "aggregated_row_index": 2264,
+      "open_time_ms": 1642377600000,
+      "open": "0.7785",
+      "high": "0.7805",
+      "low": "0.7554",
+      "close": "0.7656",
+      "volume": "89565159.0"
+    },
+    {
+      "aggregated_row_index": 2265,
+      "open_time_ms": 1642420800000,
+      "open": "0.7656",
+      "high": "0.7661",
+      "low": "0.7498",
+      "close": "0.7617",
+      "volume": "92087866.0"
+    },
+    {
+      "aggregated_row_index": 2266,
+      "open_time_ms": 1642464000000,
+      "open": "0.7616",
+      "high": "0.7686",
+      "low": "0.7352",
+      "close": "0.7471",
+      "volume": "98989801.0"
+    },
+    {
+      "aggregated_row_index": 2267,
+      "open_time_ms": 1642507200000,
+      "open": "0.7471",
+      "high": "0.7596",
+      "low": "0.7373",
+      "close": "0.7509",
+      "volume": "89377298.0"
+    },
+    {
+      "aggregated_row_index": 2268,
+      "open_time_ms": 1642550400000,
+      "open": "0.751",
+      "high": "0.7533",
+      "low": "0.7231",
+      "close": "0.738",
+      "volume": "117728694.0"
+    },
+    {
+      "aggregated_row_index": 2269,
+      "open_time_ms": 1642593600000,
+      "open": "0.7379",
+      "high": "0.7463",
+      "low": "0.7341",
+      "close": "0.7381",
+      "volume": "72826448.0"
+    },
+    {
+      "aggregated_row_index": 2270,
+      "open_time_ms": 1642636800000,
+      "open": "0.7381",
+      "high": "0.7487",
+      "low": "0.7378",
+      "close": "0.7426",
+      "volume": "69842652.0"
+    },
+    {
+      "aggregated_row_index": 2271,
+      "open_time_ms": 1642680000000,
+      "open": "0.7426",
+      "high": "0.7622",
+      "low": "0.7161",
+      "close": "0.7199",
+      "volume": "136088398.0"
+    },
+    {
+      "aggregated_row_index": 2272,
+      "open_time_ms": 1642723200000,
+      "open": "0.7199",
+      "high": "0.7285",
+      "low": "0.6823",
+      "close": "0.6874",
+      "volume": "223498324.0"
+    },
+    {
+      "aggregated_row_index": 2273,
+      "open_time_ms": 1642766400000,
+      "open": "0.6873",
+      "high": "0.6882",
+      "low": "0.6112",
+      "close": "0.6368",
+      "volume": "389446517.0"
+    },
+    {
+      "aggregated_row_index": 2274,
+      "open_time_ms": 1642809600000,
+      "open": "0.6368",
+      "high": "0.6542",
+      "low": "0.5489",
+      "close": "0.5874",
+      "volume": "491898506.12"
+    },
+    {
+      "aggregated_row_index": 2275,
+      "open_time_ms": 1642852800000,
+      "open": "0.5874",
+      "high": "0.63",
+      "low": "0.5625",
+      "close": "0.5966",
+      "volume": "278049401.0"
+    },
+    {
+      "aggregated_row_index": 2276,
+      "open_time_ms": 1642896000000,
+      "open": "0.5966",
+      "high": "0.6275",
+      "low": "0.59",
+      "close": "0.6161",
+      "volume": "176049769.0"
+    },
+    {
+      "aggregated_row_index": 2277,
+      "open_time_ms": 1642939200000,
+      "open": "0.6161",
+      "high": "0.6352",
+      "low": "0.5901",
+      "close": "0.6283",
+      "volume": "155184438.0"
+    },
+    {
+      "aggregated_row_index": 2278,
+      "open_time_ms": 1642982400000,
+      "open": "0.6284",
+      "high": "0.6286",
+      "low": "0.559",
+      "close": "0.568",
+      "volume": "229732337.0"
+    },
+    {
+      "aggregated_row_index": 2279,
+      "open_time_ms": 1643025600000,
+      "open": "0.5679",
+      "high": "0.6229",
+      "low": "0.5524",
+      "close": "0.6118",
+      "volume": "283611134.0"
+    },
+    {
+      "aggregated_row_index": 2280,
+      "open_time_ms": 1643068800000,
+      "open": "0.6118",
+      "high": "0.6121",
+      "low": "0.5872",
+      "close": "0.6002",
+      "volume": "146301122.0"
+    },
+    {
+      "aggregated_row_index": 2281,
+      "open_time_ms": 1643112000000,
+      "open": "0.6003",
+      "high": "0.6243",
+      "low": "0.5914",
+      "close": "0.618",
+      "volume": "173317307.0"
+    },
+    {
+      "aggregated_row_index": 2282,
+      "open_time_ms": 1643155200000,
+      "open": "0.6178",
+      "high": "0.6376",
+      "low": "0.6083",
+      "close": "0.6336",
+      "volume": "156026759.0"
+    },
+    {
+      "aggregated_row_index": 2283,
+      "open_time_ms": 1643198400000,
+      "open": "0.6336",
+      "high": "0.6586",
+      "low": "0.6047",
+      "close": "0.6193",
+      "volume": "310837951.0"
+    },
+    {
+      "aggregated_row_index": 2284,
+      "open_time_ms": 1643241600000,
+      "open": "0.6193",
+      "high": "0.6247",
+      "low": "0.5893",
+      "close": "0.6093",
+      "volume": "146309016.0"
+    },
+    {
+      "aggregated_row_index": 2285,
+      "open_time_ms": 1643284800000,
+      "open": "0.6094",
+      "high": "0.62",
+      "low": "0.5894",
+      "close": "0.6088",
+      "volume": "146234890.0"
+    },
+    {
+      "aggregated_row_index": 2286,
+      "open_time_ms": 1643328000000,
+      "open": "0.6089",
+      "high": "0.614",
+      "low": "0.5921",
+      "close": "0.5953",
+      "volume": "115621610.0"
+    },
+    {
+      "aggregated_row_index": 2287,
+      "open_time_ms": 1643371200000,
+      "open": "0.5952",
+      "high": "0.6139",
+      "low": "0.5916",
+      "close": "0.6111",
+      "volume": "105388043.0"
+    },
+    {
+      "aggregated_row_index": 2288,
+      "open_time_ms": 1643414400000,
+      "open": "0.6112",
+      "high": "0.6198",
+      "low": "0.6089",
+      "close": "0.6159",
+      "volume": "63505100.0"
+    },
+    {
+      "aggregated_row_index": 2289,
+      "open_time_ms": 1643457600000,
+      "open": "0.6158",
+      "high": "0.6255",
+      "low": "0.6083",
+      "close": "0.6174",
+      "volume": "91066994.0"
+    },
+    {
+      "aggregated_row_index": 2290,
+      "open_time_ms": 1643500800000,
+      "open": "0.6175",
+      "high": "0.6232",
+      "low": "0.6104",
+      "close": "0.6197",
+      "volume": "58497239.0"
+    },
+    {
+      "aggregated_row_index": 2291,
+      "open_time_ms": 1643544000000,
+      "open": "0.6198",
+      "high": "0.6207",
+      "low": "0.5973",
+      "close": "0.6013",
+      "volume": "87993842.0"
+    },
+    {
+      "aggregated_row_index": 2292,
+      "open_time_ms": 1643587200000,
+      "open": "0.6012",
+      "high": "0.6021",
+      "low": "0.5803",
+      "close": "0.5903",
+      "volume": "96906918.0"
+    },
+    {
+      "aggregated_row_index": 2293,
+      "open_time_ms": 1643630400000,
+      "open": "0.5904",
+      "high": "0.6242",
+      "low": "0.5836",
+      "close": "0.6174",
+      "volume": "116842391.0"
+    },
+    {
+      "aggregated_row_index": 2294,
+      "open_time_ms": 1643673600000,
+      "open": "0.6174",
+      "high": "0.63",
+      "low": "0.6107",
+      "close": "0.6216",
+      "volume": "92113416.0"
+    },
+    {
+      "aggregated_row_index": 2295,
+      "open_time_ms": 1643716800000,
+      "open": "0.6216",
+      "high": "0.6308",
+      "low": "0.6156",
+      "close": "0.6284",
+      "volume": "82187204.0"
+    },
+    {
+      "aggregated_row_index": 2296,
+      "open_time_ms": 1643760000000,
+      "open": "0.6284",
+      "high": "0.6314",
+      "low": "0.6213",
+      "close": "0.6261",
+      "volume": "58993637.0"
+    },
+    {
+      "aggregated_row_index": 2297,
+      "open_time_ms": 1643803200000,
+      "open": "0.626",
+      "high": "0.631",
+      "low": "0.5955",
+      "close": "0.6006",
+      "volume": "127615125.0"
+    },
+    {
+      "aggregated_row_index": 2298,
+      "open_time_ms": 1643846400000,
+      "open": "0.6006",
+      "high": "0.6067",
+      "low": "0.5886",
+      "close": "0.598",
+      "volume": "90360149.0"
+    },
+    {
+      "aggregated_row_index": 2299,
+      "open_time_ms": 1643889600000,
+      "open": "0.598",
+      "high": "0.6116",
+      "low": "0.5906",
+      "close": "0.6102",
+      "volume": "77769526.0"
+    },
+    {
+      "aggregated_row_index": 2300,
+      "open_time_ms": 1643932800000,
+      "open": "0.6101",
+      "high": "0.6214",
+      "low": "0.6044",
+      "close": "0.6138",
+      "volume": "93709424.0"
+    },
+    {
+      "aggregated_row_index": 2301,
+      "open_time_ms": 1643976000000,
+      "open": "0.6139",
+      "high": "0.6589",
+      "low": "0.6056",
+      "close": "0.6555",
+      "volume": "170217750.0"
+    },
+    {
+      "aggregated_row_index": 2302,
+      "open_time_ms": 1644019200000,
+      "open": "0.6557",
+      "high": "0.6869",
+      "low": "0.65",
+      "close": "0.6709",
+      "volume": "203237871.0"
+    },
+    {
+      "aggregated_row_index": 2303,
+      "open_time_ms": 1644062400000,
+      "open": "0.6709",
+      "high": "0.6766",
+      "low": "0.6508",
+      "close": "0.6656",
+      "volume": "107058908.0"
+    },
+    {
+      "aggregated_row_index": 2304,
+      "open_time_ms": 1644105600000,
+      "open": "0.6656",
+      "high": "0.6745",
+      "low": "0.663",
+      "close": "0.6676",
+      "volume": "56046953.0"
+    },
+    {
+      "aggregated_row_index": 2305,
+      "open_time_ms": 1644148800000,
+      "open": "0.6676",
+      "high": "0.688",
+      "low": "0.6589",
+      "close": "0.6825",
+      "volume": "101256213.0"
+    },
+    {
+      "aggregated_row_index": 2306,
+      "open_time_ms": 1644192000000,
+      "open": "0.6825",
+      "high": "0.792",
+      "low": "0.6712",
+      "close": "0.7742",
+      "volume": "315345378.0"
+    },
+    {
+      "aggregated_row_index": 2307,
+      "open_time_ms": 1644235200000,
+      "open": "0.7743",
+      "high": "0.839",
+      "low": "0.7641",
+      "close": "0.8314",
+      "volume": "325571831.0"
+    },
+    {
+      "aggregated_row_index": 2308,
+      "open_time_ms": 1644278400000,
+      "open": "0.8314",
+      "high": "0.9142",
+      "low": "0.8132",
+      "close": "0.8592",
+      "volume": "621849545.0"
+    },
+    {
+      "aggregated_row_index": 2309,
+      "open_time_ms": 1644321600000,
+      "open": "0.8591",
+      "high": "0.8936",
+      "low": "0.8034",
+      "close": "0.8763",
+      "volume": "427029902.0"
+    },
+    {
+      "aggregated_row_index": 2310,
+      "open_time_ms": 1644364800000,
+      "open": "0.8763",
+      "high": "0.9048",
+      "low": "0.8413",
+      "close": "0.8565",
+      "volume": "293408285.0"
+    },
+    {
+      "aggregated_row_index": 2311,
+      "open_time_ms": 1644408000000,
+      "open": "0.8565",
+      "high": "0.9168",
+      "low": "0.8523",
+      "close": "0.8697",
+      "volume": "332923665.0"
+    },
+    {
+      "aggregated_row_index": 2312,
+      "open_time_ms": 1644451200000,
+      "open": "0.8699",
+      "high": "0.8975",
+      "low": "0.8534",
+      "close": "0.8867",
+      "volume": "185578196.0"
+    },
+    {
+      "aggregated_row_index": 2313,
+      "open_time_ms": 1644494400000,
+      "open": "0.8866",
+      "high": "0.8899",
+      "low": "0.821",
+      "close": "0.8253",
+      "volume": "309432694.0"
+    },
+    {
+      "aggregated_row_index": 2314,
+      "open_time_ms": 1644537600000,
+      "open": "0.8253",
+      "high": "0.8315",
+      "low": "0.791",
+      "close": "0.8151",
+      "volume": "226787990.0"
+    },
+    {
+      "aggregated_row_index": 2315,
+      "open_time_ms": 1644580800000,
+      "open": "0.8151",
+      "high": "0.8339",
+      "low": "0.75",
+      "close": "0.7591",
+      "volume": "255644200.0"
+    },
+    {
+      "aggregated_row_index": 2316,
+      "open_time_ms": 1644624000000,
+      "open": "0.759",
+      "high": "0.7793",
+      "low": "0.7465",
+      "close": "0.773",
+      "volume": "156291895.0"
+    },
+    {
+      "aggregated_row_index": 2317,
+      "open_time_ms": 1644667200000,
+      "open": "0.7731",
+      "high": "0.8532",
+      "low": "0.7628",
+      "close": "0.8223",
+      "volume": "321614909.0"
+    },
+    {
+      "aggregated_row_index": 2318,
+      "open_time_ms": 1644710400000,
+      "open": "0.8223",
+      "high": "0.8476",
+      "low": "0.8111",
+      "close": "0.837",
+      "volume": "151697238.0"
+    },
+    {
+      "aggregated_row_index": 2319,
+      "open_time_ms": 1644753600000,
+      "open": "0.837",
+      "high": "0.8445",
+      "low": "0.792",
+      "close": "0.8057",
+      "volume": "199892466.0"
+    },
+    {
+      "aggregated_row_index": 2320,
+      "open_time_ms": 1644796800000,
+      "open": "0.8057",
+      "high": "0.8112",
+      "low": "0.7791",
+      "close": "0.7879",
+      "volume": "150175363.0"
+    },
+    {
+      "aggregated_row_index": 2321,
+      "open_time_ms": 1644840000000,
+      "open": "0.7879",
+      "high": "0.8127",
+      "low": "0.7813",
+      "close": "0.8012",
+      "volume": "153831284.0"
+    },
+    {
+      "aggregated_row_index": 2322,
+      "open_time_ms": 1644883200000,
+      "open": "0.8012",
+      "high": "0.84",
+      "low": "0.7961",
+      "close": "0.8317",
+      "volume": "157907593.0"
+    },
+    {
+      "aggregated_row_index": 2323,
+      "open_time_ms": 1644926400000,
+      "open": "0.8316",
+      "high": "0.8599",
+      "low": "0.8169",
+      "close": "0.8515",
+      "volume": "121409723.0"
+    },
+    {
+      "aggregated_row_index": 2324,
+      "open_time_ms": 1644969600000,
+      "open": "0.8514",
+      "high": "0.8523",
+      "low": "0.823",
+      "close": "0.8284",
+      "volume": "112687424.0"
+    },
+    {
+      "aggregated_row_index": 2325,
+      "open_time_ms": 1645012800000,
+      "open": "0.8283",
+      "high": "0.8532",
+      "low": "0.8086",
+      "close": "0.8366",
+      "volume": "140058282.0"
+    },
+    {
+      "aggregated_row_index": 2326,
+      "open_time_ms": 1645056000000,
+      "open": "0.8367",
+      "high": "0.8448",
+      "low": "0.8042",
+      "close": "0.8154",
+      "volume": "146076793.0"
+    },
+    {
+      "aggregated_row_index": 2327,
+      "open_time_ms": 1645099200000,
+      "open": "0.8154",
+      "high": "0.8203",
+      "low": "0.7535",
+      "close": "0.769",
+      "volume": "229113753.0"
+    },
+    {
+      "aggregated_row_index": 2328,
+      "open_time_ms": 1645142400000,
+      "open": "0.7689",
+      "high": "0.8055",
+      "low": "0.7635",
+      "close": "0.7766",
+      "volume": "187859892.0"
+    },
+    {
+      "aggregated_row_index": 2329,
+      "open_time_ms": 1645185600000,
+      "open": "0.7767",
+      "high": "0.7949",
+      "low": "0.756",
+      "close": "0.784",
+      "volume": "230085851.0"
+    },
+    {
+      "aggregated_row_index": 2330,
+      "open_time_ms": 1645228800000,
+      "open": "0.7841",
+      "high": "0.8015",
+      "low": "0.7696",
+      "close": "0.7744",
+      "volume": "129028165.0"
+    },
+    {
+      "aggregated_row_index": 2331,
+      "open_time_ms": 1645272000000,
+      "open": "0.7744",
+      "high": "0.8547",
+      "low": "0.7701",
+      "close": "0.8215",
+      "volume": "363901335.0"
+    },
+    {
+      "aggregated_row_index": 2332,
+      "open_time_ms": 1645315200000,
+      "open": "0.8215",
+      "high": "0.8234",
+      "low": "0.7722",
+      "close": "0.7908",
+      "volume": "326737401.0"
+    },
+    {
+      "aggregated_row_index": 2333,
+      "open_time_ms": 1645358400000,
+      "open": "0.7907",
+      "high": "0.8011",
+      "low": "0.7643",
+      "close": "0.7769",
+      "volume": "168717369.0"
+    },
+    {
+      "aggregated_row_index": 2334,
+      "open_time_ms": 1645401600000,
+      "open": "0.7769",
+      "high": "0.802",
+      "low": "0.7611",
+      "close": "0.7699",
+      "volume": "204144167.0"
+    },
+    {
+      "aggregated_row_index": 2335,
+      "open_time_ms": 1645444800000,
+      "open": "0.7698",
+      "high": "0.7901",
+      "low": "0.6953",
+      "close": "0.7018",
+      "volume": "417506610.0"
+    },
+    {
+      "aggregated_row_index": 2336,
+      "open_time_ms": 1645488000000,
+      "open": "0.7018",
+      "high": "0.7144",
+      "low": "0.6686",
+      "close": "0.7013",
+      "volume": "357609552.0"
+    },
+    {
+      "aggregated_row_index": 2337,
+      "open_time_ms": 1645531200000,
+      "open": "0.7013",
+      "high": "0.7266",
+      "low": "0.6918",
+      "close": "0.7209",
+      "volume": "239931738.0"
+    },
+    {
+      "aggregated_row_index": 2338,
+      "open_time_ms": 1645574400000,
+      "open": "0.7209",
+      "high": "0.7411",
+      "low": "0.7047",
+      "close": "0.7328",
+      "volume": "224048847.0"
+    },
+    {
+      "aggregated_row_index": 2339,
+      "open_time_ms": 1645617600000,
+      "open": "0.7328",
+      "high": "0.7441",
+      "low": "0.6924",
+      "close": "0.6967",
+      "volume": "213974156.0"
+    },
+    {
+      "aggregated_row_index": 2340,
+      "open_time_ms": 1645660800000,
+      "open": "0.6967",
+      "high": "0.7037",
+      "low": "0.6215",
+      "close": "0.6398",
+      "volume": "548649955.0"
+    },
+    {
+      "aggregated_row_index": 2341,
+      "open_time_ms": 1645704000000,
+      "open": "0.6397",
+      "high": "0.7226",
+      "low": "0.631",
+      "close": "0.6963",
+      "volume": "437693871.0"
+    },
+    {
+      "aggregated_row_index": 2342,
+      "open_time_ms": 1645747200000,
+      "open": "0.6962",
+      "high": "0.7055",
+      "low": "0.6826",
+      "close": "0.6986",
+      "volume": "212595282.0"
+    },
+    {
+      "aggregated_row_index": 2343,
+      "open_time_ms": 1645790400000,
+      "open": "0.6987",
+      "high": "0.7807",
+      "low": "0.6986",
+      "close": "0.7699",
+      "volume": "344747756.0"
+    }
+  ]
+}

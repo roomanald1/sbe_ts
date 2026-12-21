@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "MT002",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "AVAXUSDT"
+    ],
+    "signalTimeframe": "4h",
+    "direction": "short",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 200
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "component",
+      "conditions": {
+        "component": "range_reversal",
+        "version": 1,
+        "predicate": "bearish",
+        "parameters": {
+          "lookback": {
+            "type": "integer",
+            "value": 20
+          },
+          "range_fraction": {
+            "type": "number",
+            "value": 0.15
+          }
+        },
+        "direction": "short"
+      }
+    }
+  },
+  "regime": {
+    "operator": "component",
+    "conditions": {
+      "component": "return_volatility_band",
+      "version": 1,
+      "predicate": "within_band",
+      "parameters": {
+        "lookback": {
+          "type": "integer",
+          "value": 20
+        },
+        "baseline_lookback": {
+          "type": "integer",
+          "value": 100
+        },
+        "minimum_ratio": {
+          "type": "number",
+          "value": 0.75
+        },
+        "maximum_ratio": {
+          "type": "number",
+          "value": 1.25
+        }
+      }
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "fixed_holding_period",
+        "parameters": {
+          "bars": {
+            "type": "integer",
+            "value": 16
+          }
+        }
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "MT002 frozen descriptor: AVAXUSDT 4h short; range_reversal_proxy is prior-20 candle position >0.85 and bearish close; normal rolling absolute-return volatility regime is 20-bar volatility / trailing-100 rolling baseline within inclusive 0.75–1.25; fixed 16-bar next-open exit. This is a source-rule config, not full-history parity, portfolio-event reconciliation or executable readiness.",
+    "artifactHashes": {
+      "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+      "AVAXUSDT-candles_15m.csv": "904e22c3f8cf621ba11cf7307348b6ad2e5a57f429020b877e0b6702ff011456",
+      "selected_portfolio.csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33",
+      "reference_trades.csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+    }
+  }
+}

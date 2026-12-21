@@ -145,6 +145,13 @@ async fn persist_feedhandlers_fx_evidence(snapshot: &UsdRatesResponse, store: &P
 }
 
 fn position_router(store: Arc<PositionStore>) -> Router {
+    position_router_with_candidate_execution_context(store, None)
+}
+
+fn position_router_with_candidate_execution_context(
+    store: Arc<PositionStore>,
+    candidate_execution_context: Option<Arc<VerifiedCandidateExecutionContext>>,
+) -> Router {
     Router::new()
         .route("/internal/persistence-timing", get(get_persistence_timing))
         .route("/positions", get(get_positions))
@@ -182,7 +189,7 @@ fn position_router(store: Arc<PositionStore>) -> Router {
         .route(
             "/positions/orders",
             get(get_orders)
-                .post(submit_order)
+                .post(submit_order_with_candidate_context)
                 .layer(middleware::from_fn(order_handler_timing)),
         )
         .route("/positions/orders/history", get(get_orders_history))
@@ -200,6 +207,7 @@ fn position_router(store: Arc<PositionStore>) -> Router {
             "/positions/orders/{id}/trigger",
             post(adjust_barrier_trigger),
         )
+        .layer(axum::Extension(candidate_execution_context))
         .with_state(store)
 }
 
@@ -300,13 +308,57 @@ pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poll
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<()>,
 )> {
+    start_test_rsocket_service_with_candidate_execution_context(path, address, clock, symbol, None)
+        .await
+}
+
+/// Test-only service starter that attaches a fixed verified execution context
+/// to real order requests before the ordinary PM admission and matching path.
+/// Production constructors never set this context and still fail closed.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_and_candidate_execution_context(
+    path: PathBuf,
+    address: String,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    symbol: &str,
+    candidate_execution_context: VerifiedCandidateExecutionContext,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    start_test_rsocket_service_with_candidate_execution_context(
+        path,
+        address,
+        clock,
+        symbol,
+        Some(candidate_execution_context),
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+async fn start_test_rsocket_service_with_candidate_execution_context(
+    path: PathBuf,
+    address: String,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    symbol: &str,
+    candidate_execution_context: Option<VerifiedCandidateExecutionContext>,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     crate::positions::paper_exchange_client::clear_paper_exchange_client_for_tests();
     let mut store = PositionStore::load_from_path_without_writer(path).await?;
     store.test_clock = Some(clock);
     let store = Arc::new(store);
     let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
     let market_mark_poller = store.start_test_market_mark_poller(symbol).await?;
-    let router = position_router(Arc::clone(&store));
+    let router = position_router_with_candidate_execution_context(
+        Arc::clone(&store),
+        candidate_execution_context.map(Arc::new),
+    );
     let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));
     let server = start_position_rsocket(router, store, address);
     Ok((server, barrier_worker, market_mark_poller))

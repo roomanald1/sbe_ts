@@ -1,0 +1,1105 @@
+{
+  "cases": [
+    {
+      "candidate_id": "DAY009",
+      "descriptor": {
+        "entry": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1699315200000",
+        "entry_ms": "1699315200000",
+        "entry_open": "74.46"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.114264743094866",
+        "candidate_id": "DAY009",
+        "decision_ms": "1699315200000",
+        "entry": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "entry_ms": "1699315200000",
+        "entry_open": "74.46",
+        "exit_ms": "1700611200000",
+        "exit_open": "66.15",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "hold_bars": "15",
+        "id": "10806",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "symbol": "LTCUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 2,
+      "selected_symbols": [
+        "LTCUSDT",
+        "XRPUSDT"
+      ],
+      "selection_rank": 1
+    },
+    {
+      "candidate_id": "DE001",
+      "descriptor": {
+        "entry": "live_momentum_proxy",
+        "exit_policy": "trailing",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "trend1d",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1658620800000",
+        "entry_ms": "1658620800000",
+        "entry_open": "0.06802"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.06704752034513488",
+        "candidate_id": "DE001",
+        "decision_ms": "1658620800000",
+        "entry": "live_momentum_proxy",
+        "entry_ms": "1658620800000",
+        "entry_open": "0.06802",
+        "exit_ms": "1658793600000",
+        "exit_open": "0.06360285714285714",
+        "exit_policy": "trailing",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "trend1d",
+        "hold_bars": "16",
+        "id": "6766",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "symbol": "DOGEUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 29,
+      "selected_symbols": [
+        "DOGEUSDT"
+      ],
+      "selection_rank": 2
+    },
+    {
+      "candidate_id": "DAY001",
+      "descriptor": {
+        "entry": "BTC_SMA50",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "BTC_SMA50",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1644278400000",
+        "entry_ms": "1644278400000",
+        "entry_open": "43839.99"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.03634103917015674",
+        "candidate_id": "DAY001",
+        "decision_ms": "1644278400000",
+        "entry": "BTC_SMA50",
+        "entry_ms": "1644278400000",
+        "entry_open": "43839.99",
+        "exit_ms": "1644624000000",
+        "exit_open": "42373.73",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "BTC_SMA50",
+        "hold_bars": "4",
+        "id": "10104",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "symbol": "BTCUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 42,
+      "selected_symbols": [
+        "BTCUSDT"
+      ],
+      "selection_rank": 3
+    },
+    {
+      "candidate_id": "MR026",
+      "descriptor": {
+        "entry": "live_VWAP_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "range",
+        "side": "-1",
+        "source": "market-regime-v1",
+        "tf_minutes": "720"
+      },
+      "event_input_available": {
+        "decision_ms": "1650110400000",
+        "entry_ms": "1650110400000",
+        "entry_open": "0.7748"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.08414589571502328",
+        "candidate_id": "MR026",
+        "decision_ms": "1650110400000",
+        "entry": "live_VWAP_proxy",
+        "entry_ms": "1650110400000",
+        "entry_open": "0.7748",
+        "exit_ms": "1650801600000",
+        "exit_open": "0.7048",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "range",
+        "hold_bars": "16",
+        "id": "4521",
+        "side": "-1",
+        "source": "market-regime-v1",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "720"
+      },
+      "reference_event_count_at_cost_20": 36,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 4
+    },
+    {
+      "candidate_id": "MR011",
+      "descriptor": {
+        "entry": "regime_only",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1667952000000",
+        "entry_ms": "1667952000000",
+        "entry_open": "7.708"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.18746206538661128",
+        "candidate_id": "MR011",
+        "decision_ms": "1667952000000",
+        "entry": "regime_only",
+        "entry_ms": "1667952000000",
+        "entry_open": "7.708",
+        "exit_ms": "1668297600000",
+        "exit_open": "6.28",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "hold_bars": "4",
+        "id": "4671",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "LINKUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 35,
+      "selected_symbols": [
+        "LINKUSDT"
+      ],
+      "selection_rank": 5
+    },
+    {
+      "candidate_id": "MT007",
+      "descriptor": {
+        "entry": "live_VWAP_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1661644800000",
+        "entry_ms": "1661644800000",
+        "entry_open": "0.4498"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.01042587816807463",
+        "candidate_id": "MT007",
+        "decision_ms": "1661644800000",
+        "entry": "live_VWAP_proxy",
+        "entry_ms": "1661644800000",
+        "entry_open": "0.4498",
+        "exit_ms": "1661990400000",
+        "exit_open": "0.4461",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "hold_bars": "4",
+        "id": "5025",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "symbol": "ADAUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 66,
+      "selected_symbols": [
+        "ADAUSDT"
+      ],
+      "selection_rank": 6
+    },
+    {
+      "candidate_id": "DE005",
+      "descriptor": {
+        "entry": "SMA50",
+        "exit_policy": "fixed16",
+        "exit_timestamp_convention": "next_open",
+        "gate": "trend1d",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1646409600000",
+        "entry_ms": "1646409600000",
+        "entry_open": "78.35"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.08043812217027538",
+        "candidate_id": "DE005",
+        "decision_ms": "1646409600000",
+        "entry": "SMA50",
+        "entry_ms": "1646409600000",
+        "entry_open": "78.35",
+        "exit_ms": "1646640000000",
+        "exit_open": "71.78",
+        "exit_policy": "fixed16",
+        "exit_timestamp_convention": "next_open",
+        "gate": "trend1d",
+        "hold_bars": "16",
+        "id": "5401",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "symbol": "AVAXUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 65,
+      "selected_symbols": [
+        "AVAXUSDT"
+      ],
+      "selection_rank": 7
+    },
+    {
+      "candidate_id": "MR004",
+      "descriptor": {
+        "entry": "range_reversal_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "120"
+      },
+      "event_input_available": {
+        "decision_ms": "1642744800000",
+        "entry_ms": "1642744800000",
+        "entry_open": "75.96"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.20651806213796733",
+        "candidate_id": "MR004",
+        "decision_ms": "1642744800000",
+        "entry": "range_reversal_proxy",
+        "entry_ms": "1642744800000",
+        "entry_open": "75.96",
+        "exit_ms": "1642860000000",
+        "exit_open": "60.44",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "hold_bars": "16",
+        "id": "1084",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "AVAXUSDT",
+        "tf_minutes": "120"
+      },
+      "reference_event_count_at_cost_20": 24,
+      "selected_symbols": [
+        "AVAXUSDT"
+      ],
+      "selection_rank": 8
+    },
+    {
+      "candidate_id": "MT002",
+      "descriptor": {
+        "entry": "range_reversal_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "side": "-1",
+        "source": "multitimeframe-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1643500800000",
+        "entry_ms": "1643500800000",
+        "entry_open": "71.91"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.01927295230148801",
+        "candidate_id": "MT002",
+        "decision_ms": "1643500800000",
+        "entry": "range_reversal_proxy",
+        "entry_ms": "1643500800000",
+        "entry_open": "71.91",
+        "exit_ms": "1643731200000",
+        "exit_open": "70.27",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "hold_bars": "16",
+        "id": "5258",
+        "side": "-1",
+        "source": "multitimeframe-v1",
+        "symbol": "AVAXUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 25,
+      "selected_symbols": [
+        "AVAXUSDT"
+      ],
+      "selection_rank": 9
+    },
+    {
+      "candidate_id": "DE008",
+      "descriptor": {
+        "entry": "SMA50",
+        "exit_policy": "bracket",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "original",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "720"
+      },
+      "event_input_available": {
+        "decision_ms": "1645488000000",
+        "entry_ms": "1645488000000",
+        "entry_open": "0.7018"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.07445506533908643",
+        "candidate_id": "DE008",
+        "decision_ms": "1645488000000",
+        "entry": "SMA50",
+        "entry_ms": "1645488000000",
+        "entry_open": "0.7018",
+        "exit_ms": "1645833600000",
+        "exit_open": "0.7510357142857143",
+        "exit_policy": "bracket",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "original",
+        "hold_bars": "16",
+        "id": "9856",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "720"
+      },
+      "reference_event_count_at_cost_20": 38,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 10
+    },
+    {
+      "candidate_id": "DAY010",
+      "descriptor": {
+        "entry": "RELATIVE90_TOP3",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "RELATIVE90_TOP3",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1676332800000",
+        "entry_ms": "1676332800000",
+        "entry_open": "0.0656"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.014330485978349294",
+        "candidate_id": "DAY010",
+        "decision_ms": "1676332800000",
+        "entry": "RELATIVE90_TOP3",
+        "entry_ms": "1676332800000",
+        "entry_open": "0.0656",
+        "exit_ms": "1676419200000",
+        "exit_open": "0.06674",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "RELATIVE90_TOP3",
+        "hold_bars": "1",
+        "id": "11037",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "symbol": "TRXUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 81,
+      "selected_symbols": [
+        "ADAUSDT",
+        "AVAXUSDT",
+        "BCHUSDT",
+        "BNBUSDT",
+        "BTCUSDT",
+        "DOGEUSDT",
+        "DOTUSDT",
+        "ETHUSDT",
+        "FILUSDT",
+        "LINKUSDT",
+        "LTCUSDT",
+        "SOLUSDT",
+        "TRXUSDT",
+        "XLMUSDT",
+        "XRPUSDT"
+      ],
+      "selection_rank": 11
+    },
+    {
+      "candidate_id": "DE017",
+      "descriptor": {
+        "entry": "live_momentum_proxy",
+        "exit_policy": "bracket",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "trend1d",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "720"
+      },
+      "event_input_available": {
+        "decision_ms": "1649937600000",
+        "entry_ms": "1649937600000",
+        "entry_open": "79.23"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.036140698855409284",
+        "candidate_id": "DE017",
+        "decision_ms": "1649937600000",
+        "entry": "live_momentum_proxy",
+        "entry_ms": "1649937600000",
+        "entry_open": "79.23",
+        "exit_ms": "1650628800000",
+        "exit_open": "75.88",
+        "exit_policy": "bracket",
+        "exit_timestamp_convention": "bar_end_conservative",
+        "gate": "trend1d",
+        "hold_bars": "16",
+        "id": "5607",
+        "side": "-1",
+        "source": "dynamic-exit-v1",
+        "symbol": "AVAXUSDT",
+        "tf_minutes": "720"
+      },
+      "reference_event_count_at_cost_20": 141,
+      "selected_symbols": [
+        "AVAXUSDT"
+      ],
+      "selection_rank": 12
+    },
+    {
+      "candidate_id": "DE011",
+      "descriptor": {
+        "entry": "Donchian20_SMA200",
+        "exit_policy": "fixed16",
+        "exit_timestamp_convention": "next_open",
+        "gate": "original",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1644278400000",
+        "entry_ms": "1644278400000",
+        "entry_open": "0.8314"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.03767723710009024",
+        "candidate_id": "DE011",
+        "decision_ms": "1644278400000",
+        "entry": "Donchian20_SMA200",
+        "entry_ms": "1644278400000",
+        "entry_open": "0.8314",
+        "exit_ms": "1644508800000",
+        "exit_open": "0.8646",
+        "exit_policy": "fixed16",
+        "exit_timestamp_convention": "next_open",
+        "gate": "original",
+        "hold_bars": "16",
+        "id": "9032",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 27,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 13
+    },
+    {
+      "candidate_id": "QEPR00270",
+      "descriptor": {
+        "entry": "CLASS-RISING-WEDGE:v1",
+        "exit_policy": "fixed_time",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bull",
+        "side": "1",
+        "source": "qepr-native-v3",
+        "tf_minutes": "15"
+      },
+      "event_input_available": {
+        "decision_ms": "1738177200000",
+        "entry_ms": "1738177200000",
+        "entry_open": "113.65"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.11562918589181413",
+        "candidate_id": "QEPR00270",
+        "decision_ms": "1738177200000",
+        "entry": "CLASS-RISING-WEDGE:v1",
+        "entry_ms": "1738177200000",
+        "entry_open": "113.65",
+        "exit_ms": "1738350000000",
+        "exit_open": "127.05999999999999",
+        "exit_policy": "fixed_time",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bull",
+        "hold_bars": "192",
+        "id": "11558",
+        "side": "1",
+        "source": "qepr-native-v3",
+        "symbol": "LTCUSDT",
+        "tf_minutes": "15"
+      },
+      "reference_event_count_at_cost_20": 25,
+      "selected_symbols": [
+        "LTCUSDT"
+      ],
+      "selection_rank": 14
+    },
+    {
+      "candidate_id": "MR010",
+      "descriptor": {
+        "entry": "regime_transition",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1643227200000",
+        "entry_ms": "1643227200000",
+        "entry_open": "15.91"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.0512257699560025",
+        "candidate_id": "MR010",
+        "decision_ms": "1643227200000",
+        "entry": "regime_transition",
+        "entry_ms": "1643227200000",
+        "entry_open": "15.91",
+        "exit_ms": "1643284800000",
+        "exit_open": "15.13",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_expansion",
+        "hold_bars": "4",
+        "id": "2082",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "LINKUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 85,
+      "selected_symbols": [
+        "LINKUSDT"
+      ],
+      "selection_rank": 15
+    },
+    {
+      "candidate_id": "MR012",
+      "descriptor": {
+        "entry": "live_absorption_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_contraction",
+        "side": "-1",
+        "source": "market-regime-v1",
+        "tf_minutes": "60"
+      },
+      "event_input_available": {
+        "decision_ms": "1641830400000",
+        "entry_ms": "1641830400000",
+        "entry_open": "133.17"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.03324595629646315",
+        "candidate_id": "MR012",
+        "decision_ms": "1641830400000",
+        "entry": "live_absorption_proxy",
+        "entry_ms": "1641830400000",
+        "entry_open": "133.17",
+        "exit_ms": "1641888000000",
+        "exit_open": "137.26",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "vol_contraction",
+        "hold_bars": "16",
+        "id": "0",
+        "side": "-1",
+        "source": "market-regime-v1",
+        "symbol": "SOLUSDT",
+        "tf_minutes": "60"
+      },
+      "reference_event_count_at_cost_20": 60,
+      "selected_symbols": [
+        "SOLUSDT"
+      ],
+      "selection_rank": 16
+    },
+    {
+      "candidate_id": "MR001",
+      "descriptor": {
+        "entry": "regime_only",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "efficient_trend",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "120"
+      },
+      "event_input_available": {
+        "decision_ms": "1641967200000",
+        "entry_ms": "1641967200000",
+        "entry_open": "1.218"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.05773431855500808",
+        "candidate_id": "MR001",
+        "decision_ms": "1641967200000",
+        "entry": "regime_only",
+        "entry_ms": "1641967200000",
+        "entry_open": "1.218",
+        "exit_ms": "1642082400000",
+        "exit_open": "1.291",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "efficient_trend",
+        "hold_bars": "16",
+        "id": "108",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "ADAUSDT",
+        "tf_minutes": "120"
+      },
+      "reference_event_count_at_cost_20": 53,
+      "selected_symbols": [
+        "ADAUSDT"
+      ],
+      "selection_rank": 17
+    },
+    {
+      "candidate_id": "DAY004",
+      "descriptor": {
+        "entry": "ETH_SMA50_BTC200",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "ETH_SMA50_BTC200",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1673654400000",
+        "entry_ms": "1673654400000",
+        "entry_open": "1451.21"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.07823726541787845",
+        "candidate_id": "DAY004",
+        "decision_ms": "1673654400000",
+        "entry": "ETH_SMA50_BTC200",
+        "entry_ms": "1673654400000",
+        "entry_open": "1451.21",
+        "exit_ms": "1677888000000",
+        "exit_open": "1569.45",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "ETH_SMA50_BTC200",
+        "hold_bars": "49",
+        "id": "10224",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "symbol": "ETHUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 2,
+      "selected_symbols": [
+        "ETHUSDT"
+      ],
+      "selection_rank": 18
+    },
+    {
+      "candidate_id": "QEPR00459",
+      "descriptor": {
+        "entry": "CONT-FAKEY:v1",
+        "exit_policy": "pct_rr",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bear",
+        "side": "-1",
+        "source": "qepr-native-v3",
+        "tf_minutes": "60"
+      },
+      "event_input_available": {
+        "decision_ms": "1767301200000",
+        "entry_ms": "1767301200000",
+        "entry_open": "125.39"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.03229141433333326",
+        "candidate_id": "QEPR00459",
+        "decision_ms": "1767301200000",
+        "entry": "CONT-FAKEY:v1",
+        "entry_ms": "1767301200000",
+        "entry_open": "125.39",
+        "exit_ms": "1767345300000",
+        "exit_open": "129.12586966",
+        "exit_policy": "pct_rr",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bear",
+        "hold_bars": "288",
+        "id": "11624",
+        "side": "-1",
+        "source": "qepr-native-v3",
+        "symbol": "SOLUSDT",
+        "tf_minutes": "60"
+      },
+      "reference_event_count_at_cost_20": 31,
+      "selected_symbols": [
+        "SOLUSDT"
+      ],
+      "selection_rank": 19
+    },
+    {
+      "candidate_id": "MT006",
+      "descriptor": {
+        "entry": "Donchian20_SMA200",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "tf_minutes": "60"
+      },
+      "event_input_available": {
+        "decision_ms": "1641996000000",
+        "entry_ms": "1641996000000",
+        "entry_open": "0.7884"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.0036346017250128222",
+        "candidate_id": "MT006",
+        "decision_ms": "1641996000000",
+        "entry": "Donchian20_SMA200",
+        "entry_ms": "1641996000000",
+        "entry_open": "0.7884",
+        "exit_ms": "1642053600000",
+        "exit_open": "0.793",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "normal",
+        "hold_bars": "16",
+        "id": "8007",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "60"
+      },
+      "reference_event_count_at_cost_20": 93,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 20
+    },
+    {
+      "candidate_id": "MR003",
+      "descriptor": {
+        "entry": "Donchian20",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "rotation_extreme",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1646064000000",
+        "entry_ms": "1646064000000",
+        "entry_open": "0.94"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.027587234042553123",
+        "candidate_id": "MR003",
+        "decision_ms": "1646064000000",
+        "entry": "Donchian20",
+        "entry_ms": "1646064000000",
+        "entry_open": "0.94",
+        "exit_ms": "1646121600000",
+        "exit_open": "0.968",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "rotation_extreme",
+        "hold_bars": "4",
+        "id": "1194",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "ADAUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 31,
+      "selected_symbols": [
+        "ADAUSDT"
+      ],
+      "selection_rank": 21
+    },
+    {
+      "candidate_id": "DAY005",
+      "descriptor": {
+        "entry": "BNB_SMA100",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "BNB_SMA100",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "tf_minutes": "1440"
+      },
+      "event_input_available": {
+        "decision_ms": "1641081600000",
+        "entry_ms": "1641081600000",
+        "entry_open": "527.4"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.032296928138319636",
+        "candidate_id": "DAY005",
+        "decision_ms": "1641081600000",
+        "entry": "BNB_SMA100",
+        "entry_ms": "1641081600000",
+        "entry_open": "527.4",
+        "exit_ms": "1641254400000",
+        "exit_open": "511.9",
+        "exit_policy": "signal_invalidation",
+        "exit_timestamp_convention": "next_open",
+        "gate": "BNB_SMA100",
+        "hold_bars": "2",
+        "id": "10253",
+        "side": "1",
+        "source": "daily-explicit-v1",
+        "symbol": "BNBUSDT",
+        "tf_minutes": "1440"
+      },
+      "reference_event_count_at_cost_20": 30,
+      "selected_symbols": [
+        "BNBUSDT"
+      ],
+      "selection_rank": 22
+    },
+    {
+      "candidate_id": "DE010",
+      "descriptor": {
+        "entry": "dual_SMA20_50",
+        "exit_policy": "signal",
+        "exit_timestamp_convention": "next_open",
+        "gate": "original",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1650340800000",
+        "entry_ms": "1650340800000",
+        "entry_open": "0.1396"
+      },
+      "expected_reference_event": {
+        "base_net_return": "-0.0036301798093103478",
+        "candidate_id": "DE010",
+        "decision_ms": "1650340800000",
+        "entry": "dual_SMA20_50",
+        "entry_ms": "1650340800000",
+        "entry_open": "0.1396",
+        "exit_ms": "1650355200000",
+        "exit_open": "0.1394",
+        "exit_policy": "signal",
+        "exit_timestamp_convention": "next_open",
+        "gate": "original",
+        "hold_bars": "16",
+        "id": "6296",
+        "side": "1",
+        "source": "dynamic-exit-v1",
+        "symbol": "DOGEUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 6,
+      "selected_symbols": [
+        "DOGEUSDT"
+      ],
+      "selection_rank": 23
+    },
+    {
+      "candidate_id": "QEPR00743",
+      "descriptor": {
+        "entry": "REV-SFP:v1",
+        "exit_policy": "pct_rr",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bull",
+        "side": "-1",
+        "source": "qepr-native-v3",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1706428800000",
+        "entry_ms": "1706428800000",
+        "entry_open": "0.5304"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.007494773660614346",
+        "candidate_id": "QEPR00743",
+        "decision_ms": "1706428800000",
+        "entry": "REV-SFP:v1",
+        "entry_ms": "1706428800000",
+        "entry_open": "0.5304",
+        "exit_ms": "1706515200000",
+        "exit_open": "0.5250000000000001",
+        "exit_policy": "pct_rr",
+        "exit_timestamp_convention": "outcome_available",
+        "gate": "BTC bull",
+        "hold_bars": "96",
+        "id": "11958",
+        "side": "-1",
+        "source": "qepr-native-v3",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 8,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 24
+    },
+    {
+      "candidate_id": "MR021",
+      "descriptor": {
+        "entry": "Donchian20",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "breadth_aligned",
+        "side": "1",
+        "source": "market-regime-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1673280000000",
+        "entry_ms": "1673280000000",
+        "entry_open": "0.3552"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.049320270270270174",
+        "candidate_id": "MR021",
+        "decision_ms": "1673280000000",
+        "entry": "Donchian20",
+        "entry_ms": "1673280000000",
+        "entry_open": "0.3552",
+        "exit_ms": "1673510400000",
+        "exit_open": "0.3735",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "breadth_aligned",
+        "hold_bars": "16",
+        "id": "4128",
+        "side": "1",
+        "source": "market-regime-v1",
+        "symbol": "XRPUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 2,
+      "selected_symbols": [
+        "XRPUSDT"
+      ],
+      "selection_rank": 25
+    },
+    {
+      "candidate_id": "MT001",
+      "descriptor": {
+        "entry": "live_momentum_proxy",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "sideways",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "tf_minutes": "240"
+      },
+      "event_input_available": {
+        "decision_ms": "1647460800000",
+        "entry_ms": "1647460800000",
+        "entry_open": "14.45"
+      },
+      "expected_reference_event": {
+        "base_net_return": "0.03863044982698958",
+        "candidate_id": "MT001",
+        "decision_ms": "1647460800000",
+        "entry": "live_momentum_proxy",
+        "entry_ms": "1647460800000",
+        "entry_open": "14.45",
+        "exit_ms": "1647691200000",
+        "exit_open": "15.04",
+        "exit_policy": "fixed",
+        "exit_timestamp_convention": "next_open",
+        "gate": "sideways",
+        "hold_bars": "16",
+        "id": "7796",
+        "side": "1",
+        "source": "multitimeframe-v1",
+        "symbol": "LINKUSDT",
+        "tf_minutes": "240"
+      },
+      "reference_event_count_at_cost_20": 32,
+      "selected_symbols": [
+        "LINKUSDT"
+      ],
+      "selection_rank": 26
+    }
+  ],
+  "fixture_kind": "frozen_reference_ledger_sample_not_signal_or_exit_replay",
+  "fixture_schema": "qepr-v1-reference-event/1",
+  "ledger": {
+    "filter": {
+      "cost_bps": "20",
+      "family": "all"
+    },
+    "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv",
+    "sha256": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+  },
+  "limitations": [
+    "contains ledger event outputs and descriptor only; no OHLCV/candle input window",
+    "cannot assert entry, regime, detector, exit-trigger, or causal fill parity",
+    "sample event is frozen research evidence and not a live trading recommendation"
+  ],
+  "selection": {
+    "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv",
+    "sha256": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33"
+  },
+  "selection_rule": "one row per selected candidate: minimum (entry_ms, id) among family=all,cost_bps=20 ledger rows"
+}

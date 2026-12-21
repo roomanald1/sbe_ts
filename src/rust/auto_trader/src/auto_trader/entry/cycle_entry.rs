@@ -1,5 +1,315 @@
 static NEXT_ENTRY_CYCLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_CANDIDATE_DETAILS_PER_CYCLE: usize = 128;
+const MAX_CONFIGURED_CANDIDATE_OBSERVATIONS: usize = 8_192;
+
+fn configured_condition_timeframes(
+    expression: &strategy::ConditionExpression,
+    timeframes: &mut BTreeSet<String>,
+) {
+    match expression {
+        strategy::ConditionExpression::All(conditions)
+        | strategy::ConditionExpression::Any(conditions) => {
+            for condition in conditions {
+                configured_condition_timeframes(condition, timeframes);
+            }
+        }
+        strategy::ConditionExpression::Not(condition)
+        | strategy::ConditionExpression::RisingEdge(condition) => {
+            configured_condition_timeframes(condition, timeframes);
+        }
+        strategy::ConditionExpression::Component(component) => {
+            if component.component == strategy::StrategyComponent::HigherTimeframeTrend {
+                if let Some(strategy::ComponentParameter::Text(timeframe)) =
+                    component.parameters.get("timeframe")
+                {
+                    timeframes.insert(timeframe.clone());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod configured_candidate_timeframe_tests {
+    use super::configured_condition_timeframes;
+    use std::collections::{BTreeMap, BTreeSet};
+    use strategy::{
+        ComponentConfiguration, ComponentParameter, ComponentPredicate, ConditionExpression,
+        StrategyComponent,
+    };
+
+    #[test]
+    fn discovers_nested_higher_timeframe_inputs_without_reordering_or_substitution() {
+        let condition = ConditionExpression::All(vec![
+            ConditionExpression::Component(ComponentConfiguration {
+                component: StrategyComponent::Sma,
+                version: 1,
+                predicate: ComponentPredicate::PriceAbove,
+                parameters: BTreeMap::new(),
+                direction: None,
+            }),
+            ConditionExpression::Not(Box::new(ConditionExpression::Component(
+                ComponentConfiguration {
+                    component: StrategyComponent::HigherTimeframeTrend,
+                    version: 1,
+                    predicate: ComponentPredicate::BullTrend,
+                    parameters: BTreeMap::from([(
+                        "timeframe".to_owned(),
+                        ComponentParameter::Text("1d".to_owned()),
+                    )]),
+                    direction: None,
+                },
+            ))),
+            ConditionExpression::RisingEdge(Box::new(ConditionExpression::Component(
+                ComponentConfiguration {
+                    component: StrategyComponent::HigherTimeframeTrend,
+                    version: 1,
+                    predicate: ComponentPredicate::BearTrend,
+                    parameters: BTreeMap::from([(
+                        "timeframe".to_owned(),
+                        ComponentParameter::Text("12h".to_owned()),
+                    )]),
+                    direction: None,
+                },
+            ))),
+        ]);
+        let mut timeframes = BTreeSet::new();
+
+        configured_condition_timeframes(&condition, &mut timeframes);
+
+        assert_eq!(
+            timeframes,
+            BTreeSet::from(["1d".to_owned(), "12h".to_owned()])
+        );
+    }
+}
+
+async fn evaluate_loaded_configured_candidates(
+    state: &AutoTraderState,
+    evaluation_time_ms: u64,
+) -> Vec<Signal> {
+    let candidates = {
+        let settings = state.settings.lock().await;
+        settings
+            .approved_candidate_configurations
+            .values()
+            .filter_map(|candidate| {
+                loaded_candidate_identity(candidate)
+                    .ok()
+                    .map(|identity| (identity, candidate.configuration.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut symbols_by_timeframe = BTreeMap::<String, BTreeSet<String>>::new();
+    for (_, configuration) in &candidates {
+        let candidate_symbols = configuration
+            .market
+            .symbols
+            .iter()
+            .chain(configuration.market.reference_markets.iter())
+            .filter(|symbol| strategy::is_autotrader_symbol_allowed(symbol.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let mut required_timeframes =
+            BTreeSet::from([configuration.market.signal_timeframe.clone()]);
+        configured_condition_timeframes(&configuration.entry, &mut required_timeframes);
+        if let Some(regime) = &configuration.regime {
+            configured_condition_timeframes(regime, &mut required_timeframes);
+        }
+        for timeframe in required_timeframes {
+            symbols_by_timeframe
+                .entry(timeframe)
+                .or_default()
+                .extend(candidate_symbols.iter().cloned());
+        }
+    }
+    let mut market_data = strategy::CandidateMarketData::default();
+    let mut source_series_by_timeframe = BTreeMap::new();
+    for (timeframe, symbols) in symbols_by_timeframe {
+        if symbols.is_empty() {
+            continue;
+        }
+        let symbols = symbols.into_iter().collect::<Vec<_>>();
+        let Ok(series) = crate::service_rpc::configured_candidate_candle_series(
+            &symbols,
+            &timeframe,
+            1_000,
+            evaluation_time_ms,
+        )
+        .await
+        else {
+            continue;
+        };
+        for item in &series {
+            market_data.insert(
+                item.symbol.clone(),
+                item.timeframe.clone(),
+                item.candles.clone(),
+            );
+        }
+        source_series_by_timeframe.insert(timeframe.clone(), series);
+    }
+
+    let (gate_snapshot, previous_observations) = {
+        let settings = state.settings.lock().await;
+        let gates = candidates
+            .iter()
+            .map(|(identity, _)| {
+                (
+                    candidate_configuration_registry_key(identity),
+                    candidate_paper_parity_gate_enabled(&settings, identity),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        (gates, settings.configured_candidate_observations.clone())
+    };
+    let mut observations = Vec::new();
+    let mut signals = Vec::new();
+    for (identity, configuration) in candidates {
+        let Some(series) = source_series_by_timeframe.get(&configuration.market.signal_timeframe)
+        else {
+            continue;
+        };
+        let gate_enabled = gate_snapshot
+            .get(&candidate_configuration_registry_key(&identity))
+            .copied()
+            .unwrap_or(false);
+        for symbol in &configuration.market.symbols {
+            let Some(source_series) = series.iter().find(|item| &item.symbol == symbol) else {
+                continue;
+            };
+            let (Some(latest_candle), Some(latest_record_id)) = (
+                source_series.candles.last(),
+                source_series.source_record_ids.last(),
+            ) else {
+                continue;
+            };
+            let source_identity = format!("{}:{latest_record_id}", source_series.source_epoch);
+            let Ok(evaluation) = strategy::evaluate_candidate_entry(
+                &configuration,
+                symbol,
+                &market_data,
+                evaluation_time_ms,
+            ) else {
+                continue;
+            };
+            let references_causally_aligned =
+                configuration
+                    .market
+                    .reference_markets
+                    .iter()
+                    .all(|reference_symbol| {
+                        series
+                            .iter()
+                            .find(|item| &item.symbol == reference_symbol)
+                            .and_then(|item| item.candles.last())
+                            .is_some_and(|reference_candle| {
+                                reference_candle.close_time_ms == evaluation.signal_close_time_ms
+                                    && reference_candle.close_time_ms <= evaluation_time_ms
+                            })
+                    });
+            if !references_causally_aligned {
+                continue;
+            }
+            let observation_key = configured_candidate_observation_key(
+                &identity,
+                symbol,
+                &configuration.market.signal_timeframe,
+            );
+            if previous_observations
+                .get(&observation_key)
+                .is_some_and(|previous| {
+                    (previous.source_candle_identity == source_identity
+                        && previous.paper_parity_gate_enabled == gate_enabled)
+                        || previous.signal_close_time_ms > evaluation.signal_close_time_ms
+                })
+            {
+                continue;
+            }
+            let observation = ConfiguredCandidateObservation {
+                candidate_configuration_identity: identity.clone(),
+                symbol: symbol.clone(),
+                timeframe: configuration.market.signal_timeframe.clone(),
+                evaluated_at_ms: evaluation.evaluated_at_ms,
+                signal_close_time_ms: evaluation.signal_close_time_ms,
+                entry_conditions_met: evaluation.entry_conditions_met,
+                regime_conditions_met: evaluation.regime_conditions_met,
+                eligible: evaluation.eligible,
+                paper_parity_gate_enabled: gate_enabled,
+                source_candle_identity: source_identity,
+            };
+            if latest_candle.close_time_ms != evaluation.signal_close_time_ms {
+                continue;
+            }
+            observations.push((observation_key, observation));
+            if gate_enabled {
+                if let Ok(Some(signal)) = configured_candidate_entry_signal(&evaluation) {
+                    signals.push(signal);
+                }
+            }
+        }
+    }
+    if observations.is_empty() {
+        return signals;
+    }
+    let mut settings = state.settings.lock().await;
+    let mut changed = false;
+    for (key, observation) in observations {
+        let still_loaded = resolve_loaded_candidate_configuration(
+            &settings,
+            &observation.candidate_configuration_identity,
+        )
+        .is_some();
+        if !still_loaded {
+            continue;
+        }
+        if settings
+            .configured_candidate_observations
+            .get(&key)
+            .is_some_and(|previous| {
+                (previous.source_candle_identity == observation.source_candle_identity
+                    && previous.paper_parity_gate_enabled == observation.paper_parity_gate_enabled)
+                    || previous.signal_close_time_ms > observation.signal_close_time_ms
+            })
+        {
+            continue;
+        }
+        settings
+            .configured_candidate_observations
+            .insert(key, observation);
+        changed = true;
+    }
+    if changed {
+        while settings.configured_candidate_observations.len()
+            > MAX_CONFIGURED_CANDIDATE_OBSERVATIONS
+        {
+            let Some(oldest_key) = settings
+                .configured_candidate_observations
+                .iter()
+                .min_by_key(|(_, observation)| observation.evaluated_at_ms)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            settings
+                .configured_candidate_observations
+                .remove(&oldest_key);
+        }
+        if request_settings_persist(state).is_ok() {
+            drop(settings);
+            if let Err(error) = persist_settings_snapshot_durable(state).await {
+                crate::service_log!(
+                    "ERROR",
+                    "Failed to persist configured candidate observations: {error:?}"
+                );
+            }
+        }
+    }
+    signals
+}
 
 fn candidate_diagnostic_coverage(observed: usize, retained: usize) -> CandidateDiagnosticCoverage {
     let truncated = observed > retained;
@@ -189,6 +499,9 @@ fn candidate_selection_blocker_reason(
     now: u64,
     fallback_reason: &str,
 ) -> String {
+    if candidate_configuration_identity_for_signal(signal).is_err() {
+        return "Candidate configuration identity is invalid".to_owned();
+    }
     if !signal_is_fresh(signal, now) {
         return "Signal is stale".to_owned();
     }
@@ -218,6 +531,96 @@ fn candidate_selection_blocker_reason(
     } else {
         format!("Entry gates blocked this signal: {}", failures.join(", "))
     }
+}
+
+fn candidate_configuration_identity_for_signal(
+    signal: &Signal,
+) -> Result<Option<strategy::CandidateConfigurationIdentity>, ()> {
+    let Some(value) = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|decision| decision.get("candidate_configuration_identity"))
+    else {
+        return Ok(None);
+    };
+    let identity: strategy::CandidateConfigurationIdentity =
+        serde_json::from_value(value.clone()).map_err(|_| ())?;
+    let valid_hash = identity
+        .content_hash
+        .strip_prefix("sha256:")
+        .is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        });
+    if identity.candidate_id.trim().is_empty()
+        || identity.candidate_id.len() > 128
+        || identity.candidate_id.chars().any(char::is_control)
+        || identity.configuration_version == 0
+        || !valid_hash
+    {
+        return Err(());
+    }
+    Ok(Some(identity))
+}
+
+fn candidate_attributed_strategy_key(
+    strategy_key: &str,
+    identity: Option<&strategy::CandidateConfigurationIdentity>,
+) -> String {
+    let Some(identity) = identity else {
+        return strategy_key.to_owned();
+    };
+    format!(
+        "{strategy_key}::qepr:{}:v{}:{}",
+        identity.candidate_id, identity.configuration_version, identity.content_hash
+    )
+}
+
+fn configured_candidate_entry_signal(
+    evaluation: &strategy::CandidateEntryEvaluation,
+) -> Result<Option<Signal>, &'static str> {
+    if evaluation.symbol.trim().is_empty()
+        || evaluation.timeframe.trim().is_empty()
+        || evaluation.signal_close_time_ms == 0
+        || evaluation.signal_close_time_ms > evaluation.evaluated_at_ms
+        || evaluation.identity.candidate_id.trim().is_empty()
+        || evaluation.identity.configuration_version == 0
+        || evaluation.eligible
+            != (evaluation.entry_conditions_met && evaluation.regime_conditions_met)
+    {
+        return Err("invalid_configured_candidate_evaluation");
+    }
+    if !evaluation.eligible {
+        return Ok(None);
+    }
+    let direction = match evaluation.direction {
+        strategy::TradeDirection::Long => "bullish",
+        strategy::TradeDirection::Short => "bearish",
+    };
+    let signal = Signal {
+        symbol: evaluation.symbol.clone(),
+        direction: direction.to_owned(),
+        strength: 1.0,
+        timestamp: evaluation.signal_close_time_ms,
+        stale: false,
+        score: 1.0,
+        strategy_candidate: true,
+        strategy: Some("qepr_candidate".to_owned()),
+        strategy_decision: Some(serde_json::json!({
+            "candidate_configuration_identity": evaluation.identity,
+            "configured_candidate_evaluation": {
+                "timeframe": evaluation.timeframe,
+                "evaluated_at_ms": evaluation.evaluated_at_ms,
+                "signal_close_time_ms": evaluation.signal_close_time_ms,
+                "entry_conditions_met": evaluation.entry_conditions_met,
+                "regime_conditions_met": evaluation.regime_conditions_met,
+            }
+        })),
+        ..Signal::default()
+    };
+    Ok(Some(signal))
 }
 
 fn record_cycle_candidate_blockers(
@@ -1471,6 +1874,9 @@ async fn run_cycle_inner(
     state: &AutoTraderState,
     mut dashboard: Dashboard,
 ) -> Result<CycleResult, (StatusCode, String)> {
+    let configured_candidate_signals =
+        evaluate_loaded_configured_candidates(state, state.now_ms()).await;
+    dashboard.best.extend(configured_candidate_signals);
     let raw_signal_count = dashboard.best.len();
     dashboard
         .best
@@ -1942,6 +2348,17 @@ async fn run_cycle_inner(
         bound_latest_strategy_signals(&mut latest, &active_position_keys, state.now_ms());
     }
 
+    let configured_candidate_signals = dashboard
+        .best
+        .iter()
+        .filter(|signal| {
+            candidate_configuration_identity_for_signal(signal)
+                .ok()
+                .flatten()
+                .is_some()
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     if has_daily_strategy_signals {
         dashboard.best.extend(live_strategy_signals);
         dashboard.best.append(&mut stale_live_source_signals);
@@ -1952,8 +2369,11 @@ async fn run_cycle_inner(
         // creates an unattributed position that cannot enter the learning
         // feedback loop.
         dashboard.best = live_strategy_signals;
+        dashboard
+            .best
+            .extend(configured_candidate_signals.iter().cloned());
         dashboard.best.append(&mut stale_live_source_signals);
-    } else if strategies_enabled {
+    } else if strategies_enabled && configured_candidate_signals.is_empty() {
         entry_diagnostic.outcome = EntryCycleOutcome::WaitingForStrategySignals;
         entry_diagnostic.primary_gate_id = Some("insights_strategy_feed".to_owned());
         entry_diagnostic.primary_blocker =
@@ -2094,7 +2514,7 @@ async fn run_cycle_inner(
     let now_ms = state.now_ms();
     let now = now_ms / 1_000;
     let FreshSignalCandidates {
-        fresh_directional,
+        mut fresh_directional,
         fresh_directional_count,
         stale_signal_count,
         stalest_signal_age_seconds,
@@ -2109,11 +2529,16 @@ async fn run_cycle_inner(
         &strategy_positions,
         max_entries_per_auto_position,
     );
-    entry_diagnostic.fresh_directional_candidate_count = fresh_directional_count;
+    let before_identity_filter = fresh_directional.len();
+    fresh_directional.retain(|signal| candidate_configuration_identity_for_signal(signal).is_ok());
+    let invalid_candidate_identity_count = before_identity_filter - fresh_directional.len();
+    entry_diagnostic.fresh_directional_candidate_count =
+        fresh_directional_count.saturating_sub(invalid_candidate_identity_count);
     entry_diagnostic.stale_candidate_count = stale_signal_count;
     entry_diagnostic.non_directional_candidate_count = non_directional_count;
     entry_diagnostic.position_blocked_candidate_count = position_blocked_count;
-    entry_diagnostic.strategy_rejected_candidate_count = strategy_rejected_count;
+    entry_diagnostic.strategy_rejected_candidate_count =
+        strategy_rejected_count + invalid_candidate_identity_count;
     entry_diagnostic.evidence_present_candidate_count = entry_diagnostic
         .candidate_details
         .iter()
@@ -2121,7 +2546,8 @@ async fn run_cycle_inner(
         .count();
     // A fresh directional signal is not necessarily strict or exploratory
     // eligible. Keep this unknown until an entry-selection gate measures it.
-    entry_diagnostic.rejected_candidate_count = strategy_rejected_count;
+    entry_diagnostic.rejected_candidate_count =
+        strategy_rejected_count + invalid_candidate_identity_count;
     if stale_signal_count > 0 {
         state
             .stale_signal_candidates_total
@@ -2782,6 +3208,178 @@ async fn run_cycle_inner(
 #[cfg(test)]
 mod parallel_daily_cycle_tests {
     use super::*;
+
+    #[test]
+    fn configured_candidate_evaluation_converts_to_candidate_attributed_signal() {
+        let signal_timeframe = "1d";
+        let bar_ms = 86_400_000;
+        let entry = strategy::ConditionExpression::Component(strategy::ComponentConfiguration {
+            component: strategy::StrategyComponent::Sma,
+            version: 1,
+            predicate: strategy::ComponentPredicate::PriceAbove,
+            parameters: [
+                ("lookback".into(), strategy::ComponentParameter::Integer(50)),
+                (
+                    "price_field".into(),
+                    strategy::ComponentParameter::Text("close".into()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            direction: Some(strategy::TradeDirection::Long),
+        });
+        let configuration = strategy::StrategyConfiguration {
+            schema_version: strategy::STRATEGY_CONFIGURATION_SCHEMA_VERSION,
+            candidate_id: "DAY001".into(),
+            configuration_version: 1,
+            parent: None,
+            source: strategy::CandidateSource::QeprFrozen,
+            signal_timing: strategy::SignalTiming::CompletedCandle,
+            market: strategy::MarketDefinition {
+                symbols: vec!["BTCUSDT".into()],
+                universe: None,
+                signal_timeframe: signal_timeframe.into(),
+                direction: strategy::TradeDirection::Long,
+                reference_markets: vec![],
+                minimum_warmup_bars: 50,
+            },
+            entry: entry.clone(),
+            // DAY001's source labels the same BTC_SMA50 mask as its gate;
+            // represent that explicit gate rather than inventing BTC-SMA200.
+            regime: Some(entry),
+            exits: strategy::ExitPolicy {
+                ordered_rules: vec![strategy::ExitRule {
+                    component: strategy::ExitComponent::SignalInvalidation,
+                    parameters: Default::default(),
+                }],
+                simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
+                signal_invalidation_condition: None,
+            },
+            // Test-only values satisfy the shared envelope; portfolio research
+            // does not define position sizing or hard execution risk limits.
+            risk: strategy::CandidateRiskSettings {
+                allocation_fraction: 0.1,
+                maximum_position_notional_usd: 1_000.0,
+                maximum_stop_risk_usd: 50.0,
+            },
+            provenance: None,
+        };
+        let configuration: strategy::StrategyConfiguration =
+            serde_json::from_value(serde_json::to_value(configuration).unwrap()).unwrap();
+        let mut market_data = strategy::CandidateMarketData::default();
+        market_data.insert(
+            "BTCUSDT",
+            signal_timeframe,
+            (0..51)
+                .map(|index| strategy::ConfiguredCandle {
+                    open_time_ms: index * bar_ms,
+                    close_time_ms: (index + 1) * bar_ms,
+                    open: 100.0,
+                    high: if index == 50 { 102.0 } else { 100.0 },
+                    low: 100.0,
+                    close: if index == 50 { 101.0 } else { 100.0 },
+                    volume: 1.0,
+                })
+                .collect(),
+        );
+        let evaluation = strategy::evaluate_candidate_entry(
+            &configuration,
+            "BTCUSDT",
+            &market_data,
+            51 * bar_ms,
+        )
+        .unwrap();
+        assert!(evaluation.eligible);
+        assert_eq!(evaluation.identity.candidate_id, "DAY001");
+        assert_eq!(evaluation.timeframe, "1d");
+        let signal = configured_candidate_entry_signal(&evaluation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(signal.direction, "bullish");
+        assert_eq!(signal.timestamp, 51 * bar_ms);
+        assert_eq!(
+            signal.strategy_decision.as_ref().unwrap()["candidate_configuration_identity"]["candidateId"],
+            "DAY001"
+        );
+        assert_eq!(
+            candidate_attributed_strategy_key(
+                "qepr_candidate",
+                candidate_configuration_identity_for_signal(&signal)
+                    .unwrap()
+                    .as_ref(),
+            ),
+            format!(
+                "qepr_candidate::qepr:DAY001:v1:{}",
+                evaluation.identity.content_hash
+            )
+        );
+
+        let mut exit_market_data = strategy::CandidateMarketData::default();
+        exit_market_data.insert(
+            "BTCUSDT",
+            signal_timeframe,
+            (0..52)
+                .map(|index| strategy::ConfiguredCandle {
+                    open_time_ms: index * bar_ms,
+                    close_time_ms: (index + 1) * bar_ms,
+                    open: 100.0,
+                    high: if index == 50 { 102.0 } else { 100.0 },
+                    low: if index == 51 { 89.0 } else { 100.0 },
+                    close: match index {
+                        50 => 101.0,
+                        51 => 90.0,
+                        _ => 100.0,
+                    },
+                    volume: 1.0,
+                })
+                .collect(),
+        );
+        let exit = strategy::evaluate_candidate_exit(
+            &configuration,
+            &exit_market_data,
+            &strategy::CandidatePositionSnapshot {
+                identity: evaluation.identity.clone(),
+                symbol: "BTCUSDT".into(),
+                direction: strategy::TradeDirection::Long,
+                // Test-only deterministic fill price; frozen research exits at
+                // the next open after this completed-candle invalidation.
+                entry_price: 100.0,
+                entry_time_ms: 51 * bar_ms,
+                entry_atr: None,
+                held_bars: 1,
+            },
+            52 * bar_ms,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(exit.identity, evaluation.identity);
+        assert_eq!(exit.component, strategy::ExitComponent::SignalInvalidation);
+        assert_eq!(exit.reason, "signal_invalidated");
+        assert_eq!(exit.trigger_price, 90.0);
+    }
+
+    #[test]
+    fn configured_candidate_evaluation_rejects_inconsistent_eligibility() {
+        let evaluation = strategy::CandidateEntryEvaluation {
+            identity: strategy::CandidateConfigurationIdentity {
+                candidate_id: "QEPR00270".into(),
+                configuration_version: 3,
+                content_hash: format!("sha256:{}", "a".repeat(64)),
+            },
+            symbol: "BTCUSDT".into(),
+            timeframe: "1h".into(),
+            direction: strategy::TradeDirection::Long,
+            evaluated_at_ms: 7_300_000,
+            signal_close_time_ms: 7_200_000,
+            entry_conditions_met: false,
+            regime_conditions_met: true,
+            eligible: true,
+        };
+        assert_eq!(
+            configured_candidate_entry_signal(&evaluation),
+            Err("invalid_configured_candidate_evaluation")
+        );
+    }
 
     fn test_signal(timestamp: u64) -> Signal {
         serde_json::from_value(serde_json::json!({

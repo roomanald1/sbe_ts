@@ -25,6 +25,7 @@ use strategy::{
 };
 use tokio::sync::Mutex;
 
+mod candidate_proposals;
 mod context;
 mod execution;
 mod exit_policy;
@@ -2154,6 +2155,26 @@ fn service_router(service: ServiceState) -> Router {
             get(get_runtime_control).put(put_runtime_control),
         )
         .route("/profiles", get(get_profiles).post(register_profile))
+        .route(
+            "/configuration-proposals",
+            post(candidate_proposals::propose),
+        )
+        .route(
+            "/configuration-proposals/{candidate_id}/{version}",
+            get(candidate_proposals::get),
+        )
+        .route(
+            "/configuration-proposals/{candidate_id}/{version}/approve",
+            post(candidate_proposals::approve),
+        )
+        .route(
+            "/configuration-proposals/{candidate_id}/{version}/publish",
+            post(candidate_proposals::publish),
+        )
+        .route(
+            "/configuration-proposals/{candidate_id}/{version}/rollback",
+            post(candidate_proposals::rollback),
+        )
         .route("/decision-snapshot", get(get_decision_snapshot))
         .route("/summary", get(get_summary))
         .route("/feedback", post(accept_learning_feedback))

@@ -1328,6 +1328,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "bytes",
+ "feed_handlers",
  "futures-util",
  "http-body-util",
  "paper_account_epoch",
@@ -1339,6 +1340,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "strategy",
  "tokio",
  "tower",
 ]

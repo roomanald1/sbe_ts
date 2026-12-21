@@ -1,0 +1,9 @@
+# MR001 local predicate fixture
+
+`qepr_mr001_parity.rs` pins the source-backed ADAUSDT 2h sample associated with unified reference event `108`. The underlying research source aggregates eight 15m bars using the exact aligned-complete-group rule in `multitimeframe_research.aggregate`; the fixture records 218 resulting OHLCV bars and pins the original ADAUSDT 15m file, both research sources, and source timestamp range by SHA-256 and row index.
+
+The Strategy test independently evaluates the source's local gate at the completed signal boundary: 20-bar path efficiency `> 0.5` and positive 20-bar momentum. It checks the same next-open entry timestamp and price, rejects evaluation one millisecond before the signal candle closes, and checks the fixed 16-bar exit trigger at the source next-open boundary. The exit open is pinned separately because the evaluator produces a trigger, not an exchange fill.
+
+This is **local component/event-boundary evidence only**, not full MR001 parity. The research source's `eligible` gate additionally requires a 200-bar BTC trend series and at least five simultaneously warmed assets. The current canonical evaluator has no condition for cross-asset availability-only eligibility, and this fixture does not invent one. In addition, the `market-regime-v1` artifact exports yearly scenario aggregates rather than individual raw signal events. Therefore the fixture does not claim that the local true state was emitted as a source event, selected as a portfolio opportunity, or admitted as a trade. Exact event-level trace/provenance and synchronized multi-asset eligibility remain blockers.
+
+The remaining research and execution blockers are unchanged: the regime research is explicitly exploratory/overlapping rather than a shared-capital portfolio replay, and candidate-level sizing/order/exchange-filter contracts are not supplied by the source.

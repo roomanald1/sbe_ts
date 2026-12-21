@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "MT007",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "ADAUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 200
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "vwap_deviation",
+            "version": 1,
+            "predicate": "price_below",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 20
+              },
+              "threshold_bps": {
+                "type": "number",
+                "value": 50.0
+              }
+            },
+            "direction": "long"
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "candle_direction",
+            "version": 1,
+            "predicate": "bullish",
+            "parameters": {},
+            "direction": "long"
+          }
+        }
+      ]
+    }
+  },
+  "regime": {
+    "operator": "component",
+    "conditions": {
+      "component": "return_volatility_band",
+      "version": 1,
+      "predicate": "within_band",
+      "parameters": {
+        "lookback": {
+          "type": "integer",
+          "value": 20
+        },
+        "baseline_lookback": {
+          "type": "integer",
+          "value": 100
+        },
+        "minimum_ratio": {
+          "type": "number",
+          "value": 0.75
+        },
+        "maximum_ratio": {
+          "type": "number",
+          "value": 1.25
+        }
+      }
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "fixed_holding_period",
+        "parameters": {
+          "bars": {
+            "type": "integer",
+            "value": 4
+          }
+        }
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "MT007 frozen descriptor: ADAUSDT long/1d; 20-bar rolling VWAP pullback by 50bps with bullish candle; normal return-volatility regime inclusive 0.75–1.25 using 20-bar rolling absolute return volatility against its rolling-100 baseline; fixed 4-bar next-open research exit. This is a source-rule configuration, not full-history parity, event-admission reconciliation, or executable order/risk readiness.",
+    "artifactHashes": {
+      "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+      "ADAUSDT-candles_15m.csv": "c5b050a7613e5607960fa379259582b82f5436ba8c6a44961916db08df3eda71",
+      "selected_portfolio.csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33",
+      "reference_trades.csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+    }
+  }
+}

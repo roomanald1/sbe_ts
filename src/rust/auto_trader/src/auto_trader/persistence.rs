@@ -2025,6 +2025,40 @@ mod sqlite_state_tests {
     }
 
     #[test]
+    fn candidate_configuration_snapshot_survives_autotrader_sqlite_restart() {
+        let path = temporary_database_path();
+        let snapshot = serde_json::json!({
+            "identity": {
+                "candidate_id":"QEPR00270",
+                "configuration_version":3,
+                "content_hash":format!("sha256:{}", "a".repeat(64))
+            },
+            "captured_at_ms":1234,
+            "configuration": {
+                "risk":{"allocation_fraction":0.1,"maximum_position_notional_usd":1000.0,"maximum_stop_risk_usd":50.0},
+                "exits":{"ordered_rules":[]}
+            }
+        });
+        let mut settings = Settings::default();
+        settings.positions.insert(
+            "BTCUSDT".into(),
+            TraderPosition {
+                candidate_configuration_snapshot: Some(snapshot.clone()),
+                ..TraderPosition::default()
+            },
+        );
+        persist_settings_snapshot(&path, &settings).unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(
+            restored.positions["BTCUSDT"].candidate_configuration_snapshot,
+            Some(snapshot)
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
     fn normalized_snapshot_migration_keeps_legacy_snapshot_as_fallback_evidence() {
         let path = temporary_database_path();
         let mut legacy = Settings::default();

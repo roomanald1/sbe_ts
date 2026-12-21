@@ -1,0 +1,2974 @@
+{
+  "candidates": [
+    {
+      "candidate_id": "DAY009",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 2,
+        "ledger_hold_bars_semantics": "event duration",
+        "ledger_hold_bars_values_cost20": [
+          15,
+          82
+        ],
+        "selected_parameters": {
+          "entry": "DONCHIAN55_BTC200_SMA50_EXIT",
+          "exit_policy": "signal_invalidation",
+          "exit_timestamp_convention": "next_open",
+          "gate": "DONCHIAN55_BTC200_SMA50_EXIT",
+          "side": "1",
+          "source": "daily-explicit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "LTCUSDT",
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "SYMS; sma(k); rules construction; entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "daily_catalogue; daily_reconciliation",
+            "path": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "BTC close>SMA200 AND (asset close > highest prior-55-bar high OR prior active and close>SMA50).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity",
+          "decision timestamp versus next-open event alignment reconciliation"
+        ],
+        "state": "rule_available_research_explicit"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": null,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "active mask, e state, next-open O[j,i], hold_bars=i-e",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "hold_bars_semantics": "realized duration, not candidate configuration",
+        "rule": "Exit on first completed daily bar where active mask is false; fill at that row’s next daily open.",
+        "state": "rule_available_research_explicit"
+      },
+      "family": "daily",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "DONCHIAN55_BTC200_SMA50_EXIT",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "trend; rules; daily event loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "rule": "BTC daily close > SMA(200); asset entry is the named Donchian rule (55-bar for this ID), with source rule allowing continuation when prior state was active and close remains above SMA(50).",
+        "state": "known_embedded_or_none"
+      }
+    },
+    {
+      "candidate_id": "DE001",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 29,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "live_momentum_proxy",
+          "exit_policy": "trailing",
+          "exit_timestamp_convention": "bar_end_conservative",
+          "gate": "trend1d",
+          "side": "1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "DOGEUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_momentum_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Long: 20-bar momentum, acceleration, and return all positive; short: all negative.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "ATR14 frozen at entry; initial stop 1 ATR adverse, trailing stop update after close active next bar; conservative gap handling.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "trend1d",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "Higher-timeframe alignment helper aggregates 96 base 15m bars (1d), requires 50-bar SMA warmup/contiguity, then sign(close-SMA50)==trade side.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "DAY001",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 42,
+        "ledger_hold_bars_semantics": "event duration",
+        "ledger_hold_bars_values_cost20": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          8,
+          11,
+          12,
+          14,
+          18,
+          22,
+          23,
+          26,
+          34,
+          40,
+          47,
+          48,
+          58,
+          64,
+          66,
+          67,
+          77,
+          108
+        ],
+        "selected_parameters": {
+          "entry": "BTC_SMA50",
+          "exit_policy": "signal_invalidation",
+          "exit_timestamp_convention": "next_open",
+          "gate": "BTC_SMA50",
+          "side": "1",
+          "source": "daily-explicit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "BTCUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "BTC_SMA50",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "SYMS; sma(k); rules construction; entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "daily_catalogue; daily_reconciliation",
+            "path": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Same rule as entry: BTC daily close > SMA(50); this is not the separate BTC-SMA200 filter.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity",
+          "decision timestamp versus next-open event alignment reconciliation"
+        ],
+        "state": "rule_available_research_explicit"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": null,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "active mask, e state, next-open O[j,i], hold_bars=i-e",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "hold_bars_semantics": "realized duration, not candidate configuration",
+        "rule": "Exit on first completed daily bar where active mask is false; fill at that row’s next daily open.",
+        "state": "rule_available_research_explicit"
+      },
+      "family": "daily",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "BTC_SMA50",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "trend; rules; daily event loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "rule": "Same rule as entry: BTC daily close > SMA(50); this is not the separate BTC-SMA200 filter.",
+        "state": "known_embedded_or_none"
+      }
+    },
+    {
+      "candidate_id": "MR026",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 36,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "live_VWAP_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "range",
+          "side": "-1",
+          "source": "market-regime-v1",
+          "tf_minutes": "720"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_VWAP_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Named source signal `live_VWAP_proxy` newly transitions to the selected side while gate is active: Long: close < VWAP*0.995 and close > open; short: close > VWAP*1.005 and close < open.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "range",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. 20-bar path efficiency < 0.2.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MR011",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 35,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          4
+        ],
+        "selected_parameters": {
+          "entry": "regime_only",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "vol_expansion",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "LINKUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "regime_only",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "One opportunity per bar while named gate is active (regime_only).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 4,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "vol_expansion",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. 20-bar absolute-return volatility divided by its trailing 100-bar average > 1.25.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MT007",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 66,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          4
+        ],
+        "selected_parameters": {
+          "entry": "live_VWAP_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "normal",
+          "side": "1",
+          "source": "multitimeframe-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "ADAUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_VWAP_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "TFS; aggregate; signals; hold/entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "coverage; limitations",
+            "path": "/mnt/t/Trading/Research/multitimeframe-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Long: close < VWAP*0.995 and close > open; short: close > VWAP*1.005 and close < open.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 4,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "hold loop; e=i+1; x=e+hold",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Entry at next open; exit at next open after fixed hold horizon.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "multitimeframe",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "normal",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "aggregate; regime and vol construction",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          }
+        ],
+        "rule": "20-bar rolling absolute-return volatility versus trailing 100-bar mean: >1.25 high, <0.75 low, otherwise normal.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 bars on aggregated timeframe; base is 15m with TFS=(1,2,4,8,16,48,96)."
+      }
+    },
+    {
+      "candidate_id": "DE005",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 65,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "SMA50",
+          "exit_policy": "fixed16",
+          "exit_timestamp_convention": "next_open",
+          "gate": "trend1d",
+          "side": "-1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "AVAXUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "SMA50",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "On completed timeframe candle, close > trailing simple SMA(50) for long (opposite comparison for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "Exit at fixed 16 signal-timeframe bars.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "trend1d",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "Higher-timeframe alignment helper aggregates 96 base 15m bars (1d), requires 50-bar SMA warmup/contiguity, then sign(close-SMA50)==trade side.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "MR004",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 24,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "range_reversal_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "vol_expansion",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "120"
+        },
+        "selected_symbols": [
+          "AVAXUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "range_reversal_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Named source signal `range_reversal_proxy` newly transitions to the selected side while gate is active: Long: close position in candle range < 0.15 and candle closes above open; short: position > 0.85 and closes below open.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "vol_expansion",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. 20-bar absolute-return volatility divided by its trailing 100-bar average > 1.25.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MT002",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 25,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "range_reversal_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "normal",
+          "side": "-1",
+          "source": "multitimeframe-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "AVAXUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "range_reversal_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "TFS; aggregate; signals; hold/entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "coverage; limitations",
+            "path": "/mnt/t/Trading/Research/multitimeframe-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Long: close position in candle range < 0.15 and candle closes above open; short: position > 0.85 and closes below open.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "hold loop; e=i+1; x=e+hold",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Entry at next open; exit at next open after fixed hold horizon.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "multitimeframe",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "normal",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "aggregate; regime and vol construction",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          }
+        ],
+        "rule": "20-bar rolling absolute-return volatility versus trailing 100-bar mean: >1.25 high, <0.75 low, otherwise normal.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 bars on aggregated timeframe; base is 15m with TFS=(1,2,4,8,16,48,96)."
+      }
+    },
+    {
+      "candidate_id": "DE008",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 38,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "SMA50",
+          "exit_policy": "bracket",
+          "exit_timestamp_convention": "bar_end_conservative",
+          "gate": "original",
+          "side": "-1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "720"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "SMA50",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "On completed timeframe candle, close > trailing simple SMA(50) for long (opposite comparison for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "ATR14 frozen at entry; initial stop 1 ATR adverse and target 2 ATR favorable; conservative gap and stop-first touch ordering.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "original",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "No extra gate: original signal transition.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "DAY010",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 81,
+        "ledger_hold_bars_semantics": "event duration",
+        "ledger_hold_bars_values_cost20": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          15,
+          17,
+          20,
+          25,
+          32,
+          33,
+          36,
+          43,
+          64,
+          104,
+          109
+        ],
+        "selected_parameters": {
+          "entry": "RELATIVE90_TOP3",
+          "exit_policy": "signal_invalidation",
+          "exit_timestamp_convention": "next_open",
+          "gate": "RELATIVE90_TOP3",
+          "side": "1",
+          "source": "daily-explicit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "ADAUSDT",
+          "AVAXUSDT",
+          "BCHUSDT",
+          "BNBUSDT",
+          "BTCUSDT",
+          "DOGEUSDT",
+          "DOTUSDT",
+          "ETHUSDT",
+          "FILUSDT",
+          "LINKUSDT",
+          "LTCUSDT",
+          "SOLUSDT",
+          "TRXUSDT",
+          "XLMUSDT",
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "RELATIVE90_TOP3",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "SYMS; sma(k); rules construction; entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "daily_catalogue; daily_reconciliation",
+            "path": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "90-day positive-return top-3 after BTC and asset SMA200 gates; rank descending, source SYMS order breaks ties.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity",
+          "decision timestamp versus next-open event alignment reconciliation"
+        ],
+        "state": "rule_available_research_explicit"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": null,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "active mask, e state, next-open O[j,i], hold_bars=i-e",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "hold_bars_semantics": "realized duration, not candidate configuration",
+        "rule": "Exit on first completed daily bar where active mask is false; fill at that row’s next daily open.",
+        "state": "rule_available_research_explicit"
+      },
+      "family": "daily",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "RELATIVE90_TOP3",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "trend; rules; daily event loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "rule": "BTC close > SMA(200), asset close>SMA(200), positive 90-day return; rank eligible assets by 90-day return descending with source symbol-list order as tie-break; select top 3.",
+        "state": "known_embedded_or_none"
+      }
+    },
+    {
+      "candidate_id": "DE017",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 141,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "live_momentum_proxy",
+          "exit_policy": "bracket",
+          "exit_timestamp_convention": "bar_end_conservative",
+          "gate": "trend1d",
+          "side": "-1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "720"
+        },
+        "selected_symbols": [
+          "AVAXUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_momentum_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Long: 20-bar momentum, acceleration, and return all positive; short: all negative.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "ATR14 frozen at entry; initial stop 1 ATR adverse and target 2 ATR favorable; conservative gap and stop-first touch ordering.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "trend1d",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "Higher-timeframe alignment helper aggregates 96 base 15m bars (1d), requires 50-bar SMA warmup/contiguity, then sign(close-SMA50)==trade side.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "DE011",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 27,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "Donchian20_SMA200",
+          "exit_policy": "fixed16",
+          "exit_timestamp_convention": "next_open",
+          "gate": "original",
+          "side": "1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "Donchian20_SMA200",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Donchian20 breakout and close > SMA(200) for long (both inverse for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "Exit at fixed 16 signal-timeframe bars.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "original",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "No extra gate: original signal transition.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "QEPR00270",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": false,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 25,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          192
+        ],
+        "selected_parameters": {
+          "entry": "CLASS-RISING-WEDGE:v1",
+          "exit_policy": "fixed_time",
+          "exit_timestamp_convention": "outcome_available",
+          "gate": "BTC bull",
+          "side": "1",
+          "source": "qepr-native-v3",
+          "tf_minutes": "15"
+        },
+        "selected_symbols": [
+          "LTCUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": false,
+        "candidate_label": "CLASS-RISING-WEDGE:v1",
+        "evidence": [
+          {
+            "evidence_kind": "selection/ledger derivation implementation",
+            "locator": "metadata selected_configs.jsonl load; feature_available_ms filter; native event projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen research readme",
+            "locator": "native candidate limitations and provenance",
+            "path": "/mnt/t/Trading/Research/QEPR_PORTFOLIO_V1_README.md"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "qepr_selection; qepr_execution_costs; limitations",
+            "path": "/mnt/t/Trading/Research/portfolio-candles-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": null,
+        "missing_evidence": [
+          "original detector source/version",
+          "detector thresholds and detector parameters",
+          "source-causal detector event inputs"
+        ],
+        "state": "missing_authoritative_detector_parameters"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": false,
+      "exit": {
+        "configured_horizon": 192,
+        "evidence": [
+          {
+            "evidence_kind": "selection output timing projection",
+            "locator": "hold=int(metadata); outcome_available_ms mapped to exit_ms",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "hold_bars; exit_policy; exit_timestamp_convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "ledger confirms fixed duration; outcome_available timestamp is not an approved causal executable fill",
+        "hold_horizon_units": "base 15m bars",
+        "rule": null,
+        "state": "horizon_known_fill_semantics_missing"
+      },
+      "family": "native",
+      "readiness_reason": "Native entry parameters and regime formula are both unresolved, in addition to native exit/fill limitations; cannot claim entry/regime executability.",
+      "regime": {
+        "candidate_gate_label": "BTC bull",
+        "evidence": [
+          {
+            "evidence_kind": "selection output rule labels only",
+            "locator": "metadata selected_configs load; btc_regime_state projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger descriptor",
+            "locator": "gate/entry labels and event projection",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "rule": null,
+        "state": "label_only_rule_missing"
+      }
+    },
+    {
+      "candidate_id": "MR010",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 85,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          4
+        ],
+        "selected_parameters": {
+          "entry": "regime_transition",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "vol_expansion",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "LINKUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "regime_transition",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "A newly active named gate (regime_transition).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 4,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "vol_expansion",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. 20-bar absolute-return volatility divided by its trailing 100-bar average > 1.25.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MR012",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 60,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "live_absorption_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "vol_contraction",
+          "side": "-1",
+          "source": "market-regime-v1",
+          "tf_minutes": "60"
+        },
+        "selected_symbols": [
+          "SOLUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_absorption_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Named source signal `live_absorption_proxy` newly transitions to the selected side while gate is active: Volume > 2x trailing mean volume, absolute candle body < 0.3x range, and body direction agrees with side.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "vol_contraction",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. The same ratio < 0.75.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MR001",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 53,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "regime_only",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "efficient_trend",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "120"
+        },
+        "selected_symbols": [
+          "ADAUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "regime_only",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "One opportunity per bar while named gate is active (regime_only).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "efficient_trend",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. 20-bar path efficiency > 0.5 and side * 20-bar momentum > 0.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "DAY004",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 2,
+        "ledger_hold_bars_semantics": "event duration",
+        "ledger_hold_bars_values_cost20": [
+          49,
+          50
+        ],
+        "selected_parameters": {
+          "entry": "ETH_SMA50_BTC200",
+          "exit_policy": "signal_invalidation",
+          "exit_timestamp_convention": "next_open",
+          "gate": "ETH_SMA50_BTC200",
+          "side": "1",
+          "source": "daily-explicit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "ETHUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "ETH_SMA50_BTC200",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "SYMS; sma(k); rules construction; entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "daily_catalogue; daily_reconciliation",
+            "path": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "ETH daily close > SMA(50) AND BTC daily close > SMA(200).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity",
+          "decision timestamp versus next-open event alignment reconciliation"
+        ],
+        "state": "rule_available_research_explicit"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": null,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "active mask, e state, next-open O[j,i], hold_bars=i-e",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "hold_bars_semantics": "realized duration, not candidate configuration",
+        "rule": "Exit on first completed daily bar where active mask is false; fill at that row’s next daily open.",
+        "state": "rule_available_research_explicit"
+      },
+      "family": "daily",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "ETH_SMA50_BTC200",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "trend; rules; daily event loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "rule": "ETH daily close > SMA(50) AND BTC daily close > SMA(200).",
+        "state": "known_embedded_or_none"
+      }
+    },
+    {
+      "candidate_id": "QEPR00459",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": false,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 31,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          288
+        ],
+        "selected_parameters": {
+          "entry": "CONT-FAKEY:v1",
+          "exit_policy": "pct_rr",
+          "exit_timestamp_convention": "outcome_available",
+          "gate": "BTC bear",
+          "side": "-1",
+          "source": "qepr-native-v3",
+          "tf_minutes": "60"
+        },
+        "selected_symbols": [
+          "SOLUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": false,
+        "candidate_label": "CONT-FAKEY:v1",
+        "evidence": [
+          {
+            "evidence_kind": "selection/ledger derivation implementation",
+            "locator": "metadata selected_configs.jsonl load; feature_available_ms filter; native event projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen research readme",
+            "locator": "native candidate limitations and provenance",
+            "path": "/mnt/t/Trading/Research/QEPR_PORTFOLIO_V1_README.md"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "qepr_selection; qepr_execution_costs; limitations",
+            "path": "/mnt/t/Trading/Research/portfolio-candles-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": null,
+        "missing_evidence": [
+          "original detector source/version",
+          "detector thresholds and detector parameters",
+          "source-causal detector event inputs"
+        ],
+        "state": "missing_authoritative_detector_parameters"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": false,
+      "exit": {
+        "configured_horizon": 288,
+        "evidence": [
+          {
+            "evidence_kind": "selection output timing projection",
+            "locator": "selected config metadata policy; native_exit_raw_price/outcome_available_ms projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "hold_bars; exit_policy; exit_timestamp_convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "fixed base-bar cap only; does not reveal stop/reward parameters or fill mechanics",
+        "hold_horizon_units": "base 15m bars",
+        "missing": [
+          "exact percent stop",
+          "reward:risk multiple",
+          "causal trigger/fill and outcome_available mapping"
+        ],
+        "rule": null,
+        "state": "exit_parameters_missing"
+      },
+      "family": "native",
+      "readiness_reason": "Native entry parameters and regime formula are both unresolved, in addition to native exit/fill limitations; cannot claim entry/regime executability.",
+      "regime": {
+        "candidate_gate_label": "BTC bear",
+        "evidence": [
+          {
+            "evidence_kind": "selection output rule labels only",
+            "locator": "metadata selected_configs load; btc_regime_state projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger descriptor",
+            "locator": "gate/entry labels and event projection",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "rule": null,
+        "state": "label_only_rule_missing"
+      }
+    },
+    {
+      "candidate_id": "MT006",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 93,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "Donchian20_SMA200",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "normal",
+          "side": "1",
+          "source": "multitimeframe-v1",
+          "tf_minutes": "60"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "Donchian20_SMA200",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "TFS; aggregate; signals; hold/entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "coverage; limitations",
+            "path": "/mnt/t/Trading/Research/multitimeframe-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Donchian20 breakout and close > SMA(200) for long (both inverse for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "hold loop; e=i+1; x=e+hold",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Entry at next open; exit at next open after fixed hold horizon.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "multitimeframe",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "normal",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "aggregate; regime and vol construction",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          }
+        ],
+        "rule": "20-bar rolling absolute-return volatility versus trailing 100-bar mean: >1.25 high, <0.75 low, otherwise normal.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 bars on aggregated timeframe; base is 15m with TFS=(1,2,4,8,16,48,96)."
+      }
+    },
+    {
+      "candidate_id": "MR003",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 31,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          4
+        ],
+        "selected_parameters": {
+          "entry": "Donchian20",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "rotation_extreme",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "ADAUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "Donchian20",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Named source signal `Donchian20` newly transitions to the selected side while gate is active: Close > maximum high of the prior 20 bars for long (close < prior 20-bar low for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 4,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "rotation_extreme",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. Cross-sectional relative-strength rank below 2 for long; reverse low-rank test for short.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "DAY005",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 30,
+        "ledger_hold_bars_semantics": "event duration",
+        "ledger_hold_bars_values_cost20": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          11,
+          13,
+          15,
+          16,
+          26,
+          31,
+          36,
+          57,
+          84,
+          134
+        ],
+        "selected_parameters": {
+          "entry": "BNB_SMA100",
+          "exit_policy": "signal_invalidation",
+          "exit_timestamp_convention": "next_open",
+          "gate": "BNB_SMA100",
+          "side": "1",
+          "source": "daily-explicit-v1",
+          "tf_minutes": "1440"
+        },
+        "selected_symbols": [
+          "BNBUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "BNB_SMA100",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "SYMS; sma(k); rules construction; entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "daily_catalogue; daily_reconciliation",
+            "path": "/mnt/t/Trading/Research/portfolio-daily-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Same rule as entry: BNB daily close > SMA(100).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity",
+          "decision timestamp versus next-open event alignment reconciliation"
+        ],
+        "state": "rule_available_research_explicit"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": null,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "active mask, e state, next-open O[j,i], hold_bars=i-e",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "hold_bars_semantics": "realized duration, not candidate configuration",
+        "rule": "Exit on first completed daily bar where active mask is false; fill at that row’s next daily open.",
+        "state": "rule_available_research_explicit"
+      },
+      "family": "daily",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "BNB_SMA100",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative research implementation",
+            "locator": "trend; rules; daily event loop",
+            "path": "/home/ronnie/qepr/tools/portfolio_daily.py"
+          }
+        ],
+        "rule": "Same rule as entry: BNB daily close > SMA(100).",
+        "state": "known_embedded_or_none"
+      }
+    },
+    {
+      "candidate_id": "DE010",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 6,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "dual_SMA20_50",
+          "exit_policy": "signal",
+          "exit_timestamp_convention": "next_open",
+          "gate": "original",
+          "side": "1",
+          "source": "dynamic-exit-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "DOGEUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "dual_SMA20_50",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; replay; run",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "limitations",
+            "path": "/mnt/t/Trading/Research/dynamic-exit-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Fast SMA(20) > SMA(50) for long (reverse for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "replay; manifest limitations",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "hold_bars_semantics": "stable 16-bar configured research horizon",
+        "rule": "Exit when signal state reverses, fill next signal-timeframe open.",
+        "state": "rule_available_exploratory_replay"
+      },
+      "family": "dynamic-exit",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "original",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory replay implementation",
+            "locator": "aligned; gate construction",
+            "path": "/home/ronnie/qepr/tools/dynamic_exit_research.py"
+          }
+        ],
+        "rule": "No extra gate: original signal transition.",
+        "state": "rule_available_research_variant"
+      }
+    },
+    {
+      "candidate_id": "QEPR00743",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": false,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 8,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          96
+        ],
+        "selected_parameters": {
+          "entry": "REV-SFP:v1",
+          "exit_policy": "pct_rr",
+          "exit_timestamp_convention": "outcome_available",
+          "gate": "BTC bull",
+          "side": "-1",
+          "source": "qepr-native-v3",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": false,
+        "candidate_label": "REV-SFP:v1",
+        "evidence": [
+          {
+            "evidence_kind": "selection/ledger derivation implementation",
+            "locator": "metadata selected_configs.jsonl load; feature_available_ms filter; native event projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen research readme",
+            "locator": "native candidate limitations and provenance",
+            "path": "/mnt/t/Trading/Research/QEPR_PORTFOLIO_V1_README.md"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "qepr_selection; qepr_execution_costs; limitations",
+            "path": "/mnt/t/Trading/Research/portfolio-candles-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": null,
+        "missing_evidence": [
+          "original detector source/version",
+          "detector thresholds and detector parameters",
+          "source-causal detector event inputs"
+        ],
+        "state": "missing_authoritative_detector_parameters"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": false,
+      "exit": {
+        "configured_horizon": 96,
+        "evidence": [
+          {
+            "evidence_kind": "selection output timing projection",
+            "locator": "selected config metadata policy; native_exit_raw_price/outcome_available_ms projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "hold_bars; exit_policy; exit_timestamp_convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "fixed base-bar cap only; does not reveal stop/reward parameters or fill mechanics",
+        "hold_horizon_units": "base 15m bars",
+        "missing": [
+          "exact percent stop",
+          "reward:risk multiple",
+          "causal trigger/fill and outcome_available mapping"
+        ],
+        "rule": null,
+        "state": "exit_parameters_missing"
+      },
+      "family": "native",
+      "readiness_reason": "Native entry parameters and regime formula are both unresolved, in addition to native exit/fill limitations; cannot claim entry/regime executability.",
+      "regime": {
+        "candidate_gate_label": "BTC bull",
+        "evidence": [
+          {
+            "evidence_kind": "selection output rule labels only",
+            "locator": "metadata selected_configs load; btc_regime_state projection",
+            "path": "/home/ronnie/qepr/tools/portfolio_candles.py"
+          },
+          {
+            "evidence_kind": "frozen ledger descriptor",
+            "locator": "gate/entry labels and event projection",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "rule": null,
+        "state": "label_only_rule_missing"
+      }
+    },
+    {
+      "candidate_id": "MR021",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 2,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "Donchian20",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "breadth_aligned",
+          "side": "1",
+          "source": "market-regime-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "XRPUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "Donchian20",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "warmup, strength/trend, breadth, gates, entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "shared research signal definitions",
+            "locator": "aggregate; signals",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "input_sha256; limitations",
+            "path": "/mnt/t/Trading/Research/market-regime-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Named source signal `Donchian20` newly transitions to the selected side while gate is active: Close > maximum high of the prior 20 bars for long (close < prior 20-bar low for short).",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_variant"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "fixed hold iteration and annual event calculations",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Next-open fixed horizon, matching the candidate ledger hold_bars.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "market-regime",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "breadth_aligned",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "eligible; gates; entries",
+            "path": "/home/ronnie/qepr/tools/market_regime_research.py"
+          }
+        ],
+        "rule": "All gates require asset warmup, finite BTC trend, and at least five warmed assets. Breadth > 0.7 for long or < 0.3 for short.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 contiguous bars; at least five warmed assets; finite BTC trend required."
+      }
+    },
+    {
+      "candidate_id": "MT001",
+      "configuration_risk_completeness": {
+        "executable_order_risk_contract_complete": false,
+        "known_fields": [
+          "symbol/universe descriptor",
+          "timeframe",
+          "side",
+          "entry/gate/exit labels",
+          "research exit policy",
+          "stable non-daily hold horizon when applicable",
+          "existing AutoTrader shared paper notional pool and exposure/concurrency hard limits",
+          "existing Position Management ledger-derived account buying-power/equity gate",
+          "runtime-owned order-type, fee, protective-stop and reservation handling"
+        ],
+        "missing_fields": [
+          "complete authoritative exchange filters consumed at PM admission (tick/lot/min quantity/status/type; minimum notional only if published)",
+          "candidate-specific same-input history parity and paper-readiness evidence"
+        ],
+        "research_rule_configuration_complete": true,
+        "state": "research_rule_known_shared_execution_contract_incomplete",
+        "shared_allocation_policy_available": true,
+        "candidate_sizing_parameters_required": false,
+        "runtime_candidate_default": "disabled; omitted/all-zero candidate caps defer to shared allocation and platform hard controls"
+      },
+      "descriptor_provenance": {
+        "authority": "frozen selection descriptor, not itself full strategy configuration",
+        "ledger_event_count_cost20": 32,
+        "ledger_hold_bars_semantics": "stable research horizon in ledger",
+        "ledger_hold_bars_values_cost20": [
+          16
+        ],
+        "selected_parameters": {
+          "entry": "live_momentum_proxy",
+          "exit_policy": "fixed",
+          "exit_timestamp_convention": "next_open",
+          "gate": "sideways",
+          "side": "1",
+          "source": "multitimeframe-v1",
+          "tf_minutes": "240"
+        },
+        "selected_symbols": [
+          "LINKUSDT"
+        ]
+      },
+      "entry": {
+        "authoritative_rule_parameters_available": true,
+        "candidate_label": "live_momentum_proxy",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "TFS; aggregate; signals; hold/entry/exit loop",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen output manifest",
+            "locator": "coverage; limitations",
+            "path": "/mnt/t/Trading/Research/multitimeframe-v1/manifest.json"
+          },
+          {
+            "evidence_kind": "frozen candidate descriptor",
+            "locator": "candidate_id/parameters/symbols",
+            "path": "/mnt/t/Trading/Research/_final_portfolio_selection/selected_portfolio.csv"
+          }
+        ],
+        "known_rule": "Long: 20-bar momentum, acceleration, and return all positive; short: all negative.",
+        "missing_evidence": [
+          "raw candle input window/hash for parity"
+        ],
+        "state": "rule_available_research_proxy"
+      },
+      "entry_regime_can_execute_despite_exit_rule_gap": false,
+      "entry_regime_rule_compute_ready_from_available_sources": true,
+      "exit": {
+        "configured_horizon": 16,
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "hold loop; e=i+1; x=e+hold",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          },
+          {
+            "evidence_kind": "frozen ledger evidence",
+            "locator": "candidate events, hold_bars, exit timestamp convention",
+            "path": "/mnt/t/Trading/Research/portfolio-unified-v1/reference_trades.csv"
+          }
+        ],
+        "hold_bars_semantics": "stable per-candidate configured research horizon",
+        "rule": "Entry at next open; exit at next open after fixed hold horizon.",
+        "state": "rule_available_research_fixed_horizon"
+      },
+      "family": "multitimeframe",
+      "readiness_reason": "Entry/regime rule evidence is available for the research variant; source-specific exit rule is also available. Runtime/data/risk contract and Rust parity remain unverified.",
+      "regime": {
+        "candidate_gate_label": "sideways",
+        "evidence": [
+          {
+            "evidence_kind": "authoritative exploratory research implementation",
+            "locator": "aggregate; regime and vol construction",
+            "path": "/home/ronnie/qepr/tools/multitimeframe_research.py"
+          }
+        ],
+        "rule": "Asset timeframe close/SMA(200)-1 > 0.01 => bull; < -0.01 => bear; else sideways.",
+        "state": "rule_available_research_variant",
+        "warmup": "200 bars on aggregated timeframe; base is 15m with TFS=(1,2,4,8,16,48,96)."
+      }
+    }
+  ],
+  "evidence_conventions": {
+    "authoritative_research_rule": "A formula/mechanic is explicitly present in cited original research implementation; this does not certify production parity.",
+    "known_rule_compute_ready": "Rule definition can be mapped from the cited research source, but no source-causal candle fixture or Rust parity result is implied.",
+    "ledger_derived": "Only descriptors/event outputs/horizon semantics in frozen exports; never used to infer missing rule values.",
+    "missing": "Required source-level parameters/formula/timing are not recoverable from inspected authorities; do not default or infer."
+  },
+  "exact_native_unblock_evidence": [
+    "Original per-candidate QEPR config metadata and source-causal event records referenced at /home/ronnie/qepr/portfolio-research-v1/events-v3/metadata/selected_configs.jsonl and related detector source/version.",
+    "BTC regime state formula, lookback, thresholds, and completed-bar availability contract.",
+    "For pct_rr exits: per-candidate stop percentage and reward:risk multiple; for all native policies: causal trigger/fill interpretation of outcome_available.",
+    "Order/risk configuration: type, sizing, limits, and execution costs/fill semantics."
+  ],
+  "global_completeness": {
+    "entry_regime_rule_compute_ready_from_available_sources": 23,
+    "frozen_candidates": 26,
+    "ids_with_entry_and_regime_parameters_missing": [
+      "QEPR00270",
+      "QEPR00459",
+      "QEPR00743"
+    ],
+    "ids_with_known_entry_regime_but_exit_rule_gap": [],
+    "ids_with_source_rule_entry_and_regime_but_unverified_execution_contract": [
+      "DAY009",
+      "DE001",
+      "DAY001",
+      "MR026",
+      "MR011",
+      "MT007",
+      "DE005",
+      "MR004",
+      "MT002",
+      "DE008",
+      "DAY010",
+      "DE017",
+      "DE011",
+      "MR010",
+      "MR012",
+      "MR001",
+      "DAY004",
+      "MT006",
+      "MR003",
+      "DAY005",
+      "DE010",
+      "MR021",
+      "MT001"
+    ],
+    "reason_no_candidates_in_that_category": "The shared paper allocation and platform hard-risk policies already exist and candidate-specific sizing numbers are not required. All 23 non-native candidates still need candidate-specific full-history parity and an execution-readiness receipt; all 26 remain incomplete until authoritative exchange filters are consumed at admission. The three native candidates additionally lack detector/regime provenance and source-causal rules; QEPR00459/QEPR00743 also lack pct_rr parameters, and QEPR00270 outcome_available does not establish causal fill semantics.",
+    "shared_paper_allocation_policy_available": true,
+    "account_buying_power_gate_available": true,
+    "candidate_specific_sizing_parameters_required": false,
+    "complete_executable_configuration_count": 0,
+    "remaining_common_execution_blocker": "Complete authoritative OKX instrument rules must be consumed at PM order admission; no minimum notional is published or inferred."
+  },
+  "schema": "qepr-v1-candidate-rule-inventory/1",
+  "scope": "Candidate-level authority and completeness inventory only; not implementation acceptance, research selection, performance evidence, or live authorization.",
+  "source_hashes": {
+    "reference_trades_csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6",
+    "selected_portfolio_csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33"
+  }
+}

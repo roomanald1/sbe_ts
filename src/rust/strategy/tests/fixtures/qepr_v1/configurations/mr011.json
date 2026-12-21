@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "MR011",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "LINKUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [
+      "ADAUSDT",
+      "AVAXUSDT",
+      "BNBUSDT",
+      "BTCUSDT",
+      "DOGEUSDT",
+      "ETHUSDT",
+      "LTCUSDT",
+      "SOLUSDT",
+      "XRPUSDT"
+    ],
+    "minimumWarmupBars": 201
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "fixed_holding_period",
+        "parameters": {
+          "bars": {
+            "type": "integer",
+            "value": 4
+          }
+        }
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "entry": {
+    "operator": "all",
+    "conditions": [
+      {
+        "operator": "component",
+        "conditions": {
+          "component": "synchronized_universe_eligibility",
+          "version": 1,
+          "predicate": "eligible",
+          "parameters": {
+            "minimum_symbols": {
+              "type": "integer",
+              "value": 5
+            },
+            "warmup_bars": {
+              "type": "integer",
+              "value": 201
+            },
+            "require_btc": {
+              "type": "boolean",
+              "value": true
+            },
+            "require_primary_warmup": {
+              "type": "boolean",
+              "value": true
+            }
+          }
+        }
+      },
+      {
+        "operator": "component",
+        "conditions": {
+          "component": "return_volatility_expansion",
+          "version": 1,
+          "predicate": "expansion",
+          "parameters": {
+            "lookback": {
+              "type": "integer",
+              "value": 20
+            },
+            "baseline_lookback": {
+              "type": "integer",
+              "value": 100
+            },
+            "ratio_threshold": {
+              "type": "number",
+              "value": 1.25
+            }
+          }
+        }
+      }
+    ]
+  },
+  "provenance": {
+    "reference": "MR011 frozen source candidate: LINKUSDT daily long; regime_only entry equals synchronized eligibility AND 20/100 return-volatility expansion >1.25; fixed four-bar next-open research exit.",
+    "artifactHashes": {
+      "market_regime_research.py": "baa4254940a6ef62fd562585799546cb40e6cafc4275e780fcbad580c35cdc42",
+      "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+      "selected_portfolio.csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33",
+      "reference_trades.csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+    }
+  }
+}

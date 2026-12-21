@@ -6,6 +6,14 @@ extern crate self as strategies;
 use std::collections::BTreeMap;
 pub mod core;
 pub use core::*;
+pub mod configured_component_families;
+pub mod configured_evaluation;
+pub use configured_component_families::evaluate_relative_momentum_component;
+pub use configured_evaluation::{
+    CandidateEntryEvaluation, CandidateExitDecision, CandidateMarketData,
+    CandidatePositionSnapshot, ConfiguredCandle, ConfiguredEvaluationError, MarketSeriesKey,
+    evaluate_candidate_entry, evaluate_candidate_exit,
+};
 /// Shared fail-closed switch for paper-trial Learning isolation. Set
 /// `LEARNING_OBSERVATION_ONLY=true` in Learning and AutoTrader to keep
 /// analysis running while freezing

@@ -1562,7 +1562,7 @@ fn signal_decision_id(signal: &Signal) -> String {
 
 static LAST_ORDER_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "benchmark-support")]
+#[cfg(any(test, feature = "benchmark-support"))]
 pub(super) fn reset_order_timestamp_for_benchmark(now_ms: u64) {
     LAST_ORDER_TIMESTAMP_MS.store(now_ms.saturating_sub(1), Ordering::Relaxed);
 }

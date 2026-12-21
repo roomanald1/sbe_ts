@@ -329,6 +329,45 @@ pub enum GateEvaluationOutcome {
     NotApplicable,
 }
 
+impl LiveStrategyDecisionReport {
+    /// Returns the canonical candidate identity carried in the signal's
+    /// additive decision metadata. Legacy reports do not contain this key.
+    pub fn candidate_configuration_identity(
+        &self,
+    ) -> Result<Option<crate::CandidateConfigurationIdentity>, &'static str> {
+        candidate_configuration_identity_from_decision(self.signal.strategy_decision.as_ref())
+    }
+}
+
+fn candidate_configuration_identity_from_decision(
+    decision: Option<&serde_json::Value>,
+) -> Result<Option<crate::CandidateConfigurationIdentity>, &'static str> {
+    let Some(identity) = decision
+        .and_then(serde_json::Value::as_object)
+        .and_then(|decision| decision.get("candidate_configuration_identity"))
+    else {
+        return Ok(None);
+    };
+    let identity: crate::CandidateConfigurationIdentity = serde_json::from_value(identity.clone())
+        .map_err(|_| "invalid_candidate_configuration_identity")?;
+    let hash = identity
+        .content_hash
+        .strip_prefix("sha256:")
+        .unwrap_or_default();
+    if identity.candidate_id.trim().is_empty()
+        || identity.candidate_id.len() > 128
+        || identity.candidate_id.chars().any(char::is_control)
+        || identity.configuration_version == 0
+        || hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err("invalid_candidate_configuration_identity");
+    }
+    Ok(Some(identity))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StructureEvidenceStatus {
@@ -1693,6 +1732,44 @@ mod strategy_structure_evidence_tests {
 #[cfg(test)]
 mod socket_contract_tests {
     use super::*;
+
+    #[test]
+    fn candidate_configuration_identity_is_optional_for_legacy_decisions() {
+        assert_eq!(
+            candidate_configuration_identity_from_decision(None),
+            Ok(None)
+        );
+        let legacy = serde_json::json!({"learning_profile_id":"legacy-profile"});
+        assert_eq!(
+            candidate_configuration_identity_from_decision(Some(&legacy)),
+            Ok(None)
+        );
+
+        let identity = crate::CandidateConfigurationIdentity {
+            candidate_id: "QEPR00270".into(),
+            configuration_version: 3,
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+        };
+        let decision = serde_json::json!({
+            "candidate_configuration_identity": identity,
+        });
+        assert_eq!(
+            candidate_configuration_identity_from_decision(Some(&decision)),
+            Ok(Some(identity))
+        );
+
+        let malformed = serde_json::json!({
+            "candidate_configuration_identity": {
+                "candidateId":"QEPR00270",
+                "configurationVersion":0,
+                "contentHash":"sha256:bad"
+            }
+        });
+        assert_eq!(
+            candidate_configuration_identity_from_decision(Some(&malformed)),
+            Err("invalid_candidate_configuration_identity")
+        );
+    }
 
     #[test]
     fn learning_profile_notification_contains_only_identity_and_version() {
