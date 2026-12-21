@@ -5476,10 +5476,6 @@
   gap: 12px;
 }
 
-.operator-decision-funnel > .decision-gate-evidence {
-  order: -1;
-}
-
 .v35-strategy-performance {
   container-name: strategy-performance;
   container-type: inline-size;
