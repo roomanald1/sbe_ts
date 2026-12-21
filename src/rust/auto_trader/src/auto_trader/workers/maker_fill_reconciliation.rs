@@ -891,6 +891,28 @@ async fn reconcile_maker_fills(
                         attach_maker_fill_lifecycle_identity(position, decision_id, identity);
                     }
                 }
+                let candidate_configuration_snapshot = order
+                    .revalidation_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.submission_request.as_ref())
+                    .and_then(|request| request.body.get("lifecycle"))
+                    .and_then(|lifecycle| lifecycle.get("candidate_configuration_snapshot"))
+                    .cloned();
+                if let Some(snapshot) = candidate_configuration_snapshot {
+                    if let Some(position) = positions
+                        .get_mut(&order.symbol)
+                        .filter(|position| position.candidate_configuration_snapshot.is_none())
+                    {
+                        position.candidate_configuration_snapshot = Some(snapshot.clone());
+                    }
+                    if let Some(position) = strategy_positions
+                        .get_mut(&order.symbol)
+                        .and_then(|lots| lots.get_mut(&arm_position_key))
+                        .filter(|position| position.candidate_configuration_snapshot.is_none())
+                    {
+                        position.candidate_configuration_snapshot = Some(snapshot);
+                    }
+                }
                 if let Some((response, request_body)) = maker_entry_evidence {
                     let evidence = Some((response, request_body));
                     if let Some(position) = positions.get_mut(&order.symbol) {

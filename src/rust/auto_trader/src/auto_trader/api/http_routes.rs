@@ -1449,6 +1449,25 @@ async fn receive_strategy_decision(
     if !strategy::is_autotrader_symbol_allowed(&report.symbol) {
         return Ok(StatusCode::NO_CONTENT);
     }
+    let candidate_identity = report
+        .candidate_configuration_identity()
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Invalid candidate configuration identity".into(),
+            )
+        })?;
+    if let Some(identity) = candidate_identity.as_ref() {
+        let settings = state.settings.lock().await;
+        let registered = resolve_approved_candidate_configuration(&settings, identity).is_some()
+            || resolve_loaded_candidate_configuration(&settings, identity).is_some();
+        if !registered || !candidate_paper_parity_gate_enabled(&settings, identity) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Candidate identity is not active or explicitly paper/parity-gated for its exact hash".into(),
+            ));
+        }
+    }
     if report.strategy == Strategy::DatedCarry {
         return receive_dated_carry_worker_report(state, report).await;
     }
@@ -3162,6 +3181,26 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             get(get_daily_strategy_parameters),
         )
         .route(
+            "/internal/strategy/configured-candidates",
+            axum::routing::post(publish_approved_candidate_configuration),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/observations",
+            get(get_configured_candidate_observations),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/paper-parity-gate",
+            axum::routing::post(enable_candidate_paper_parity_gate),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/rollback",
+            axum::routing::post(rollback_approved_candidate_configuration),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/rollback",
+            axum::routing::post(rollback_approved_candidate_configuration),
+        )
+        .route(
             "/internal/scout-execution-assignment",
             axum::routing::post(post_scout_execution_assignment),
         )
@@ -3205,6 +3244,31 @@ pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router
         .route(
             "/internal/scout-execution-assignment",
             axum::routing::post(post_scout_execution_assignment),
+        )
+        .with_state(state)
+}
+
+/// Bind candidate loading, gate admission, and observation reads to a caller-
+/// supplied durable state for composed offline lifecycle tests. This helper
+/// registers the production handlers without exposing the full service router.
+#[cfg(test)]
+pub(super) fn configured_candidate_router_for_test(state: AutoTraderState) -> Router {
+    Router::new()
+        .route(
+            "/internal/strategy/configured-candidates",
+            axum::routing::post(publish_approved_candidate_configuration),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/rollback",
+            axum::routing::post(rollback_approved_candidate_configuration),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/paper-parity-gate",
+            axum::routing::post(enable_candidate_paper_parity_gate),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/observations",
+            get(get_configured_candidate_observations),
         )
         .with_state(state)
 }

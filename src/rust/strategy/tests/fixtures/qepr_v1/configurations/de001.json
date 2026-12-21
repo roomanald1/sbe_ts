@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "DE001",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "DOGEUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 200
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "momentum",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 20
+              },
+              "threshold_bps": {
+                "type": "number",
+                "value": 0.0
+              }
+            },
+            "direction": "long"
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "momentum",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 1
+              },
+              "threshold_bps": {
+                "type": "number",
+                "value": 0.0
+              }
+            },
+            "direction": "long"
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "one_bar_return_acceleration",
+            "version": 1,
+            "predicate": "positive",
+            "parameters": {},
+            "direction": "long"
+          }
+        }
+      ]
+    }
+  },
+  "regime": {
+    "operator": "component",
+    "conditions": {
+      "component": "asset_trend",
+      "version": 1,
+      "predicate": "bull_trend",
+      "parameters": {
+        "lookback": {
+          "type": "integer",
+          "value": 50
+        }
+      },
+      "direction": "long"
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "atr_close_trailing_stop",
+        "parameters": {
+          "atr_period": {
+            "type": "integer",
+            "value": 14
+          },
+          "multiplier": {
+            "type": "number",
+            "value": 1.0
+          }
+        }
+      },
+      {
+        "component": "maximum_holding_period",
+        "parameters": {
+          "bars": {
+            "type": "integer",
+            "value": 16
+          }
+        }
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "DE001 frozen selected candidate: DOGEUSDT daily long, live_momentum_proxy, trend1d, ATR14 close-based trailing stop and 16-bar cap",
+    "artifactHashes": {
+      "dynamic_exit_research.py": "249b557337b2d50cfecfa6647d2f82cef19fd74d843a00783e791fcf8e0b809d",
+      "multitimeframe_research.py": "0d8d1b2992dacb6ea2fa2802d6efbad0a10966f77807b59bcab7fedec2485ae4",
+      "DOGEUSDT-candles_15m.csv": "e2f6a580d4ec279918391b680348aba3306f51af12f9cff20d089d000ab6dd1d",
+      "selected_portfolio.csv": "76e5ccfbdb18bb607caa371c16473d31b4435703752c889480ad29c4f63c3f33",
+      "reference_trades.csv": "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6"
+    }
+  }
+}

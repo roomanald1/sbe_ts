@@ -4915,6 +4915,12 @@ mod financial_snapshot_tests {
             profile_id: Some("profile-1".to_owned()),
             profile_hash: Some("hash-1".to_owned()),
             profile_version: Some(1),
+            candidate_configuration_identity: Some(strategy::CandidateConfigurationIdentity {
+                candidate_id: "QEPR00270".to_owned(),
+                configuration_version: 3,
+                content_hash: format!("sha256:{}", "a".repeat(64)),
+            }),
+            candidate_configuration_snapshot: None,
             execution_mode: "paper".to_owned(),
             entry_policy: "limit".to_owned(),
             source: "strategy".to_owned(),

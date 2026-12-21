@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "DAY001",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "BTCUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 50
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "component",
+      "conditions": {
+        "component": "sma",
+        "version": 1,
+        "predicate": "price_above",
+        "parameters": {
+          "lookback": {
+            "type": "integer",
+            "value": 50
+          },
+          "price_field": {
+            "type": "text",
+            "value": "close"
+          }
+        }
+      }
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "signal_invalidation",
+        "parameters": {}
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "DAY001 source-defined BTC SMA50 daily rule; see pinned source-candle event fixture",
+    "artifactHashes": {
+      "portfolio_daily.py": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
+    }
+  }
+}

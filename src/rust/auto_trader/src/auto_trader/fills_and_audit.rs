@@ -1562,7 +1562,7 @@ fn signal_decision_id(signal: &Signal) -> String {
 
 static LAST_ORDER_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "benchmark-support")]
+#[cfg(any(test, feature = "benchmark-support"))]
 pub(super) fn reset_order_timestamp_for_benchmark(now_ms: u64) {
     LAST_ORDER_TIMESTAMP_MS.store(now_ms.saturating_sub(1), Ordering::Relaxed);
 }
@@ -1624,10 +1624,20 @@ fn signal_audit_payload(
     let canonical_source_id = signal
         .strategy_decision
         .as_ref()
-        .and_then(|decision| decision.get("live_worker_event_id").and_then(serde_json::Value::as_str))
-        .filter(|id| !id.is_empty() && id.starts_with("strategy-insight:v1:") && !id.chars().any(char::is_control));
+        .and_then(|decision| {
+            decision
+                .get("live_worker_event_id")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|id| {
+            !id.is_empty()
+                && id.starts_with("strategy-insight:v1:")
+                && !id.chars().any(char::is_control)
+        });
     let canonical_decision_identity_version = canonical_source_id.and_then(|_| {
-        signal.strategy_decision.as_ref()
+        signal
+            .strategy_decision
+            .as_ref()
             .and_then(|decision| decision.get("live_worker_event_identity_version"))
             .and_then(serde_json::Value::as_u64)
             .filter(|version| *version == 1)
@@ -1736,7 +1746,10 @@ fn strategy_rejection_audit_payload(
     ));
     payload["rejection_phase"] = serde_json::json!(phase);
     if payload["canonical_decision_identity_version"].as_u64() == Some(1) {
-        if let Some(source_id) = payload["canonical_decision_id"].as_str().filter(|id| id.len() <= 160) {
+        if let Some(source_id) = payload["canonical_decision_id"]
+            .as_str()
+            .filter(|id| id.len() <= 160)
+        {
             payload["event_id"] = serde_json::json!(format!(
                 "strategy-rejection:v1:{source_id}:{strategy}:{phase}"
             ));
@@ -2090,7 +2103,10 @@ fn enqueue_strategy_rejection_audit(
 
 fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) {
     if payload.get("stage").and_then(serde_json::Value::as_str) == Some("strategy_rejection")
-        && payload.get("rejection_phase").and_then(serde_json::Value::as_str) == Some("neutral_probe")
+        && payload
+            .get("rejection_phase")
+            .and_then(serde_json::Value::as_str)
+            == Some("neutral_probe")
     {
         // Neutral score probes are exploratory no-signal diagnostics, not
         // actionable trading decisions. Aggregate before queue admission so
@@ -2103,7 +2119,10 @@ fn queue_auto_trader_audit(state: &AutoTraderState, payload: serde_json::Value) 
     let payload = match compact_auto_trader_audit_event(&payload) {
         Ok((_, _, _, _, compact)) => serde_json::from_str(&compact).unwrap_or(payload),
         Err(error) => {
-            crate::service_log!("ERROR", "Could not compact AutoTrader audit event; retaining original diagnostics: {error}");
+            crate::service_log!(
+                "ERROR",
+                "Could not compact AutoTrader audit event; retaining original diagnostics: {error}"
+            );
             payload
         }
     };
@@ -2150,7 +2169,10 @@ async fn store_auto_trader_audit(database_path: &PathBuf, payload: &serde_json::
     store_auto_trader_audit_batch(database_path, std::slice::from_ref(payload)).await
 }
 
-async fn store_auto_trader_audit_batch(database_path: &PathBuf, payloads: &[serde_json::Value]) -> bool {
+async fn store_auto_trader_audit_batch(
+    database_path: &PathBuf,
+    payloads: &[serde_json::Value],
+) -> bool {
     let path = database_path.clone();
     let events = payloads.to_vec();
     tokio::task::spawn_blocking(move || persist_auto_trader_audit_batch(&path, &events))
@@ -2167,7 +2189,10 @@ async fn store_auto_trader_audit_batch_until_saved(
     let mut retry_delay = Duration::from_secs(1);
     while !store_auto_trader_audit_batch(database_path, payloads).await {
         if audit_health.fetch_and(!healthy_bit, Ordering::Relaxed) & healthy_bit != 0 {
-            crate::service_log!("ERROR", "Auto-trader local audit persistence unavailable; new signal entries are paused while queued batches retry");
+            crate::service_log!(
+                "ERROR",
+                "Auto-trader local audit persistence unavailable; new signal entries are paused while queued batches retry"
+            );
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -2180,7 +2205,13 @@ async fn store_execution_audit_until_saved(
     audit_health: &AtomicU64,
     healthy_bit: u64,
 ) {
-    store_auto_trader_audit_batch_until_saved(database_path, std::slice::from_ref(payload), audit_health, healthy_bit).await;
+    store_auto_trader_audit_batch_until_saved(
+        database_path,
+        std::slice::from_ref(payload),
+        audit_health,
+        healthy_bit,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -3083,7 +3114,10 @@ mod audit_retry_tests {
 
     #[tokio::test]
     async fn audit_persistence_is_idempotent_compact_and_preserves_execution_evidence() {
-        let path = std::env::temp_dir().join(format!("auto-trader-audit-compact-{}.sqlite", current_time_ms()));
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-audit-compact-{}.sqlite",
+            current_time_ms()
+        ));
         let payload = serde_json::json!({
             "record_schema_version": 3,
             "decision_id": "decision:v1:compact-test",

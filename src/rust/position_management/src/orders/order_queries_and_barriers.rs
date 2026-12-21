@@ -799,6 +799,8 @@ mod orders_history_tests {
             profile_id: Some("profile-1".to_owned()),
             profile_hash: Some("hash-1".to_owned()),
             profile_version: Some(3),
+            candidate_configuration_identity: None,
+            candidate_configuration_snapshot: None,
             execution_mode: "paper".to_owned(),
             entry_policy: "strict".to_owned(),
             source: "auto".to_owned(),

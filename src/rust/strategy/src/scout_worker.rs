@@ -3815,12 +3815,30 @@ mod tests {
 
     #[test]
     fn retired_historical_replay_routes_are_not_exposed() {
-        assert!(!worker_route_allowed("/decision-funnel", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_allowed("/replay/outcomes", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_allowed("/replay/searches", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_allowed("/replay/instances", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_allowed("/outcomes", ScoutWorkerHttpMethod::Get));
-        assert!(worker_route_allowed("/outcomes", ScoutWorkerHttpMethod::Post));
+        assert!(!worker_route_allowed(
+            "/decision-funnel",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_allowed(
+            "/replay/outcomes",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_allowed(
+            "/replay/searches",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_allowed(
+            "/replay/instances",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_allowed(
+            "/outcomes",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(worker_route_allowed(
+            "/outcomes",
+            ScoutWorkerHttpMethod::Post
+        ));
     }
 
     #[test]

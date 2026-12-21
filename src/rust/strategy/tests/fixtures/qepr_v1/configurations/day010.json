@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "DAY010",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "BNBUSDT",
+      "XRPUSDT",
+      "ADAUSDT",
+      "SOLUSDT",
+      "DOGEUSDT",
+      "LTCUSDT",
+      "TRXUSDT",
+      "LINKUSDT",
+      "BCHUSDT",
+      "XLMUSDT",
+      "ETCUSDT",
+      "FILUSDT",
+      "AVAXUSDT",
+      "DOTUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [
+      "BTCUSDT"
+    ],
+    "minimumWarmupBars": 201
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "relative_strength_ranking",
+            "version": 1,
+            "predicate": "top_rank",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 90
+              },
+              "top_n": {
+                "type": "integer",
+                "value": 3
+              },
+              "eligible_asset_trend_lookback": {
+                "type": "integer",
+                "value": 200
+              }
+            }
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "asset_trend",
+            "version": 1,
+            "predicate": "bull_trend",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 200
+              }
+            }
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "btc_trend",
+            "version": 1,
+            "predicate": "bull_trend",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 200
+              },
+              "reference_symbol": {
+                "type": "text",
+                "value": "BTCUSDT"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "signal_invalidation",
+        "parameters": {}
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "DAY010 source-defined 16-symbol universe, 90-bar relative top-three ranked only across positive-return assets above SMA200, with BTC SMA200 gate",
+    "artifactHashes": {
+      "portfolio_daily.py": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
+    }
+  }
+}

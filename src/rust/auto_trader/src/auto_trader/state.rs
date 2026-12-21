@@ -1369,6 +1369,10 @@ struct TraderPosition {
     strategy: Option<String>,
     #[serde(default)]
     strategy_decision: Option<serde_json::Value>,
+    /// Immutable QEPR configuration captured when this position first opened.
+    /// Kept separate from mutable legacy learning/profile state.
+    #[serde(default)]
+    candidate_configuration_snapshot: Option<serde_json::Value>,
     #[serde(default)]
     scout_entry: bool,
     #[serde(default)]

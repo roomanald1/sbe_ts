@@ -29,9 +29,16 @@ fn benchmark_signal(strategy: &str, candidate: bool) -> Signal {
 
 fn service_endpoint_environment_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    let guard = LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // These integration tests use independent virtual clocks. Reset their
+    // process-global order timestamp while holding the shared fixture lock so
+    // a preceding test's future clock cannot make a fresh signal stale.
+    #[cfg(test)]
+    reset_order_timestamp_for_benchmark(current_time_ms());
+    guard
 }
 
 #[cfg(feature = "benchmark-support")]

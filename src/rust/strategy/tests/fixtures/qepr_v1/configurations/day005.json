@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "candidateId": "DAY005",
+  "configurationVersion": 1,
+  "source": "qepr_frozen",
+  "signalTiming": "completed_candle",
+  "market": {
+    "symbols": [
+      "BNBUSDT"
+    ],
+    "signalTimeframe": "1d",
+    "direction": "long",
+    "referenceMarkets": [],
+    "minimumWarmupBars": 100
+  },
+  "entry": {
+    "operator": "rising_edge",
+    "conditions": {
+      "operator": "all",
+      "conditions": [
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "sma",
+            "version": 1,
+            "predicate": "price_above",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 100
+              },
+              "price_field": {
+                "type": "text",
+                "value": "close"
+              }
+            }
+          }
+        },
+        {
+          "operator": "component",
+          "conditions": {
+            "component": "sma",
+            "version": 1,
+            "predicate": "price_above",
+            "parameters": {
+              "lookback": {
+                "type": "integer",
+                "value": 100
+              },
+              "price_field": {
+                "type": "text",
+                "value": "close"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "regime": {
+    "operator": "component",
+    "conditions": {
+      "component": "sma",
+      "version": 1,
+      "predicate": "price_above",
+      "parameters": {
+        "lookback": {
+          "type": "integer",
+          "value": 100
+        },
+        "price_field": {
+          "type": "text",
+          "value": "close"
+        }
+      }
+    }
+  },
+  "exits": {
+    "orderedRules": [
+      {
+        "component": "signal_invalidation",
+        "parameters": {}
+      }
+    ],
+    "simultaneousResolution": "first_in_order"
+  },
+  "provenance": {
+    "reference": "DAY005 source-defined BNB SMA100 daily rule; explicit daily research variant",
+    "artifactHashes": {
+      "portfolio_daily.py": "c61469c8aab017b6d12d469eafd4a872f368d9f326eb010ebbc22ddcca444050"
+    }
+  }
+}
