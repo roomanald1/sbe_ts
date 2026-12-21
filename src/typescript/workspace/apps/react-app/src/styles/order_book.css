@@ -20,7 +20,8 @@
 }
 
 .book-freeze-button:hover {
-  border-color: var(--muted);
+  border-color: var(--accent);
+  background: var(--blue-wash);
 }
 
 .book-popup-close {
@@ -36,7 +37,8 @@
 
 .book-popup-close:hover {
   color: var(--ink);
-  border-color: var(--muted);
+  border-color: var(--accent);
+  background: var(--blue-wash);
 }
 
 .book-popup-columns {

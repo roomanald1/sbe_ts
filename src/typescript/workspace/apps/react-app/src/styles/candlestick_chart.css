@@ -33,7 +33,7 @@
 .candlestick-drawing-toolbar button {
   min-height: 26px;
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: 6px;
   background: var(--surface);
   color: var(--ink);
   font-size: 11px;
@@ -44,11 +44,14 @@
 .candlestick-controls input[aria-label='New analysis name'] { width: 110px; padding: 0 5px; }
 .candlestick-controls button,
 .candlestick-drawing-toolbar button { padding: 3px 7px; cursor: pointer; }
+.candlestick-controls button:hover,
+.candlestick-drawing-toolbar button:hover,
+.trade-candle-inspector button:hover { border-color: var(--accent); background: var(--blue-wash); }
 .candlestick-controls.is-inspection > label,
 .candlestick-controls.is-inspection > input,
 .candlestick-controls.is-inspection > button:not([aria-label='Reset chart zoom']) { display: none; }
 .candlestick-drawing-toolbar.is-inspection { display: none; }
-.candlestick-drawing-toolbar button[aria-pressed='true'] { border-color: var(--green); color: var(--green); }
+.candlestick-drawing-toolbar button[aria-pressed='true'] { border-color: var(--accent); color: var(--blue-bright); background: var(--blue-wash); }
 .candlestick-drawing-toolbar button:disabled { cursor: default; opacity: .45; }
 .candlestick-chart-canvas { min-height: 300px; flex: 1 1 auto; }
 .candlestick-chart-canvas svg { display: block; width: 100%; height: 100%; min-height: 300px; touch-action: none; cursor: crosshair; }
@@ -80,7 +83,7 @@
   color: var(--ink);
   cursor: pointer;
 }
-.trade-candle-inspector button[aria-pressed='true'] { border-color: var(--green); }
+.trade-candle-inspector button[aria-pressed='true'] { border-color: var(--accent); color: var(--blue-bright); background: var(--blue-wash); }
 .trade-candle-inspector button:disabled { cursor: default; opacity: .5; }
 .trade-candle-inspector > p { margin: 0; font-size: 11px; color: var(--muted); }
 .trade-candle-inspector-identity {

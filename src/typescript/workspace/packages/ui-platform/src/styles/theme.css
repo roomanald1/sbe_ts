@@ -29,15 +29,23 @@
   --amber-wash: #332b1b;
   --yellow: var(--amber);
   /* Shared navy/blue tokens match the V36 trading dashboard visual system. */
-  --blue: #6f9fd5;
-  --blue-wash: #203957;
-  --blue-bright: #c3d8f1;
+  --blue: #4388f5;
+  --blue-wash: #19365f;
+  --blue-bright: #a8caff;
+  --accent: #4388f5;
+  --accent-soft: #203e70;
+  --accent-glow: rgb(67 136 245 / 20%);
+  --positive: #53cb83;
+  --danger: #f15b71;
   --mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
   --heading: 'Avenir Next', Avenir, 'Segoe UI', sans-serif;
 
   font-family: var(--heading);
   color: var(--ink);
   background-color: var(--paper);
+  background-image:
+    radial-gradient(ellipse at 70% -15%, rgb(42 84 157 / 18%), transparent 48%),
+    linear-gradient(180deg, #0b1222 0%, var(--paper) 38rem);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -59,6 +67,10 @@ body {
   min-height: 100vh;
   margin: 0;
   background-color: var(--paper);
+  background-image:
+    radial-gradient(ellipse at 74% -8%, rgb(41 80 146 / 14%), transparent 46%),
+    linear-gradient(180deg, #0b1222 0%, var(--paper) 38rem);
+  background-attachment: fixed;
 }
 
 button,
@@ -66,6 +78,11 @@ input,
 select,
 textarea {
   font: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 ::selection {
