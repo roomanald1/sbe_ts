@@ -1,3 +1,133 @@
+const MAX_APPROVED_CANDIDATE_CONFIGURATIONS: usize = 512;
+const QEPR_CONFIGURATION_FIXTURE_IDS: [&str; 23] = [
+    "DAY001", "DAY004", "DAY005", "DAY009", "DAY010", "DE001", "DE005", "DE008", "DE010",
+    "DE011", "DE017", "MR001", "MR003", "MR004", "MR010", "MR011", "MR012", "MR021",
+    "MR026", "MT001", "MT002", "MT006", "MT007",
+];
+const QEPR_NATIVE_METADATA_ONLY_IDS: [&str; 3] = ["QEPR00270", "QEPR00459", "QEPR00743"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum QeprCandidateSourceKind {
+    ConfigurationFixture,
+    NativeMetadataOnly,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QeprCandidateCatalogResponse {
+    catalog_version: &'static str,
+    total_candidates: usize,
+    configuration_fixture_candidates: usize,
+    native_metadata_only_candidates: usize,
+    runtime_registry_record_count: usize,
+    runtime_registry_truncated: bool,
+    candidates: Vec<QeprCandidateCatalogEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QeprCandidateCatalogEntry {
+    candidate_id: &'static str,
+    source_kind: QeprCandidateSourceKind,
+    source_configuration_fixture_available: bool,
+    registrations: Vec<QeprCandidateRegistrationStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QeprCandidateRegistrationStatus {
+    configuration_version: u64,
+    content_hash: Option<String>,
+    hash_valid: bool,
+    validation_state: strategy::ConfigurationValidationState,
+    promotion_state: strategy::PromotionState,
+    loaded: bool,
+    loaded_at_ms: Option<u64>,
+    enabled: bool,
+    automatic_promotion: bool,
+    paper_parity_gate_enabled: bool,
+}
+
+fn qepr_candidate_catalog(settings: &Settings) -> QeprCandidateCatalogResponse {
+    let mut registered_by_id = BTreeMap::<&'static str, Vec<QeprCandidateRegistrationStatus>>::new();
+    for (key, candidate) in settings
+        .approved_candidate_configurations
+        .iter()
+        .take(MAX_APPROVED_CANDIDATE_CONFIGURATIONS)
+    {
+        let candidate_id = candidate.configuration.candidate_id.as_str();
+        let Some(catalog_id) = QEPR_CONFIGURATION_FIXTURE_IDS
+            .iter()
+            .chain(QEPR_NATIVE_METADATA_ONLY_IDS.iter())
+            .copied()
+            .find(|catalog_id| *catalog_id == candidate_id)
+        else {
+            continue;
+        };
+        let recomputed_hash = candidate.configuration.content_hash().ok();
+        let hash_valid = recomputed_hash.as_deref() == Some(candidate.content_hash.as_str())
+            && valid_evidence_hash(&candidate.content_hash);
+        let identity = candidate.identity();
+        let loaded_at_ms = hash_valid
+            .then(|| settings.approved_candidate_loaded_at_ms.get(key).copied())
+            .flatten();
+        registered_by_id
+            .entry(catalog_id)
+            .or_default()
+            .push(QeprCandidateRegistrationStatus {
+                configuration_version: candidate.configuration.configuration_version,
+                content_hash: hash_valid.then(|| candidate.content_hash.clone()),
+                hash_valid,
+                validation_state: candidate.validation_state,
+                promotion_state: candidate.promotion_state,
+                loaded: loaded_candidate_identity(candidate).is_ok()
+                    || approved_candidate_identity(candidate).is_ok(),
+                loaded_at_ms,
+                enabled: candidate.enabled,
+                automatic_promotion: candidate.automatic_promotion,
+                paper_parity_gate_enabled: candidate_paper_parity_gate_enabled(settings, &identity),
+            });
+    }
+
+    let mut candidates = Vec::with_capacity(
+        QEPR_CONFIGURATION_FIXTURE_IDS.len() + QEPR_NATIVE_METADATA_ONLY_IDS.len(),
+    );
+    candidates.extend(QEPR_CONFIGURATION_FIXTURE_IDS.iter().map(|candidate_id| {
+        QeprCandidateCatalogEntry {
+            candidate_id,
+            source_kind: QeprCandidateSourceKind::ConfigurationFixture,
+            source_configuration_fixture_available: true,
+            registrations: registered_by_id.remove(candidate_id).unwrap_or_default(),
+        }
+    }));
+    candidates.extend(QEPR_NATIVE_METADATA_ONLY_IDS.iter().map(|candidate_id| {
+        QeprCandidateCatalogEntry {
+            candidate_id,
+            source_kind: QeprCandidateSourceKind::NativeMetadataOnly,
+            source_configuration_fixture_available: false,
+            registrations: registered_by_id.remove(candidate_id).unwrap_or_default(),
+        }
+    }));
+    for candidate in &mut candidates {
+        candidate.registrations.sort_by(|left, right| {
+            left.configuration_version
+                .cmp(&right.configuration_version)
+                .then_with(|| left.content_hash.cmp(&right.content_hash))
+        });
+    }
+    QeprCandidateCatalogResponse {
+        catalog_version: "qepr-frozen-26-v1",
+        total_candidates: candidates.len(),
+        configuration_fixture_candidates: QEPR_CONFIGURATION_FIXTURE_IDS.len(),
+        native_metadata_only_candidates: QEPR_NATIVE_METADATA_ONLY_IDS.len(),
+        runtime_registry_record_count: settings.approved_candidate_configurations.len(),
+        runtime_registry_truncated: settings.approved_candidate_configurations.len()
+            > MAX_APPROVED_CANDIDATE_CONFIGURATIONS,
+        candidates,
+    }
+}
+
 fn validate_active_live_strategy_profiles(
     configured: &BTreeMap<String, Vec<strategy::LiveStrategyProfile>>,
 ) -> Result<(), String> {
@@ -100,7 +230,7 @@ async fn publish_approved_candidate_configuration(
                 "candidate identity is registered in an unexpected non-active state".into(),
             ));
         }
-        if settings.approved_candidate_configurations.len() >= 512 {
+        if settings.approved_candidate_configurations.len() >= MAX_APPROVED_CANDIDATE_CONFIGURATIONS {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "candidate registry is full".into(),
@@ -335,6 +465,13 @@ async fn get_configured_candidate_observations(
             .cloned()
             .collect(),
     )
+}
+
+async fn get_qepr_candidate_catalog(
+    State(state): State<AutoTraderState>,
+) -> Json<QeprCandidateCatalogResponse> {
+    let settings = state.settings.lock().await;
+    Json(qepr_candidate_catalog(&settings))
 }
 
 fn manually_approved_candidate_identity(
@@ -1005,6 +1142,105 @@ mod configured_candidate_registry_tests {
         let mut stale = identity;
         stale.content_hash = format!("sha256:{}", "f".repeat(64));
         assert!(resolve_approved_candidate_configuration(&restored, &stale).is_none());
+    }
+
+    #[test]
+    fn qepr_catalog_matches_all_frozen_configuration_fixtures_and_native_metadata() {
+        let catalog = qepr_candidate_catalog(&Settings::default());
+        assert_eq!(catalog.catalog_version, "qepr-frozen-26-v1");
+        assert_eq!(catalog.total_candidates, 26);
+        assert_eq!(catalog.configuration_fixture_candidates, 23);
+        assert_eq!(catalog.native_metadata_only_candidates, 3);
+        assert_eq!(catalog.candidates.len(), 26);
+        assert!(catalog.candidates.iter().all(|candidate| candidate.registrations.is_empty()));
+
+        let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../strategy/tests/fixtures/qepr_v1/configurations");
+        let mut fixture_ids = std::fs::read_dir(fixture_dir)
+            .unwrap()
+            .map(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+            })
+            .collect::<Vec<_>>();
+        fixture_ids.sort();
+        let mut catalog_fixture_ids = QEPR_CONFIGURATION_FIXTURE_IDS
+            .iter()
+            .map(|candidate_id| candidate_id.to_ascii_uppercase())
+            .collect::<Vec<_>>();
+        catalog_fixture_ids.sort();
+        assert_eq!(fixture_ids, catalog_fixture_ids);
+
+        for native_id in QEPR_NATIVE_METADATA_ONLY_IDS {
+            let entry = catalog
+                .candidates
+                .iter()
+                .find(|candidate| candidate.candidate_id == native_id)
+                .unwrap();
+            assert_eq!(entry.source_kind, QeprCandidateSourceKind::NativeMetadataOnly);
+            assert!(!entry.source_configuration_fixture_available);
+        }
+    }
+
+    #[test]
+    fn qepr_catalog_reports_runtime_state_without_enabling_or_promoting_candidates() {
+        let candidate = candidate();
+        let identity = loaded_candidate_identity(&candidate).unwrap();
+        let key = candidate_configuration_registry_key(&identity);
+        let mut settings = Settings::default();
+        settings
+            .approved_candidate_configurations
+            .insert(key.clone(), candidate);
+        settings.approved_candidate_loaded_at_ms.insert(key, 101);
+
+        let catalog = qepr_candidate_catalog(&settings);
+        let entry = catalog
+            .candidates
+            .iter()
+            .find(|entry| entry.candidate_id == "QEPR00270")
+            .unwrap();
+        assert_eq!(entry.source_kind, QeprCandidateSourceKind::NativeMetadataOnly);
+        assert_eq!(entry.registrations.len(), 1);
+        let registration = &entry.registrations[0];
+        assert_eq!(registration.configuration_version, 3);
+        assert!(registration.hash_valid);
+        assert!(registration.loaded);
+        assert_eq!(registration.loaded_at_ms, Some(101));
+        assert!(!registration.enabled);
+        assert!(!registration.automatic_promotion);
+        assert!(!registration.paper_parity_gate_enabled);
+        assert!(!settings.enabled, "read-only catalog must not change global enable state");
+    }
+
+    #[test]
+    fn qepr_catalog_bounds_registry_detail_and_reports_truncation() {
+        let mut settings = Settings::default();
+        for version in 1..=MAX_APPROVED_CANDIDATE_CONFIGURATIONS + 1 {
+            let mut candidate = candidate();
+            candidate.configuration.configuration_version = version as u64;
+            candidate.content_hash = candidate.configuration.content_hash().unwrap();
+            candidate.approval.as_mut().unwrap().approved_content_hash = candidate.content_hash.clone();
+            let identity = candidate.identity();
+            let key = candidate_configuration_registry_key(&identity);
+            settings.approved_candidate_configurations.insert(key.clone(), candidate);
+            settings.approved_candidate_loaded_at_ms.insert(key, version as u64);
+        }
+
+        let catalog = qepr_candidate_catalog(&settings);
+        assert_eq!(catalog.runtime_registry_record_count, MAX_APPROVED_CANDIDATE_CONFIGURATIONS + 1);
+        assert!(catalog.runtime_registry_truncated);
+        let entry = catalog
+            .candidates
+            .iter()
+            .find(|entry| entry.candidate_id == "QEPR00270")
+            .unwrap();
+        assert_eq!(entry.registrations.len(), MAX_APPROVED_CANDIDATE_CONFIGURATIONS);
+        assert!(!settings.enabled);
     }
 
     #[test]
