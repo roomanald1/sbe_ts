@@ -8,6 +8,7 @@ import { projectAuditPerformanceByStrategy } from '../models/AutoTraderStrategyP
 let viteServer: ViteDevServer;
 let StrategyPerformanceWidget: typeof import('./AutoTraderStrategyPerformanceWidget').AutoTraderStrategyPerformanceWidget;
 let strategyDetailTabs: typeof import('./AutoTraderStrategyPerformanceWidget').STRATEGY_DETAIL_TABS;
+let StrategyBlockerExplanation: typeof import('./AutoTraderStrategyPerformanceWidget').StrategyBlockerExplanation;
 
 before(async () => {
   viteServer = await createServer({
@@ -21,6 +22,8 @@ before(async () => {
   StrategyPerformanceWidget =
     module.AutoTraderStrategyPerformanceWidget as typeof StrategyPerformanceWidget;
   strategyDetailTabs = module.STRATEGY_DETAIL_TABS;
+  StrategyBlockerExplanation =
+    module.StrategyBlockerExplanation as typeof StrategyBlockerExplanation;
 });
 
 after(async () => {
@@ -28,6 +31,45 @@ after(async () => {
 });
 
 describe('Strategy Performance dashboard title', () => {
+  it('shows the latest blocker reason, symbol, and recorded time', () => {
+    const html = renderToStaticMarkup(
+      createElement(StrategyBlockerExplanation, {
+        runStatus: 'Blocked',
+        runSymbol: 'BTC-USDT',
+        runReason: 'BTC trend gate not passed: close 92,000 vs SMA200 95,000',
+        runReasonAt: Date.now(),
+      }),
+    );
+
+    assert.match(html, /Latest blocker/);
+    assert.match(html, /BTC-USDT/);
+    assert.match(html, /BTC trend gate not passed/);
+    assert.match(html, /Recorded just now/);
+    assert.match(html, /<time dateTime=/);
+  });
+
+  it('labels missing blocker details and suppresses explanations for unblocked strategies', () => {
+    const missing = renderToStaticMarkup(
+      createElement(StrategyBlockerExplanation, {
+        runStatus: 'Blocked',
+        runReason: '',
+      }),
+    );
+    const clear = renderToStaticMarkup(
+      createElement(StrategyBlockerExplanation, {
+        runStatus: 'No recent blocker',
+        runReason: '',
+      }),
+    );
+
+    assert.match(
+      missing,
+      /No blocker detail was returned in the latest status/,
+    );
+    assert.match(missing, /Blocker time unavailable/);
+    assert.equal(clear, '');
+  });
+
   it('keeps catalogue/global navigation separate from selected-strategy sections', () => {
     const html = renderToStaticMarkup(
       createElement(StrategyPerformanceWidget, {

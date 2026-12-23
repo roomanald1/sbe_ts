@@ -193,6 +193,32 @@
   font-size: 11px;
 }
 
+.v36-strategy-catalogue__blocker-reason {
+  display: grid;
+  max-width: 34rem;
+  gap: 3px;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.v36-strategy-catalogue__blocker-reason strong {
+  color: var(--coral);
+  font-size: 11px;
+}
+
+.v36-strategy-catalogue__blocker-reason p {
+  margin: 0;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.v36-strategy-catalogue__blocker-reason time,
+.v36-strategy-catalogue__blocker-reason small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
 .v36-strategy-catalogue__detail-button {
   display: block;
   margin-top: 6px;

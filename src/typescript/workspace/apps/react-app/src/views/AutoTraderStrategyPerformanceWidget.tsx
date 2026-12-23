@@ -91,6 +91,47 @@ const reasonAge = (timestamp: number | undefined) => {
   if (ageSeconds < 86400) return Math.floor(ageSeconds / 3600) + 'h ago';
   return 'stale · ' + Math.floor(ageSeconds / 86400) + 'd ago';
 };
+
+export function StrategyBlockerExplanation({
+  runStatus,
+  runSymbol,
+  runReason,
+  runReasonAt,
+}: Pick<
+  StrategyWinRateRow,
+  'runStatus' | 'runSymbol' | 'runReason' | 'runReasonAt'
+>) {
+  if (runStatus !== 'Blocked') return null;
+  const recordedAt =
+    typeof runReasonAt === 'number' && Number.isFinite(runReasonAt)
+      ? new Date(runReasonAt)
+      : null;
+  const recordedIso =
+    recordedAt && !Number.isNaN(recordedAt.valueOf())
+      ? recordedAt.toISOString()
+      : undefined;
+  return (
+    <div className="v36-strategy-catalogue__blocker-reason">
+      <strong>Latest blocker</strong>
+      <p>
+        {runSymbol ? `${runSymbol} · ` : ''}
+        {runReason.trim() ||
+          'No blocker detail was returned in the latest status.'}
+      </p>
+      {recordedIso ? (
+        <time
+          dateTime={recordedIso}
+          title={`Recorded ${new Date(recordedIso).toLocaleString()}`}
+        >
+          Recorded {reasonAge(runReasonAt)}
+        </time>
+      ) : (
+        <small>Blocker time unavailable</small>
+      )}
+    </div>
+  );
+}
+
 const entryEvaluationReason = (
   evaluation:
     | {
@@ -200,6 +241,7 @@ type StrategyWinRateRow = {
   scoutEnabled?: boolean;
   scoutable?: boolean;
   runStatus: string;
+  runSymbol?: string;
   runReason: string;
   runReasonAt?: number;
   trades: number;
@@ -570,9 +612,8 @@ export function AutoTraderStrategyPerformanceWidget({
         } else {
           runStatus = 'No recent blocker';
         }
-        const runReason = latestBlocker
-          ? latestBlocker.symbol + ' · ' + latestBlocker.reason
-          : '';
+        const runSymbol = latestBlocker?.symbol;
+        const runReason = latestBlocker?.reason ?? '';
         const runReasonAt = latestBlocker?.timestamp_ms;
         const sourceCounts = {
           strict: 0,
@@ -609,6 +650,7 @@ export function AutoTraderStrategyPerformanceWidget({
           unknownSourceTrades: sourceCounts.unknown,
           enabled,
           runStatus,
+          runSymbol,
           runReason,
           runReasonAt,
           todayRealizedUsd:
@@ -1834,6 +1876,22 @@ export function AutoTraderStrategyPerformanceWidget({
                         {catalogueStatusByStrategy.get(strategy)?.runStatus ??
                           'Status unavailable'}
                       </span>
+                      <StrategyBlockerExplanation
+                        runStatus={
+                          catalogueStatusByStrategy.get(strategy)?.runStatus ??
+                          'Status unavailable'
+                        }
+                        runSymbol={
+                          catalogueStatusByStrategy.get(strategy)?.runSymbol
+                        }
+                        runReason={
+                          catalogueStatusByStrategy.get(strategy)?.runReason ??
+                          ''
+                        }
+                        runReasonAt={
+                          catalogueStatusByStrategy.get(strategy)?.runReasonAt
+                        }
+                      />
                     </td>
                     <td>{closedAuditRows.toLocaleString()}</td>
                     <td data-tone={outcomeTone(metrics.netPnlUsd)}>
@@ -2026,6 +2084,25 @@ export function AutoTraderStrategyPerformanceWidget({
                 <div>
                   <dt>Current operational status</dt>
                   <dd>{selectedStrategyStatus?.runStatus ?? 'Unavailable'}</dd>
+                </div>
+                <div>
+                  <dt>Latest entry blocker</dt>
+                  <dd>
+                    <StrategyBlockerExplanation
+                      runStatus={
+                        selectedStrategyStatus?.runStatus ?? 'Unavailable'
+                      }
+                      runSymbol={selectedStrategyStatus?.runSymbol}
+                      runReason={selectedStrategyStatus?.runReason ?? ''}
+                      runReasonAt={selectedStrategyStatus?.runReasonAt}
+                    />
+                    {!selectedStrategyStatus ||
+                    selectedStrategyStatus.runStatus === 'Unavailable'
+                      ? 'Blocker information is unavailable.'
+                      : selectedStrategyStatus.runStatus !== 'Blocked'
+                        ? 'No blocker is reported for the current operational status.'
+                        : null}
+                  </dd>
                 </div>
                 <div>
                   <dt>Recorded profile attribution</dt>
