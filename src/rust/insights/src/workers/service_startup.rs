@@ -125,6 +125,22 @@ async fn main() -> anyhow::Result<()> {
     );
     let domain_router = Router::new()
         .route(
+            "/internal/strategy/configured-candidate-candles",
+            axum::routing::post(
+                |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                    crate::feed_handlers_candles::configured_candidate_candles(request)
+                        .await
+                        .map(axum::Json)
+                        .map_err(|error| {
+                            (
+                                StatusCode::BAD_GATEWAY,
+                                format!("configured candidate market data unavailable: {error:#}"),
+                            )
+                        })
+                },
+            ),
+        )
+        .route(
             "/internal/process-epoch",
             get(move || {
                 let process_epoch = insights_process_epoch.clone();

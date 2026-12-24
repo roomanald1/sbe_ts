@@ -896,6 +896,10 @@ fn read_normalized_settings_field(
                 | "approved_candidate_loaded_at_ms"
                 | "candidate_paper_parity_gates"
                 | "configured_candidate_observations"
+                | "qepr_observation_registry"
+                | "qepr_observation_records"
+                | "qepr_observation_evaluation_counts"
+                | "qepr_observation_blockers"
         ),
         "unsupported AutoTrader settings field"
     );
@@ -999,11 +1003,35 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
     let (observations, observations_available) =
         catalog_runtime_field(&connection, "configured_candidate_observations")?;
+    let (qepr_observation_registry, qepr_registry_available) =
+        catalog_runtime_field(&connection, "qepr_observation_registry")?;
+    let (qepr_observation_records, qepr_records_available) =
+        catalog_runtime_field(&connection, "qepr_observation_records")?;
+    let (qepr_observation_evaluation_counts, qepr_counts_available) =
+        catalog_runtime_field(&connection, "qepr_observation_evaluation_counts")?;
+    let (qepr_observation_blockers, qepr_blockers_available) =
+        catalog_runtime_field(&connection, "qepr_observation_blockers")?;
 
     let registration_values = registrations.as_object().cloned().unwrap_or_default();
     let loaded_values = loaded_at.as_object().cloned().unwrap_or_default();
     let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
     let observation_values = observations.as_object().cloned().unwrap_or_default();
+    let qepr_registry_values = qepr_observation_registry
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let qepr_record_values = qepr_observation_records
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let qepr_count_values = qepr_observation_evaluation_counts
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let qepr_blocker_values = qepr_observation_blockers
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let mut candidates = Vec::with_capacity(26);
 
     for (candidate_id, raw_configuration) in QEPR_FIXTURE_CONFIGURATIONS {
@@ -1056,6 +1084,52 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             .values()
             .filter(|value| value["candidateConfigurationIdentity"]["candidateId"] == candidate_id)
             .collect::<Vec<_>>();
+        let qepr_registration = qepr_registry_values.iter().find(|(_, value)| {
+            value["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+        });
+        let qepr_registration_key = qepr_registration.map(|(key, _)| key.as_str());
+        let qepr_registered_hash = qepr_registration
+            .and_then(|(_, value)| value["candidateConfigurationIdentity"]["contentHash"].as_str());
+        let qepr_observation_records_for_candidate = qepr_record_values
+            .values()
+            .filter(|value| value["candidateConfigurationIdentity"]["candidateId"] == candidate_id)
+            .collect::<Vec<_>>();
+        let qepr_last_evaluation_ms = qepr_observation_records_for_candidate
+            .iter()
+            .filter_map(|value| value["evaluatedAtMs"].as_u64())
+            .max();
+        let qepr_evaluation_count = qepr_registration_key
+            .and_then(|key| qepr_count_values.get(key))
+            .and_then(Value::as_u64);
+        let qepr_blocker = qepr_registration_key.and_then(|key| qepr_blocker_values.get(key));
+        let (qepr_blocked_stage, qepr_blocked_reason) = if !qepr_registry_available {
+            (
+                "observation_registry_evidence",
+                "observation-only registry evidence unavailable; registration is unknown",
+            )
+        } else if let Some(blocker) = qepr_blocker {
+            (
+                blocker["stage"].as_str().unwrap_or("observation_evaluator"),
+                blocker["explanation"]
+                    .as_str()
+                    .unwrap_or("Observation blocker recorded; details unavailable"),
+            )
+        } else if qepr_registration.is_none() {
+            (
+                "observation_registration",
+                "not in the observation-only runtime registry",
+            )
+        } else if qepr_evaluation_count.unwrap_or(0) == 0 {
+            (
+                "observation_market_data",
+                "registered for observation; no persisted completed-candle evaluation yet",
+            )
+        } else {
+            (
+                "none",
+                "persisted observation evaluations are present; no current blocker is recorded",
+            )
+        };
         let last_evaluation_ms = candidate_observations
             .iter()
             .filter_map(|value| value["evaluatedAtMs"].as_u64())
@@ -1081,6 +1155,15 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "parityEvidence": parity_evidence,
             "registrations": runtime_registrations,
             "registered": !runtime_registrations.is_empty(),
+            "observationRegistered": if qepr_registry_available { Value::from(qepr_registration.is_some()) } else { Value::Null },
+            "observationRegistrationHashMatchesResearchFixture": if qepr_registry_available { Value::from(qepr_registered_hash == Some(source_hash.as_str())) } else { Value::Null },
+            "observationRegistrationAtMs": qepr_registration.and_then(|(_, value)| value["registeredAtMs"].as_u64()),
+            "observationEvaluationCount": if qepr_counts_available && qepr_registration.is_some() { qepr_evaluation_count.map(Value::from).unwrap_or_else(|| Value::from(0)) } else { Value::Null },
+            "observationEvaluationCountStatus": if !qepr_counts_available { "observation evaluation count source unavailable" } else if qepr_registration.is_none() { "not registered in the observation-only registry" } else { "cumulative unique completed-candle evaluations" },
+            "observationRecordsRetained": if qepr_records_available && qepr_registration.is_some() { Value::from(qepr_observation_records_for_candidate.len()) } else { Value::Null },
+            "observationLastEvaluationAtMs": qepr_last_evaluation_ms,
+            "observationLastBlocker": if qepr_blockers_available { qepr_blocker.cloned().unwrap_or(Value::Null) } else { Value::Null },
+            "observationRuntimeStatus": if !qepr_registry_available { "unknown" } else if qepr_registration.is_none() { "not_registered" } else if qepr_blocker.is_some() { "blocked" } else if qepr_evaluation_count.unwrap_or(0) > 0 { "evaluating" } else { "registered_not_yet_evaluating" },
             "observationReady": observation_ready,
             "evaluating": if observations_available { Value::from(!candidate_observations.is_empty()) } else { Value::Null },
             "registrationStatus": if registrations_available { "available" } else { "unknown" },
@@ -1094,8 +1177,8 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "evaluationCountSemantics": "retained latest observation records; not cumulative evaluations",
             "paperOrdersAttempted": paper_orders_attempted,
             "paperOrderEvidenceStatus": "candidate-specific order attempts are not joined by the current catalog source",
-            "blockedStage": if !registrations_available { "runtime_registry_evidence" } else if runtime_registrations.is_empty() { "registration" } else if !observation_ready { "insights_subscription" } else { "observation_evaluator" },
-            "blockedReason": if !registrations_available { "runtime registration evidence unavailable" } else if runtime_registrations.is_empty() { "requires manual approval for the exact configuration hash and explicit load" } else { "normal Insights subscription pipeline is not connected to QEPR candidate observation" }
+            "blockedStage": qepr_blocked_stage,
+            "blockedReason": qepr_blocked_reason
         }));
     }
     for (candidate_id, research_descriptor) in QEPR_NATIVE_METADATA {
@@ -2816,7 +2899,8 @@ mod tests {
         assert_eq!(day001["registrations"], serde_json::json!([]));
         assert_eq!(day001["evaluating"], false);
         assert_eq!(catalog["observationReadyCandidateCount"], 0);
-        assert_eq!(day001["blockedStage"], "registration");
+        assert_eq!(day001["blockedStage"], "observation_registry_evidence");
+        assert_eq!(day001["observationRegistered"], Value::Null);
         let native = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "QEPR00270")

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
@@ -156,6 +157,130 @@ pub async fn daily_candles(symbols: &str) -> Result<BTreeMap<String, Vec<crate::
         output.insert(symbol, daily_bars);
     }
     Ok(output)
+}
+
+/// Bounded completed-candle market-data contract for independently observing
+/// exact configured QEPR candidates. Insights owns the request boundary and
+/// forwards source identities from FeedHandlers unchanged; this endpoint does
+/// not create StrategySignals or execution decisions.
+pub async fn configured_candidate_candles(request_body: Value) -> Result<Value> {
+    let symbols = request_body["symbols"]
+        .as_array()
+        .context("candidate candle request symbols must be an array")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .context("candidate candle symbol must be a string")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !symbols.is_empty() && symbols.len() <= 100,
+        "candidate candle request must contain 1..=100 symbols"
+    );
+    ensure!(
+        symbols
+            .iter()
+            .all(|symbol| strategy::is_autotrader_symbol_allowed(symbol)),
+        "candidate candle request contains a disallowed symbol"
+    );
+    ensure!(
+        symbols
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            == symbols.len(),
+        "candidate candle request contains duplicate symbols"
+    );
+    let interval = request_body["interval"]
+        .as_str()
+        .context("candidate candle interval must be a string")?;
+    let interval_ms = configured_interval_millis(interval)?;
+    let limit = request_body["limit"]
+        .as_u64()
+        .context("candidate candle limit must be an unsigned integer")?;
+    ensure!(
+        (1..=1_000).contains(&limit),
+        "candidate candle limit exceeds 1,000"
+    );
+    let start_time_ms = request_body["start_time_ms"]
+        .as_u64()
+        .context("candidate candle start_time_ms is required")?;
+    let end_time_ms = request_body["end_time_ms"]
+        .as_u64()
+        .context("candidate candle end_time_ms is required")?;
+    ensure!(
+        start_time_ms <= end_time_ms,
+        "candidate candle range is reversed"
+    );
+    ensure!(
+        end_time_ms.saturating_sub(start_time_ms) <= 365 * 24 * 60 * 60 * 1_000,
+        "candidate candle range exceeds one year"
+    );
+    ensure!(
+        start_time_ms % interval_ms == 0 && end_time_ms % interval_ms == 0,
+        "candidate candle range is not aligned to its interval"
+    );
+
+    static REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let endpoint = std::env::var("FEED_HANDLERS_RSOCKET_URL")
+        .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
+    let command = strategy::ScoutCoordinatorRouteCommand {
+        request_id: format!(
+            "insights-qepr-observation-candles-{}",
+            REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ),
+        strategy: None,
+        method: strategy::ScoutWorkerHttpMethod::Post,
+        path: "/internal/market/candles".into(),
+        payload: serde_json::json!({
+            "symbols": symbols,
+            "interval": interval,
+            "limit": limit,
+            "start_time_ms": start_time_ms,
+            "end_time_ms": end_time_ms
+        }),
+    };
+    let response = strategy::request_scout_service_route_with_timeouts(
+        &endpoint,
+        &command,
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .context("FeedHandlers QEPR observation candle request failed")?;
+    ensure!(
+        response.status == 200,
+        "FeedHandlers QEPR observation candle request returned status {}",
+        response.status
+    );
+    Ok(response.body)
+}
+
+fn configured_interval_millis(interval: &str) -> Result<u64> {
+    let (amount, unit_ms) = if let Some(value) = interval.strip_suffix('m') {
+        (value, 60_000_u64)
+    } else if let Some(value) = interval.strip_suffix('h') {
+        (value, 3_600_000_u64)
+    } else if let Some(value) = interval.strip_suffix('d') {
+        (value, 86_400_000_u64)
+    } else {
+        anyhow::bail!("unsupported candidate candle interval {interval}");
+    };
+    let amount = amount
+        .parse::<u64>()
+        .ok()
+        .filter(|amount| *amount > 0)
+        .context("candidate candle interval amount must be positive")?;
+    let interval_ms = amount
+        .checked_mul(unit_ms)
+        .context("candidate candle interval overflows")?;
+    ensure!(
+        interval_ms <= 86_400_000,
+        "candidate candle interval exceeds one day"
+    );
+    Ok(interval_ms)
 }
 
 fn valid_identity_component(value: &str) -> bool {

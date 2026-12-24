@@ -2763,6 +2763,17 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
                 )
             });
     let mut settings = database_state.unwrap_or_default();
+    match seed_qepr_observation_registry(&mut settings, current_time_ms()) {
+        Ok(inserted) if inserted > 0 => crate::service_log!(
+            "INFO",
+            "Registered {inserted} frozen QEPR candidate configurations for order-free observation"
+        ),
+        Ok(_) => {}
+        Err(error) => crate::service_log!(
+            "ERROR",
+            "QEPR observation registry seeding failed closed: {error:#}"
+        ),
+    }
     migrate_closed_trade_metrics(&mut settings);
     // The previous release defaulted this new cap to three, which can strand existing books above the cap.
     if settings.max_open_positions == 3 {
@@ -3010,6 +3021,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     start_activity_snapshot_worker(&state);
     start_learning_feedback_worker(&state);
     start_post_exit_observation_worker(&state);
+    start_qepr_observation_worker(&state);
     let carry_sync_book = state.dated_carry.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));

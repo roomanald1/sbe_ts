@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { uiReadRpc } from '../ui_read_api';
+import { qeprFinalSelection } from './qepr-final-selection-v1';
 import '../styles/qepr_candidate_catalog.css';
 
 type QeprCandidate = {
@@ -28,6 +29,15 @@ type QeprCandidate = {
   registrationStatus: 'available' | 'unknown';
   paperGateStatus: 'available' | 'unknown';
   observationStatus: 'available' | 'unknown';
+  observationRegistered: boolean | null;
+  observationRegistrationHashMatchesResearchFixture: boolean | null;
+  observationRegistrationAtMs: number | null;
+  observationEvaluationCount: number | null;
+  observationEvaluationCountStatus: string;
+  observationRecordsRetained: number | null;
+  observationLastEvaluationAtMs: number | null;
+  observationLastBlocker: Record<string, unknown> | null;
+  observationRuntimeStatus: string;
   evaluating: boolean | null;
   observationRecordCount: number | null;
   evaluationCount: number | null;
@@ -66,6 +76,11 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
+
+export const qeprResearchCandidate = (candidateId: string) =>
+  qeprFinalSelection.candidates.find(
+    (candidate) => candidate.candidateId === candidateId,
+  );
 
 const researchIdentity = (candidate: QeprCandidate) => {
   const market = record(candidate.configuration?.market);
@@ -152,6 +167,16 @@ const unavailableCatalog = (): QeprCatalog => ({
     registrationStatus: 'unknown',
     paperGateStatus: 'unknown',
     observationStatus: 'unknown',
+    observationRegistered: null,
+    observationRegistrationHashMatchesResearchFixture: null,
+    observationRegistrationAtMs: null,
+    observationEvaluationCount: null,
+    observationEvaluationCountStatus:
+      'Read Service unavailable; observation evidence is unknown.',
+    observationRecordsRetained: null,
+    observationLastEvaluationAtMs: null,
+    observationLastBlocker: null,
+    observationRuntimeStatus: 'unknown',
     evaluating: null,
     observationRecordCount: null,
     evaluationCount: null,
@@ -170,38 +195,56 @@ const formatCount = (value: number | null | undefined) =>
     ? value.toLocaleString()
     : 'Unknown';
 
+const annualResearchSummary = (candidateId: string) => {
+  const candidate = qeprResearchCandidate(candidateId);
+  if (!candidate) return 'No matching final-selection evidence.';
+  return candidate.annualResults
+    .map(
+      (year) =>
+        `${year.year}: ${year.trades} trades · mean ${year.meanNetReturnPerTradePct} · sum ${year.sumNetTradeReturnsPct}`,
+    )
+    .join('\n');
+};
+
 const registrationFor = (candidate: QeprCandidate) =>
   candidate.registrations.at(-1);
 
 const runtimeStatus = (candidate: QeprCandidate) => {
-  if (candidate.registrationStatus === 'unknown') return 'Unknown';
-  const registration = registrationFor(candidate);
-  if (!registration) return 'Not registered';
-  if (registration.loaded) return 'Registered · loaded';
-  return 'Registered · not loaded';
+  if (candidate.observationRegistered === null) return 'Unknown';
+  if (!candidate.observationRegistered) return 'Not observation-registered';
+  if ((candidate.observationEvaluationCount ?? 0) > 0)
+    return `Observation evaluating · ${candidate.observationEvaluationCount}`;
+  return 'Observation registered · awaiting evaluation';
 };
 
 const readiness = (candidate: QeprCandidate) => {
-  if (candidate.registrationStatus === 'unknown') return 'Evidence unavailable';
+  if (candidate.observationRegistered === null) return 'Evidence unavailable';
   if (!candidate.executableConfigurationAvailable)
     return 'Native semantics missing';
   if (!candidate.parityValidated) return 'Parity blocked';
-  if (!registrationFor(candidate)) return 'Approval required';
-  if (candidate.evaluating === true) return 'Evaluating';
-  if (candidate.evaluating === null) return 'Evaluation unknown';
-  return 'Insights subscription required';
+  if (!candidate.observationRegistered)
+    return 'Observation registration pending';
+  if ((candidate.observationEvaluationCount ?? 0) > 0) return 'Evaluating';
+  return 'Registered · evaluation not recorded';
 };
 
 const blockerLabel = (candidate: QeprCandidate) => {
-  if (candidate.registrationStatus === 'unknown')
+  if (candidate.observationRegistered === null)
     return 'Read Service unavailable; runtime and parity evidence unknown';
   if (!candidate.executableConfigurationAvailable)
     return 'Detector / exit semantics incomplete';
   if (!candidate.parityValidated) return candidate.parityEvidence;
-  if (!registrationFor(candidate)) return 'Manual exact-hash approval required';
-  if (candidate.evaluating === true) return 'No current blocker recorded';
-  if (candidate.evaluating === null) return 'Evaluation evidence unavailable';
-  return 'Normal Insights subscription is not connected';
+  if (candidate.observationLastBlocker) {
+    const explanation = candidate.observationLastBlocker.explanation;
+    return typeof explanation === 'string'
+      ? explanation
+      : 'Observation blocker is recorded; explanation unavailable';
+  }
+  if (!candidate.observationRegistered)
+    return 'Not registered in the separate observation-only registry';
+  if ((candidate.observationEvaluationCount ?? 0) > 0)
+    return 'No current observation blocker is recorded';
+  return 'Registered, but no persisted completed-candle evaluation is recorded';
 };
 
 export function QeprCandidateCatalogPanel() {
@@ -242,8 +285,10 @@ export function QeprCandidateCatalogPanel() {
       if (query && !candidate.candidateId.toLowerCase().includes(query))
         return false;
       if (filter === 'blocked') return readiness(candidate) !== 'Evaluating';
-      if (filter === 'registered') return candidate.registrations.length > 0;
-      if (filter === 'evaluating') return candidate.evaluating === true;
+      if (filter === 'registered')
+        return candidate.observationRegistered === true;
+      if (filter === 'evaluating')
+        return (candidate.observationEvaluationCount ?? 0) > 0;
       return true;
     });
     return rows.toSorted((left, right) => {
@@ -254,7 +299,8 @@ export function QeprCandidateCatalogPanel() {
         );
       if (sort === 'last-evaluation')
         return (
-          (right.lastEvaluationAtMs ?? -1) - (left.lastEvaluationAtMs ?? -1) ||
+          (right.observationLastEvaluationAtMs ?? -1) -
+            (left.observationLastEvaluationAtMs ?? -1) ||
           left.candidateId.localeCompare(right.candidateId)
         );
       return left.candidateId.localeCompare(right.candidateId);
@@ -268,14 +314,15 @@ export function QeprCandidateCatalogPanel() {
     displayCatalog?.candidates.find(
       (candidate) => candidate.candidateId === selectedCandidateId,
     );
+  const selectedResearch = selectedCandidate
+    ? qeprResearchCandidate(selectedCandidate.candidateId)
+    : undefined;
   const knownCandidates = displayCatalog?.candidates ?? [];
   const registeredCount = knownCandidates.filter(
-    (candidate) =>
-      candidate.registrationStatus === 'available' &&
-      candidate.registrations.length > 0,
+    (candidate) => candidate.observationRegistered === true,
   ).length;
   const evaluatingCount = knownCandidates.filter(
-    (candidate) => candidate.evaluating === true,
+    (candidate) => (candidate.observationEvaluationCount ?? 0) > 0,
   ).length;
   const paperAuthorizedCount = knownCandidates.filter(
     (candidate) =>
@@ -298,7 +345,7 @@ export function QeprCandidateCatalogPanel() {
         </div>
         <span role="status">
           {catalog
-            ? `${catalog.selectedCandidateCount} selected · ${formatCount(catalog.observationReadyCandidateCount)} observation ready`
+            ? `${catalog.selectedCandidateCount} selected · ${formatCount(registeredCount)} observation-registered · ${formatCount(evaluatingCount)} evaluating`
             : error
               ? `Catalog unavailable · ${error}`
               : 'Loading QEPR readiness…'}
@@ -327,11 +374,11 @@ export function QeprCandidateCatalogPanel() {
           <strong>
             {catalog &&
             knownCandidates.every(
-              (candidate) => candidate.registrationStatus === 'available',
+              (candidate) => candidate.observationRegistered !== null,
             )
               ? formatCount(registeredCount)
               : catalog
-                ? `${registeredCount} · ${knownCandidates.filter((candidate) => candidate.registrationStatus === 'unknown').length} unknown`
+                ? `${registeredCount} · ${knownCandidates.filter((candidate) => candidate.observationRegistered === null).length} unknown`
                 : 'Unknown'}
           </strong>
         </div>
@@ -339,10 +386,12 @@ export function QeprCandidateCatalogPanel() {
           <span>Evaluating</span>
           <strong>
             {catalog &&
-            knownCandidates.every((candidate) => candidate.evaluating !== null)
+            knownCandidates.every(
+              (candidate) => candidate.observationEvaluationCount !== null,
+            )
               ? formatCount(evaluatingCount)
               : catalog
-                ? `${evaluatingCount} · ${knownCandidates.filter((candidate) => candidate.evaluating === null).length} unknown`
+                ? `${evaluatingCount} · ${knownCandidates.filter((candidate) => candidate.observationEvaluationCount === null).length} unknown`
                 : 'Unknown'}
           </strong>
         </div>
@@ -412,6 +461,7 @@ export function QeprCandidateCatalogPanel() {
                 <tr>
                   <th>ID</th>
                   <th>Family · identity</th>
+                  <th>Research mean / frequency</th>
                   <th>Readiness</th>
                   <th>Runtime</th>
                   <th>Latest activity</th>
@@ -445,14 +495,32 @@ export function QeprCandidateCatalogPanel() {
                       <br />
                       {researchIdentity(candidate)}
                     </td>
+                    <td>
+                      {(() => {
+                        const research = qeprResearchCandidate(
+                          candidate.candidateId,
+                        );
+                        return research ? (
+                          <>
+                            <strong>{research.meanNetReturnPerTradePct}</strong>
+                            <br />
+                            {research.tradeCount} trades ·{' '}
+                            {research.tradesPerYear}
+                            /year
+                          </>
+                        ) : (
+                          'Unavailable'
+                        );
+                      })()}
+                    </td>
                     <td>{readiness(candidate)}</td>
                     <td>{runtimeStatus(candidate)}</td>
                     <td>
-                      {candidate.lastEvaluationAtMs
+                      {candidate.observationLastEvaluationAtMs
                         ? new Date(
-                            candidate.lastEvaluationAtMs,
+                            candidate.observationLastEvaluationAtMs,
                           ).toLocaleString()
-                        : candidate.observationStatus === 'unknown'
+                        : candidate.observationRegistered === null
                           ? 'Unknown'
                           : 'None recorded'}
                     </td>
@@ -483,10 +551,75 @@ export function QeprCandidateCatalogPanel() {
               </header>
               <dl>
                 <div>
+                  <dt>Observation-only runtime</dt>
+                  <dd>
+                    {runtimeStatus(selectedCandidate)} · count:{' '}
+                    {formatCount(selectedCandidate.observationEvaluationCount)}{' '}
+                    · retained records:{' '}
+                    {formatCount(selectedCandidate.observationRecordsRetained)}
+                    <br />
+                    {selectedCandidate.observationEvaluationCountStatus}
+                    <br />
+                    Last evaluation:{' '}
+                    {selectedCandidate.observationLastEvaluationAtMs
+                      ? new Date(
+                          selectedCandidate.observationLastEvaluationAtMs,
+                        ).toISOString()
+                      : 'None recorded'}
+                    <br />
+                    Blocker: {blockerLabel(selectedCandidate)}
+                    {selectedCandidate.observationRegistrationHashMatchesResearchFixture ===
+                      false && (
+                      <p>
+                        Registered runtime identity hash differs from the
+                        tracked fixture hash.
+                      </p>
+                    )}
+                  </dd>
+                </div>
+                <div>
                   <dt>Research identity</dt>
                   <dd>
                     {qeprCandidateFamily(selectedCandidate.candidateId)} ·{' '}
                     {researchIdentity(selectedCandidate)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Final-selection research specification</dt>
+                  <dd>
+                    {selectedResearch ? (
+                      <>
+                        <p>
+                          Research family: {selectedResearch.researchFamily} ·{' '}
+                          symbols: {selectedResearch.symbols.join(', ')} ·{' '}
+                          {selectedResearch.direction} ·{' '}
+                          {selectedResearch.timeframeMinutes} min.
+                        </p>
+                        <p>
+                          Research entry label: {selectedResearch.researchEntry}
+                          . Regime gate: {selectedResearch.researchRegime}. Exit
+                          label: {selectedResearch.researchExit} · timestamp
+                          convention:{' '}
+                          {selectedResearch.exitTimestampConvention ??
+                            'not recorded'}
+                          .
+                        </p>
+                        {(
+                          selectedResearch.researchNotes as readonly {
+                            type: string;
+                            text: string;
+                          }[]
+                        ).map((note) => (
+                          <p
+                            key={`${selectedResearch.candidateId}-${note.type}`}
+                          >
+                            {note.type}: {note.text}
+                          </p>
+                        ))}
+                      </>
+                    ) : (
+                      'No final-selection performance row matches this identity.'
+                    )}
                   </dd>
                 </div>
                 <div>
@@ -531,10 +664,31 @@ export function QeprCandidateCatalogPanel() {
                 <div>
                   <dt>Research performance (separate from Paper / Live)</dt>
                   <dd>
-                    Net per trade: unavailable · Frequency: unavailable · Trade
-                    count: unavailable · Annual performance: unavailable · +20
-                    bps cost stress: unavailable. The read-only catalog response
-                    does not carry the frozen portfolio ledger metrics.
+                    {selectedResearch ? (
+                      <>
+                        <p>
+                          Historical mean net return per trade:{' '}
+                          {selectedResearch.meanNetReturnPerTradePct}; median:{' '}
+                          {selectedResearch.medianNetReturnPerTradePct}; win
+                          rate: {selectedResearch.winRatePct}. Historical trade
+                          count: {selectedResearch.tradeCount}; frequency:{' '}
+                          {selectedResearch.tradesPerYear}/year and{' '}
+                          {selectedResearch.tradesPerCalendarDay}/calendar day.
+                        </p>
+                        <p>Annual trade-level results:</p>
+                        <pre>
+                          {annualResearchSummary(selectedCandidate.candidateId)}
+                        </pre>
+                        <p>
+                          Existing 20 bps cost scenario; it is already applied.
+                          These are retrospective trade-level results, not
+                          forecasts. Annual sums are sums of individual trade
+                          returns, not portfolio returns.
+                        </p>
+                      </>
+                    ) : (
+                      'No matching final-selection research metrics; unavailable rather than inferred.'
+                    )}
                   </dd>
                 </div>
                 <div>
@@ -545,6 +699,22 @@ export function QeprCandidateCatalogPanel() {
                       : 'QEPR native-metadata-only selected candidate'}{' '}
                     · {displayCatalog.catalogVersion} ·{' '}
                     {displayCatalog.sourceStatus}
+                    {selectedResearch && (
+                      <>
+                        <br />
+                        Final-selection artifact:{' '}
+                        {qeprFinalSelection.researchIdentity}; observed{' '}
+                        {qeprFinalSelection.observedPeriod}; source SHA-256:{' '}
+                        {qeprFinalSelection.sourceSha256}; ledger SHA-256:{' '}
+                        {qeprFinalSelection.selectionLedgerSha256}.
+                        <br />
+                        The final-selection artifacts are keyed by candidate ID
+                        and do not provide a per-candidate research
+                        configuration hash. The configuration hash above is the
+                        tracked runtime fixture hash from the Read Service, not
+                        a source-side hash binding.
+                      </>
+                    )}
                   </dd>
                 </div>
                 <div>

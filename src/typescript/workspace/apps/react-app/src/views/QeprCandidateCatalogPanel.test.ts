@@ -6,6 +6,14 @@ import { createServer, type ViteDevServer } from 'vite';
 let viteServer: ViteDevServer;
 let qeprCandidateFamily: (id: string) => string;
 let qeprJsonOrUnavailable: (value: unknown, label: string) => string;
+let qeprResearchCandidate: (id: string) =>
+  | {
+      candidateId: string;
+      tradeCount: number;
+      meanNetReturnPerTradePct: string;
+      annualResults: readonly { year: number; trades: number }[];
+    }
+  | undefined;
 
 before(async () => {
   viteServer = await createServer({
@@ -20,6 +28,8 @@ before(async () => {
     module.qeprCandidateFamily as typeof qeprCandidateFamily;
   qeprJsonOrUnavailable =
     module.qeprJsonOrUnavailable as typeof qeprJsonOrUnavailable;
+  qeprResearchCandidate =
+    module.qeprResearchCandidate as typeof qeprResearchCandidate;
 });
 
 after(async () => {
@@ -53,5 +63,63 @@ describe('QEPR candidate inspector formatting', () => {
       qeprJsonOrUnavailable(undefined, 'Stop-loss rule'),
       'Stop-loss rule unavailable in the executable candidate configuration.',
     );
+  });
+
+  it('joins research results by exact candidate identity and keeps annual results trade-level', () => {
+    const selectedIds = [
+      'DAY001',
+      'DAY004',
+      'DAY005',
+      'DAY009',
+      'DAY010',
+      'DE001',
+      'DE005',
+      'DE008',
+      'DE010',
+      'DE011',
+      'DE017',
+      'MR001',
+      'MR003',
+      'MR004',
+      'MR010',
+      'MR011',
+      'MR012',
+      'MR021',
+      'MR026',
+      'MT001',
+      'MT002',
+      'MT006',
+      'MT007',
+      'QEPR00270',
+      'QEPR00459',
+      'QEPR00743',
+    ];
+    for (const id of selectedIds) {
+      const candidate = qeprResearchCandidate(id);
+      assert.equal(candidate?.candidateId, id, `${id} joins by exact identity`);
+      assert.equal(
+        candidate?.annualResults.length,
+        5,
+        `${id} has 2022–2026 rows`,
+      );
+    }
+
+    const day001 = qeprResearchCandidate('DAY001');
+    const mr004 = qeprResearchCandidate('MR004');
+    const native = qeprResearchCandidate('QEPR00270');
+
+    assert.equal(day001?.candidateId, 'DAY001');
+    assert.equal(day001?.tradeCount, 42);
+    assert.equal(day001?.meanNetReturnPerTradePct, '+3.159%');
+    assert.equal(day001?.annualResults.length, 5);
+    assert.deepEqual(
+      day001?.annualResults.map(({ year }) => year),
+      [2022, 2023, 2024, 2025, 2026],
+    );
+    assert.equal(mr004?.candidateId, 'MR004');
+    assert.equal(mr004?.tradeCount, 24);
+    assert.equal(native?.candidateId, 'QEPR00270');
+    assert.equal(native?.tradeCount, 25);
+    assert.equal(qeprResearchCandidate('NOT-SELECTED'), undefined);
   });
 });

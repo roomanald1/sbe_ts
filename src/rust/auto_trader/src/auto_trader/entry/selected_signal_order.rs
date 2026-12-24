@@ -2151,15 +2151,31 @@ async fn submit_selected_signal_attempt(
     let now_timestamp = request.now_ms;
     let timestamp = next_unique_order_timestamp(now_timestamp);
     let max_signal_age_ms = signal_max_age_seconds(signal) * 1_000;
-    if timestamp.saturating_sub(signal.timestamp) > max_signal_age_ms {
-        return Ok(skipped_for_signal(
-            signal,
-            &format!(
-                "Signal became stale before order creation (age {}ms; max {}ms)",
-                timestamp.saturating_sub(signal.timestamp),
-                max_signal_age_ms
+    let signal_age_ms = timestamp.saturating_sub(signal.timestamp);
+    if signal_age_ms > max_signal_age_ms {
+        let reason = format!(
+            "Signal became stale before order creation (age {signal_age_ms}ms; max {max_signal_age_ms}ms)"
+        );
+        queue_auto_trader_audit(
+            state,
+            execution_gate_rejection_audit_payload(
+                signal,
+                timestamp,
+                "market_freshness:signal_age_before_order",
+                "Signal age before order creation",
+                "signal_stale_before_order",
+                &reason,
+                serde_json::json!({
+                    "ageMs": signal_age_ms,
+                    "signalTimestampMs": signal.timestamp,
+                    "checkedAtMs": timestamp,
+                }),
+                serde_json::json!({ "maxAgeMs": max_signal_age_ms }),
+                counterfactual_stop_loss_percent,
+                counterfactual_take_profit_percent,
             ),
-        ));
+        );
+        return Ok(skipped_for_signal(signal, &reason));
     }
     let mut stage_timings_ms = BTreeMap::new();
     stage_timings_ms.insert("settings_lock_wait".to_owned(), settings_lock_wait_ms);

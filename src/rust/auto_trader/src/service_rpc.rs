@@ -152,6 +152,75 @@ pub async fn configured_candidate_candle_series(
     )
 }
 
+/// Retrieves the same bounded, identity-bearing completed-candle contract via
+/// Insights. QEPR observation uses this read-only route instead of calling
+/// FeedHandlers directly; order and position paths keep their existing client.
+pub async fn insights_configured_candidate_candle_series(
+    symbols: &[String],
+    timeframe: &str,
+    limit: usize,
+    now_ms: u64,
+) -> anyhow::Result<Vec<ConfiguredCandleSeries>> {
+    anyhow::ensure!(
+        !symbols.is_empty(),
+        "at least one candidate symbol is required"
+    );
+    anyhow::ensure!(
+        (1..=CANDIDATE_CANDLE_MAX_LIMIT).contains(&limit),
+        "candidate candle limit is outside the Insights contract"
+    );
+    let interval_ms = configured_interval_ms(timeframe)?;
+    let anchor_ms = configured_interval_open_at_or_before(now_ms, timeframe, interval_ms);
+    let latest_closed_open_ms = anchor_ms.saturating_sub(interval_ms);
+    let range_limit = (CANDIDATE_CANDLE_MAX_RANGE_MS / interval_ms).max(1) as usize;
+    let limit = limit.min(range_limit);
+    let start_time_ms = latest_closed_open_ms
+        .saturating_sub((limit.saturating_sub(1) as u64).saturating_mul(interval_ms));
+    let canonical_to_feed = symbols
+        .iter()
+        .map(|symbol| {
+            anyhow::ensure!(
+                strategy::is_autotrader_symbol_allowed(symbol),
+                "candidate candle symbol is not allowed: {symbol}"
+            );
+            Ok((symbol.clone(), symbol.replace('-', "")))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let feed_symbols = canonical_to_feed
+        .iter()
+        .map(|(_, symbol)| symbol.clone())
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        feed_symbols.iter().collect::<BTreeSet<_>>().len() == feed_symbols.len(),
+        "candidate symbols collide after FeedHandlers symbol normalization"
+    );
+    let response = insights_request(
+        "POST",
+        "/internal/strategy/configured-candidate-candles",
+        Some(serde_json::json!({
+            "symbols": feed_symbols,
+            "interval": timeframe,
+            "limit": limit,
+            "start_time_ms": start_time_ms,
+            "end_time_ms": latest_closed_open_ms
+        })),
+    )
+    .await?;
+    anyhow::ensure!(
+        response.status == 200,
+        "Insights configured-candidate candle route returned status {}",
+        response.status
+    );
+    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)?;
+    validate_configured_candle_envelope(
+        envelope,
+        &canonical_to_feed,
+        timeframe,
+        interval_ms,
+        now_ms,
+    )
+}
+
 fn validate_configured_candle_envelope(
     envelope: FeedCandleEnvelope,
     canonical_to_feed: &[(String, String)],

@@ -201,6 +201,20 @@ struct Settings {
     /// symbol and timeframe so reconnects cannot duplicate a closed candle.
     #[serde(default)]
     configured_candidate_observations: BTreeMap<String, ConfiguredCandidateObservation>,
+    /// Independently registered, order-free QEPR observation candidates. This
+    /// registry is never consulted by the order-selection path.
+    #[serde(default)]
+    qepr_observation_registry: BTreeMap<String, QeprObservationRegistration>,
+    /// Latest identity-linked QEPR observation per candidate/symbol/timeframe.
+    #[serde(default)]
+    qepr_observation_records: BTreeMap<String, QeprObservationRecord>,
+    /// Monotonic closed-candle evaluation counts; separate from the bounded
+    /// latest-observation records above.
+    #[serde(default)]
+    qepr_observation_evaluation_counts: BTreeMap<String, u64>,
+    /// Latest source-backed missing-data/evaluation blocker per registration.
+    #[serde(default)]
+    qepr_observation_blockers: BTreeMap<String, QeprObservationBlocker>,
     #[serde(default)]
     learned_scout_parameter_variants: Vec<strategy::ScoutParameterVariant>,
     #[serde(default)]
@@ -1114,6 +1128,10 @@ impl Default for Settings {
             approved_candidate_loaded_at_ms: BTreeMap::new(),
             candidate_paper_parity_gates: BTreeMap::new(),
             configured_candidate_observations: BTreeMap::new(),
+            qepr_observation_registry: BTreeMap::new(),
+            qepr_observation_records: BTreeMap::new(),
+            qepr_observation_evaluation_counts: BTreeMap::new(),
+            qepr_observation_blockers: BTreeMap::new(),
             learned_scout_parameter_variants: Vec::new(),
             learned_strategy_size_multipliers: BTreeMap::new(),
             paper_learning_exploration_until_ms: 0,

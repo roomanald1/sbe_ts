@@ -1760,7 +1760,7 @@ fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionRepor
         | crate::LiveStrategyDecision::Exit
         | crate::LiveStrategyDecision::Rebalance => (Outcome::NotApplicable, false, None),
     };
-    let gate = GateEvaluationRecord {
+    let mut gates = vec![GateEvaluationRecord {
         schema_version: 1,
         opportunity_id: report
             .signal
@@ -1791,8 +1791,76 @@ fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionRepor
         threshold: None,
         reason_code,
         event_timestamp_ms: report.event_time_ms,
-        terminal,
-    };
+        // When source-backed predicate measurements are attached below, the
+        // first failed predicate is the terminal gate. Keep the evaluator
+        // outcome as a separate non-terminal record in that case.
+        terminal: terminal,
+    }];
+    let parameters = report
+        .signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|metadata| metadata.get("strategy_parameters"))
+        .cloned()
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
+        .unwrap_or_default();
+    let input = crate::StrategySignal::entry(&report.signal, &parameters);
+    let measurements = report.strategy.entry_rejection_gate_measurements(&input);
+    let first_failed_predicate = (report.decision == crate::LiveStrategyDecision::Reject)
+        .then(|| {
+            measurements
+                .iter()
+                .position(|measurement| measurement.status == "failed")
+        })
+        .flatten();
+    if first_failed_predicate.is_some() {
+        gates[0].terminal = false;
+        gates[0].reason_code = Some("strategy_rejected_at_predicate".to_owned());
+    }
+    let opportunity_id = gates[0].opportunity_id.clone();
+    for (index, measurement) in measurements.iter().enumerate() {
+        let (outcome, reason_code) = match measurement.status.as_str() {
+            "passed" => (Outcome::Passed, None),
+            "failed" => (
+                Outcome::Failed,
+                Some(format!("{}_failed", measurement.gate_id)),
+            ),
+            _ => (
+                Outcome::Deferred,
+                Some("predicate_input_unavailable".to_owned()),
+            ),
+        };
+        gates.push(GateEvaluationRecord {
+            schema_version: 1,
+            opportunity_id: opportunity_id.clone(),
+            decision_id: report.event_id.clone(),
+            attempt_id: report.event_id.clone(),
+            strategy_id: report.strategy.as_str().to_owned(),
+            configuration_version: Some(report.profile_version),
+            configuration_hash: (!report.parameter_hash.is_empty())
+                .then(|| report.parameter_hash.clone()),
+            gate_id: format!(
+                "strategy_predicate:{}:{}",
+                report.strategy.as_str(),
+                measurement.gate_id
+            ),
+            gate_label: measurement.gate_id.replace('_', " "),
+            parent_stage: "strategy_evaluation_predicate".to_owned(),
+            sequence: u16::try_from(index + 1).unwrap_or(u16::MAX),
+            outcome,
+            observed_value: measurement.observed.map(serde_json::Value::from),
+            threshold: Some(serde_json::json!({
+                "operator": measurement.operator,
+                "value": measurement.required,
+                "unit": measurement.unit,
+            })),
+            reason_code,
+            event_timestamp_ms: report.event_time_ms,
+            terminal: report.decision == crate::LiveStrategyDecision::Reject
+                && Some(index) == first_failed_predicate,
+        });
+    }
+    gates.truncate(64);
     let metadata = report
         .signal
         .strategy_decision
@@ -1800,7 +1868,7 @@ fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionRepor
     if let Some(object) = metadata.as_object_mut() {
         object.insert(
             "canonical_gate_evaluations".to_owned(),
-            serde_json::to_value([gate]).unwrap_or_else(|_| serde_json::json!([])),
+            serde_json::to_value(gates).unwrap_or_else(|_| serde_json::json!([])),
         );
     }
 }
@@ -1845,6 +1913,86 @@ mod canonical_gate_evidence_tests {
         assert_eq!(gate["terminal"], true);
         assert_eq!(gate["eventTimestampMs"], 1234);
         assert!(gate["threshold"].is_null());
+    }
+
+    #[test]
+    fn trade_flow_predicate_records_exact_observation_and_threshold_for_pass_and_reject() {
+        let report_for = |decision, flow, momentum| crate::LiveStrategyDecisionReport {
+            contract_version: crate::LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "strategy-insight:v1:trade-flow-17".into(),
+            event_identity_version: 1,
+            episode_id: "strategy-episode:v1:trade-flow-8".into(),
+            strategy: Strategy::LiveTradeFlow,
+            symbol: "BTC-USDT".into(),
+            profile_id: "flow-profile".into(),
+            profile_version: 9,
+            parameter_hash: "sha256:flow-profile".into(),
+            event_time_ms: 1234,
+            decision,
+            reason: None,
+            walk_forward_evidence: None,
+            structure_evidence: None,
+            signal: crate::StrategyMarketSignal {
+                symbol: "BTC-USDT".into(),
+                direction: "bullish".into(),
+                strength: 0.8,
+                timestamp: 1200,
+                components: crate::SignalComponents {
+                    trade_flow_imbalance: Some(flow),
+                    momentum_10s_percent: Some(momentum),
+                    ..Default::default()
+                },
+                strategy_decision: Some(serde_json::json!({
+                    "canonical_opportunity_id": "opportunity:v1:flow-8",
+                    "strategy_parameters": { "minimum_flow_imbalance": 0.3 }
+                })),
+                market_regime: Some("range".into()),
+                ..Default::default()
+            },
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+
+        let mut rejected = report_for(crate::LiveStrategyDecision::Reject, 0.2, -0.01);
+        record_strategy_evaluation_gate(&mut rejected);
+        let rejected_gates =
+            rejected.signal.strategy_decision.as_ref().unwrap()["canonical_gate_evaluations"]
+                .as_array()
+                .unwrap();
+        let rejected_predicate = rejected_gates
+            .iter()
+            .find(|gate| {
+                gate["gateId"] == "strategy_predicate:live-trade-flow:trade_flow_imbalance_floor"
+            })
+            .unwrap();
+        assert_eq!(rejected_predicate["decisionId"], rejected.event_id);
+        assert_eq!(rejected_predicate["opportunityId"], "opportunity:v1:flow-8");
+        assert_eq!(rejected_predicate["outcome"], "failed");
+        assert_eq!(rejected_predicate["observedValue"], 0.2);
+        assert_eq!(
+            rejected_predicate["threshold"],
+            serde_json::json!({ "operator": ">=", "value": 0.3, "unit": "ratio" })
+        );
+        assert_eq!(rejected_predicate["terminal"], true);
+        assert_eq!(rejected_gates[0]["terminal"], false);
+
+        let mut passed = report_for(crate::LiveStrategyDecision::Enter, 0.5, 0.01);
+        record_strategy_evaluation_gate(&mut passed);
+        let passed_gates =
+            passed.signal.strategy_decision.as_ref().unwrap()["canonical_gate_evaluations"]
+                .as_array()
+                .unwrap();
+        let passed_predicate = passed_gates
+            .iter()
+            .find(|gate| {
+                gate["gateId"] == "strategy_predicate:live-trade-flow:trade_flow_imbalance_floor"
+            })
+            .unwrap();
+        assert_eq!(passed_predicate["outcome"], "passed");
+        assert_eq!(passed_predicate["observedValue"], 0.5);
+        assert_eq!(passed_predicate["terminal"], false);
+        assert_eq!(passed_gates[0]["outcome"], "passed");
     }
 }
 

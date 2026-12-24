@@ -1726,7 +1726,10 @@ fn signal_audit_payload(
     if stage == "entry" || (stage == "decision" && matches!(status, "selected" | "scouted")) {
         payload["trade_id"] = serde_json::json!(decision_id);
     }
-    if matches!(stage, "order_attempt" | "order_acceptance" | "order_rejection") {
+    if matches!(
+        stage,
+        "order_attempt" | "order_acceptance" | "order_rejection"
+    ) {
         let attempt_outcome = match stage {
             "order_attempt" => strategy::GateEvaluationOutcome::Deferred,
             "order_acceptance" => strategy::GateEvaluationOutcome::Passed,
@@ -1796,6 +1799,83 @@ fn signal_audit_payload(
         payload["canonical_gate_evaluations"] =
             serde_json::to_value([gate]).unwrap_or_else(|_| serde_json::json!([]));
     }
+    payload
+}
+
+/// Persist a source-backed execution-preflight rejection as a canonical gate
+/// event. This event is separate from strategy evaluation and deliberately
+/// contains no inferred order attempt.
+fn execution_gate_rejection_audit_payload(
+    signal: &Signal,
+    timestamp_ms: u64,
+    gate_id: &str,
+    gate_label: &str,
+    reason_code: &str,
+    reason: &str,
+    observed_value: serde_json::Value,
+    threshold: serde_json::Value,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+) -> serde_json::Value {
+    let decision_id = signal_decision_id(signal);
+    let opportunity_id = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|metadata| {
+            metadata
+                .get("canonical_opportunity_id")
+                .or_else(|| metadata.get("opportunity_id"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 256)
+        .map(str::to_owned);
+    let mut payload = signal_audit_payload(
+        signal,
+        "execution_gate_rejection",
+        timestamp_ms,
+        "rejected",
+        Some(reason),
+        None,
+        stop_loss_percent,
+        take_profit_percent,
+    );
+    payload["event_id"] = serde_json::json!(format!(
+        "execution-gate-rejection:v1:{decision_id}:{gate_id}"
+    ));
+    let gate = strategy::GateEvaluationRecord {
+        schema_version: 1,
+        opportunity_id,
+        decision_id: decision_id.clone(),
+        attempt_id: decision_id,
+        strategy_id: signal
+            .strategy
+            .as_deref()
+            .unwrap_or("unattributed")
+            .to_owned(),
+        configuration_version: signal.strategy_decision.as_ref().and_then(|metadata| {
+            metadata
+                .get("learning_profile_version")
+                .and_then(serde_json::Value::as_u64)
+        }),
+        configuration_hash: signal
+            .strategy_decision
+            .as_ref()
+            .and_then(|metadata| metadata.get("strategy_parameter_hash"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        gate_id: gate_id.to_owned(),
+        gate_label: gate_label.to_owned(),
+        parent_stage: "order_preflight".to_owned(),
+        sequence: 1,
+        outcome: strategy::GateEvaluationOutcome::Failed,
+        observed_value: Some(observed_value),
+        threshold: Some(threshold),
+        reason_code: Some(reason_code.to_owned()),
+        event_timestamp_ms: timestamp_ms,
+        terminal: true,
+    };
+    payload["canonical_gate_evaluations"] =
+        serde_json::to_value([gate]).unwrap_or_else(|_| serde_json::json!([]));
     payload
 }
 
@@ -2066,12 +2146,21 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(gates[1]["gateId"], "cycle_selection");
         assert_eq!(gates[1]["outcome"], "failed");
         assert_eq!(gates[1]["reasonCode"], "cycle_selection_rejected");
-        assert_eq!(gates[1]["reason"], "Learning/Scouts are disabled; exploratory fallback is paused");
+        assert_eq!(
+            gates[1]["reason"],
+            "Learning/Scouts are disabled; exploratory fallback is paused"
+        );
         assert_eq!(gates[1]["decisionId"], "strategy-insight:v1:decision-17");
-        assert_eq!(gates[1]["opportunityId"], "strategy-episode:v1:opportunity-8");
+        assert_eq!(
+            gates[1]["opportunityId"],
+            "strategy-episode:v1:opportunity-8"
+        );
         assert_eq!(gates[1]["eventTimestampMs"], 5678);
         assert_eq!(gates[1]["terminal"], true);
-        assert_eq!(payload["reason"], "Learning/Scouts are disabled; exploratory fallback is paused");
+        assert_eq!(
+            payload["reason"],
+            "Learning/Scouts are disabled; exploratory fallback is paused"
+        );
     }
 
     #[test]
@@ -2158,6 +2247,60 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(gate["eventTimestampMs"], 5678);
         assert_eq!(gate["terminal"], false);
         assert!(gate["reasonCode"].is_null());
+    }
+
+    #[test]
+    fn stale_signal_preflight_event_preserves_identity_and_exact_age_threshold() {
+        let signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            timestamp: 1_000,
+            strategy: Some("live-momentum".into()),
+            strategy_decision: Some(serde_json::json!({
+                "live_worker_event_id": "strategy-insight:v1:decision-17",
+                "live_worker_event_identity_version": 1,
+                "canonical_opportunity_id": "strategy-episode:v1:opportunity-8",
+                "learning_profile_version": 7,
+                "strategy_parameter_hash": "sha256:profile-1"
+            })),
+            ..strategy::Signal::default()
+        };
+        let payload = execution_gate_rejection_audit_payload(
+            &signal,
+            5_001,
+            "market_freshness:signal_age_before_order",
+            "Signal age before order creation",
+            "signal_stale_before_order",
+            "Signal became stale before order creation (age 4001ms; max 4000ms)",
+            serde_json::json!({
+                "ageMs": 4001,
+                "signalTimestampMs": 1000,
+                "checkedAtMs": 5001,
+            }),
+            serde_json::json!({ "maxAgeMs": 4000 }),
+            1.0,
+            2.0,
+        );
+        let expected_decision_id = signal_decision_id(&signal);
+        let gate = &payload["canonical_gate_evaluations"][0];
+        assert_eq!(payload["stage"], "execution_gate_rejection");
+        assert_eq!(
+            payload["event_id"],
+            format!(
+                "execution-gate-rejection:v1:{expected_decision_id}:market_freshness:signal_age_before_order"
+            )
+        );
+        assert_eq!(gate["decisionId"], expected_decision_id);
+        assert_eq!(gate["opportunityId"], "strategy-episode:v1:opportunity-8");
+        assert_eq!(gate["strategyId"], "live-momentum");
+        assert_eq!(gate["configurationVersion"], 7);
+        assert_eq!(gate["configurationHash"], "sha256:profile-1");
+        assert_eq!(gate["gateId"], "market_freshness:signal_age_before_order");
+        assert_eq!(gate["outcome"], "failed");
+        assert_eq!(gate["observedValue"]["ageMs"], 4001);
+        assert_eq!(gate["threshold"]["maxAgeMs"], 4000);
+        assert_eq!(gate["reasonCode"], "signal_stale_before_order");
+        assert_eq!(gate["eventTimestampMs"], 5001);
+        assert_eq!(gate["terminal"], true);
     }
 
     #[test]
