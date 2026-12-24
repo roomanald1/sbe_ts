@@ -362,6 +362,15 @@ export function QeprCandidateCatalogPanel() {
               </header>
               <dl>
                 <div>
+                  <dt>Research provenance</dt>
+                  <dd>
+                    {selectedCandidate.sourceKind === 'configuration_fixture'
+                      ? 'QEPR fixture-backed selected candidate'
+                      : 'QEPR native-metadata-only selected candidate'}{' '}
+                    · {catalog?.catalogVersion} · {catalog?.sourceStatus}
+                  </dd>
+                </div>
+                <div>
                   <dt>Configuration hash</dt>
                   <dd>
                     {selectedCandidate.configurationHash ??
