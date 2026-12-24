@@ -4107,6 +4107,9 @@ function DecisionFunnelPanelContent({
                         <small>
                           Reason:{' '}
                           {String(gate.reasonCode ?? 'No reason code recorded')}
+                          {typeof gate.reason === 'string' && gate.reason.length
+                            ? ` · ${gate.reason}`
+                            : ''}
                         </small>
                       </div>
                     </li>

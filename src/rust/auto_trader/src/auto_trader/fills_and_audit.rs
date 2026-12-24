@@ -1841,6 +1841,69 @@ fn strategy_rejection_audit_payload(
     entry_gate["selection_mode"] = serde_json::json!("strategy_rejection");
     entry_gate["rejection_reasons"] = serde_json::json!([reason]);
     payload["entry_gate"] = entry_gate;
+    if phase == "cycle_selection"
+        && payload["canonical_decision_identity_version"].as_u64() == Some(1)
+        && let Some(decision_id) = payload["canonical_decision_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+    {
+        let opportunity_id = signal
+            .strategy_decision
+            .as_ref()
+            .and_then(|metadata| {
+                metadata
+                    .get("canonical_opportunity_id")
+                    .or_else(|| metadata.get("opportunity_id"))
+            })
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .map(str::to_owned);
+        let mut gates = payload["canonical_gate_evaluations"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if gates.len() < 64 {
+            let sequence = gates
+                .iter()
+                .filter_map(|gate| gate.get("sequence").and_then(serde_json::Value::as_u64))
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .min(u16::MAX as u64) as u16;
+            let gate = strategy::GateEvaluationRecord {
+                schema_version: 1,
+                opportunity_id,
+                decision_id: decision_id.to_owned(),
+                attempt_id: decision_id.to_owned(),
+                strategy_id: strategy.to_owned(),
+                configuration_version: signal.strategy_decision.as_ref().and_then(|metadata| {
+                    metadata
+                        .get("learning_profile_version")
+                        .and_then(serde_json::Value::as_u64)
+                }),
+                configuration_hash: signal.strategy_decision.as_ref().and_then(|metadata| {
+                    metadata
+                        .get("strategy_parameter_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                }),
+                gate_id: "cycle_selection".to_owned(),
+                gate_label: "AutoTrader cycle selection".to_owned(),
+                parent_stage: "strategy_evaluation".to_owned(),
+                sequence,
+                outcome: strategy::GateEvaluationOutcome::Failed,
+                observed_value: Some(serde_json::Value::String("rejected".to_owned())),
+                threshold: None,
+                reason_code: Some("cycle_selection_rejected".to_owned()),
+                event_timestamp_ms: timestamp_ms,
+                terminal: true,
+            };
+            let mut gate = serde_json::to_value(gate).unwrap_or(serde_json::Value::Null);
+            gate["reason"] = serde_json::Value::String(reason.to_owned());
+            gates.push(gate);
+            payload["canonical_gate_evaluations"] = serde_json::Value::Array(gates);
+        }
+    }
     if phase == "daily_execution" || phase == "async_submission" {
         let gate_id = if phase == "daily_execution" {
             "daily_strategy_execution"
@@ -1959,6 +2022,57 @@ fn attach_strategy_rejection_gate_measurements(
 #[cfg(test)]
 mod strategy_rejection_gate_payload_tests {
     use super::*;
+
+    #[test]
+    fn cycle_selection_rejection_appends_identity_linked_gate_without_replacing_evaluator_pass() {
+        let evaluator_gate = serde_json::json!({
+            "schemaVersion": 1,
+            "opportunityId": "strategy-episode:v1:opportunity-8",
+            "decisionId": "strategy-insight:v1:decision-17",
+            "attemptId": "strategy-insight:v1:decision-17",
+            "strategyId": "live-momentum",
+            "gateId": "strategy_evaluator:live-momentum",
+            "parentStage": "strategy_evaluation",
+            "sequence": 0,
+            "outcome": "passed",
+            "eventTimestampMs": 1234,
+            "terminal": false
+        });
+        let signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            strategy_decision: Some(serde_json::json!({
+                "live_worker_event_id": "strategy-insight:v1:decision-17",
+                "live_worker_event_identity_version": 1,
+                "canonical_opportunity_id": "strategy-episode:v1:opportunity-8",
+                "canonical_gate_evaluations": [evaluator_gate]
+            })),
+            ..strategy::Signal::default()
+        };
+
+        let payload = strategy_rejection_audit_payload(
+            &signal,
+            "live-momentum",
+            "Learning/Scouts are disabled; exploratory fallback is paused",
+            5678,
+            1.0,
+            2.0,
+            "cycle_selection",
+        );
+        let gates = payload["canonical_gate_evaluations"].as_array().unwrap();
+        assert_eq!(gates.len(), 2);
+        assert_eq!(gates[0]["gateId"], "strategy_evaluator:live-momentum");
+        assert_eq!(gates[0]["outcome"], "passed");
+        assert_eq!(gates[1]["gateId"], "cycle_selection");
+        assert_eq!(gates[1]["outcome"], "failed");
+        assert_eq!(gates[1]["reasonCode"], "cycle_selection_rejected");
+        assert_eq!(gates[1]["reason"], "Learning/Scouts are disabled; exploratory fallback is paused");
+        assert_eq!(gates[1]["decisionId"], "strategy-insight:v1:decision-17");
+        assert_eq!(gates[1]["opportunityId"], "strategy-episode:v1:opportunity-8");
+        assert_eq!(gates[1]["eventTimestampMs"], 5678);
+        assert_eq!(gates[1]["terminal"], true);
+        assert_eq!(payload["reason"], "Learning/Scouts are disabled; exploratory fallback is paused");
+    }
 
     #[test]
     fn structured_gate_evidence_sets_canonical_id_and_preserves_exact_values() {
