@@ -2252,6 +2252,7 @@ mod tests {
         for (event_id, outcome, terminal) in [
             ("gate-pass", "passed", false),
             ("gate-fail", "failed", true),
+            ("gate-fail-2", "failed", true),
         ] {
             let event = serde_json::json!({
                 "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
@@ -2271,13 +2272,58 @@ mod tests {
         drop(connection);
         let funnel = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
         let evidence = &funnel["windows"][0]["gateEvidence"];
-        assert_eq!(evidence["observedRecordCount"], 2);
-        assert_eq!(evidence["records"][0]["evaluated"], 2);
+        assert_eq!(evidence["observedRecordCount"], 3);
+        assert_eq!(evidence["records"][0]["evaluated"], 3);
         assert_eq!(evidence["records"][0]["passed"], 1);
-        assert_eq!(evidence["records"][0]["failed"], 1);
-        assert_eq!(evidence["records"][0]["firstTerminalRejections"], 1);
+        assert_eq!(evidence["records"][0]["failed"], 2);
+        assert_eq!(evidence["records"][0]["firstTerminalRejections"], 2);
         assert!(evidence["missingEvidenceEventCount"].as_u64().unwrap() > 0);
         assert_eq!(evidence["coverage"], "partial");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decision_explorer_counts_each_first_terminal_rejection_once() {
+        let path = test_db("decision-terminal-count-once");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let timestamp = unix_now_ms();
+        for event_id in ["terminal-a", "terminal-b"] {
+            let event = serde_json::json!({
+                "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
+                "canonical_decision_identity_version":1,"strategy":"momentum","symbol":"BTC-USDT",
+                "stage":"decision","status":"rejected",
+                "canonical_gate_evaluations":[{"schemaVersion":1,"opportunityId":"strategy-episode:v1:one",
+                    "decisionId":event_id,"attemptId":event_id,"strategyId":"momentum","configurationVersion":2,
+                    "configurationHash":"profile-v2","gateId":"risk_limit","gateLabel":"Risk limit",
+                    "parentStage":"risk","sequence":0,"outcome":"failed","reasonCode":"risk_limit",
+                    "eventTimestampMs":timestamp,"terminal":true}]
+            });
+            connection.execute(
+                "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,'decision',?3,'BTC-USDT',?4)",
+                rusqlite::params![event_id,event_id,timestamp,event.to_string()],
+            ).unwrap();
+        }
+        drop(connection);
+        let query = DecisionExplorerQuery {
+            from_ms: timestamp,
+            to_ms: timestamp,
+            strategy: None,
+            symbol: None,
+            gate: None,
+            outcome: None,
+            reason: None,
+            opportunity_id: None,
+            decision_id: None,
+            search: None,
+            cursor: None,
+            limit: Some(10),
+        };
+        let page = load_decision_explorer_page(&path, &query, 10).unwrap();
+        let evidence = &page["gateEvidence"]["records"];
+        assert_eq!(evidence[0]["evaluated"], 2);
+        assert_eq!(evidence[0]["failed"], 2);
+        assert_eq!(evidence[0]["firstTerminalRejections"], 2);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2753,11 +2799,6 @@ fn load_decision_explorer_page(
                     }
                 }
             }
-    for (_, key) in terminal_decisions.values() {
-        if let Some(counts) = gate_counts.get_mut(key) {
-            counts[5] = counts[5].saturating_add(1);
-        }
-    }
         }
         if !decision_event_matches(&event, query) {
             continue;
@@ -2767,6 +2808,11 @@ fn load_decision_explorer_page(
             continue;
         }
         items.push(serde_json::json!({"rowId":rowid,"timestampMs":timestamp_ms,"event":event}));
+    }
+    for (_, key) in terminal_decisions.values() {
+        if let Some(counts) = gate_counts.get_mut(key) {
+            counts[5] = counts[5].saturating_add(1);
+        }
     }
     let has_more = extra_match || query_truncated;
     let next_pair = if extra_match {
