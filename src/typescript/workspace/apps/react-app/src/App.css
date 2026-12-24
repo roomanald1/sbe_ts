@@ -13,6 +13,8 @@
 @import './styles/autotrader.css';
 @import './styles/candlestick_chart.css';
 @import './styles/app_visual_system.css';
+@import './styles/decision_funnel_screen.css';
+@import './styles/single_screen_shell.css';
 
 /* Shared surfaces inherit the global neutral dark palette. */
 .topbar {

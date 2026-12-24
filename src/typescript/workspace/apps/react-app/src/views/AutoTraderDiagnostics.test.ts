@@ -593,7 +593,8 @@ describe('DecisionFunnelPanel', () => {
     );
     const rollingMarkup = render('auto_trader', '24h');
     assert.match(rollingMarkup, /Recorded decision populations/);
-    assert.match(rollingMarkup, /decision-overview-populations/);
+    assert.match(rollingMarkup, /decision-visual-summary/);
+    assert.match(rollingMarkup, /Passed \/ deferred split/);
     assert.doesNotMatch(
       rollingMarkup,
       /decision-funnel-rejection-summary|decision-funnel-rejection-audit/,
@@ -681,10 +682,7 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(persistedMarkup, /Showing the last retained summary/);
     assert.match(persistedMarkup, /Stale summary/);
-    assert.match(
-      persistedMarkup,
-      /<span>Accepted orders<\/span><strong>0<\/strong>/,
-    );
+    assert.match(persistedMarkup, /<strong>Accepted orders<\/strong><b>0<\/b>/);
     assert.doesNotMatch(persistedMarkup, /\d+ observed · incomplete/);
 
     const scout = scoutFunnelState();
@@ -847,17 +845,14 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
     assert.match(markup, /Recorded decision populations/);
-    assert.match(
-      markup,
-      /<span>Unique opportunities<\/span><strong>2<\/strong>/,
-    );
+    assert.match(markup, /<strong>Unique opportunities<\/strong><b>2<\/b>/);
     assert.match(
       markup,
       /<span>Evaluated decisions<\/span><strong>4<\/strong>/,
     );
-    assert.match(markup, /<span>Order attempts<\/span><strong>3<\/strong>/);
-    assert.match(markup, /<span>Accepted orders<\/span><strong>2<\/strong>/);
-    assert.match(markup, /<span>Actual fills<\/span><strong>1<\/strong>/);
+    assert.match(markup, /<strong>Order attempts<\/strong><b>3<\/b>/);
+    assert.match(markup, /<strong>Accepted orders<\/strong><b>2<\/b>/);
+    assert.match(markup, /<strong>Actual fills<\/strong><b>1<\/b>/);
     assert.match(
       markup,
       /Strategy rejection share: unavailable until reporting is complete/,
@@ -904,13 +899,10 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Reporting status unknown/);
     assert.match(
       markup,
-      /<span>Unique opportunities<\/span><strong>Unknown<\/strong>/,
+      /<strong>Unique opportunities<\/strong><b>Unknown<\/b>/,
     );
-    assert.match(
-      markup,
-      /<span>Order attempts<\/span><strong>Unknown<\/strong>/,
-    );
-    assert.match(markup, /<span>Accepted orders<\/span><strong>0<\/strong>/);
+    assert.match(markup, /<strong>Order attempts<\/strong><b>Unknown<\/b>/);
+    assert.match(markup, /<strong>Accepted orders<\/strong><b>0<\/b>/);
     assert.match(markup, /No evaluated decisions were recorded in this window/);
     assert.match(markup, /not a healthy or successful funnel state/);
     assert.match(markup, /Persisted omission counts are unavailable, not zero/);
@@ -2536,6 +2528,21 @@ describe('BtcRegimeSourceLabel', () => {
             gate: 'range_probability',
             outcome: 'rejected',
             reason: 'Observed below configured threshold',
+            canonical_gate_evaluations: [
+              {
+                schemaVersion: 1,
+                gateId: 'range_probability_floor',
+                gateLabel: 'Range probability floor',
+                parentStage: 'strategy_evaluation',
+                sequence: 0,
+                outcome: 'failed',
+                observedValue: 0.35,
+                threshold: 0.7,
+                reasonCode: 'below_threshold',
+                eventTimestampMs: Date.UTC(2026, 11, 21, 8, 15),
+                terminal: true,
+              },
+            ],
           },
         },
       ],
@@ -2605,5 +2612,12 @@ describe('BtcRegimeSourceLabel', () => {
     assert.match(markup, /Load next 100 records/);
     assert.match(markup, /decision-1/);
     assert.match(markup, /Observed below configured threshold/);
+    assert.match(markup, /Decision journey inspector/);
+    assert.match(markup, /Range probability floor/);
+    assert.match(markup, /below_threshold/);
+    assert.match(
+      markup,
+      /Historical chart unavailable: the source event has no recorded symbol identity/,
+    );
   });
 });

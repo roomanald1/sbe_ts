@@ -18,6 +18,7 @@ import {
 import {
   DASHBOARD_SCREEN_DEFINITIONS,
   getDashboardScreenTheme,
+  resolveDashboardScreenWidgets,
   type DashboardScreenTheme,
 } from '../dashboard/screen_visual_theme';
 import {
@@ -36,9 +37,12 @@ const DASHBOARD_SELECTED_SCREEN_KEY = 'market-dashboard-selected-screen';
 
 function loadSingleWidgetView(): boolean {
   try {
-    return window.localStorage.getItem(DASHBOARD_VIEW_MODE_KEY) === 'single';
+    // The approved landing experience is the screen navigator. Keep an
+    // explicitly saved grid preference, but do not hide the new screens from
+    // users who have never selected a dashboard mode.
+    return window.localStorage.getItem(DASHBOARD_VIEW_MODE_KEY) !== 'grid';
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -116,18 +120,10 @@ export function FeedControls({
   const screenDefinition = DASHBOARD_SCREEN_DEFINITIONS.find(
     (screen) => screen.theme === selectedScreenTheme,
   )!;
-  const screenWidget = dashboardWidgets.find(
-    (widget) => getDashboardScreenTheme(widget.type) === selectedScreenTheme,
-  ) ?? {
-    id: `single-screen-${selectedScreenTheme}`,
-    type: screenDefinition.primaryWidgetType,
-    symbol: '',
-    x: 0,
-    y: 0,
-    w: DEFAULT_WIDGET_WIDTH,
-    h: DEFAULT_WIDGET_HEIGHT,
-    collapsed: false,
-  };
+  const screenWidgets = resolveDashboardScreenWidgets(
+    selectedScreenTheme,
+    dashboardWidgets,
+  );
   const candlestickAnalyses = (activeLayout?.candlestickAnalyses ??
     EMPTY_CANDLE_ANALYSES) as CandlestickAnalysis[];
   const updateCandlestickWidgetConfig = (
@@ -410,16 +406,35 @@ export function FeedControls({
               data-screen-theme={selectedScreenTheme}
               aria-label="Selected dashboard screen"
             >
-              {screenWidget ? (
-                <div className="dashboard-widget-content" key={screenWidget.id}>
-                  {renderWidget(screenWidget, false)}
+              <div
+                className="dashboard-widget-content dashboard-screen-composition"
+                data-screen-theme={selectedScreenTheme}
+              >
+                <header className="dashboard-screen-heading">
+                  <h1>
+                    {selectedScreenTheme === 'decisions'
+                      ? 'AutoTrader · Decision Funnel'
+                      : screenDefinition.label}
+                  </h1>
+                  <p>
+                    {selectedScreenTheme === 'decisions'
+                      ? 'From signal to execution — where recorded decisions pass or stop, with evidence and drill-down.'
+                      : screenDefinition.description}
+                  </p>
+                </header>
+                <div className="dashboard-screen-panels">
+                  {screenWidgets.map((widget, index) => (
+                    <section
+                      className="dashboard-screen-panel"
+                      data-panel-index={index}
+                      key={`${selectedScreenTheme}-${widget.id}`}
+                      aria-label={WIDGET_LABELS[widget.type]}
+                    >
+                      {renderWidget(widget, false)}
+                    </section>
+                  ))}
                 </div>
-              ) : (
-                <div className="dashboard-empty-state">
-                  <strong>Your dashboard is empty</strong>
-                  <span>Open Widgets to add a panel.</span>
-                </div>
-              )}
+              </div>
             </section>
           </>
         ) : (

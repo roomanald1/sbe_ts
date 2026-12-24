@@ -2,11 +2,14 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import type { DashboardWidget } from '@workspace/ui-platform';
 import { DashboardViewNavigation } from './DashboardViewNavigation';
 import {
   DASHBOARD_SCREEN_DEFINITIONS,
   getDashboardScreenTheme,
+  resolveDashboardScreenWidgets,
 } from '../dashboard/screen_visual_theme';
+import type { DashboardWidgetType } from '../dashboard/widget_catalog';
 
 describe('DashboardViewNavigation', () => {
   it('keeps the active screen identified in desktop and compact navigation', () => {
@@ -42,10 +45,53 @@ describe('DashboardViewNavigation', () => {
   });
 
   it('covers the eight approved screen palette families with real widgets', () => {
-    for (const screen of DASHBOARD_SCREEN_DEFINITIONS)
-      assert.equal(
-        getDashboardScreenTheme(screen.primaryWidgetType),
-        screen.theme,
-      );
+    for (const screen of DASHBOARD_SCREEN_DEFINITIONS) {
+      assert.ok(screen.widgets.length > 0);
+    }
+    assert.deepEqual(
+      new Set(DASHBOARD_SCREEN_DEFINITIONS.map((screen) => screen.theme)),
+      new Set([
+        'overview',
+        'decisions',
+        'market',
+        'strategies',
+        'portfolio',
+        'history',
+        'learning',
+        'scouts',
+      ]),
+    );
+    assert.equal(
+      getDashboardScreenTheme('auto-trader-diagnostics'),
+      'decisions',
+    );
+  });
+
+  it('composes each screen from its requested real widget types without mutating saved layouts', () => {
+    const saved = [
+      {
+        id: 'saved-orders',
+        type: 'orders-positions',
+        symbol: '',
+        x: 1,
+        y: 2,
+        w: 12,
+        h: 12,
+        collapsed: false,
+      },
+    ] as DashboardWidget<DashboardWidgetType>[];
+    const before = structuredClone(saved);
+    const resolved = resolveDashboardScreenWidgets('portfolio', saved);
+
+    assert.deepEqual(saved, before);
+    assert.deepEqual(
+      resolved.map((widget) => widget.type),
+      ['portfolio-reconciliation', 'orders-positions', 'capital-allocation'],
+    );
+    assert.equal(resolved[1], saved[0]);
+    assert.equal(
+      resolved[0].id,
+      'single-screen-portfolio-portfolio-reconciliation',
+    );
   });
 });

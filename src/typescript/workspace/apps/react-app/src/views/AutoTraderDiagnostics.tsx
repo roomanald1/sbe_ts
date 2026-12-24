@@ -1235,6 +1235,10 @@ function PersistedAutoTraderFunnelContent({
     ['Accepted orders', window?.metrics.acceptedOrders],
     ['Actual fills', window?.metrics.actualFills],
   ] as const;
+  const numericPopulationValues = populations.flatMap(([, value]) =>
+    typeof value === 'number' && Number.isFinite(value) ? [value] : [],
+  );
+  const populationScale = Math.max(0, ...numericPopulationValues);
   const formatCount = (value: number | null | undefined) =>
     value === null || value === undefined ? 'Unknown' : value.toLocaleString();
   const supportedWindow =
@@ -1282,15 +1286,190 @@ function PersistedAutoTraderFunnelContent({
                       : 'Summary unavailable'}
         </span>
       </header>
+      {!window && (
+        <div
+          className="decision-visual-summary decision-visual-summary-is-empty"
+          aria-label="Recorded decision populations unavailable"
+        >
+          <section
+            className="decision-visual-funnel"
+            aria-label="Decision funnel"
+          >
+            <h3>Decision funnel · {windowName}</h3>
+            <div className="decision-visual-funnel-stages">
+              {populations.map(([label], index) => (
+                <article
+                  className="decision-visual-funnel-stage"
+                  data-stage-index={index}
+                  key={label}
+                >
+                  <span aria-hidden="true">
+                    {['◉', '◇', '⬡', '➤', '✓'][index]}
+                  </span>
+                  <div>
+                    <strong>{label}</strong>
+                    <b>Unknown</b>
+                  </div>
+                </article>
+              ))}
+            </div>
+            <p>
+              Unknown source counts · no populations or transitions inferred
+            </p>
+          </section>
+          <section
+            className="decision-visual-flow"
+            aria-label="Decision flow unavailable"
+          >
+            <h3>Decision flow ({windowName})</h3>
+            {populations.map(([label], index) => (
+              <div className="decision-visual-flow-row" key={label}>
+                <span>{label}</span>
+                <div className="decision-visual-flow-track" aria-hidden="true">
+                  <span data-stage-index={index} />
+                </div>
+                <b>Unknown</b>
+              </div>
+            ))}
+            <p>Population comparison unavailable until the source responds.</p>
+          </section>
+          <section
+            className="decision-visual-outcomes"
+            aria-label="Decision outcomes unavailable"
+          >
+            <h3>Outcomes</h3>
+            <div className="decision-visual-outcome-total">
+              <span>Evaluated decisions</span>
+              <b>Unknown</b>
+            </div>
+            <dl>
+              <div>
+                <dt>
+                  <i data-tone="rejected" />
+                  Passed
+                </dt>
+                <dd>Unknown</dd>
+              </div>
+              <div>
+                <dt>
+                  <i data-tone="order-rejected" />
+                  Rejected
+                </dt>
+                <dd>Unknown</dd>
+              </div>
+              <div>
+                <dt>
+                  <i data-tone="unknown" />
+                  Deferred / skipped
+                </dt>
+                <dd>Unknown</dd>
+              </div>
+            </dl>
+            <p>Outcome distribution unavailable</p>
+          </section>
+        </div>
+      )}
       {window ? (
         <>
-          <div className="decision-overview-populations">
-            {populations.map(([label, value]) => (
-              <article key={label}>
-                <span>{label}</span>
-                <strong>{formatCount(value)}</strong>
-              </article>
-            ))}
+          <div className="decision-visual-summary">
+            <section
+              className="decision-visual-funnel"
+              aria-label="Recorded decision populations"
+            >
+              <h3>Recorded populations</h3>
+              <div className="decision-visual-funnel-stages">
+                {populations.map(([label, value], index) => (
+                  <article
+                    className="decision-visual-funnel-stage"
+                    data-stage-index={index}
+                    key={label}
+                    title="Independent population count; no transition or conversion is implied."
+                  >
+                    <span aria-hidden="true">
+                      {['◉', '◇', '⬡', '➤', '✓'][index]}
+                    </span>
+                    <div>
+                      <strong>{label}</strong>
+                      <b>{formatCount(value)}</b>
+                    </div>
+                  </article>
+                ))}
+              </div>
+              <p>Separate populations · no verified end-to-end cohort</p>
+            </section>
+            <section
+              className="decision-visual-flow"
+              aria-label="Decision population comparison"
+            >
+              <h3>Decision flow · {windowName}</h3>
+              {populations.map(([label, value], index) => {
+                const width =
+                  typeof value === 'number' && populationScale > 0
+                    ? Math.max(
+                        0,
+                        Math.min(100, (value / populationScale) * 100),
+                      )
+                    : 0;
+                return (
+                  <div className="decision-visual-flow-row" key={label}>
+                    <span>{label}</span>
+                    <div
+                      className="decision-visual-flow-track"
+                      aria-hidden="true"
+                    >
+                      <span
+                        data-stage-index={index}
+                        style={{ width: `${width}%` }}
+                      />
+                    </div>
+                    <strong>{formatCount(value)}</strong>
+                  </div>
+                );
+              })}
+              <p>
+                Bar lengths compare recorded counts only; they are not
+                transition rates or linked-cohort conversion.
+              </p>
+            </section>
+            <section
+              className="decision-visual-outcomes"
+              aria-label="Recorded outcomes"
+            >
+              <h3>Outcomes · evaluated decisions</h3>
+              <div className="decision-visual-outcome-total">
+                <span>Evaluated decisions</span>
+                <strong>
+                  {formatCount(window.metrics.evaluatedDecisions)}
+                </strong>
+              </div>
+              <dl>
+                <div>
+                  <dt>
+                    <i data-tone="rejected" />
+                    Strategy rejections
+                  </dt>
+                  <dd>{formatCount(window.metrics.strategyRejections)}</dd>
+                </div>
+                <div>
+                  <dt>
+                    <i data-tone="order-rejected" />
+                    Order rejections
+                  </dt>
+                  <dd>{formatCount(window.metrics.orderRejections)}</dd>
+                </div>
+                <div>
+                  <dt>
+                    <i data-tone="unknown" />
+                    Passed / deferred split
+                  </dt>
+                  <dd>Unknown</dd>
+                </div>
+              </dl>
+              <p>
+                Outcome categories and percentages are shown only when the
+                source records them with a verified cohort.
+              </p>
+            </section>
           </div>
           {window.metrics.evaluatedDecisions === 0 && (
             <p className="decision-overview-coverage" role="alert">
@@ -1490,6 +1669,10 @@ function DecisionFunnelPanelContent({
   onSetCustomRange?: (fromMs: number, toMs: number) => void;
 }) {
   const [decisionSearch, setDecisionSearch] = useState('');
+  const [gateView, setGateView] = useState<'breakdown' | 'reasons' | 'trend'>(
+    'breakdown',
+  );
+  const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
   const [explorerFilters, setExplorerFilters] = useState({
@@ -1532,6 +1715,8 @@ function DecisionFunnelPanelContent({
     }
     return [...stages.entries()];
   }, [recordedGateCounts]);
+  const selectedGate =
+    recordedGateCounts.find(([gate]) => gate === selectedGateId)?.[1] ?? null;
   const controls: DecisionFunnelViewState = viewState ?? {
     tab: initialTab,
     dimension: 'strategy',
@@ -1573,6 +1758,25 @@ function DecisionFunnelPanelContent({
     decisionExplorer.items.find(
       (row) => row.rowId === decisionExplorer.selectedRowId,
     ) ?? null;
+  const selectedDecisionGateTrace = useMemo(() => {
+    const raw = selectedDecisionEvent?.event.canonical_gate_evaluations;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(
+        (record): record is Record<string, unknown> =>
+          record !== null &&
+          typeof record === 'object' &&
+          !Array.isArray(record),
+      )
+      .sort((left, right) => {
+        const leftSequence = left.sequence;
+        const rightSequence = right.sequence;
+        return typeof leftSequence === 'number' &&
+          typeof rightSequence === 'number'
+          ? leftSequence - rightSequence
+          : 0;
+      });
+  }, [selectedDecisionEvent]);
   const identityLinkedInspector = Boolean(
     selectedDecisionEvent?.event.decision_id ??
       selectedDecisionEvent?.event.decisionId ??
@@ -2319,6 +2523,36 @@ function DecisionFunnelPanelContent({
               )}
             </select>
           </label>
+          {sourceMode === 'auto_trader' && (
+            <div
+              className="decision-time-presets"
+              role="group"
+              aria-label="Decision funnel time range"
+            >
+              {(
+                [
+                  ['5m', '5 min'],
+                  ['15m', '15 min'],
+                  ['30m', '30 min'],
+                  ['1h', '1 h'],
+                  ['3h', '3 h'],
+                  ['6h', '6 h'],
+                  ['12h', '12 h'],
+                  ['24h', '24 h'],
+                  ['custom', 'Custom'],
+                ] as const
+              ).map(([range, label]) => (
+                <button
+                  type="button"
+                  key={range}
+                  aria-pressed={timeRange === range}
+                  onClick={() => onSetTimeRange?.(range)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           {!persistedMode && (
             <label>
               Group
@@ -3310,7 +3544,30 @@ function DecisionFunnelPanelContent({
                 : '—'}
             </span>
           </div>
-          {recordedGateCounts.length ? (
+          <div
+            className="decision-gate-tabs"
+            role="tablist"
+            aria-label="Gate evidence view"
+          >
+            {(
+              [
+                ['breakdown', 'Gate breakdown'],
+                ['reasons', 'Rejection reasons'],
+                ['trend', 'Trend'],
+              ] as const
+            ).map(([view, label]) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={gateView === view}
+                key={view}
+                onClick={() => setGateView(view)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {gateView === 'breakdown' && recordedGateCounts.length ? (
             <div
               className="decision-gate-stages"
               aria-label="Gate counts from bounded source scan"
@@ -3336,12 +3593,14 @@ function DecisionFunnelPanelContent({
                       <button
                         type="button"
                         key={`${counts.parentStage}:${gate}`}
-                        onClick={() =>
+                        aria-pressed={selectedGateId === gate}
+                        onClick={() => {
+                          setSelectedGateId(gate);
                           onRefreshDecisionExplorer?.({
                             ...explorerFilters,
                             gate,
-                          })
-                        }
+                          });
+                        }}
                       >
                         <span className="decision-gate-name">
                           <strong>{counts.label}</strong>
@@ -3389,7 +3648,7 @@ function DecisionFunnelPanelContent({
                 </p>
               )}
             </div>
-          ) : (
+          ) : gateView === 'breakdown' ? (
             <div className="decision-gate-unknown" role="status">
               <strong>
                 Per-gate entered / passed / failed / deferred counts:
@@ -3400,6 +3659,81 @@ function DecisionFunnelPanelContent({
                 count as gates. Historical records without canonical gate
                 evidence remain incomplete; rejection phase and reason are not
                 treated as gates.
+              </span>
+            </div>
+          ) : null}
+          {gateView === 'breakdown' && selectedGate && (
+            <aside
+              className="decision-gate-inspector"
+              aria-label={`${selectedGate.label} gate summary`}
+            >
+              <div>
+                <span className="decision-gate-inspector-kicker">
+                  Selected gate ·{' '}
+                  {selectedGate.parentStage.replaceAll('_', ' ')}
+                </span>
+                <h3>{selectedGate.label}</h3>
+                <code>{selectedGateId}</code>
+              </div>
+              <dl>
+                <div>
+                  <dt>Evaluated</dt>
+                  <dd>{selectedGate.evaluated.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>Passed</dt>
+                  <dd>{selectedGate.passed.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>Failed</dt>
+                  <dd>{selectedGate.rejected.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>Deferred / skipped</dt>
+                  <dd>{selectedGate.deferred.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>First terminal rejections</dt>
+                  <dd>
+                    {selectedGate.firstTerminalRejections.toLocaleString()}
+                  </dd>
+                </div>
+              </dl>
+              <p>
+                Observed values, thresholds and reason detail are available only
+                on individual source records.
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  onRefreshDecisionExplorer?.({
+                    ...explorerFilters,
+                    gate: selectedGateId ?? '',
+                  })
+                }
+              >
+                View matching decisions →
+              </button>
+            </aside>
+          )}
+          {gateView === 'reasons' && (
+            <div className="decision-gate-view-empty" role="status">
+              <strong>Rejection reasons are record-level evidence.</strong>
+              <span>
+                Reason totals are not exposed by the gate aggregate contract.
+                Use the explorer’s reason filter to query exact recorded
+                reasons; no aggregate is inferred from gate failures.
+              </span>
+            </div>
+          )}
+          {gateView === 'trend' && (
+            <div className="decision-gate-view-empty" role="status">
+              <strong>
+                Trend uses the bounded event-page histogram below.
+              </strong>
+              <span>
+                Only loaded Read Service records are included; the histogram is
+                not a complete-population trend.
               </span>
             </div>
           )}
@@ -3601,42 +3935,258 @@ function DecisionFunnelPanelContent({
               Load next 100 records
             </button>
           )}
-          {decisionExplorer.selectedRowId && (
-            <section
-              className="decision-explorer-inspector"
-              aria-label="Recorded decision evidence"
-            >
-              <h3>Decision journey · recorded evidence only</h3>
-              <p>
-                {identityLinkedInspector
-                  ? 'Exact canonical identity filter applied; every event shown below was stored under that identity.'
-                  : 'This event has no canonical decision or opportunity identity to link other records.'}{' '}
-                {!decisionExplorer.completeness ||
-                decisionExplorer.page?.hasMore ||
-                decisionExplorer.completeness.partial ||
-                decisionExplorer.completeness.queryTruncated ||
-                decisionExplorer.completeness.missingSourceEvidence
-                  ? 'Evidence is incomplete or still paginated; missing lifecycle stages are not inferred.'
-                  : 'No further matching page or source incompleteness was reported.'}
-              </p>
-              <p>
-                Order, fill, position or gate evidence appears only if recorded
-                in these event payloads; absent evidence remains unavailable.
-              </p>
-              <pre>
-                {JSON.stringify(
-                  decisionExplorer.items.map((row) => ({
-                    rowId: row.rowId,
-                    timestampMs: row.timestampMs,
-                    event: row.event,
-                  })),
-                  null,
-                  2,
-                )}
-              </pre>
-            </section>
-          )}
         </section>
+      )}
+      {selectedDecisionEvent && (
+        <div
+          className="decision-inspector-backdrop"
+          role="presentation"
+          onClick={() => onSelectDecisionExplorerRow?.(null)}
+        >
+          <aside
+            className="decision-inspector-drawer"
+            aria-label="Decision journey inspector"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <header>
+              <div>
+                <span>Recorded decision evidence</span>
+                <h2>Decision journey</h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close decision inspector"
+                onClick={() => onSelectDecisionExplorerRow?.(null)}
+              >
+                ×
+              </button>
+            </header>
+            <p className="decision-inspector-coverage">
+              {identityLinkedInspector
+                ? 'Identity filter uses the exact recorded decision or opportunity ID.'
+                : 'This record has no canonical decision or opportunity identity to link other records.'}{' '}
+              {!decisionExplorer.completeness ||
+              decisionExplorer.page?.hasMore ||
+              decisionExplorer.completeness.partial ||
+              decisionExplorer.completeness.queryTruncated ||
+              decisionExplorer.completeness.missingSourceEvidence
+                ? 'Evidence is incomplete or still paginated; missing lifecycle stages are not inferred.'
+                : 'No further matching page or source incompleteness was reported.'}
+            </p>
+            <dl className="decision-inspector-identities">
+              <div>
+                <dt>Opportunity ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.opportunity_id ??
+                      selectedDecisionEvent.event.opportunityId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Decision ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.decision_id ??
+                      selectedDecisionEvent.event.decisionId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Attempt ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.attempt_id ??
+                      selectedDecisionEvent.event.attemptId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Strategy</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.strategy_id ??
+                      selectedDecisionEvent.event.strategy ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Configuration</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.configuration_version ??
+                      selectedDecisionEvent.event.configurationVersion ??
+                      selectedDecisionEvent.event.configuration_hash ??
+                      selectedDecisionEvent.event.configurationHash ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Signal ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.signal_id ??
+                      selectedDecisionEvent.event.signalId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Symbol</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.symbol ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Source timestamp</dt>
+                <dd>
+                  {new Date(selectedDecisionEvent.timestampMs).toISOString()}
+                </dd>
+              </div>
+            </dl>
+            <section
+              className="decision-inspector-trace"
+              aria-label="Recorded gate evaluations"
+            >
+              <h3>Gate evaluations · recorded order only</h3>
+              {selectedDecisionGateTrace.length ? (
+                <ol>
+                  {selectedDecisionGateTrace.map((gate, index) => (
+                    <li
+                      key={`${String(gate.gateId ?? 'gate')}:${String(gate.sequence ?? index)}`}
+                      data-outcome={String(gate.outcome ?? 'unknown')}
+                      data-terminal={gate.terminal === true}
+                    >
+                      <span className="decision-inspector-trace-index">
+                        {typeof gate.sequence === 'number'
+                          ? gate.sequence
+                          : '—'}
+                      </span>
+                      <div>
+                        <strong>
+                          {String(
+                            gate.gateLabel ??
+                              gate.gateId ??
+                              'Gate label missing',
+                          )}
+                        </strong>
+                        <span>
+                          {String(gate.outcome ?? 'Outcome missing')}
+                          {gate.terminal === true ? ' · terminal decision' : ''}
+                        </span>
+                        <small>
+                          Stage:{' '}
+                          {String(
+                            gate.parentStage ?? 'Missing source evidence',
+                          )}{' '}
+                          · Event:{' '}
+                          {typeof gate.eventTimestampMs === 'number'
+                            ? new Date(gate.eventTimestampMs).toISOString()
+                            : 'Missing source evidence'}
+                        </small>
+                        <small>
+                          Observed:{' '}
+                          {gate.observedValue === undefined ||
+                          gate.observedValue === null
+                            ? 'Missing source evidence'
+                            : JSON.stringify(gate.observedValue)}{' '}
+                          · Threshold:{' '}
+                          {gate.threshold === undefined ||
+                          gate.threshold === null
+                            ? 'Missing source evidence'
+                            : JSON.stringify(gate.threshold)}
+                        </small>
+                        <small>
+                          Reason:{' '}
+                          {String(gate.reasonCode ?? 'No reason code recorded')}
+                        </small>
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p role="status">
+                  No canonical gate-evaluation records are present on this
+                  source event. Historical gate outcomes are not reconstructed.
+                </p>
+              )}
+            </section>
+            <p className="decision-inspector-reason">
+              <strong>Recorded rejection reason:</strong>{' '}
+              {String(
+                selectedDecisionEvent.event.reason_code ??
+                  selectedDecisionEvent.event.reasonCode ??
+                  selectedDecisionEvent.event.reason ??
+                  'Missing source evidence',
+              )}
+            </p>
+            {typeof selectedDecisionEvent.event.symbol === 'string' &&
+            selectedDecisionEvent.event.symbol.length > 0 ? (
+              <TradeCandleInspector
+                sourceLabel="Decision-time evidence"
+                timestampLabel="Recorded event timestamp"
+                timeViewLabel="Decision timestamp"
+                outcome={{
+                  rowId: selectedDecisionEvent.rowId,
+                  decisionId:
+                    typeof selectedDecisionEvent.event.decision_id === 'string'
+                      ? selectedDecisionEvent.event.decision_id
+                      : typeof selectedDecisionEvent.event.decisionId ===
+                          'string'
+                        ? selectedDecisionEvent.event.decisionId
+                        : null,
+                  symbol: selectedDecisionEvent.event.symbol,
+                  decisionAt: selectedDecisionEvent.timestampMs,
+                }}
+              />
+            ) : (
+              <p role="status">
+                Historical chart unavailable: the source event has no recorded
+                symbol identity.
+              </p>
+            )}
+            <dl className="decision-inspector-identities decision-inspector-lineage">
+              <div>
+                <dt>Order ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.order_id ??
+                      selectedDecisionEvent.event.orderId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Fill ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.fill_id ??
+                      selectedDecisionEvent.event.fillId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Position ID</dt>
+                <dd>
+                  {String(
+                    selectedDecisionEvent.event.position_id ??
+                      selectedDecisionEvent.event.positionId ??
+                      'Missing source evidence',
+                  )}
+                </dd>
+              </div>
+            </dl>
+          </aside>
+        </div>
       )}
     </div>
   );

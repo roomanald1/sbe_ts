@@ -1,3 +1,8 @@
+import {
+  DEFAULT_WIDGET_HEIGHT,
+  DEFAULT_WIDGET_WIDTH,
+  type DashboardWidget,
+} from '@workspace/ui-platform';
 import type { DashboardWidgetType } from './widget_catalog';
 
 export type DashboardScreenTheme =
@@ -13,47 +18,64 @@ export type DashboardScreenTheme =
 export const DASHBOARD_SCREEN_DEFINITIONS: {
   theme: DashboardScreenTheme;
   label: string;
-  primaryWidgetType: DashboardWidgetType;
+  description: string;
+  widgets: readonly DashboardWidgetType[];
 }[] = [
   {
     theme: 'overview',
     label: 'Overview',
-    primaryWidgetType: 'portfolio-reconciliation',
+    description: 'Portfolio performance, open positions and active strategies.',
+    widgets: [
+      'portfolio-reconciliation',
+      'orders-positions',
+      'auto-trader-strategy-performance',
+    ],
   },
   {
     theme: 'decisions',
     label: 'Decision Funnel',
-    primaryWidgetType: 'auto-trader-diagnostics',
+    description: 'Recorded decision stages, gates and evidence.',
+    widgets: ['auto-trader-diagnostics'],
   },
   {
     theme: 'market',
     label: 'Market & Insights',
-    primaryWidgetType: 'candlestick-chart',
+    description: 'Market candles, overlays and the existing news feed.',
+    widgets: ['candlestick-chart', 'news'],
   },
   {
     theme: 'strategies',
     label: 'Strategies & QEPR',
-    primaryWidgetType: 'auto-trader-strategy-performance',
+    description: 'Strategy catalog and performance evidence.',
+    widgets: ['auto-trader-strategy-performance'],
   },
   {
     theme: 'portfolio',
     label: 'Trading & Portfolio',
-    primaryWidgetType: 'orders-positions',
+    description: 'Portfolio reconciliation, open orders and allocation.',
+    widgets: [
+      'portfolio-reconciliation',
+      'orders-positions',
+      'capital-allocation',
+    ],
   },
   {
     theme: 'history',
     label: 'Trade History',
-    primaryWidgetType: 'auto-trader-excursions',
+    description: 'Recorded trade outcomes and excursion history.',
+    widgets: ['auto-trader-excursions'],
   },
   {
     theme: 'learning',
     label: 'Learning',
-    primaryWidgetType: 'learning-evidence',
+    description: 'Observed learning evidence, outcomes and review state.',
+    widgets: ['learning-evidence'],
   },
   {
     theme: 'scouts',
     label: 'Scouts',
-    primaryWidgetType: 'auto-trader-scout-positions',
+    description: 'Recorded Scout outcomes and evidence coverage.',
+    widgets: ['auto-trader-scout-positions'],
   },
 ];
 
@@ -89,6 +111,29 @@ const THEME_BY_WIDGET: Partial<
   'auto-trader-outcomes': 'decisions',
   'close-insights': 'market',
 };
+
+export function resolveDashboardScreenWidgets(
+  theme: DashboardScreenTheme,
+  existingWidgets: DashboardWidget<DashboardWidgetType>[],
+): DashboardWidget<DashboardWidgetType>[] {
+  const definition = DASHBOARD_SCREEN_DEFINITIONS.find(
+    (screen) => screen.theme === theme,
+  );
+  if (!definition) return [];
+  return definition.widgets.map(
+    (type) =>
+      existingWidgets.find((widget) => widget.type === type) ?? {
+        id: `single-screen-${theme}-${type}`,
+        type,
+        symbol: '',
+        x: 0,
+        y: 0,
+        w: DEFAULT_WIDGET_WIDTH,
+        h: DEFAULT_WIDGET_HEIGHT,
+        collapsed: false,
+      },
+  );
+}
 
 /** Map existing data-backed widgets to the closest approved screen palette. */
 export function getDashboardScreenTheme(

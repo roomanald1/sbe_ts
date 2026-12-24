@@ -201,6 +201,123 @@
   min-height: 0;
 }
 
+.dashboard-screen-composition {
+  gap: 10px;
+  padding: 8px 12px 14px;
+}
+
+.dashboard-screen-heading {
+  display: flex;
+  min-width: 0;
+  flex: 0 0 auto;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 2px 2px;
+}
+
+.dashboard-screen-heading h1 {
+  margin: 0;
+  color: var(--ink);
+  font: 700 clamp(18px, 2vw, 25px)/1.2 var(--heading);
+  letter-spacing: -0.025em;
+}
+
+.dashboard-screen-heading p {
+  max-width: 58ch;
+  margin: 4px 0 0;
+  color: var(--muted);
+  font: 400 11px/1.45 var(--heading);
+}
+
+.dashboard-screen-panels {
+  display: grid;
+  min-height: 0;
+  flex: 1 1 auto;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.dashboard-screen-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-radius: 10px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 7%, var(--surface)), var(--surface) 52%);
+  box-shadow: inset 0 1px rgb(255 255 255 / 3%);
+  scrollbar-color: var(--surface-scrollbar) var(--surface-inset);
+  scrollbar-width: thin;
+}
+
+.dashboard-screen-panel > :is(.feed-section, .operator-panel) {
+  min-height: 100%;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  box-shadow: none;
+}
+
+.dashboard-screen-panel > :is(.feed-section, .operator-panel):hover {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1 / span 8;
+  grid-row: 1 / span 2;
+}
+
+.dashboard-screen-panel[data-panel-index='1'] {
+  grid-column: 9 / span 4;
+  grid-row: 1;
+}
+
+.dashboard-screen-panel[data-panel-index='2'] {
+  grid-column: 9 / span 4;
+  grid-row: 2;
+}
+
+.dashboard-screen-composition[data-screen-theme='strategies'] .dashboard-screen-panel[data-panel-index='0'],
+.dashboard-screen-composition[data-screen-theme='learning'] .dashboard-screen-panel[data-panel-index='0'],
+.dashboard-screen-composition[data-screen-theme='scouts'] .dashboard-screen-panel[data-panel-index='0'],
+.dashboard-screen-composition[data-screen-theme='decisions'] .dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1 / -1;
+  grid-row: 1 / -1;
+}
+
+.dashboard-screen-composition[data-screen-theme='market'] .dashboard-screen-panel[data-panel-index='0'],
+.dashboard-screen-composition[data-screen-theme='portfolio'] .dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1 / span 8;
+  grid-row: 1 / -1;
+}
+
+.dashboard-screen-composition[data-screen-theme='market'] .dashboard-screen-panel[data-panel-index='1'],
+.dashboard-screen-composition[data-screen-theme='portfolio'] .dashboard-screen-panel[data-panel-index='1'] {
+  grid-column: 9 / span 4;
+  grid-row: 1 / -1;
+}
+
+.dashboard-screen-composition[data-screen-theme='history'] .dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1 / span 8;
+  grid-row: 1 / -1;
+}
+
+.dashboard-screen-composition[data-screen-theme='history'] .dashboard-screen-panel[data-panel-index='1'] {
+  grid-column: 9 / span 4;
+  grid-row: 1 / -1;
+}
+
+.dashboard-screen-composition[data-screen-theme='portfolio'] .dashboard-screen-panel[data-panel-index='1'] {
+  grid-row: 1;
+}
+
+.dashboard-screen-composition[data-screen-theme='portfolio'] .dashboard-screen-panel[data-panel-index='2'] {
+  grid-column: 9 / span 4;
+  grid-row: 2;
+}
+
 .dashboard-view-toggle {
   flex: 0 0 auto;
 }
@@ -232,6 +349,29 @@
 
   .dashboard-view-menu {
     display: none;
+  }
+
+  .dashboard-screen-composition {
+    padding: 5px 7px 10px;
+  }
+
+  .dashboard-screen-panels {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-content: start;
+  }
+
+  .dashboard-screen-panel,
+  .dashboard-screen-panel[data-panel-index='0'],
+  .dashboard-screen-panel[data-panel-index='1'],
+  .dashboard-screen-panel[data-panel-index='2'] {
+    grid-column: 1;
+    grid-row: auto;
+    min-height: 220px;
+  }
+
+  .dashboard-screen-panel > :is(.feed-section, .operator-panel) {
+    min-height: 220px;
   }
 
   .dashboard-view-select-wrap {
