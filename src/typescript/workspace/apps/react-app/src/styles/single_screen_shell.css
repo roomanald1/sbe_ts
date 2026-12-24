@@ -141,7 +141,9 @@
   grid-row: 1;
   min-width: 0;
   min-height: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
   padding: 17px 28px 12px;
   background: #080f1e;
 }
@@ -168,7 +170,9 @@
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-composition {
   display: block;
-  min-height: 0;
+  flex: 0 0 auto;
+  min-height: max-content;
+  overflow: visible;
   padding: 0;
 }
 
