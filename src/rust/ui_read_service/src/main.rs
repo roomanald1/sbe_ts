@@ -3635,7 +3635,7 @@ fn load_auto_trader_funnel_snapshot_timed(
             rusqlite::params![start, now, (MAX_EVENTS + 1) as i64],
             |row| row.get::<_, String>(0),
         )?;
-        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = rows;
         sql_execution_us = sql_execution_us.saturating_add(sql_started.elapsed().as_micros());
         let mut opportunities = BTreeSet::new();
         let mut decisions = BTreeSet::new();
@@ -3658,8 +3658,14 @@ fn load_auto_trader_funnel_snapshot_timed(
         let mut event_count = 0_usize;
         let mut capped = false;
         let materialize_started = Instant::now();
-        for raw in rows {
-            let payload = raw;
+        loop {
+            let row_started = Instant::now();
+            let next_row = rows.next();
+            sql_execution_us = sql_execution_us.saturating_add(row_started.elapsed().as_micros());
+            let Some(raw) = next_row else {
+                break;
+            };
+            let payload = raw?;
             if event_count >= MAX_EVENTS
                 || payload.len() > MAX_EVENT_PAYLOAD_BYTES
                 || event_bytes.saturating_add(payload.len()) > MAX_WINDOW_PAYLOAD_BYTES
