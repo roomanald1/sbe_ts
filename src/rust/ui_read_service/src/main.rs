@@ -2660,20 +2660,24 @@ mod tests {
         fixture(&path);
         let connection = rusqlite::Connection::open(&path).unwrap();
         let timestamp = unix_now_ms();
-        for event_id in ["terminal-a", "terminal-b"] {
+        for (event_key, event_id, strategy_id) in [
+            ("terminal-a-momentum", "terminal-a", "momentum"),
+            ("terminal-b-momentum", "terminal-b", "momentum"),
+            ("terminal-a-order-book", "terminal-a", "order-book"),
+        ] {
             let event = serde_json::json!({
                 "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
-                "canonical_decision_identity_version":1,"strategy":"momentum","symbol":"BTC-USDT",
+                "canonical_decision_identity_version":1,"strategy":strategy_id,"symbol":"BTC-USDT",
                 "stage":"decision","status":"rejected",
                 "canonical_gate_evaluations":[{"schemaVersion":1,"opportunityId":"strategy-episode:v1:one",
-                    "decisionId":event_id,"attemptId":event_id,"strategyId":"momentum","configurationVersion":2,
+                    "decisionId":event_id,"attemptId":event_key,"strategyId":strategy_id,"configurationVersion":2,
                     "configurationHash":"profile-v2","gateId":"risk_limit","gateLabel":"Risk limit",
                     "parentStage":"risk","sequence":0,"outcome":"failed","reasonCode":"risk_limit",
                     "eventTimestampMs":timestamp,"terminal":true}]
             });
             connection.execute(
                 "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,'decision',?3,'BTC-USDT',?4)",
-                rusqlite::params![event_id,event_id,timestamp,event.to_string()],
+                rusqlite::params![event_key,event_id,timestamp,event.to_string()],
             ).unwrap();
         }
         drop(connection);
@@ -2693,9 +2697,9 @@ mod tests {
         };
         let page = load_decision_explorer_page(&path, &query, 10).unwrap();
         let evidence = &page["gateEvidence"]["records"];
-        assert_eq!(evidence[0]["evaluated"], 2);
-        assert_eq!(evidence[0]["failed"], 2);
-        assert_eq!(evidence[0]["firstTerminalRejections"], 2);
+        assert_eq!(evidence[0]["evaluated"], 3);
+        assert_eq!(evidence[0]["failed"], 3);
+        assert_eq!(evidence[0]["firstTerminalRejections"], 3);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3251,7 +3255,7 @@ fn load_decision_explorer_page(
         std::collections::BTreeMap::<(String, String, String, String), u64>::new();
     let mut gate_reason_counts_truncated = false;
     let mut terminal_decisions =
-        std::collections::BTreeMap::<String, (u64, (String, String, String))>::new();
+        std::collections::BTreeMap::<(String, String), (u64, (String, String, String))>::new();
     let mut breakdown_query = query.clone();
     breakdown_query.gate = None;
     breakdown_query.outcome = None;
@@ -3322,13 +3326,17 @@ fn load_decision_explorer_page(
                     }
                     if gate["terminal"].as_bool() == Some(true)
                         && outcome == "failed"
-                        && let (Some(decision_id), Some(sequence)) =
-                            (gate["decisionId"].as_str(), gate["sequence"].as_u64())
+                        && let (Some(decision_id), Some(strategy_id), Some(sequence)) = (
+                            gate["decisionId"].as_str(),
+                            gate["strategyId"].as_str(),
+                            gate["sequence"].as_u64(),
+                        )
                         && decision_id.len() <= 256
+                        && strategy_id.len() <= 64
                     {
                         let candidate = (sequence, key.clone());
                         terminal_decisions
-                            .entry(decision_id.to_owned())
+                            .entry((decision_id.to_owned(), strategy_id.to_owned()))
                             .and_modify(|first| {
                                 if candidate.0 < first.0 {
                                     *first = candidate.clone();
