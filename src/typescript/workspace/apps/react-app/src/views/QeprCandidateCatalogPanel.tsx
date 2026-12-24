@@ -45,14 +45,87 @@ type QeprCatalog = {
   selectedCandidateCount: number;
   fixtureBackedCandidateCount: number;
   nativeMetadataOnlyCandidateCount: number;
-  parityValidatedCandidateCount: number;
-  observationReadyCandidateCount: number;
+  parityValidatedCandidateCount: number | null;
+  observationReadyCandidateCount: number | null;
   sourceStatus: string;
   candidates: QeprCandidate[];
 };
 
 type CandidateFilter = 'all' | 'blocked' | 'registered' | 'evaluating';
 type CandidateSort = 'id' | 'readiness' | 'last-evaluation';
+
+// Identity-only frozen research inventory; never use this fallback for parity,
+// registration, evaluation, authorization, or order counts.
+const QEPR_SELECTED_IDS = [
+  'DAY001',
+  'DAY004',
+  'DAY005',
+  'DAY009',
+  'DAY010',
+  'DE001',
+  'DE005',
+  'DE008',
+  'DE010',
+  'DE011',
+  'DE017',
+  'MR001',
+  'MR003',
+  'MR004',
+  'MR010',
+  'MR011',
+  'MR012',
+  'MR021',
+  'MR026',
+  'MT001',
+  'MT002',
+  'MT006',
+  'MT007',
+  'QEPR00270',
+  'QEPR00459',
+  'QEPR00743',
+] as const;
+const QEPR_NATIVE_IDS = new Set<string>([
+  'QEPR00270',
+  'QEPR00459',
+  'QEPR00743',
+]);
+
+const unavailableCatalog = (): QeprCatalog => ({
+  schemaVersion: 1,
+  catalogVersion: 'qepr-frozen-26-v1',
+  selectedCandidateCount: 26,
+  fixtureBackedCandidateCount: 23,
+  nativeMetadataOnlyCandidateCount: 3,
+  parityValidatedCandidateCount: null,
+  observationReadyCandidateCount: null,
+  sourceStatus: 'unavailable',
+  candidates: QEPR_SELECTED_IDS.map((candidateId) => ({
+    candidateId,
+    sourceKind: QEPR_NATIVE_IDS.has(candidateId)
+      ? 'native_metadata_only'
+      : 'configuration_fixture',
+    selectedInResearch: true,
+    executableConfigurationAvailable: !QEPR_NATIVE_IDS.has(candidateId),
+    parityValidated: false,
+    parityStatus: 'unknown',
+    parityEvidence: 'Read Service unavailable; parity evidence was not loaded.',
+    configurationHash: null,
+    registrations: [],
+    registrationStatus: 'unknown',
+    paperGateStatus: 'unknown',
+    observationStatus: 'unknown',
+    evaluating: null,
+    observationRecordCount: null,
+    evaluationCount: null,
+    evaluationCountStatus: 'Read Service unavailable; count is unknown.',
+    lastEvaluationAtMs: null,
+    paperOrdersAttempted: null,
+    paperOrderEvidenceStatus:
+      'Read Service unavailable; paper-order evidence is unknown.',
+    blockedStage: 'catalog_read',
+    blockedReason: 'Read Service unavailable; runtime evidence is unknown.',
+  })),
+});
 
 const formatCount = (value: number | null | undefined) =>
   typeof value === 'number' && Number.isFinite(value)
@@ -71,10 +144,10 @@ const runtimeStatus = (candidate: QeprCandidate) => {
 };
 
 const readiness = (candidate: QeprCandidate) => {
+  if (candidate.registrationStatus === 'unknown') return 'Evidence unavailable';
   if (!candidate.executableConfigurationAvailable)
     return 'Native semantics missing';
   if (!candidate.parityValidated) return 'Parity blocked';
-  if (candidate.registrationStatus === 'unknown') return 'Runtime unknown';
   if (!registrationFor(candidate)) return 'Approval required';
   if (candidate.evaluating === true) return 'Evaluating';
   if (candidate.evaluating === null) return 'Evaluation unknown';
@@ -82,11 +155,11 @@ const readiness = (candidate: QeprCandidate) => {
 };
 
 const blockerLabel = (candidate: QeprCandidate) => {
+  if (candidate.registrationStatus === 'unknown')
+    return 'Read Service unavailable; runtime and parity evidence unknown';
   if (!candidate.executableConfigurationAvailable)
     return 'Detector / exit semantics incomplete';
   if (!candidate.parityValidated) return candidate.parityEvidence;
-  if (candidate.registrationStatus === 'unknown')
-    return 'Runtime registry evidence unavailable';
   if (!registrationFor(candidate)) return 'Manual exact-hash approval required';
   if (candidate.evaluating === true) return 'No current blocker recorded';
   if (candidate.evaluating === null) return 'Evaluation evidence unavailable';
@@ -123,9 +196,11 @@ export function QeprCandidateCatalogPanel() {
     return () => controller.abort();
   }, []);
 
+  const displayCatalog = catalog ?? (error ? unavailableCatalog() : null);
+
   const candidates = useMemo(() => {
     const query = search.trim().toLowerCase();
-    const rows = (catalog?.candidates ?? []).filter((candidate) => {
+    const rows = (displayCatalog?.candidates ?? []).filter((candidate) => {
       if (query && !candidate.candidateId.toLowerCase().includes(query))
         return false;
       if (filter === 'blocked') return readiness(candidate) !== 'Evaluating';
@@ -146,16 +221,16 @@ export function QeprCandidateCatalogPanel() {
         );
       return left.candidateId.localeCompare(right.candidateId);
     });
-  }, [catalog, filter, search, sort]);
+  }, [displayCatalog, filter, search, sort]);
 
   const selectedCandidate =
     candidates.find(
       (candidate) => candidate.candidateId === selectedCandidateId,
     ) ??
-    catalog?.candidates.find(
+    displayCatalog?.candidates.find(
       (candidate) => candidate.candidateId === selectedCandidateId,
     );
-  const knownCandidates = catalog?.candidates ?? [];
+  const knownCandidates = displayCatalog?.candidates ?? [];
   const registeredCount = knownCandidates.filter(
     (candidate) =>
       candidate.registrationStatus === 'available' &&
@@ -185,7 +260,7 @@ export function QeprCandidateCatalogPanel() {
         </div>
         <span role="status">
           {catalog
-            ? `${catalog.selectedCandidateCount} selected · ${catalog.observationReadyCandidateCount} observation ready`
+            ? `${catalog.selectedCandidateCount} selected · ${formatCount(catalog.observationReadyCandidateCount)} observation ready`
             : error
               ? `Catalog unavailable · ${error}`
               : 'Loading QEPR readiness…'}
@@ -195,24 +270,18 @@ export function QeprCandidateCatalogPanel() {
       <div className="qepr-catalog__summary" aria-label="QEPR portfolio counts">
         <div>
           <span>Selected</span>
-          <strong>
-            {catalog ? formatCount(catalog.selectedCandidateCount) : 'Unknown'}
-          </strong>
+          <strong>{formatCount(displayCatalog?.selectedCandidateCount)}</strong>
         </div>
         <div>
           <span>Config-backed</span>
           <strong>
-            {catalog
-              ? formatCount(catalog.fixtureBackedCandidateCount)
-              : 'Unknown'}
+            {formatCount(displayCatalog?.fixtureBackedCandidateCount)}
           </strong>
         </div>
         <div>
           <span>Parity validated</span>
           <strong>
-            {catalog
-              ? formatCount(catalog.parityValidatedCandidateCount)
-              : 'Unknown'}
+            {formatCount(displayCatalog?.parityValidatedCandidateCount)}
           </strong>
         </div>
         <div>
@@ -223,7 +292,9 @@ export function QeprCandidateCatalogPanel() {
               (candidate) => candidate.registrationStatus === 'available',
             )
               ? formatCount(registeredCount)
-              : `${registeredCount} · some unknown`}
+              : catalog
+                ? `${registeredCount} · ${knownCandidates.filter((candidate) => candidate.registrationStatus === 'unknown').length} unknown`
+                : 'Unknown'}
           </strong>
         </div>
         <div>
@@ -232,7 +303,9 @@ export function QeprCandidateCatalogPanel() {
             {catalog &&
             knownCandidates.every((candidate) => candidate.evaluating !== null)
               ? formatCount(evaluatingCount)
-              : `${evaluatingCount} · some unknown`}
+              : catalog
+                ? `${evaluatingCount} · ${knownCandidates.filter((candidate) => candidate.evaluating === null).length} unknown`
+                : 'Unknown'}
           </strong>
         </div>
         <div>
@@ -243,15 +316,18 @@ export function QeprCandidateCatalogPanel() {
               (candidate) => candidate.paperGateStatus === 'available',
             )
               ? formatCount(paperAuthorizedCount)
-              : `${paperAuthorizedCount} · some unknown`}
+              : catalog
+                ? `${paperAuthorizedCount} · ${knownCandidates.filter((candidate) => candidate.paperGateStatus === 'unknown').length} unknown`
+                : 'Unknown'}
           </strong>
         </div>
       </div>
 
-      {catalog && (
+      {displayCatalog && (
         <details className="qepr-catalog__candidates">
           <summary>
-            Browse candidates <span>{catalog.candidates.length} total</span>
+            Browse candidates{' '}
+            <span>{displayCatalog.candidates.length} selected</span>
           </summary>
           <div className="qepr-catalog__tools">
             <label>
@@ -266,6 +342,7 @@ export function QeprCandidateCatalogPanel() {
               Show{' '}
               <select
                 value={filter}
+                disabled={displayCatalog.sourceStatus === 'unavailable'}
                 onChange={(event) =>
                   setFilter(event.target.value as CandidateFilter)
                 }
@@ -367,14 +444,17 @@ export function QeprCandidateCatalogPanel() {
                     {selectedCandidate.sourceKind === 'configuration_fixture'
                       ? 'QEPR fixture-backed selected candidate'
                       : 'QEPR native-metadata-only selected candidate'}{' '}
-                    · {catalog?.catalogVersion} · {catalog?.sourceStatus}
+                    · {displayCatalog.catalogVersion} ·{' '}
+                    {displayCatalog.sourceStatus}
                   </dd>
                 </div>
                 <div>
                   <dt>Configuration hash</dt>
                   <dd>
                     {selectedCandidate.configurationHash ??
-                      'Unavailable — native metadata only'}
+                      (selectedCandidate.sourceKind === 'native_metadata_only'
+                        ? 'Unavailable — native metadata only'
+                        : 'Unavailable — Read Service did not provide the fixture hash')}
                   </dd>
                 </div>
                 <div>
@@ -422,7 +502,8 @@ export function QeprCandidateCatalogPanel() {
                         )}
                       </pre>
                     ) : (
-                      selectedCandidate.researchDescriptor
+                      (selectedCandidate.researchDescriptor ??
+                      'Configuration metadata unavailable while the Read Service is offline.')
                     )}
                   </dd>
                 </div>
