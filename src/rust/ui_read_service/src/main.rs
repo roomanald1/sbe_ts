@@ -711,7 +711,7 @@ struct FunnelQuery {
 async fn funnel(
     State(state): State<AppState>,
     Query(query): Query<FunnelQuery>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Response, (StatusCode, Json<Value>)> {
     if query
         .window
         .as_deref()
@@ -726,8 +726,8 @@ async fn funnel(
     let selected = query.window;
     let now = unix_now_ms();
     let query_started = Instant::now();
-    let result = run_read_blocking(&state, "autotrader.funnel", move || {
-        load_auto_trader_funnel_snapshot(&path, selected.as_deref())
+    let mut result = run_read_blocking(&state, "autotrader.funnel", move || {
+        load_auto_trader_funnel_snapshot_timed(&path, selected.as_deref())
     })
     .await?;
     eprintln!(
@@ -739,10 +739,25 @@ async fn funnel(
     } else {
         "unavailable"
     };
-    let mut result = result;
-    result["sourceStatus"] = Value::String(source_status.into());
-    result["provenance"] = serde_json::json!({"source":"auto_trader_audit_events","retrievedAtMs":now,"databaseMode":"read_only","queryTimeoutMs":3000});
-    Ok(Json(result))
+    result.value["sourceStatus"] = Value::String(source_status.into());
+    result.value["provenance"] = serde_json::json!({"source":"auto_trader_audit_events","retrievedAtMs":now,"databaseMode":"read_only","queryTimeoutMs":3000});
+    let serialize_started = Instant::now();
+    let body = serde_json::to_vec(&result.value).map_err(|error| {
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"status":"error","reason":"response_serialization_failed","detail":error.to_string()})))
+    })?;
+    let serialization_us = serialize_started.elapsed().as_micros();
+    eprintln!(
+        "{}",
+        funnel_stage_log(
+            result.sql_execution_us,
+            result.row_materialization_json_decode_us,
+            serialization_us
+        )
+    );
+    Ok(Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("static funnel response headers are valid"))
 }
 
 async fn qepr_candidate_catalog(
@@ -1548,6 +1563,16 @@ mod service_docs;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn funnel_stage_log_keeps_read_and_serialization_boundaries_distinct() {
+        let log = funnel_stage_log(11, 22, 33);
+        assert!(log.contains("stage=completed"));
+        assert!(log.contains("sql_execution_us=11"));
+        assert!(log.contains("row_materialization_json_decode_us=22"));
+        assert!(log.contains("response_json_serialization_us=33"));
+        assert!(!log.contains("query_vs_materialize=not_separated"));
+    }
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -2675,6 +2700,74 @@ mod tests {
     }
 
     #[test]
+    fn decision_explorer_reports_and_filters_recorded_gate_reasons() {
+        let path = test_db("decision-gate-reasons");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let timestamp = unix_now_ms();
+        for (event_id, reason_code, reason) in [
+            ("reason-a", "stale_book", "Executable book is stale"),
+            ("reason-b", "stale_book", "Executable book is stale"),
+            ("reason-c", "risk_limit", "Exposure limit reached"),
+        ] {
+            let event = serde_json::json!({
+                "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
+                "canonical_decision_identity_version":1,"strategy":"momentum","symbol":"BTC-USDT",
+                "stage":"decision","status":"rejected",
+                "canonical_gate_evaluations":[{"schemaVersion":1,"opportunityId":format!("opportunity:{event_id}"),
+                    "decisionId":event_id,"attemptId":event_id,"strategyId":"momentum","configurationVersion":2,
+                    "configurationHash":"profile-v2","gateId":"execution_admission","gateLabel":"Execution admission",
+                    "parentStage":"admission","sequence":4,"outcome":"failed","reasonCode":reason_code,
+                    "reason":reason,"eventTimestampMs":timestamp,"terminal":true}]
+            });
+            connection.execute(
+                "INSERT INTO auto_trader_audit_events(event_key,decision_id,stage,timestamp_ms,symbol,payload_json) VALUES(?1,?2,'decision',?3,'BTC-USDT',?4)",
+                rusqlite::params![event_id,event_id,timestamp,event.to_string()],
+            ).unwrap();
+        }
+        drop(connection);
+
+        let query = DecisionExplorerQuery {
+            from_ms: timestamp,
+            to_ms: timestamp,
+            strategy: None,
+            symbol: None,
+            gate: None,
+            outcome: None,
+            reason: None,
+            opportunity_id: None,
+            decision_id: None,
+            search: None,
+            cursor: None,
+            limit: Some(10),
+        };
+        let page = load_decision_explorer_page(&path, &query, 10).unwrap();
+        let reasons = page["gateEvidence"]["records"][0]["reasonCounts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(
+            reasons
+                .iter()
+                .find(|reason| reason["reasonCode"] == "stale_book")
+                .unwrap()["count"],
+            2
+        );
+
+        let filtered = DecisionExplorerQuery {
+            gate: Some("execution_admission".into()),
+            reason: Some("stale_book".into()),
+            ..query
+        };
+        let matching = load_decision_explorer_page(&path, &filtered, 10).unwrap();
+        assert_eq!(matching["items"].as_array().unwrap().len(), 2);
+        assert!(matching["items"].as_array().unwrap().iter().all(|item| {
+            item["event"]["canonical_gate_evaluations"][0]["reasonCode"] == "stale_book"
+        }));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn qepr_catalog_reports_all_fixture_identities_and_keeps_runtime_gaps_explicit() {
         let path = test_db("qepr-catalog");
         fixture(&path);
@@ -3154,6 +3247,9 @@ fn load_decision_explorer_page(
     let mut extra_match = false;
     let mut missing_gate_evidence_events = 0_u64;
     let mut gate_counts = std::collections::BTreeMap::<(String, String, String), [u64; 6]>::new();
+    let mut gate_reason_counts =
+        std::collections::BTreeMap::<(String, String, String, String), u64>::new();
+    let mut gate_reason_counts_truncated = false;
     let mut terminal_decisions =
         std::collections::BTreeMap::<String, (u64, (String, String, String))>::new();
     let mut breakdown_query = query.clone();
@@ -3200,6 +3296,30 @@ fn load_decision_explorer_page(
                     }
                     let counts = gate_counts.entry(key.clone()).or_default();
                     counts[slot] = counts[slot].saturating_add(1);
+                    if outcome == "failed" {
+                        let reason_code = gate["reasonCode"]
+                            .as_str()
+                            .unwrap_or("reason_code_unavailable");
+                        let reason = gate["reason"].as_str().unwrap_or("");
+                        if reason_code.len() <= 96 && reason.len() <= 512 {
+                            let reason_key = (
+                                parent_stage.to_owned(),
+                                gate_id.to_owned(),
+                                reason_code.to_owned(),
+                                reason.to_owned(),
+                            );
+                            if gate_reason_counts.contains_key(&reason_key)
+                                || gate_reason_counts.len() < 2_048
+                            {
+                                let count = gate_reason_counts.entry(reason_key).or_default();
+                                *count = count.saturating_add(1);
+                            } else {
+                                gate_reason_counts_truncated = true;
+                            }
+                        } else {
+                            gate_reason_counts_truncated = true;
+                        }
+                    }
                     if gate["terminal"].as_bool() == Some(true)
                         && outcome == "failed"
                         && let (Some(decision_id), Some(sequence)) =
@@ -3250,9 +3370,18 @@ fn load_decision_explorer_page(
     let gate_summary = gate_counts
         .iter()
         .map(|((parent_stage, gate_id, label), counts)| {
+            let reasons = gate_reason_counts
+                .iter()
+                .filter(|((reason_stage, reason_gate, _, _), _)| {
+                    reason_stage == parent_stage && reason_gate == gate_id
+                })
+                .map(|((_, _, reason_code, reason), count)| {
+                    serde_json::json!({"reasonCode":reason_code,"reason":if reason.is_empty() { Value::Null } else { Value::String(reason.clone()) },"count":count})
+                })
+                .collect::<Vec<_>>();
             serde_json::json!({"parentStage":parent_stage,"gateId":gate_id,"label":label,
             "evaluated":counts[..5].iter().sum::<u64>(),"passed":counts[0],"failed":counts[1],
-            "deferred":counts[2],"skipped":counts[3],"notApplicable":counts[4],
+            "deferred":counts[2],"skipped":counts[3],"notApplicable":counts[4],"reasonCounts":reasons,
             "firstTerminalRejections":counts[5]})
         })
         .collect::<Vec<_>>();
@@ -3260,7 +3389,8 @@ fn load_decision_explorer_page(
     Ok(serde_json::json!({
         "items":items,
         "gateEvidence":{"records":gate_summary,"missingEvidenceEventCount":missing_gate_evidence_events,
-            "coverage":if missing_gate_evidence_events>0 || query_truncated {"partial"} else {"unknown"},
+            "coverage":if missing_gate_evidence_events>0 || query_truncated || gate_reason_counts_truncated {"partial"} else {"unknown"},
+            "reasonCountsTruncated":gate_reason_counts_truncated,
             "queryTruncated":query_truncated},
         "page":{"pageSize":page_size,"hasMore":has_more,"nextCursor":next_cursor,"totalMatching":null,"totalStatus":"unknown"},
         "completeness":{"partial":query_truncated,"queryTruncated":query_truncated,"missingSourceEvidence":missing,"scanCap":DECISION_EXPLORER_SCAN_CAP},
@@ -3309,11 +3439,32 @@ fn decision_event_matches(event: &Value, query: &DecisionExplorerQuery) -> bool 
                 .and_then(Value::as_str)
                 .is_some_and(|value| value.eq_ignore_ascii_case(wanted)))
     });
+    let reason_matches = query.reason.as_ref().is_none_or(|wanted| {
+        event
+            .get("reason")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+            || event
+                .get("rejection_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+            || gate_records.iter().any(|gate| {
+                (query.gate.as_ref().is_none_or(|gate_id| {
+                    gate["gateId"]
+                        .as_str()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(gate_id))
+                })) && ["reasonCode", "reason"].iter().any(|field| {
+                    gate.get(*field)
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+                })
+            })
+    });
     text_matches(&query.strategy, &["strategy", "strategy_id"])
         && text_matches(&query.symbol, &["symbol"])
         && gate_matches
         && outcome_matches
-        && text_matches(&query.reason, &["reason", "rejection_reason"])
+        && reason_matches
         && text_matches(
             &query.opportunity_id,
             &["opportunity_id", "canonical_opportunity_id"],
@@ -3412,10 +3563,33 @@ fn empty_auto_trader_funnel_snapshot(now: i64, selected_window: Option<&str>) ->
     serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows})
 }
 
+struct TimedFunnelSnapshot {
+    value: Value,
+    sql_execution_us: u128,
+    row_materialization_json_decode_us: u128,
+}
+
+fn funnel_stage_log(
+    sql_execution_us: u128,
+    row_materialization_json_decode_us: u128,
+    response_json_serialization_us: u128,
+) -> String {
+    format!(
+        "ui_read_stage route=autotrader.funnel stage=completed sql_execution_us={sql_execution_us} row_materialization_json_decode_us={row_materialization_json_decode_us} response_json_serialization_us={response_json_serialization_us}"
+    )
+}
+
 fn load_auto_trader_funnel_snapshot(
     database_path: &PathBuf,
     selected_window: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(load_auto_trader_funnel_snapshot_timed(database_path, selected_window)?.value)
+}
+
+fn load_auto_trader_funnel_snapshot_timed(
+    database_path: &PathBuf,
+    selected_window: Option<&str>,
+) -> anyhow::Result<TimedFunnelSnapshot> {
     use std::collections::BTreeSet;
     const WINDOW_MS: [(&str, i64); 3] =
         [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
@@ -3425,7 +3599,11 @@ fn load_auto_trader_funnel_snapshot(
     const QUEUE_WATERMARK_STAGE: &str = "decision_queue_loss_watermark";
     let now = unix_now_ms();
     if !database_path.exists() {
-        return Ok(empty_auto_trader_funnel_snapshot(now, selected_window));
+        return Ok(TimedFunnelSnapshot {
+            value: empty_auto_trader_funnel_snapshot(now, selected_window),
+            sql_execution_us: 0,
+            row_materialization_json_decode_us: 0,
+        });
     }
     let connection = open_auto_trader_audit_read_connection(database_path)?;
     let audit_table_exists: bool = connection.query_row(
@@ -3436,11 +3614,14 @@ fn load_auto_trader_funnel_snapshot(
         anyhow::bail!("persisted AutoTrader audit source is not initialized");
     }
     let mut windows = Vec::new();
+    let mut sql_execution_us = 0_u128;
+    let mut row_materialization_json_decode_us = 0_u128;
     for (window_name, duration) in WINDOW_MS {
         if selected_window.is_some_and(|selected| selected != window_name) {
             continue;
         }
         let start = now.saturating_sub(duration);
+        let sql_started = Instant::now();
         let mut statement = connection.prepare(
                 "SELECT payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
              WHERE timestamp_ms>=?1 AND timestamp_ms<=?2
@@ -3454,6 +3635,8 @@ fn load_auto_trader_funnel_snapshot(
             rusqlite::params![start, now, (MAX_EVENTS + 1) as i64],
             |row| row.get::<_, String>(0),
         )?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        sql_execution_us = sql_execution_us.saturating_add(sql_started.elapsed().as_micros());
         let mut opportunities = BTreeSet::new();
         let mut decisions = BTreeSet::new();
         let mut attempts = BTreeSet::new();
@@ -3474,8 +3657,9 @@ fn load_auto_trader_funnel_snapshot(
         let mut event_bytes = 0_usize;
         let mut event_count = 0_usize;
         let mut capped = false;
+        let materialize_started = Instant::now();
         for raw in rows {
-            let payload = raw?;
+            let payload = raw;
             if event_count >= MAX_EVENTS
                 || payload.len() > MAX_EVENT_PAYLOAD_BYTES
                 || event_bytes.saturating_add(payload.len()) > MAX_WINDOW_PAYLOAD_BYTES
@@ -3674,6 +3858,8 @@ fn load_auto_trader_funnel_snapshot(
                 }
             }
         }
+        row_materialization_json_decode_us = row_materialization_json_decode_us
+            .saturating_add(materialize_started.elapsed().as_micros());
         let watermark = connection.query_row(
             "SELECT timestamp_ms,payload_json FROM auto_trader_audit_events WHERE stage=?1 AND timestamp_ms<=?2 ORDER BY timestamp_ms DESC,event_key DESC LIMIT 1",
             rusqlite::params![QUEUE_WATERMARK_STAGE, now],
@@ -3780,7 +3966,9 @@ fn load_auto_trader_funnel_snapshot(
             }
         }));
     }
-    Ok(
-        serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows}),
-    )
+    Ok(TimedFunnelSnapshot {
+        value: serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows}),
+        sql_execution_us,
+        row_materialization_json_decode_us,
+    })
 }

@@ -145,6 +145,49 @@ export type DecisionExplorerRow = {
   timestampMs: number;
   event: Record<string, unknown>;
 };
+export type DecisionExplorerFilters = {
+  strategy: string;
+  symbol: string;
+  gate: string;
+  outcome: string;
+  reason: string;
+};
+
+export function recordedGateMatches(
+  items: readonly DecisionExplorerRow[],
+  gateId: string | null,
+): { row: DecisionExplorerRow; evaluation: Record<string, unknown> }[] {
+  if (!gateId) return [];
+  return items.flatMap((row) => {
+    const raw = row.event.canonical_gate_evaluations;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter(
+        (record): record is Record<string, unknown> =>
+          record !== null &&
+          typeof record === 'object' &&
+          !Array.isArray(record) &&
+          record.schemaVersion === 1 &&
+          record.gateId === gateId,
+      )
+      .map((evaluation) => ({ row, evaluation }));
+  });
+}
+
+export function decisionGateReasonFilter(
+  filters: DecisionExplorerFilters,
+  gateId: string | null,
+  reason: string,
+): DecisionExplorerFilters {
+  return { ...filters, gate: gateId ?? filters.gate, reason };
+}
+
+export function decisionGateFilter(
+  filters: DecisionExplorerFilters,
+  gateId: string,
+): DecisionExplorerFilters {
+  return { ...filters, gate: gateId, reason: '' };
+}
 export type DecisionExplorerPage = {
   pageSize: number;
   hasMore: boolean;
@@ -163,6 +206,7 @@ export type DecisionGateEvidenceRecord = {
   skipped: number;
   notApplicable: number;
   firstTerminalRejections: number;
+  reasonCounts?: { reasonCode: string; reason: string | null; count: number }[];
 };
 export type DecisionExplorerState = {
   status: 'loading' | 'available' | 'unavailable';
@@ -179,6 +223,7 @@ export type DecisionExplorerState = {
     missingEvidenceEventCount: number;
     coverage: 'complete' | 'partial' | 'unknown';
     queryTruncated: boolean;
+    reasonCountsTruncated?: boolean;
   } | null;
   selectedRowId: string | null;
   error?: string;

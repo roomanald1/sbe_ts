@@ -47,7 +47,11 @@ import {
   type FunnelCandidate,
   type LearningEvidenceGainState,
   type PersistedDecisionAuditLossWatermarkState,
+  type DecisionExplorerFilters,
   type DecisionExplorerState,
+  recordedGateMatches,
+  decisionGateFilter,
+  decisionGateReasonFilter,
   filterFunnelCycles,
 } from '../models/AutoTraderDiagnosticsModel';
 
@@ -1675,13 +1679,14 @@ function DecisionFunnelPanelContent({
   const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
-  const [explorerFilters, setExplorerFilters] = useState({
-    strategy: '',
-    symbol: '',
-    gate: '',
-    outcome: '',
-    reason: '',
-  });
+  const [explorerFilters, setExplorerFilters] =
+    useState<DecisionExplorerFilters>({
+      strategy: '',
+      symbol: '',
+      gate: '',
+      outcome: '',
+      reason: '',
+    });
   const timelineBuckets = useMemo(() => {
     const grouped = new Map<number, number>();
     for (const row of decisionExplorer.items) {
@@ -1717,6 +1722,16 @@ function DecisionFunnelPanelContent({
   }, [recordedGateCounts]);
   const selectedGate =
     recordedGateCounts.find(([gate]) => gate === selectedGateId)?.[1] ?? null;
+  const selectedGateDecisions = useMemo(() => {
+    return recordedGateMatches(decisionExplorer.items, selectedGateId);
+  }, [decisionExplorer.items, selectedGateId]);
+  const recordedDecisionReasons = useMemo(() => {
+    return (
+      decisionExplorer.gateEvidence?.records.find(
+        (record) => record.gateId === selectedGateId,
+      )?.reasonCounts ?? []
+    );
+  }, [decisionExplorer.gateEvidence, selectedGateId]);
   const controls: DecisionFunnelViewState = viewState ?? {
     tab: initialTab,
     dimension: 'strategy',
@@ -3595,11 +3610,13 @@ function DecisionFunnelPanelContent({
                         key={`${counts.parentStage}:${gate}`}
                         aria-pressed={selectedGateId === gate}
                         onClick={() => {
-                          setSelectedGateId(gate);
-                          onRefreshDecisionExplorer?.({
-                            ...explorerFilters,
+                          const filters = decisionGateFilter(
+                            explorerFilters,
                             gate,
-                          });
+                          );
+                          setExplorerFilters(filters);
+                          setSelectedGateId(gate);
+                          onRefreshDecisionExplorer?.(filters);
                         }}
                       >
                         <span className="decision-gate-name">
@@ -3675,42 +3692,77 @@ function DecisionFunnelPanelContent({
                 <h3>{selectedGate.label}</h3>
                 <code>{selectedGateId}</code>
               </div>
-              <dl>
-                <div>
-                  <dt>Evaluated</dt>
-                  <dd>{selectedGate.evaluated.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>Passed</dt>
-                  <dd>{selectedGate.passed.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>Failed</dt>
-                  <dd>{selectedGate.rejected.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>Deferred / skipped</dt>
-                  <dd>{selectedGate.deferred.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt>First terminal rejections</dt>
-                  <dd>
-                    {selectedGate.firstTerminalRejections.toLocaleString()}
-                  </dd>
-                </div>
-              </dl>
-              <p>
-                Observed values, thresholds and reason detail are available only
-                on individual source records.
-              </p>
+              <div className="decision-gate-recorded-matches">
+                <strong>Individual recorded evaluations · loaded page</strong>
+                {selectedGateDecisions.length ? (
+                  <ul>
+                    {selectedGateDecisions.map(({ row, evaluation }, index) => {
+                      const eventReason =
+                        row.event.reason ?? row.event.rejection_reason;
+                      const identity =
+                        row.event.decision_id ??
+                        row.event.decisionId ??
+                        row.event.opportunity_id ??
+                        row.event.opportunityId ??
+                        'Identity unavailable';
+                      return (
+                        <li key={`${row.rowId}:${index}`}>
+                          <button
+                            type="button"
+                            className="decision-gate-recorded-decision"
+                            aria-label={`Open recorded decision ${String(identity)}`}
+                            onClick={() =>
+                              onSelectDecisionExplorerRow?.(row.rowId)
+                            }
+                          >
+                            <time
+                              dateTime={new Date(row.timestampMs).toISOString()}
+                            >
+                              {new Date(row.timestampMs).toLocaleString()}
+                            </time>
+                            <code>{String(identity)}</code>
+                            <span>
+                              {String(evaluation.outcome ?? 'Outcome missing')}
+                              {evaluation.terminal === true
+                                ? ' · terminal'
+                                : ''}
+                            </span>
+                            <small>
+                              {typeof eventReason === 'string' && eventReason
+                                ? eventReason
+                                : typeof evaluation.reasonCode === 'string'
+                                  ? `Gate reason code: ${evaluation.reasonCode}`
+                                  : 'Rejection reason unavailable on this record'}
+                            </small>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p role="status">
+                    No matching individual gate records are present on the
+                    loaded event page. The selected gate totals do not identify
+                    individual decisions.
+                  </p>
+                )}
+                {decisionExplorer.page?.hasMore && (
+                  <p role="status">
+                    More matching decisions may be available on later pages.
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() =>
-                  onRefreshDecisionExplorer?.({
-                    ...explorerFilters,
-                    gate: selectedGateId ?? '',
-                  })
-                }
+                onClick={() => {
+                  if (!selectedGateId) return;
+                  const filters = decisionGateFilter(
+                    explorerFilters,
+                    selectedGateId,
+                  );
+                  setExplorerFilters(filters);
+                  onRefreshDecisionExplorer?.(filters);
+                }}
               >
                 View matching decisions →
               </button>
@@ -3718,12 +3770,48 @@ function DecisionFunnelPanelContent({
           )}
           {gateView === 'reasons' && (
             <div className="decision-gate-view-empty" role="status">
-              <strong>Rejection reasons are record-level evidence.</strong>
-              <span>
-                Reason totals are not exposed by the gate aggregate contract.
-                Use the explorer’s reason filter to query exact recorded
-                reasons; no aggregate is inferred from gate failures.
-              </span>
+              <strong>Recorded rejection reasons · bounded source scan</strong>
+              {selectedGateId && recordedDecisionReasons.length ? (
+                <ul className="decision-gate-reasons">
+                  {recordedDecisionReasons.map(
+                    ({ reasonCode, reason, count }) => (
+                      <li key={reasonCode}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const filters = decisionGateReasonFilter(
+                              explorerFilters,
+                              selectedGateId,
+                              reasonCode,
+                            );
+                            setExplorerFilters(filters);
+                            onRefreshDecisionExplorer?.(filters);
+                          }}
+                        >
+                          <span>{reason || reasonCode}</span>
+                          <small>
+                            {reasonCode} · {count.toLocaleString()} recorded
+                            failure
+                            {count === 1 ? '' : 's'}
+                          </small>
+                        </button>
+                      </li>
+                    ),
+                  )}
+                </ul>
+              ) : (
+                <span>
+                  {selectedGateId
+                    ? 'No structured rejection reasons are available for this gate in the current source scan.'
+                    : 'Select an individual gate to view its recorded rejection reasons and counts.'}
+                </span>
+              )}
+              {decisionExplorer.gateEvidence?.reasonCountsTruncated && (
+                <span role="status">
+                  Reason-count evidence reached its retention cap; counts are
+                  partial.
+                </span>
+              )}
             </div>
           )}
           {gateView === 'trend' && (
@@ -3969,7 +4057,8 @@ function DecisionFunnelPanelContent({
               decisionExplorer.page?.hasMore ||
               decisionExplorer.completeness.partial ||
               decisionExplorer.completeness.queryTruncated ||
-              decisionExplorer.completeness.missingSourceEvidence
+              decisionExplorer.completeness.missingSourceEvidence ||
+              decisionExplorer.completeness.scanCap
                 ? 'Evidence is incomplete or still paginated; missing lifecycle stages are not inferred.'
                 : 'No further matching page or source incompleteness was reported.'}
             </p>

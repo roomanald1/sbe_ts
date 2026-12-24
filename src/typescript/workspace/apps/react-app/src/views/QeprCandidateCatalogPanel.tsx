@@ -54,6 +54,44 @@ type QeprCatalog = {
 type CandidateFilter = 'all' | 'blocked' | 'registered' | 'evaluating';
 type CandidateSort = 'id' | 'readiness' | 'last-evaluation';
 
+export const qeprCandidateFamily = (id: string) => {
+  if (id.startsWith('DAY')) return 'Daily explicit';
+  if (id.startsWith('DE')) return 'Dynamic exit';
+  if (id.startsWith('MR')) return 'Market regime';
+  if (id.startsWith('MT')) return 'Multitimeframe';
+  return 'Native QEPR';
+};
+
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+const researchIdentity = (candidate: QeprCandidate) => {
+  const market = record(candidate.configuration?.market);
+  const symbols = Array.isArray(market?.symbols)
+    ? market.symbols.filter(
+        (symbol): symbol is string => typeof symbol === 'string',
+      )
+    : [];
+  const timeframe =
+    typeof market?.signalTimeframe === 'string' ? market.signalTimeframe : null;
+  const direction =
+    typeof market?.direction === 'string' ? market.direction : null;
+  if (candidate.sourceKind === 'native_metadata_only')
+    return candidate.researchDescriptor ?? 'Native descriptor unavailable';
+  return [
+    symbols.length ? symbols.join(', ') : 'Symbols unavailable',
+    timeframe ?? 'Timeframe unavailable',
+    direction ?? 'Direction unavailable',
+  ].join(' · ');
+};
+
+export const qeprJsonOrUnavailable = (value: unknown, label: string) =>
+  value === undefined || value === null
+    ? `${label} unavailable in the executable candidate configuration.`
+    : JSON.stringify(value, null, 2);
+
 // Identity-only frozen research inventory; never use this fallback for parity,
 // registration, evaluation, authorization, or order counts.
 const QEPR_SELECTED_IDS = [
@@ -373,10 +411,10 @@ export function QeprCandidateCatalogPanel() {
               <thead>
                 <tr>
                   <th>ID</th>
+                  <th>Family · identity</th>
                   <th>Readiness</th>
                   <th>Runtime</th>
-                  <th>Last evaluation</th>
-                  <th>Blocker</th>
+                  <th>Latest activity</th>
                 </tr>
               </thead>
               <tbody>
@@ -400,6 +438,13 @@ export function QeprCandidateCatalogPanel() {
                         {candidate.candidateId}
                       </button>
                     </th>
+                    <td>
+                      <strong>
+                        {qeprCandidateFamily(candidate.candidateId)}
+                      </strong>
+                      <br />
+                      {researchIdentity(candidate)}
+                    </td>
                     <td>{readiness(candidate)}</td>
                     <td>{runtimeStatus(candidate)}</td>
                     <td>
@@ -411,7 +456,6 @@ export function QeprCandidateCatalogPanel() {
                           ? 'Unknown'
                           : 'None recorded'}
                     </td>
-                    <td>{blockerLabel(candidate)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -439,6 +483,61 @@ export function QeprCandidateCatalogPanel() {
               </header>
               <dl>
                 <div>
+                  <dt>Research identity</dt>
+                  <dd>
+                    {qeprCandidateFamily(selectedCandidate.candidateId)} ·{' '}
+                    {researchIdentity(selectedCandidate)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Entry configuration</dt>
+                  <dd>
+                    <pre>
+                      {qeprJsonOrUnavailable(
+                        selectedCandidate.configuration?.entry,
+                        'Entry rule',
+                      )}
+                    </pre>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Regime / gates</dt>
+                  <dd>
+                    <pre>
+                      {qeprJsonOrUnavailable(
+                        selectedCandidate.configuration?.regime ??
+                          selectedCandidate.configuration?.gates,
+                        'Regime and gate rules',
+                      )}
+                    </pre>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Exit, stop, take-profit and holding rules</dt>
+                  <dd>
+                    <pre>
+                      {qeprJsonOrUnavailable(
+                        selectedCandidate.configuration?.exits,
+                        'Exit rules',
+                      )}
+                    </pre>
+                    <p className="qepr-catalog__note">
+                      Candidate-specific stop, take-profit and holding horizon
+                      are only shown when present in this configuration; no
+                      platform defaults are inferred.
+                    </p>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Research performance (separate from Paper / Live)</dt>
+                  <dd>
+                    Net per trade: unavailable · Frequency: unavailable · Trade
+                    count: unavailable · Annual performance: unavailable · +20
+                    bps cost stress: unavailable. The read-only catalog response
+                    does not carry the frozen portfolio ledger metrics.
+                  </dd>
+                </div>
+                <div>
                   <dt>Research provenance</dt>
                   <dd>
                     {selectedCandidate.sourceKind === 'configuration_fixture'
@@ -455,6 +554,14 @@ export function QeprCandidateCatalogPanel() {
                       (selectedCandidate.sourceKind === 'native_metadata_only'
                         ? 'Unavailable — native metadata only'
                         : 'Unavailable — Read Service did not provide the fixture hash')}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Configuration provenance</dt>
+                  <dd>
+                    {selectedCandidate.sourceKind === 'configuration_fixture'
+                      ? `Tracked Strategy fixture: src/rust/strategy/tests/fixtures/qepr_v1/configurations/${selectedCandidate.candidateId.toLowerCase()}.json · source=${String(selectedCandidate.configuration?.source ?? 'unknown')}`
+                      : 'No tracked executable configuration; native detector and exit semantics are unavailable.'}
                   </dd>
                 </div>
                 <div>
@@ -488,6 +595,37 @@ export function QeprCandidateCatalogPanel() {
                     <pre>
                       {JSON.stringify(selectedCandidate.registrations, null, 2)}
                     </pre>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Runtime state</dt>
+                  <dd>
+                    Registration: {selectedCandidate.registrationStatus};
+                    loaded:{' '}
+                    {registrationFor(selectedCandidate)?.loaded === undefined
+                      ? 'Unknown'
+                      : String(registrationFor(selectedCandidate)?.loaded)}
+                    ; enabled:{' '}
+                    {registrationFor(selectedCandidate)?.enabled === undefined
+                      ? 'Unknown'
+                      : String(registrationFor(selectedCandidate)?.enabled)}
+                    ; automatic promotion:{' '}
+                    {registrationFor(selectedCandidate)?.automaticPromotion ===
+                    undefined
+                      ? 'Unknown'
+                      : String(
+                          registrationFor(selectedCandidate)
+                            ?.automaticPromotion,
+                        )}
+                    ; paper authorization:{' '}
+                    {registrationFor(selectedCandidate)?.paperAuthorized ===
+                      undefined ||
+                    registrationFor(selectedCandidate)?.paperAuthorized === null
+                      ? 'Unknown'
+                      : String(
+                          registrationFor(selectedCandidate)?.paperAuthorized,
+                        )}
+                    .
                   </dd>
                 </div>
                 <div>

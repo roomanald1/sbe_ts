@@ -14,7 +14,12 @@ import type {
   DecisionFunnelViewState,
   DecisionExplorerState,
 } from '../models/AutoTraderDiagnosticsModel';
-import { projectDownstreamRuntime } from '../models/AutoTraderDiagnosticsModel';
+import {
+  decisionGateFilter,
+  decisionGateReasonFilter,
+  projectDownstreamRuntime,
+  recordedGateMatches,
+} from '../models/AutoTraderDiagnosticsModel';
 
 let viteServer: ViteDevServer;
 let DecisionFunnelPanel: typeof import('./AutoTraderDiagnostics').DecisionFunnelPanel;
@@ -2425,6 +2430,91 @@ describe('DecisionFunnelPanel', () => {
     assert.deepEqual(calls, previousCalls);
   });
 
+  it('drills from a recorded gate into its exact individual evidence and event-level reason query', () => {
+    const row = {
+      rowId: 'row-17',
+      timestampMs: Date.UTC(2026, 11, 21, 8, 15),
+      event: {
+        decision_id: 'decision-17',
+        reason: 'Observed below configured threshold',
+        canonical_gate_evaluations: [
+          {
+            schemaVersion: 1,
+            gateId: 'range_probability_floor',
+            gateLabel: 'Range probability floor',
+            outcome: 'failed',
+            reasonCode: 'below_threshold',
+            observedValue: 0.35,
+            threshold: 0.7,
+          },
+          {
+            schemaVersion: 1,
+            gateId: 'other_gate',
+            outcome: 'passed',
+          },
+        ],
+      },
+    };
+    const matches = recordedGateMatches([row], 'range_probability_floor');
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0]?.row.rowId, 'row-17');
+    assert.equal(matches[0]?.evaluation.reasonCode, 'below_threshold');
+    assert.deepEqual(recordedGateMatches([row], 'unrecorded_gate'), []);
+    assert.deepEqual(
+      decisionGateFilter(
+        {
+          strategy: 'momentum',
+          symbol: 'BTC-USDT',
+          gate: 'old-gate',
+          outcome: 'rejected',
+          reason: 'old reason',
+        },
+        'range_probability_floor',
+      ),
+      {
+        strategy: 'momentum',
+        symbol: 'BTC-USDT',
+        gate: 'range_probability_floor',
+        outcome: 'rejected',
+        reason: '',
+      },
+    );
+    assert.deepEqual(
+      decisionGateReasonFilter(
+        { strategy: 'momentum', symbol: '', gate: '', outcome: '', reason: '' },
+        'range_probability_floor',
+        'Observed below configured threshold',
+      ),
+      {
+        strategy: 'momentum',
+        symbol: '',
+        gate: 'range_probability_floor',
+        outcome: '',
+        reason: 'Observed below configured threshold',
+      },
+    );
+    assert.deepEqual(
+      decisionGateReasonFilter(
+        {
+          strategy: 'momentum',
+          symbol: '',
+          gate: 'retained-gate',
+          outcome: '',
+          reason: '',
+        },
+        null,
+        'Recorded reason',
+      ),
+      {
+        strategy: 'momentum',
+        symbol: '',
+        gate: 'retained-gate',
+        outcome: '',
+        reason: 'Recorded reason',
+      },
+    );
+  });
+
   it('keeps repeated worker-event candidate rows renderable without duplicate React keys', () => {
     const duplicateCandidate: NonNullable<
       FunnelCycle['candidateDetails']
@@ -2557,6 +2647,7 @@ describe('BtcRegimeSourceLabel', () => {
         partial: true,
         queryTruncated: false,
         missingSourceEvidence: true,
+        scanCap: true,
       },
       gateEvidence: {
         records: [
@@ -2603,6 +2694,7 @@ describe('BtcRegimeSourceLabel', () => {
       /1 records returned on loaded pages · matching total not yet known/,
     );
     assert.match(markup, /Incomplete evidence: partial source coverage/);
+    assert.match(markup, /server scan cap reached/);
     assert.match(markup, /Range probability floor/);
     assert.match(markup, /range_probability/);
     assert.match(markup, /class="decision-gate-stage"/);
