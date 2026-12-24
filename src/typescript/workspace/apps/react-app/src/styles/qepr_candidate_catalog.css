@@ -1,0 +1,78 @@
+.qepr-catalog {
+  margin-block: 1rem;
+  padding: 0.85rem;
+  color: var(--ink);
+  background: var(--surface-deep);
+  border: 1px solid var(--muted);
+  border-radius: 0.5rem;
+}
+
+.qepr-catalog__heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 0.65rem;
+}
+
+.qepr-catalog__heading h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.qepr-catalog__heading p,
+.qepr-catalog__note {
+  margin: 0.25rem 0 0;
+  color: var(--muted-ink, var(--ink));
+  font-size: 0.78rem;
+}
+
+.qepr-catalog__heading [role='status'] {
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+}
+
+.qepr-catalog__table-wrap {
+  overflow-x: auto;
+}
+
+.qepr-catalog table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+}
+
+.qepr-catalog th,
+.qepr-catalog td {
+  padding: 0.45rem;
+  border-top: 1px solid var(--muted);
+  text-align: left;
+  vertical-align: top;
+}
+
+.qepr-catalog thead th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-inset, var(--surface-deep));
+}
+
+.qepr-catalog td:nth-child(8) {
+  min-width: 15rem;
+}
+
+.qepr-catalog td:last-child {
+  min-width: 16rem;
+  max-width: 32rem;
+}
+
+.qepr-catalog details pre {
+  max-height: 18rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.68rem;
+}
+
+.qepr-catalog__note {
+  margin-top: 0.65rem;
+}

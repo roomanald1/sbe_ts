@@ -23,6 +23,7 @@ import {
 } from '@workspace/ui-platform';
 import { FeedToolbar } from './FeedToolbar';
 import { TradeCandleInspector } from './TradeCandleInspector';
+import { QeprCandidateCatalogPanel } from './QeprCandidateCatalogPanel';
 import {
   AutoTraderDiagnosticsModel,
   candidateBlockerLabel,
@@ -1286,6 +1287,7 @@ function PersistedAutoTraderFunnelContent({
                       : 'Summary unavailable'}
         </span>
       </header>
+      <QeprCandidateCatalogPanel />
       {!window && (
         <div
           className="decision-visual-summary decision-visual-summary-is-empty"

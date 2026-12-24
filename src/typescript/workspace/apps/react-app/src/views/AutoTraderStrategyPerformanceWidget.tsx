@@ -39,6 +39,7 @@ import {
   type Strategy,
 } from '../models/AutoTraderModel';
 import { scoutableStrategies } from './AutoTraderStrategyParameters';
+import { QeprCandidateCatalogPanel } from './QeprCandidateCatalogPanel';
 import { strategyLabel } from './AutoTraderOrderGrid';
 import '../styles/strategy_performance_drilldown.css';
 import '../styles/strategy_catalogue.css';
@@ -1487,6 +1488,7 @@ export function AutoTraderStrategyPerformanceWidget({
           </OperatorStatus>
         </div>
       )}
+      {!hasSelectedStrategyPage && <QeprCandidateCatalogPanel />}
       {hasSelectedStrategyPage ? (
         <section
           className="v36-strategy-detail-nav"

@@ -745,14 +745,143 @@ async fn funnel(
     Ok(Json(result))
 }
 
+async fn qepr_candidate_catalog(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = state.database_path.clone();
+    let result = run_read_blocking(&state, "autotrader.qepr_catalog", move || {
+        load_qepr_candidate_catalog(&path)
+    })
+    .await?;
+    Ok(Json(result))
+}
+
 const SETTINGS_FIELD_MAX_BYTES: i64 = 4 * 1024 * 1024;
+
+const QEPR_FIXTURE_CONFIGURATIONS: [(&str, &str); 23] = [
+    (
+        "DAY001",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"),
+    ),
+    (
+        "DAY004",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day004.json"),
+    ),
+    (
+        "DAY005",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day005.json"),
+    ),
+    (
+        "DAY009",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day009.json"),
+    ),
+    (
+        "DAY010",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day010.json"),
+    ),
+    (
+        "DE001",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de001.json"),
+    ),
+    (
+        "DE005",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de005.json"),
+    ),
+    (
+        "DE008",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de008.json"),
+    ),
+    (
+        "DE010",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de010.json"),
+    ),
+    (
+        "DE011",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de011.json"),
+    ),
+    (
+        "DE017",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de017.json"),
+    ),
+    (
+        "MR001",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr001.json"),
+    ),
+    (
+        "MR003",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr003.json"),
+    ),
+    (
+        "MR004",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr004.json"),
+    ),
+    (
+        "MR010",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr010.json"),
+    ),
+    (
+        "MR011",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr011.json"),
+    ),
+    (
+        "MR012",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr012.json"),
+    ),
+    (
+        "MR021",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr021.json"),
+    ),
+    (
+        "MR026",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr026.json"),
+    ),
+    (
+        "MT001",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt001.json"),
+    ),
+    (
+        "MT002",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt002.json"),
+    ),
+    (
+        "MT006",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt006.json"),
+    ),
+    (
+        "MT007",
+        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt007.json"),
+    ),
+];
+
+const QEPR_NATIVE_METADATA: [(&str, &str); 3] = [
+    (
+        "QEPR00270",
+        "LTCUSDT long 15m; CLASS-RISING-WEDGE:v1; BTC bull; 192-base-bar fixed-time research horizon. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
+    ),
+    (
+        "QEPR00459",
+        "SOLUSDT short 60m; CONT-FAKEY:v1; BTC bear; 288-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
+    ),
+    (
+        "QEPR00743",
+        "XRPUSDT short 240m; REV-SFP:v1; BTC bull; 96-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
+    ),
+];
 
 fn read_normalized_settings_field(
     connection: &rusqlite::Connection,
     field: &str,
 ) -> anyhow::Result<Option<Value>> {
     anyhow::ensure!(
-        matches!(field, "learned_profiles" | "learned_walk_forward_evidence"),
+        matches!(
+            field,
+            "learned_profiles"
+                | "learned_walk_forward_evidence"
+                | "approved_candidate_configurations"
+                | "approved_candidate_loaded_at_ms"
+                | "candidate_paper_parity_gates"
+                | "configured_candidate_observations"
+        ),
         "unsupported AutoTrader settings field"
     );
     let table = format!("setting_{field}");
@@ -784,6 +913,219 @@ fn read_normalized_settings_field(
     value
         .map(|text| serde_json::from_str(&text).map_err(Into::into))
         .transpose()
+}
+
+fn empty_object() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+fn qepr_parity_evidence(candidate_id: &str) -> (&'static str, &'static str) {
+    match candidate_id {
+        "DAY001" => (
+            "validated",
+            "Full same-input Rust/source history and deterministic lifecycle fixture; not proof of production paper admission.",
+        ),
+        "DAY004" | "DAY005" | "DAY009" | "DAY010" => (
+            "validated",
+            "Full selected-source event-history parity is documented; ledger/admission evidence remains distinct.",
+        ),
+        "DE001" | "DE011" | "DE017" => (
+            "validated",
+            "Full same-input research-source history parity is documented.",
+        ),
+        "DE005" => (
+            "partial_blocked",
+            "Direct higher-timeframe parity is 34/205; source latest-fresh daily alignment differs from runtime exact-close contract.",
+        ),
+        "DE008" => (
+            "partial_blocked",
+            "Focused ATR component and available history are covered; complete bracket/gap/stop-first parity is not established.",
+        ),
+        "DE010" => (
+            "partial_blocked",
+            "Available event windows reconcile, but exhaustive event-level source export is absent.",
+        ),
+        "MR001" | "MR003" | "MR004" | "MR010" | "MR011" | "MR012" | "MR021" | "MR026" => (
+            "validated",
+            "Full configured source-state history parity is documented; ledger joins do not establish runtime admission.",
+        ),
+        "MT001" | "MT002" | "MT006" | "MT007" => (
+            "validated",
+            "Full same-input configured source history parity is documented.",
+        ),
+        _ => (
+            "unknown",
+            "No candidate-specific parity evidence is classified.",
+        ),
+    }
+}
+
+fn catalog_runtime_field(
+    connection: &rusqlite::Connection,
+    field: &str,
+) -> anyhow::Result<(Value, bool)> {
+    match read_normalized_settings_field(connection, field)? {
+        Some(value) if value.is_object() => Ok((value, true)),
+        Some(_) => Ok((empty_object(), false)),
+        None => Ok((empty_object(), false)),
+    }
+}
+
+fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        path.exists(),
+        "persisted AutoTrader settings are unavailable"
+    );
+    let connection = open_read_only(path)?;
+    let (registrations, registrations_available) =
+        catalog_runtime_field(&connection, "approved_candidate_configurations")?;
+    let (loaded_at, _) = catalog_runtime_field(&connection, "approved_candidate_loaded_at_ms")?;
+    let (paper_gates, paper_gates_available) =
+        catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
+    let (observations, observations_available) =
+        catalog_runtime_field(&connection, "configured_candidate_observations")?;
+
+    let registration_values = registrations.as_object().cloned().unwrap_or_default();
+    let loaded_values = loaded_at.as_object().cloned().unwrap_or_default();
+    let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
+    let observation_values = observations.as_object().cloned().unwrap_or_default();
+    let mut candidates = Vec::with_capacity(26);
+
+    for (candidate_id, raw_configuration) in QEPR_FIXTURE_CONFIGURATIONS {
+        let configuration: strategy::core::StrategyConfiguration =
+            serde_json::from_str(raw_configuration)?;
+        anyhow::ensure!(
+            configuration.candidate_id == candidate_id,
+            "QEPR fixture identity mismatch"
+        );
+        let source_hash = configuration.content_hash()?;
+        let runtime_registrations = registration_values
+            .iter()
+            .filter(|(_, value)| value["configuration"]["candidateId"] == candidate_id)
+            .map(|(key, value)| {
+                let runtime_hash = value["contentHash"].as_str();
+                let loaded_at_ms = loaded_values.get(key).and_then(Value::as_u64);
+                let paper_gate_enabled = gate_values
+                    .get(key)
+                    .and_then(|gate| gate["enabled"].as_bool());
+                let approval_matches = value["approval"]["approvedContentHash"].as_str()
+                    == runtime_hash;
+                let observation_ready = loaded_at_ms.is_some()
+                    && runtime_hash.is_some()
+                    && runtime_hash == Some(source_hash.as_str())
+                    && approval_matches
+                    && value["enabled"].as_bool() == Some(false)
+                    && value["automaticPromotion"].as_bool() == Some(false)
+                    && value["activation"].is_null()
+                    && value["rollback"].is_null()
+                    && value["validationState"] == "schema_valid"
+                    && value["promotionState"] == "approved";
+                serde_json::json!({
+                    "configurationVersion": value["configuration"]["configurationVersion"],
+                    "contentHash": runtime_hash,
+                    "hashMatchesResearchFixture": runtime_hash == Some(source_hash.as_str()),
+                    "registered": true,
+                    "loaded": loaded_at_ms.is_some(),
+                    "loadedAtMs": loaded_at_ms,
+                    "observationReady": false,
+                    "observationBlocker": if observation_ready { "normal Insights subscription pipeline is not connected to QEPR candidate observation" } else { "exact-hash manual approval and disabled load are required before observation" },
+                    "enabled": value["enabled"],
+                    "automaticPromotion": value["automaticPromotion"],
+                    "paperAuthorized": paper_gate_enabled,
+                    "validationState": value["validationState"],
+                    "promotionState": value["promotionState"]
+                })
+            })
+            .collect::<Vec<_>>();
+        let candidate_observations = observation_values
+            .values()
+            .filter(|value| value["candidateConfigurationIdentity"]["candidateId"] == candidate_id)
+            .collect::<Vec<_>>();
+        let last_evaluation_ms = candidate_observations
+            .iter()
+            .filter_map(|value| value["evaluatedAtMs"].as_u64())
+            .max();
+        let latest_eligible_records = candidate_observations
+            .iter()
+            .filter(|value| value["eligible"].as_bool() == Some(true))
+            .count();
+        let (parity_status, parity_evidence) = qepr_parity_evidence(candidate_id);
+        let paper_orders_attempted = Value::Null;
+        let observation_ready = runtime_registrations
+            .iter()
+            .any(|registration| registration["observationReady"] == true);
+        candidates.push(serde_json::json!({
+            "candidateId": candidate_id,
+            "sourceKind": "configuration_fixture",
+            "selectedInResearch": true,
+            "executableConfigurationAvailable": true,
+            "configurationHash": source_hash,
+            "configuration": serde_json::to_value(configuration)?,
+            "parityValidated": parity_status == "validated",
+            "parityStatus": parity_status,
+            "parityEvidence": parity_evidence,
+            "registrations": runtime_registrations,
+            "registered": !runtime_registrations.is_empty(),
+            "observationReady": observation_ready,
+            "evaluating": if observations_available { Value::from(!candidate_observations.is_empty()) } else { Value::Null },
+            "registrationStatus": if registrations_available { "available" } else { "unknown" },
+            "paperGateStatus": if paper_gates_available { "available" } else { "unknown" },
+            "observationStatus": if observations_available { "available" } else { "unknown" },
+            "observationRecordCount": if observations_available { Value::from(candidate_observations.len()) } else { Value::Null },
+            "latestEligibleObservationRecordCount": if observations_available { Value::from(latest_eligible_records) } else { Value::Null },
+            "lastEvaluationAtMs": last_evaluation_ms,
+            "evaluationCount": null,
+            "evaluationCountStatus": "not persisted cumulatively; retained snapshots are reported separately",
+            "evaluationCountSemantics": "retained latest observation records; not cumulative evaluations",
+            "paperOrdersAttempted": paper_orders_attempted,
+            "paperOrderEvidenceStatus": "candidate-specific order attempts are not joined by the current catalog source",
+            "blockedStage": if !registrations_available { "runtime_registry_evidence" } else if runtime_registrations.is_empty() { "registration" } else if !observation_ready { "insights_subscription" } else { "observation_evaluator" },
+            "blockedReason": if !registrations_available { "runtime registration evidence unavailable" } else if runtime_registrations.is_empty() { "requires manual approval for the exact configuration hash and explicit load" } else { "normal Insights subscription pipeline is not connected to QEPR candidate observation" }
+        }));
+    }
+    for (candidate_id, research_descriptor) in QEPR_NATIVE_METADATA {
+        candidates.push(serde_json::json!({
+            "candidateId": candidate_id,
+            "sourceKind": "native_metadata_only",
+            "selectedInResearch": true,
+            "executableConfigurationAvailable": false,
+            "configurationHash": null,
+            "researchDescriptor": research_descriptor,
+            "parityValidated": false,
+            "parityStatus": "blocked_native_semantics",
+            "parityEvidence": "No executable source detector or causal exit parity is possible until authoritative semantics are supplied.",
+            "registrations": [],
+            "registered": false,
+            "observationReady": false,
+            "evaluating": if observations_available { Value::from(false) } else { Value::Null },
+            "registrationStatus": if registrations_available { "available" } else { "unknown" },
+            "paperGateStatus": if paper_gates_available { "available" } else { "unknown" },
+            "observationStatus": if observations_available { "available" } else { "unknown" },
+            "observationRecordCount": if observations_available { Value::from(0) } else { Value::Null },
+            "evaluationCount": null,
+            "evaluationCountStatus": "not applicable: no executable configuration",
+            "paperOrdersAttempted": null,
+            "paperOrderEvidenceStatus": "not applicable: no executable configuration",
+            "lastEvaluationAtMs": null,
+            "blockedStage": "executable_configuration",
+            "blockedReason": "authoritative native detector and causal exit semantics are incomplete; no executable configuration is fabricated"
+        }));
+    }
+    Ok(serde_json::json!({
+        "schemaVersion": 1,
+        "catalogVersion": "qepr-frozen-26-v1",
+        "selectedCandidateCount": 26,
+        "fixtureBackedCandidateCount": 23,
+        "nativeMetadataOnlyCandidateCount": 3,
+        "parityValidatedCandidateCount": candidates.iter().filter(|candidate| candidate["parityValidated"] == true).count(),
+        "observationReadyCandidateCount": candidates.iter().filter(|candidate| candidate["observationReady"] == true).count(),
+        "runtimeRegistryRecordCount": registration_values.len(),
+        "runtimeRegistryTruncated": registration_values.len() > 512,
+        "candidateObservationRecordCount": observation_values.len(),
+        "candidateObservationsAreCumulative": false,
+        "sourceStatus": "available",
+        "candidates": candidates
+    }))
 }
 
 fn unavailable_autotrader_learning_summary(reason: &str) -> Value {
@@ -1136,6 +1478,7 @@ fn app(state: AppState) -> Router {
             ("/api/ui/v1/autotrader/audit", &["get"]),
             ("/api/ui/v1/autotrader/decisions", &["get"]),
             ("/api/ui/v1/autotrader/funnel", &["get"]),
+            ("/api/ui/v1/autotrader/qepr-catalog", &["get"]),
             ("/api/ui/v1/autotrader/learning-summary", &["get"]),
             ("/api/ui/v1/learning/evidence-gains", &["get"]),
             ("/api/ui/v1/scout/decision-funnel", &["get"]),
@@ -1153,6 +1496,10 @@ fn app(state: AppState) -> Router {
             .route("/api/ui/v1/autotrader/audit", get(audit))
             .route("/api/ui/v1/autotrader/decisions", get(decision_explorer))
             .route("/api/ui/v1/autotrader/funnel", get(funnel))
+            .route(
+                "/api/ui/v1/autotrader/qepr-catalog",
+                get(qepr_candidate_catalog),
+            )
             .route(
                 "/api/ui/v1/autotrader/learning-summary",
                 get(autotrader_learning_summary),
@@ -2328,6 +2675,82 @@ mod tests {
     }
 
     #[test]
+    fn qepr_catalog_reports_all_fixture_identities_and_keeps_runtime_gaps_explicit() {
+        let path = test_db("qepr-catalog");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        for field in [
+            "approved_candidate_configurations",
+            "approved_candidate_loaded_at_ms",
+            "candidate_paper_parity_gates",
+            "configured_candidate_observations",
+        ] {
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE setting_{field}(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);"
+                ))
+                .unwrap();
+            connection
+                .execute(
+                    &format!("INSERT INTO setting_{field}(id,value) VALUES(1,'{{}}')"),
+                    [],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let catalog = load_qepr_candidate_catalog(&path).unwrap();
+        assert_eq!(catalog["selectedCandidateCount"], 26);
+        assert_eq!(catalog["fixtureBackedCandidateCount"], 23);
+        assert_eq!(catalog["nativeMetadataOnlyCandidateCount"], 3);
+        let candidates = catalog["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 26);
+        let day001 = candidates
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "DAY001")
+            .unwrap();
+        assert_eq!(day001["configuration"]["market"]["symbols"][0], "BTCUSDT");
+        assert_eq!(day001["configuration"]["market"]["signalTimeframe"], "1d");
+        assert_eq!(
+            day001["configurationHash"],
+            "sha256:9f67656ac8fa14763df7be06d69faaffb9da00418febf6e2380f88a9ebd7d2cc"
+        );
+        assert_eq!(day001["registrationStatus"], "available");
+        assert_eq!(day001["registrations"], serde_json::json!([]));
+        assert_eq!(day001["evaluating"], false);
+        assert_eq!(catalog["observationReadyCandidateCount"], 0);
+        assert_eq!(day001["blockedStage"], "registration");
+        let native = candidates
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "QEPR00270")
+            .unwrap();
+        assert_eq!(native["executableConfigurationAvailable"], false);
+        assert!(
+            native["researchDescriptor"]
+                .as_str()
+                .unwrap()
+                .contains("detector")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn qepr_catalog_marks_missing_runtime_settings_unknown_instead_of_zero() {
+        let path = test_db("qepr-catalog-unknown");
+        fixture(&path);
+        let catalog = load_qepr_candidate_catalog(&path).unwrap();
+        let day001 = catalog["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "DAY001")
+            .unwrap();
+        assert_eq!(day001["registrationStatus"], "unknown");
+        assert_eq!(day001["registrations"], serde_json::json!([]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn decision_explorer_filter_scan_is_bounded_and_reports_truncation() {
         let path = test_db("decision-scan-cap");
         fixture(&path);
@@ -2731,10 +3154,8 @@ fn load_decision_explorer_page(
     let mut extra_match = false;
     let mut missing_gate_evidence_events = 0_u64;
     let mut gate_counts = std::collections::BTreeMap::<(String, String, String), [u64; 6]>::new();
-    let mut terminal_decisions = std::collections::BTreeMap::<
-        String,
-        (u64, (String, String, String)),
-    >::new();
+    let mut terminal_decisions =
+        std::collections::BTreeMap::<String, (u64, (String, String, String))>::new();
     let mut breakdown_query = query.clone();
     breakdown_query.gate = None;
     breakdown_query.outcome = None;
@@ -2781,10 +3202,8 @@ fn load_decision_explorer_page(
                     counts[slot] = counts[slot].saturating_add(1);
                     if gate["terminal"].as_bool() == Some(true)
                         && outcome == "failed"
-                        && let (Some(decision_id), Some(sequence)) = (
-                            gate["decisionId"].as_str(),
-                            gate["sequence"].as_u64(),
-                        )
+                        && let (Some(decision_id), Some(sequence)) =
+                            (gate["decisionId"].as_str(), gate["sequence"].as_u64())
                         && decision_id.len() <= 256
                     {
                         let candidate = (sequence, key.clone());
