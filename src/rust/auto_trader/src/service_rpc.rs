@@ -95,13 +95,7 @@ pub async fn configured_candidate_candle_series(
         .saturating_sub((limit.saturating_sub(1) as u64).saturating_mul(interval_ms));
     let canonical_to_feed = symbols
         .iter()
-        .map(|symbol| {
-            anyhow::ensure!(
-                strategy::is_autotrader_symbol_allowed(symbol),
-                "candidate candle symbol is not allowed: {symbol}"
-            );
-            Ok((symbol.clone(), symbol.replace('-', "")))
-        })
+        .map(|symbol| configured_candidate_feed_symbol(symbol))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let feed_symbols = canonical_to_feed
         .iter()
@@ -178,13 +172,7 @@ pub async fn insights_configured_candidate_candle_series(
         .saturating_sub((limit.saturating_sub(1) as u64).saturating_mul(interval_ms));
     let canonical_to_feed = symbols
         .iter()
-        .map(|symbol| {
-            anyhow::ensure!(
-                strategy::is_autotrader_symbol_allowed(symbol),
-                "candidate candle symbol is not allowed: {symbol}"
-            );
-            Ok((symbol.clone(), symbol.replace('-', "")))
-        })
+        .map(|symbol| configured_candidate_feed_symbol(symbol))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let feed_symbols = canonical_to_feed
         .iter()
@@ -221,6 +209,12 @@ pub async fn insights_configured_candidate_candle_series(
     )
 }
 
+fn configured_candidate_feed_symbol(symbol: &str) -> anyhow::Result<(String, String)> {
+    let canonical = strategy::canonical_autotrader_symbol(symbol)
+        .ok_or_else(|| anyhow::anyhow!("candidate candle symbol is not allowed: {symbol}"))?;
+    Ok((symbol.to_owned(), canonical.replace('-', "")))
+}
+
 fn validate_configured_candle_envelope(
     envelope: FeedCandleEnvelope,
     canonical_to_feed: &[(String, String)],
@@ -244,10 +238,17 @@ fn validate_configured_candle_envelope(
         !envelope.source_epoch.trim().is_empty(),
         "FeedHandlers source epoch is missing"
     );
+    let response_age_ms = now_ms.saturating_sub(envelope.fetched_at_ms);
+    let response_future_by_ms = envelope.fetched_at_ms.saturating_sub(now_ms);
     anyhow::ensure!(
-        envelope.fetched_at_ms <= now_ms
-            && now_ms.saturating_sub(envelope.fetched_at_ms) <= CANDIDATE_CANDLE_MAX_STALENESS_MS,
-        "FeedHandlers candle response is stale or future-dated"
+        response_future_by_ms == 0
+            && response_age_ms <= CANDIDATE_CANDLE_MAX_STALENESS_MS,
+        "FeedHandlers candle response is stale or future-dated: fetched_at_ms={} now_ms={} age_ms={} future_by_ms={} max_staleness_ms={}",
+        envelope.fetched_at_ms,
+        now_ms,
+        response_age_ms,
+        response_future_by_ms,
+        CANDIDATE_CANDLE_MAX_STALENESS_MS
     );
 
     let mut result = Vec::with_capacity(canonical_to_feed.len());
@@ -877,6 +878,19 @@ mod tests {
             taker_buy_base_volume: 2.0,
             taker_buy_quote_volume: 22.0,
         }
+    }
+
+    #[test]
+    fn configured_candidate_feed_mapping_preserves_research_identity() {
+        assert_eq!(
+            configured_candidate_feed_symbol("BTCUSDT").unwrap(),
+            ("BTCUSDT".to_owned(), "BTCUSDT".to_owned())
+        );
+        assert_eq!(
+            configured_candidate_feed_symbol("BTC-USDT").unwrap(),
+            ("BTC-USDT".to_owned(), "BTCUSDT".to_owned())
+        );
+        assert!(configured_candidate_feed_symbol("BTC-USDC").is_err());
     }
 
     fn candle_envelope(candles: Vec<FeedCandle>, fetched_at_ms: u64) -> FeedCandleEnvelope {

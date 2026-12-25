@@ -143,6 +143,18 @@ pub use scouts::serve_scout_service_routes_for_test;
 pub fn is_autotrader_symbol_allowed(symbol: &str) -> bool {
     autotrader_allowed_symbols().contains(&symbol)
 }
+/// Resolve a configured/research symbol spelling to the canonical runtime
+/// symbol without changing the caller's configuration identity. QEPR source
+/// artifacts use exchange spellings (for example `BTCUSDT`), while runtime
+/// strategy configuration uses `BTC-USDT`.
+pub fn canonical_autotrader_symbol(symbol: &str) -> Option<&'static str> {
+    autotrader_allowed_symbols()
+        .iter()
+        .copied()
+        .find(|canonical| {
+            *canonical == symbol || canonical.replace('-', "").as_str() == symbol
+        })
+}
 /// Canonical symbol universe accepted by AutoTrader, Learning, and Scout workers.
 pub const AUTOTRADER_ALLOWED_SYMBOLS: &[&str] = &[
     "BTC-USDT",
@@ -168,8 +180,14 @@ mod autotrader_symbol_allowlist_tests {
     fn shared_allowlist_is_the_scout_symbol_source() {
         for symbol in crate::autotrader_allowed_symbols() {
             assert!(crate::is_autotrader_symbol_allowed(symbol));
+            assert_eq!(crate::canonical_autotrader_symbol(symbol), Some(*symbol));
+            assert_eq!(
+                crate::canonical_autotrader_symbol(&symbol.replace('-', "")),
+                Some(*symbol)
+            );
         }
         assert!(!crate::is_autotrader_symbol_allowed("XMSTR-USDT"));
+        assert_eq!(crate::canonical_autotrader_symbol("XMSTRUSDT"), None);
         assert!(!crate::is_autotrader_symbol_allowed("BTC-USDC"));
     }
 }

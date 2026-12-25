@@ -179,18 +179,16 @@ pub async fn configured_candidate_candles(request_body: Value) -> Result<Value> 
         !symbols.is_empty() && symbols.len() <= 100,
         "candidate candle request must contain 1..=100 symbols"
     );
+    let feed_symbols = symbols
+        .iter()
+        .map(|symbol| candidate_feed_symbol(symbol))
+        .collect::<Result<Vec<_>>>()?;
     ensure!(
-        symbols
-            .iter()
-            .all(|symbol| strategy::is_autotrader_symbol_allowed(symbol)),
-        "candidate candle request contains a disallowed symbol"
-    );
-    ensure!(
-        symbols
+        feed_symbols
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .len()
-            == symbols.len(),
+            == feed_symbols.len(),
         "candidate candle request contains duplicate symbols"
     );
     let interval = request_body["interval"]
@@ -235,7 +233,7 @@ pub async fn configured_candidate_candles(request_body: Value) -> Result<Value> 
         method: strategy::ScoutWorkerHttpMethod::Post,
         path: "/internal/market/candles".into(),
         payload: serde_json::json!({
-            "symbols": symbols,
+            "symbols": feed_symbols,
             "interval": interval,
             "limit": limit,
             "start_time_ms": start_time_ms,
@@ -288,6 +286,24 @@ fn valid_identity_component(value: &str) -> bool {
         && value.len() <= 128
         && value.is_ascii()
         && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn candidate_feed_symbol(symbol: &str) -> Result<String> {
+    strategy::canonical_autotrader_symbol(symbol)
+        .map(|canonical| canonical.replace('-', ""))
+        .with_context(|| format!("candidate candle request contains a disallowed symbol: {symbol}"))
+}
+
+#[cfg(test)]
+mod configured_candidate_candle_tests {
+    use super::candidate_feed_symbol;
+
+    #[test]
+    fn accepts_frozen_exchange_symbol_spelling_and_maps_to_feed_symbol() {
+        assert_eq!(candidate_feed_symbol("BTCUSDT").unwrap(), "BTCUSDT");
+        assert_eq!(candidate_feed_symbol("BTC-USDT").unwrap(), "BTCUSDT");
+        assert!(candidate_feed_symbol("BTC-USDC").is_err());
+    }
 }
 
 fn now_ms() -> u64 {

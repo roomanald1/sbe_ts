@@ -108,6 +108,10 @@ impl RSocket for InsightsMarketEventResponder {
                 (http::Method::GET, "/internal/process-epoch") => true,
                 (http::Method::GET, "/internal/research-features/history") => true,
                 (http::Method::GET, "/internal/strategy-snapshot-history") => true,
+                (
+                    http::Method::POST,
+                    "/internal/strategy/configured-candidate-candles",
+                ) => true,
                 _ => false,
             };
             if !allowed {
@@ -739,6 +743,44 @@ mod market_event_rsocket_tests {
             snapshot_response.body["records"].as_array().unwrap().len(),
             0
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_candidate_candles_post_route_is_available_over_rsocket() {
+        let app = Router::new().route(
+            "/internal/strategy/configured-candidate-candles",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                Json(serde_json::json!({"accepted": true, "request": request}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let server = tokio::spawn(run_insights_scout_rpc_server(app, address.to_string()));
+        wait_for_rsocket_listener(address).await;
+        let request_body = serde_json::json!({
+            "symbols": ["BTCUSDT"],
+            "interval": "1d",
+            "limit": 50,
+            "start_time_ms": 100,
+            "end_time_ms": 200
+        });
+        let response = strategy::request_scout_service_route(
+            &format!("ws://{address}"),
+            &strategy::ScoutCoordinatorRouteCommand {
+                request_id: "qepr-candidate-candles-1".into(),
+                strategy: None,
+                method: strategy::ScoutWorkerHttpMethod::Post,
+                path: "/internal/strategy/configured-candidate-candles".into(),
+                payload: request_body.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body["accepted"], true);
+        assert_eq!(response.body["request"], request_body);
         server.abort();
     }
 

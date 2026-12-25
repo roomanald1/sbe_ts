@@ -168,7 +168,7 @@ async fn evaluate_qepr_observation_candidates(
             .iter()
             .chain(registration.configuration.market.reference_markets.iter())
         {
-            if strategy::is_autotrader_symbol_allowed(symbol) {
+            if strategy::canonical_autotrader_symbol(symbol).is_some() {
                 symbols_by_timeframe
                     .entry(registration.configuration.market.signal_timeframe.clone())
                     .or_default()
@@ -188,7 +188,7 @@ async fn evaluate_qepr_observation_candidates(
                 .iter()
                 .chain(registration.configuration.market.reference_markets.iter())
             {
-                if strategy::is_autotrader_symbol_allowed(symbol) {
+                if strategy::canonical_autotrader_symbol(symbol).is_some() {
                     symbols_by_timeframe
                         .entry(timeframe.clone())
                         .or_default()
@@ -434,6 +434,34 @@ mod qepr_observation_registry_tests {
             .map(|registration| registration.candidate_configuration_identity.candidate_id.clone())
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), 20);
+        let unsupported_symbols = settings
+            .qepr_observation_registry
+            .values()
+            .flat_map(|registration| {
+                registration
+                    .configuration
+                    .market
+                    .symbols
+                    .iter()
+                    .filter(|symbol| strategy::canonical_autotrader_symbol(symbol).is_none())
+                    .map(move |symbol| {
+                        (
+                            registration.candidate_configuration_identity.candidate_id.clone(),
+                            symbol.clone(),
+                        )
+                    })
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            unsupported_symbols,
+            BTreeSet::from([
+                ("DAY010".to_owned(), "BCHUSDT".to_owned()),
+                ("DAY010".to_owned(), "DOTUSDT".to_owned()),
+                ("DAY010".to_owned(), "ETCUSDT".to_owned()),
+                ("DAY010".to_owned(), "FILUSDT".to_owned()),
+                ("DAY010".to_owned(), "XLMUSDT".to_owned()),
+            ])
+        );
         for blocked in ["DE005", "DE008", "DE010", "QEPR00270", "QEPR00459", "QEPR00743"] {
             assert!(!ids.contains(blocked));
         }
