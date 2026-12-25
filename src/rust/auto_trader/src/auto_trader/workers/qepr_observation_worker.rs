@@ -370,6 +370,10 @@ async fn evaluate_qepr_observation_candidates(
 
     let mut settings = state.settings.lock().await;
     let mut changed = false;
+    let current_blocked_keys = blockers
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<BTreeSet<_>>();
     for (key, blocker) in blockers {
         if settings.qepr_observation_blockers.get(&key) != Some(&blocker) {
             settings.qepr_observation_blockers.insert(key, blocker);
@@ -377,6 +381,12 @@ async fn evaluate_qepr_observation_candidates(
         }
     }
     for (key, identity, record) in new_records {
+        let identity_key = qepr_observation_identity_key(&identity);
+        if !current_blocked_keys.contains(&identity_key)
+            && settings.qepr_observation_blockers.remove(&identity_key).is_some()
+        {
+            changed = true;
+        }
         if settings
             .qepr_observation_records
             .get(&key)
@@ -389,13 +399,10 @@ async fn evaluate_qepr_observation_candidates(
         }
         settings
             .qepr_observation_evaluation_counts
-            .entry(qepr_observation_identity_key(&identity))
+            .entry(identity_key)
             .and_modify(|count| *count = count.saturating_add(1))
             .or_insert(1);
         settings.qepr_observation_records.insert(key, record);
-        settings
-            .qepr_observation_blockers
-            .remove(&qepr_observation_identity_key(&identity));
         changed = true;
     }
     if settings.qepr_observation_records.len() > 5_000 {
