@@ -3,6 +3,7 @@ struct StatusResponse {
     enabled: bool,
     entries_paused: bool,
     learning_enabled: bool,
+    exploratory_execution_authorized: bool,
     learning_observation_only: bool,
     promotion_approval_mode: String,
     audit_healthy: bool,
@@ -288,6 +289,9 @@ struct SettingsRequest {
     strategies: Option<Vec<Strategy>>,
     #[serde(default, alias = "generic_signals_enabled")]
     signal_strategies_enabled: Option<bool>,
+    /// Explicit exploratory execution authorization, independent of Learning.
+    #[serde(default)]
+    exploratory_execution_authorized: Option<bool>,
     daily_notional_limit: f64,
     daily_realized_loss_limit: f64,
     exploration_percent: f64,

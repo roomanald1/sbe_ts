@@ -2414,7 +2414,11 @@ async fn run_cycle_inner(
         .collect::<Vec<_>>();
     let threshold_refresh_started = Instant::now();
     let learning_thresholds = request_learning_context_thresholds(state, &learning_signals).await;
-    let allow_exploratory = state.settings.lock().await.learning_enabled;
+    let exploratory_execution_authorized = state
+        .settings
+        .lock()
+        .await
+        .exploratory_execution_authorized;
     let observed_candidate_detail_count = learning_signals.len();
     entry_diagnostic.candidate_details = learning_signals
         .iter()
@@ -2805,7 +2809,7 @@ async fn run_cycle_inner(
         risk_appetite,
         open_positions: &open_positions,
         max_entries_per_auto_position,
-        allow_exploratory,
+        exploratory_execution_authorized,
     });
     let (mut signal, mut exploratory, eligible_candidate_count) = match selection_result {
         Ok(selection) => (
@@ -3003,7 +3007,7 @@ async fn run_cycle_inner(
             risk_appetite,
             open_positions: &open_positions,
             max_entries_per_auto_position,
-            allow_exploratory,
+            exploratory_execution_authorized,
         }) else {
             break;
         };

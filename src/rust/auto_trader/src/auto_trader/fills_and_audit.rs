@@ -2133,7 +2133,7 @@ mod strategy_rejection_gate_payload_tests {
         let payload = strategy_rejection_audit_payload(
             &signal,
             "live-momentum",
-            "Learning/Scouts are disabled; exploratory fallback is paused",
+            "exploratory_execution_not_authorized",
             5678,
             1.0,
             2.0,
@@ -2148,7 +2148,7 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(gates[1]["reasonCode"], "cycle_selection_rejected");
         assert_eq!(
             gates[1]["reason"],
-            "Learning/Scouts are disabled; exploratory fallback is paused"
+            "exploratory_execution_not_authorized"
         );
         assert_eq!(gates[1]["decisionId"], "strategy-insight:v1:decision-17");
         assert_eq!(
@@ -2159,7 +2159,7 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(gates[1]["terminal"], true);
         assert_eq!(
             payload["reason"],
-            "Learning/Scouts are disabled; exploratory fallback is paused"
+            "exploratory_execution_not_authorized"
         );
     }
 

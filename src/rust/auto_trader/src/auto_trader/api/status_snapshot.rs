@@ -456,6 +456,7 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
         enabled: state.enabled.load(Ordering::Relaxed),
         entries_paused: state.entries_paused.load(Ordering::Acquire),
         learning_enabled: settings.learning_enabled,
+        exploratory_execution_authorized: settings.exploratory_execution_authorized,
         learning_observation_only: settings.learning_observation_only,
         promotion_approval_mode: settings.promotion_approval_mode.clone(),
         audit_healthy: audit_persistence_healthy(

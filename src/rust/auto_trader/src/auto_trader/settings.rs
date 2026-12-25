@@ -19,6 +19,10 @@ struct Settings {
     /// does not depend on this switch.
     #[serde(default)]
     learning_enabled: bool,
+    /// Explicit global authorization for exploratory execution. This is not
+    /// inferred from Learning or Scouts runtime enablement.
+    #[serde(default)]
+    exploratory_execution_authorized: bool,
     #[serde(default = "default_learning_observation_only")]
     learning_observation_only: bool,
     #[serde(default = "default_promotion_approval_mode")]
@@ -605,6 +609,7 @@ struct EntryDecisionContext {
     strategies: Vec<Strategy>,
     max_order_notional: f64,
     daily_notional_limit: f64,
+    daily_strategy_notional_limit: f64,
     dated_carry_reserved_usd: f64,
     usd_rates: BTreeMap<String, f64>,
     exploration_percent: f64,
@@ -657,6 +662,7 @@ impl EntryDecisionContext {
             strategies: settings.strategies.clone(),
             max_order_notional: settings.max_order_notional,
             daily_notional_limit: settings.daily_notional_limit,
+            daily_strategy_notional_limit: settings.daily_strategy_notional_limit,
             dated_carry_reserved_usd: settings.dated_carry_reserved_usd,
             usd_rates: settings.usd_rates.clone(),
             exploration_percent: settings.exploration_percent,
@@ -710,6 +716,7 @@ struct EntryDecisionSettingsRef<'a> {
     strategies: &'a [Strategy],
     max_order_notional: f64,
     daily_notional_limit: f64,
+    daily_strategy_notional_limit: f64,
     dated_carry_reserved_usd: f64,
     usd_rates: &'a BTreeMap<String, f64>,
     exploration_percent: f64,
@@ -756,6 +763,7 @@ impl EntryDecisionSettings for Settings {
             strategies: &self.strategies,
             max_order_notional: self.max_order_notional,
             daily_notional_limit: self.daily_notional_limit,
+            daily_strategy_notional_limit: self.daily_strategy_notional_limit,
             dated_carry_reserved_usd: self.dated_carry_reserved_usd,
             usd_rates: &self.usd_rates,
             exploration_percent: self.exploration_percent,
@@ -806,6 +814,7 @@ impl EntryDecisionSettings for EntryDecisionContext {
             strategies: &self.strategies,
             max_order_notional: self.max_order_notional,
             daily_notional_limit: self.daily_notional_limit,
+            daily_strategy_notional_limit: self.daily_strategy_notional_limit,
             dated_carry_reserved_usd: self.dated_carry_reserved_usd,
             usd_rates: &self.usd_rates,
             exploration_percent: self.exploration_percent,
@@ -1053,6 +1062,7 @@ impl Default for Settings {
             enabled: false,
             entries_paused: default_entries_paused(),
             learning_enabled: false,
+            exploratory_execution_authorized: false,
             learning_observation_only: default_learning_observation_only(),
             promotion_approval_mode: default_promotion_approval_mode(),
             learning_control_audit: Vec::new(),

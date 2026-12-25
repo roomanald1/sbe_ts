@@ -644,6 +644,9 @@ async fn update_settings(
             .iter()
             .any(|strategy| strategy.is_live_insight());
     }
+    if let Some(authorized) = request.exploratory_execution_authorized {
+        settings.exploratory_execution_authorized = authorized;
+    }
     settings.daily_notional_limit = request.daily_notional_limit;
     settings.daily_realized_loss_limit = request.daily_realized_loss_limit;
     settings.exploration_percent = request.exploration_percent;
@@ -815,6 +818,30 @@ mod legacy_allocation_request_tests {
         .expect("older clients' unknown allocation keys remain forward compatible");
         assert_eq!(request.daily_notional_limit, 1000.0);
         assert_eq!(request.max_order_notional, 100.0);
+    }
+
+    #[test]
+    fn exploratory_execution_authorization_is_explicit_and_independent() {
+        let omitted: SettingsRequest = serde_json::from_value(serde_json::json!({
+            "max_order_notional": 100.0,
+            "daily_notional_limit": 1000.0,
+            "daily_realized_loss_limit": 10.0,
+            "exploration_percent": 2.0,
+            "max_open_positions": 10
+        }))
+        .expect("legacy settings payload remains valid");
+        assert_eq!(omitted.exploratory_execution_authorized, None);
+
+        let explicit: SettingsRequest = serde_json::from_value(serde_json::json!({
+            "max_order_notional": 100.0,
+            "daily_notional_limit": 1000.0,
+            "daily_realized_loss_limit": 10.0,
+            "exploration_percent": 2.0,
+            "max_open_positions": 10,
+            "exploratory_execution_authorized": true
+        }))
+        .expect("explicit exploratory authorization is accepted");
+        assert_eq!(explicit.exploratory_execution_authorized, Some(true));
     }
 }
 

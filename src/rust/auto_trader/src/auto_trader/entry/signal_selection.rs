@@ -102,8 +102,56 @@ fn validated_strategy_evidence(signal: &Signal) -> bool {
     true
 }
 
-fn strict_strategy_entry_is_valid(signal: &Signal, now_seconds: u64) -> bool {
+pub(in crate::auto_trader) fn strict_strategy_entry_is_valid(
+    signal: &Signal,
+    now_seconds: u64,
+) -> bool {
     strict_strategy_entry_rejection(signal, now_seconds).is_none()
+}
+
+fn has_accepted_live_worker_entry(signal: &Signal, strategy: Strategy) -> bool {
+    if !strategy.is_live_insight() || signal.strategy.as_deref() != Some(strategy.as_str()) {
+        return false;
+    }
+    let Some(decision) = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    decision
+        .get("autotrader_live_worker_entry_authorization_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+        && decision
+            .get("live_worker_decision")
+            .and_then(serde_json::Value::as_str)
+            == Some("enter")
+        && decision
+            .get("live_worker_strategy")
+            .and_then(serde_json::Value::as_str)
+            == Some(strategy.as_str())
+        && decision
+            .get("live_worker_event_identity_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64)
+        && decision
+            .get("live_worker_event_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|identity| !identity.trim().is_empty())
+        && decision
+            .get("live_worker_profile_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|profile| !profile.trim().is_empty())
+        && decision
+            .get("live_worker_parameter_hash")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|hash| !hash.trim().is_empty())
+        && decision
+            .get("live_worker_profile_version")
+            .and_then(serde_json::Value::as_u64)
+            .is_some()
 }
 
 pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
@@ -149,6 +197,9 @@ pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return Some("walk_forward_strategy_missing".into());
     };
+    if has_accepted_live_worker_entry(signal, strategy) {
+        return None;
+    }
     // Dated carry and bearish portfolio reductions use their own specific
     // execution contract rather than the walk-forward entry certificate.
     if strategy.is_dated_carry()
@@ -328,10 +379,24 @@ fn select_cycle_signal<'a>(
             eligible_candidate_count: strict_candidates.len(),
         });
     }
-    if !input.allow_exploratory {
-        return Err(skipped(
-            "Learning/Scouts are disabled; exploratory fallback is paused",
-        ));
+    if !input.exploratory_execution_authorized {
+        let strict_failure = fresh_directional
+            .iter()
+            .filter(|signal| signal.strategy_candidate || signal.strategy.is_some())
+            .filter_map(|signal| {
+                strict_strategy_entry_rejection(signal, input.now)
+                    .map(|reason| (signal, reason))
+            })
+            .max_by(|(left, _), (right, _)| left.strength.total_cmp(&right.strength));
+        let reason = match strict_failure {
+            Some((signal, reason)) => format!(
+                "strict_entry_rejected: strategy={} symbol={} reason={reason}; exploratory_execution_not_authorized",
+                signal.strategy.as_deref().unwrap_or("unknown"),
+                signal.symbol
+            ),
+            None => "exploratory_execution_not_authorized".to_owned(),
+        };
+        return Err(skipped(&reason));
     }
     let exploration_strength_floor = MIN_EXPLORATION_STRENGTH * risk_floor_scale(risk_appetite);
     let exploratory_candidates = fresh_directional
@@ -452,7 +517,7 @@ mod signal_selection_behavior_tests {
             learning_thresholds: &EMPTY_LEARNING_THRESHOLDS,
             open_positions: &EMPTY_POSITIONS,
             max_entries_per_auto_position: 3,
-            allow_exploratory: true,
+            exploratory_execution_authorized: true,
         }
     }
 
@@ -501,14 +566,89 @@ mod signal_selection_behavior_tests {
     }
 
     #[test]
-    fn exploratory_fallback_is_suppressed_when_learning_is_off() {
+    fn exploratory_fallback_is_suppressed_without_explicit_authorization() {
         let exploratory = signal(0.9, 0.9, None, false);
         let signals = vec![exploratory.clone()];
         let fresh = vec![&exploratory];
         let selection_dashboard = dashboard();
         let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
-        selection_input.allow_exploratory = false;
-        assert!(select_cycle_signal(selection_input).is_err());
+        selection_input.exploratory_execution_authorized = false;
+        let error = match select_cycle_signal(selection_input) {
+            Ok(_) => panic!("exploration was not explicitly authorized"),
+            Err(error) => error,
+        };
+        assert!(error.reason.as_deref().unwrap_or_default().contains(
+            "exploratory_execution_not_authorized"
+        ));
+    }
+
+    #[test]
+    fn explicitly_authorized_exploration_is_independent_of_learning_state() {
+        let exploratory = signal(0.9, 0.9, None, false);
+        let signals = vec![exploratory.clone()];
+        let fresh = vec![&exploratory];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.exploratory_execution_authorized = true;
+        let selected = select_cycle_signal(selection_input)
+            .unwrap_or_else(|_| panic!("explicit exploratory authorization should be honored"));
+        assert!(selected.exploratory);
+    }
+
+    #[test]
+    fn accepted_live_worker_entry_is_strict_without_learning_or_scout_evidence() {
+        let mut approved = signal(0.8, 0.8, Some("live-momentum"), true);
+        approved.strategy_decision = Some(serde_json::json!({
+            "autotrader_live_worker_entry_authorization_version": 1,
+            "live_worker_decision": "enter",
+            "live_worker_strategy": "live-momentum",
+            "live_worker_event_identity_version": strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
+            "live_worker_event_id": "strategy-insight:v1:decision-17",
+            "live_worker_profile_id": "live-momentum:BTC-USDT:profile-v1",
+            "live_worker_parameter_hash": "live-momentum:BTC-USDT:profile-v1",
+            "live_worker_profile_version": 1
+        }));
+        assert_eq!(strict_strategy_entry_rejection(&approved, 100), None);
+        let signals = vec![approved.clone()];
+        let fresh = vec![&approved];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.exploratory_execution_authorized = false;
+        let selected = match select_cycle_signal(selection_input) {
+            Ok(selected) => selected,
+            Err(error) => panic!(
+                "approved worker entry must stay strict: {}",
+                error.reason.as_deref().unwrap_or("unknown selection failure")
+            ),
+        };
+        assert!(!selected.exploratory);
+        assert_eq!(selected.signal.strategy.as_deref(), Some("live-momentum"));
+    }
+
+    #[test]
+    fn missing_strict_entry_evidence_is_reported_before_exploration_authorization() {
+        let mut missing = signal(0.8, 0.8, Some("live-momentum"), true);
+        let parameters = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        missing.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": parameters
+        }));
+        let signals = vec![missing.clone()];
+        let fresh = vec![&missing];
+        let selection_dashboard = dashboard();
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        selection_input.exploratory_execution_authorized = false;
+        let error = match select_cycle_signal(selection_input) {
+            Ok(_) => panic!("missing strict evidence must remain blocked"),
+            Err(error) => error,
+        };
+        let reason = error.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("strict_entry_rejected"), "{reason}");
+        assert!(reason.contains("walk_forward_missing"), "{reason}");
+        assert!(reason.contains("exploratory_execution_not_authorized"), "{reason}");
     }
 
     #[test]
@@ -521,7 +661,7 @@ mod signal_selection_behavior_tests {
         let fresh = vec![&approved];
         let selection_dashboard = dashboard();
         let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
-        selection_input.allow_exploratory = false;
+        selection_input.exploratory_execution_authorized = false;
         let selected = select_cycle_signal(selection_input)
             .unwrap_or_else(|_| panic!("strict approved strategy must remain selectable"));
         assert_eq!(
@@ -555,7 +695,7 @@ mod signal_selection_behavior_tests {
         let fresh = vec![&configured];
         let selection_dashboard = dashboard();
         let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
-        selection_input.allow_exploratory = false;
+        selection_input.exploratory_execution_authorized = false;
         assert!(select_cycle_signal(selection_input).is_err());
 
         let selected = select_cycle_signal(input(&selection_dashboard, &signals, &fresh, 50.0))

@@ -1682,26 +1682,54 @@ async fn receive_strategy_decision(
         }
         return Ok(StatusCode::ACCEPTED);
     }
-    if let Some(decision) = report
+    let Some(decision) = report
         .signal
         .strategy_decision
         .as_mut()
         .and_then(serde_json::Value::as_object_mut)
-    {
-        decision.insert("live_worker_decision".into(), serde_json::json!("enter"));
-        decision.insert(
-            "live_worker_event_id".into(),
-            serde_json::json!(report.event_id),
-        );
-        decision.insert(
-            "live_worker_profile_version".into(),
-            serde_json::json!(report.profile_version),
-        );
-        decision.insert(
-            "strategy_walk_forward".into(),
-            serde_json::to_value(report.walk_forward_evidence).unwrap_or(serde_json::Value::Null),
-        );
-    }
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Live worker entry is missing strategy decision evidence".into(),
+        ));
+    };
+    // This attestation is written only after the exact configured strategy and
+    // active profile above have been validated against AutoTrader settings.
+    // It is the production-entry certificate for an accepted live evaluator
+    // pass; Learning/Scout walk-forward history remains an optional input.
+    decision.insert("live_worker_decision".into(), serde_json::json!("enter"));
+    decision.insert(
+        "live_worker_event_id".into(),
+        serde_json::json!(report.event_id),
+    );
+    decision.insert(
+        "live_worker_event_identity_version".into(),
+        serde_json::json!(report.event_identity_version),
+    );
+    decision.insert(
+        "live_worker_strategy".into(),
+        serde_json::json!(report.strategy.as_str()),
+    );
+    decision.insert(
+        "live_worker_profile_id".into(),
+        serde_json::json!(report.profile_id),
+    );
+    decision.insert(
+        "live_worker_profile_version".into(),
+        serde_json::json!(report.profile_version),
+    );
+    decision.insert(
+        "live_worker_parameter_hash".into(),
+        serde_json::json!(report.parameter_hash),
+    );
+    decision.insert(
+        "autotrader_live_worker_entry_authorization_version".into(),
+        serde_json::json!(1),
+    );
+    decision.insert(
+        "strategy_walk_forward".into(),
+        serde_json::to_value(report.walk_forward_evidence).unwrap_or(serde_json::Value::Null),
+    );
     report.signal.strategy_candidate = true;
     let daily_strategy = is_independent_daily_strategy(report.strategy.as_str());
     let dashboard = Dashboard {

@@ -3370,9 +3370,9 @@ mod signal_ingestion_tests {
             "above-threshold momentum did not pass: {outcomes:?}"
         );
         assert_eq!(outcomes[2].2, "Enter");
-        assert_eq!(outcomes[2].4.as_deref(), Some("exploratory"));
-        assert_eq!(outcomes[2].5, Some(false));
-        assert_eq!(outcomes[2].6, Some(true));
+        assert_eq!(outcomes[2].4.as_deref(), Some("strict"));
+        assert_eq!(outcomes[2].5, Some(true));
+        assert_eq!(outcomes[2].6, Some(false));
 
         let stale_source_at = VIRTUAL_START_MS + 50_000;
         let stale_book_at = VIRTUAL_START_MS + 40_000;

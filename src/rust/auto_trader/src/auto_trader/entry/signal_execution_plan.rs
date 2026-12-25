@@ -1074,6 +1074,18 @@ fn signal_candidate_budget(
     now_ms: u64,
 ) -> f64 {
     let settings = settings.entry_settings();
+    // Strictly eligible production strategies have their own configured
+    // per-strategy budget. Keep that normal budget independent of the
+    // exploration allocator, whose candidate weights intentionally depend on
+    // Learning/Scout evidence and exploratory authorization.
+    if !exploratory_authorized
+        && strategy.is_some_and(|kind| strict_strategy_entry_is_valid(signal, now_ms / 1_000))
+    {
+        let kind = strategy.expect("strict execution budget requires a strategy");
+        return (settings.daily_strategy_notional_limit
+            - allocated_notional_for_candidate(&settings, kind.as_str(), &signal.symbol))
+        .max(0.0);
+    }
     let candidates = shared_candidate_allocations(
         &settings,
         dashboard,
@@ -4304,7 +4316,7 @@ mod signal_execution_budget_tests {
             risk_appetite: 1.0,
             open_positions: &positions,
             max_entries_per_auto_position: 3,
-            allow_exploratory: true,
+            exploratory_execution_authorized: true,
         })
         .unwrap_or_else(|_| panic!("legacy metric precheck considers this signal eligible"));
         assert!(selection.exploratory);
@@ -6040,7 +6052,7 @@ mod signal_execution_budget_tests {
                     risk_appetite: 1.0,
                     open_positions: &positions,
                     max_entries_per_auto_position: 3,
-                    allow_exploratory: true,
+                    exploratory_execution_authorized: true,
                 })
                 .unwrap_or_else(|_| {
                     panic!(

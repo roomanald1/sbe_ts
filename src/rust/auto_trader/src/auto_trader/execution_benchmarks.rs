@@ -358,6 +358,13 @@ impl CorrelatedMarketOrderReadySession {
         let mut settings = Settings::default();
         settings.strategies = vec![strategy];
         settings.signal_strategies_enabled = true;
+        // The cross-service order-ready fixture is intended to exercise the
+        // post-selection execution path, not the production default's tight
+        // per-strategy notional cap.
+        settings.max_order_notional = 100_000.0;
+        settings.daily_notional_limit = 100_000.0;
+        settings.daily_strategy_notional_limit = 100_000.0;
+        settings.intraday_notional_limit = 100_000.0;
         let virtual_now_ms = clock.as_ref().map_or_else(current_time_ms, |clock| clock());
         #[cfg(feature = "benchmark-support")]
         reset_order_timestamp_for_benchmark(virtual_now_ms);
@@ -576,10 +583,15 @@ impl CorrelatedMarketOrderReadySession {
             "AutoTrader live-decision receiver rejected the evaluated report: {accepted:?}"
         );
 
-        self.run_reported_signal(
-            signal,
-            decision,
-            source_event_id,
+        // Drive the test cycle with the exact signal AutoTrader accepted and
+        // attested, matching the production pending-entry path.
+        let report = self
+            .latest_live_worker_report(&signal.symbol, &identity.event_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("accepted live-worker report was not retained"))?;
+
+        self.process_reported_worker_decision(
+            report,
             executable_market,
             raw_ingress_started,
         )
