@@ -205,7 +205,7 @@ pub async fn insights_configured_candidate_candle_series(
         &canonical_to_feed,
         timeframe,
         interval_ms,
-        now_ms,
+        unix_now_ms(),
     )
 }
 
@@ -213,6 +213,13 @@ fn configured_candidate_feed_symbol(symbol: &str) -> anyhow::Result<(String, Str
     let canonical = strategy::canonical_autotrader_symbol(symbol)
         .ok_or_else(|| anyhow::anyhow!("candidate candle symbol is not allowed: {symbol}"))?;
     Ok((symbol.to_owned(), canonical.replace('-', "")))
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn validate_configured_candle_envelope(
