@@ -358,13 +358,6 @@ impl CorrelatedMarketOrderReadySession {
         let mut settings = Settings::default();
         settings.strategies = vec![strategy];
         settings.signal_strategies_enabled = true;
-        // The cross-service order-ready fixture is intended to exercise the
-        // post-selection execution path, not the production default's tight
-        // per-strategy notional cap.
-        settings.max_order_notional = 100_000.0;
-        settings.daily_notional_limit = 100_000.0;
-        settings.daily_strategy_notional_limit = 100_000.0;
-        settings.intraday_notional_limit = 100_000.0;
         let virtual_now_ms = clock.as_ref().map_or_else(current_time_ms, |clock| clock());
         #[cfg(feature = "benchmark-support")]
         reset_order_timestamp_for_benchmark(virtual_now_ms);
@@ -428,6 +421,18 @@ impl CorrelatedMarketOrderReadySession {
         self.socket_api.clone()
     }
 
+    pub async fn provision_live_worker_attestation_key_for_test(
+        &self,
+        strategy: Strategy,
+        key: impl Into<String>,
+    ) {
+        self.state
+            .live_worker_attestation_keys
+            .lock()
+            .await
+            .insert(strategy.as_str().to_owned(), key.into());
+    }
+
     pub fn uses_isolated_fixture_storage(&self) -> bool {
         self.settings_path.starts_with(std::env::temp_dir())
             && self
@@ -472,8 +477,16 @@ impl CorrelatedMarketOrderReadySession {
         let source_event_id = signal
             .strategy_decision
             .as_ref()
-            .and_then(|decision| decision.get("live_worker_event_id"))
+            .and_then(|decision| decision.get("live_worker_source_event_id"))
             .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                signal
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|decision| decision.get("live_worker_event_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|event_id| event_id.strip_prefix("strategy-insight:v1:"))
+            })
             .filter(|event_id| !event_id.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Insights signal has no source event identity"))?
             .to_owned();
@@ -555,11 +568,11 @@ impl CorrelatedMarketOrderReadySession {
                 .map(serde_json::Value::String)
                 .unwrap_or(serde_json::Value::Null),
         );
-        let report = strategy::LiveStrategyDecisionReport {
+        let mut report = strategy::LiveStrategyDecisionReport {
             contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
             event_id: identity.event_id.clone(),
             event_identity_version: identity.schema_version,
-            episode_id: identity.episode_id,
+            episode_id: identity.episode_id.clone(),
             strategy,
             symbol: signal.symbol.clone(),
             profile_id: profile_id.clone(),
@@ -575,6 +588,8 @@ impl CorrelatedMarketOrderReadySession {
             dated_carry_candidate: None,
             dated_carry_settlement: None,
         };
+        strategy::apply_live_worker_identity_to_report(&mut report, &identity);
+        strategy::record_strategy_evaluation_gate(&mut report);
         let accepted = self.socket_api.report_decision(report).await;
         anyhow::ensure!(
             accepted
@@ -4479,6 +4494,8 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
         latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
         seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
+        live_worker_attestation_keys: Arc::new(Mutex::new(BTreeMap::new())),
+        seen_worker_attestation_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         enabled: Arc::new(AtomicBool::new(true)),
         entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
         settings: Arc::new(Mutex::new(settings)),

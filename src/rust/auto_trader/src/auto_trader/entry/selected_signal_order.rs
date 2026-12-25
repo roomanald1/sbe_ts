@@ -2033,7 +2033,14 @@ async fn submit_selected_signal_attempt(
         .ok()
         .flatten()
         .is_some();
-    if !exploratory && !hash_bound_configured_candidate {
+    let attested_live_worker_entry = signal
+        .strategy
+        .as_deref()
+        .and_then(Strategy::from_name)
+        .is_some_and(|kind| {
+            has_accepted_live_worker_entry(signal, kind, request.now_ms / 1_000)
+        });
+    if !exploratory && !hash_bound_configured_candidate && !attested_live_worker_entry {
         if let Some(reason) =
             strict_net_edge_blocker(strategy_edge, contextual_net_edge, reducing_rebalance)
         {

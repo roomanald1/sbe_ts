@@ -109,7 +109,11 @@ pub(in crate::auto_trader) fn strict_strategy_entry_is_valid(
     strict_strategy_entry_rejection(signal, now_seconds).is_none()
 }
 
-fn has_accepted_live_worker_entry(signal: &Signal, strategy: Strategy) -> bool {
+pub(in crate::auto_trader) fn has_accepted_live_worker_entry(
+    signal: &Signal,
+    strategy: Strategy,
+    now_seconds: u64,
+) -> bool {
     if !strategy.is_live_insight() || signal.strategy.as_deref() != Some(strategy.as_str()) {
         return false;
     }
@@ -120,38 +124,48 @@ fn has_accepted_live_worker_entry(signal: &Signal, strategy: Strategy) -> bool {
     else {
         return false;
     };
-    decision
-        .get("autotrader_live_worker_entry_authorization_version")
-        .and_then(serde_json::Value::as_u64)
-        == Some(1)
-        && decision
-            .get("live_worker_decision")
-            .and_then(serde_json::Value::as_str)
-            == Some("enter")
-        && decision
-            .get("live_worker_strategy")
-            .and_then(serde_json::Value::as_str)
-            == Some(strategy.as_str())
-        && decision
-            .get("live_worker_event_identity_version")
-            .and_then(serde_json::Value::as_u64)
-            == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64)
-        && decision
-            .get("live_worker_event_id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|identity| !identity.trim().is_empty())
-        && decision
-            .get("live_worker_profile_id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|profile| !profile.trim().is_empty())
-        && decision
-            .get("live_worker_parameter_hash")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|hash| !hash.trim().is_empty())
-        && decision
-            .get("live_worker_profile_version")
-            .and_then(serde_json::Value::as_u64)
-            .is_some()
+    let Some(source_event_id) = decision
+        .get("live_worker_source_event_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    let Some(parameters) = decision
+        .get("live_worker_attested_parameters")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
+    else {
+        return false;
+    };
+    let profile_id = decision
+        .get("live_worker_profile_id")
+        .and_then(serde_json::Value::as_str);
+    let profile_symbol = decision
+        .get("learning_profile_symbol")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&signal.symbol);
+    let expected_profile_id = strategy::profile_id(profile_symbol, strategy.as_str(), &parameters);
+    let checks = [
+        decision.get("autotrader_live_worker_entry_authorization_version").and_then(serde_json::Value::as_u64) == Some(1),
+        decision.get("live_worker_decision").and_then(serde_json::Value::as_str) == Some("enter"),
+        decision.get("live_worker_strategy").and_then(serde_json::Value::as_str) == Some(strategy.as_str()),
+        decision.get("live_worker_event_identity_version").and_then(serde_json::Value::as_u64) == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64),
+        decision.get("live_worker_event_id").and_then(serde_json::Value::as_str).is_some_and(|identity| !identity.trim().is_empty()),
+        decision.get("live_worker_profile_id").and_then(serde_json::Value::as_str).is_some_and(|profile| !profile.trim().is_empty()),
+        decision.get("live_worker_parameter_hash").and_then(serde_json::Value::as_str) == Some(expected_profile_id.as_str()),
+        profile_id == Some(expected_profile_id.as_str()),
+        decision.get("live_worker_profile_version").and_then(serde_json::Value::as_u64).is_some_and(|version| decision.get("learning_profile_version").and_then(serde_json::Value::as_u64) == Some(version)),
+        decision.get("learning_profile_id").and_then(serde_json::Value::as_str).is_some_and(|profile| !profile.trim().is_empty()),
+        profile_symbol == signal.symbol,
+        decision.get("live_worker_symbol").and_then(serde_json::Value::as_str) == Some(signal.symbol.as_str()),
+        decision.get("live_worker_direction").and_then(serde_json::Value::as_str) == Some(signal.direction.as_str()),
+        decision.get("live_worker_event_time_ms").and_then(serde_json::Value::as_u64) == Some(signal.timestamp),
+        decision.get("live_worker_episode_id").and_then(serde_json::Value::as_str).is_some_and(|episode| !episode.trim().is_empty()),
+        strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id).event_id == decision.get("live_worker_event_id").and_then(serde_json::Value::as_str).unwrap_or_default(),
+        source_event_id.strip_prefix("insights-event:v1:sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())),
+        decision.get("live_worker_attestation_expires_at_ms").and_then(serde_json::Value::as_u64).is_some_and(|expires_at| now_seconds.saturating_mul(1_000) < expires_at),
+    ];
+    checks.into_iter().all(|valid| valid)
 }
 
 pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
@@ -197,7 +211,7 @@ pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return Some("walk_forward_strategy_missing".into());
     };
-    if has_accepted_live_worker_entry(signal, strategy) {
+    if has_accepted_live_worker_entry(signal, strategy, now_seconds) {
         return None;
     }
     // Dated carry and bearish portfolio reductions use their own specific
@@ -235,6 +249,7 @@ fn select_cycle_signal<'a>(
         fresh_directional,
         learning_thresholds,
         risk_appetite,
+        now,
         ..
     } = input;
     let eligible_candidates = fresh_directional
@@ -249,7 +264,9 @@ fn select_cycle_signal<'a>(
                     .as_deref()
                     .and_then(Strategy::from_name)
                     .is_none_or(|strategy| {
-                        !strategy.is_live_insight() || validated_strategy_evidence(signal)
+                        !strategy.is_live_insight()
+                            || has_accepted_live_worker_entry(signal, strategy, now)
+                            || validated_strategy_evidence(signal)
                     })
                 && signal
                     .strategy_decision
@@ -598,21 +615,51 @@ mod signal_selection_behavior_tests {
     #[test]
     fn accepted_live_worker_entry_is_strict_without_learning_or_scout_evidence() {
         let mut approved = signal(0.8, 0.8, Some("live-momentum"), true);
+        let parameters = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let profile_id = strategy::profile_id("BTC-USDT", "live-momentum", &parameters);
+        let source_event_id = format!("insights-event:v1:sha256:{}", "a".repeat(64));
+        let identity = strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
         approved.strategy_decision = Some(serde_json::json!({
             "autotrader_live_worker_entry_authorization_version": 1,
             "live_worker_decision": "enter",
             "live_worker_strategy": "live-momentum",
-            "live_worker_event_identity_version": strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
-            "live_worker_event_id": "strategy-insight:v1:decision-17",
-            "live_worker_profile_id": "live-momentum:BTC-USDT:profile-v1",
-            "live_worker_parameter_hash": "live-momentum:BTC-USDT:profile-v1",
-            "live_worker_profile_version": 1
+            "live_worker_event_identity_version": identity.schema_version,
+            "live_worker_event_id": identity.event_id,
+            "live_worker_episode_id": identity.episode_id,
+            "live_worker_source_event_id": source_event_id,
+            "live_worker_profile_id": profile_id,
+            "live_worker_parameter_hash": profile_id,
+            "live_worker_profile_version": 1,
+            "live_worker_symbol": "BTC-USDT",
+            "live_worker_direction": approved.direction,
+            "live_worker_event_time_ms": approved.timestamp,
+            "live_worker_attestation_expires_at_ms": (approved.timestamp / 1_000 + 10) * 1_000,
+            "learning_profile_id": profile_id,
+            "learning_profile_symbol": "BTC-USDT",
+            "learning_profile_version": 1,
+            "live_worker_attested_parameters": parameters.clone(),
+            "strategy_parameters": parameters
         }));
-        assert_eq!(strict_strategy_entry_rejection(&approved, 100), None);
+        assert!(has_accepted_live_worker_entry(
+            &approved,
+            Strategy::LiveMomentum,
+            approved.timestamp / 1_000
+        ), "constructed accepted metadata should validate: {:?}", approved.strategy_decision);
+        assert_eq!(strict_strategy_entry_rejection(&approved, approved.timestamp / 1_000), None);
         let signals = vec![approved.clone()];
         let fresh = vec![&approved];
         let selection_dashboard = dashboard();
-        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
+        let mut selection_input = input(
+            &selection_dashboard,
+            &signals,
+            &fresh,
+            50.0,
+        );
+        selection_input.now = approved.timestamp / 1_000;
         selection_input.exploratory_execution_authorized = false;
         let selected = match select_cycle_signal(selection_input) {
             Ok(selected) => selected,
@@ -623,6 +670,118 @@ mod signal_selection_behavior_tests {
         };
         assert!(!selected.exploratory);
         assert_eq!(selected.signal.strategy.as_deref(), Some("live-momentum"));
+    }
+
+    #[test]
+    fn live_worker_entry_attestation_rejects_identity_profile_binding_and_expiry_mismatches() {
+        let mut approved = signal(0.8, 0.8, Some("live-momentum"), true);
+        let parameters = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let profile_id = strategy::profile_id("BTC-USDT", "live-momentum", &parameters);
+        let source_event_id = format!("insights-event:v1:sha256:{}", "b".repeat(64));
+        let identity = strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
+        approved.strategy_decision = Some(serde_json::json!({
+            "autotrader_live_worker_entry_authorization_version": 1,
+            "live_worker_decision": "enter",
+            "live_worker_strategy": "live-momentum",
+            "live_worker_event_identity_version": identity.schema_version,
+            "live_worker_event_id": identity.event_id,
+            "live_worker_episode_id": identity.episode_id,
+            "live_worker_source_event_id": source_event_id,
+            "live_worker_profile_id": profile_id,
+            "live_worker_parameter_hash": profile_id,
+            "live_worker_profile_version": 1,
+            "live_worker_symbol": "BTC-USDT",
+            "live_worker_direction": approved.direction,
+            "live_worker_event_time_ms": approved.timestamp,
+            "live_worker_attestation_expires_at_ms": approved.timestamp + 10_000,
+            "learning_profile_id": profile_id,
+            "learning_profile_symbol": "BTC-USDT",
+            "learning_profile_version": 1,
+            "live_worker_attested_parameters": parameters.clone(),
+            "strategy_parameters": parameters
+        }));
+        let now = approved.timestamp / 1_000;
+        assert!(has_accepted_live_worker_entry(&approved, Strategy::LiveMomentum, now));
+
+        let mut mismatched_symbol = approved.clone();
+        mismatched_symbol.symbol = "ETH-USDT".into();
+        assert!(!has_accepted_live_worker_entry(
+            &mismatched_symbol,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        let mut mismatched_direction = approved.clone();
+        mismatched_direction.direction = if approved.direction == "bullish" {
+            "bearish".into()
+        } else {
+            "bullish".into()
+        };
+        assert!(!has_accepted_live_worker_entry(
+            &mismatched_direction,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        let mut mismatched_profile = approved.clone();
+        mismatched_profile.strategy_decision.as_mut().unwrap()["live_worker_profile_id"] =
+            serde_json::json!("other-profile");
+        assert!(!has_accepted_live_worker_entry(
+            &mismatched_profile,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        let mut stale = approved.clone();
+        stale.strategy_decision.as_mut().unwrap()["live_worker_attestation_expires_at_ms"] =
+            serde_json::json!(now * 1_000);
+        assert!(!has_accepted_live_worker_entry(
+            &stale,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        let mut wrong_identity = approved.clone();
+        wrong_identity.strategy_decision.as_mut().unwrap()["live_worker_event_id"] =
+            serde_json::json!("strategy-insight:v1:another-event");
+        assert!(!has_accepted_live_worker_entry(
+            &wrong_identity,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        let mut missing_source = approved.clone();
+        missing_source
+            .strategy_decision
+            .as_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("live_worker_source_event_id");
+        assert!(!has_accepted_live_worker_entry(
+            &missing_source,
+            Strategy::LiveMomentum,
+            now
+        ));
+
+        assert!(!has_accepted_live_worker_entry(
+            &approved,
+            Strategy::LiveVwapDislocation,
+            now
+        ));
+        let mut observation_only = approved.clone();
+        observation_only.strategy = Some("qepr_candidate".into());
+        assert!(!has_accepted_live_worker_entry(
+            &observation_only,
+            Strategy::LiveMomentum,
+            now
+        ));
+        approved.strategy_candidate = false;
+        assert!(has_accepted_live_worker_entry(&approved, Strategy::LiveMomentum, now));
     }
 
     #[test]

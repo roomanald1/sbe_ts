@@ -1443,6 +1443,191 @@ async fn resolve_execution_outcome_horizon(
     }
 }
 
+fn live_worker_entry_evidence_is_valid(
+    report: &strategy::LiveStrategyDecisionReport,
+) -> bool {
+    if !report.strategy.is_live_insight()
+        || report.signal.symbol != report.symbol
+        || report.signal.strategy.as_deref() != Some(report.strategy.as_str())
+        || report.event_identity_version != strategy::LIVE_STRATEGY_EVENT_ID_VERSION
+        || report.episode_id.trim().is_empty()
+    {
+        return false;
+    }
+    let Some(metadata) = report
+        .signal
+        .strategy_decision
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
+    let Some(parameters) = metadata
+        .get("strategy_parameters")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
+    else {
+        return false;
+    };
+    let profile_symbol = text("learning_profile_symbol").unwrap_or(&report.symbol);
+    let configured_profile_id = strategy::profile_id(
+        profile_symbol,
+        report.strategy.as_str(),
+        &parameters,
+    );
+    if text("live_worker_event_id") != Some(report.event_id.as_str())
+        || text("live_worker_strategy") != Some(report.strategy.as_str())
+        || text("live_worker_symbol") != Some(report.symbol.as_str())
+        || text("live_worker_direction") != Some(report.signal.direction.as_str())
+        || text("live_worker_episode_id") != Some(report.episode_id.as_str())
+        || metadata
+            .get("live_worker_event_identity_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(report.event_identity_version as u64)
+        || metadata
+            .get("live_worker_event_time_ms")
+            .and_then(serde_json::Value::as_u64)
+            != Some(report.event_time_ms)
+        || metadata
+            .get("learning_profile_version")
+            .and_then(serde_json::Value::as_u64)
+            != Some(report.profile_version)
+        || text("learning_profile_id") != Some(report.profile_id.as_str())
+        || profile_symbol != report.symbol
+        || configured_profile_id != report.profile_id
+        || report.parameter_hash != configured_profile_id
+        || strategy::LiveStrategyEventIdentity::from_source_event_id(
+            text("live_worker_source_event_id").unwrap_or_default(),
+        )
+        .event_id
+            != report.event_id
+    {
+        return false;
+    }
+    let Some(source_event_id) = text("live_worker_source_event_id") else {
+        return false;
+    };
+    let Some(digest) = source_event_id.strip_prefix("insights-event:v1:sha256:") else {
+        return false;
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id).event_id
+            != report.event_id
+    {
+        return false;
+    }
+
+    let input = strategy::StrategySignal::entry(&report.signal, &parameters);
+    if !matches!(
+        strategy::evaluate(report.strategy, &input),
+        Ok(strategy::StrategyDecision::Enter)
+    ) {
+        return false;
+    }
+    let measurements = report.strategy.entry_rejection_gate_measurements(&input);
+    if measurements.is_empty() || measurements.iter().any(|measurement| measurement.status != "passed") {
+        return false;
+    }
+    let Some(gates) = metadata
+        .get("canonical_gate_evaluations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let gate_matches = |gate: &serde_json::Value| {
+        gate.get("decisionId").and_then(serde_json::Value::as_str)
+            == Some(report.event_id.as_str())
+            && gate.get("attemptId").and_then(serde_json::Value::as_str)
+                == Some(report.event_id.as_str())
+            && gate.get("strategyId").and_then(serde_json::Value::as_str)
+                == Some(report.strategy.as_str())
+            && gate.get("configurationVersion").and_then(serde_json::Value::as_u64)
+                == Some(report.profile_version)
+            && gate.get("configurationHash").and_then(serde_json::Value::as_str)
+                == Some(report.parameter_hash.as_str())
+            && gate.get("eventTimestampMs").and_then(serde_json::Value::as_u64)
+                == Some(report.event_time_ms)
+    };
+    let evaluator_gate_id = format!("strategy_evaluator:{}", report.strategy.as_str());
+    let evaluator_passed = gates.iter().any(|gate| {
+        gate_matches(gate)
+            && gate.get("gateId").and_then(serde_json::Value::as_str)
+                == Some(evaluator_gate_id.as_str())
+            && gate.get("outcome").and_then(serde_json::Value::as_str) == Some("passed")
+            && gate.get("observedValue").and_then(serde_json::Value::as_str) == Some("enter")
+    });
+    evaluator_passed
+        && measurements.iter().all(|measurement| {
+            let gate_id = format!(
+                "strategy_predicate:{}:{}",
+                report.strategy.as_str(),
+                measurement.gate_id
+            );
+            gates.iter().any(|gate| {
+                gate_matches(gate)
+                    && gate.get("gateId").and_then(serde_json::Value::as_str)
+                        == Some(gate_id.as_str())
+                    && gate.get("outcome").and_then(serde_json::Value::as_str) == Some("passed")
+                    && gate.get("observedValue").and_then(serde_json::Value::as_f64)
+                        == measurement.observed
+                    && gate.get("threshold").and_then(|value| value.get("operator"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(measurement.operator.as_str())
+                    && gate.get("threshold").and_then(|value| value.get("value"))
+                        .and_then(serde_json::Value::as_f64)
+                        == Some(measurement.required)
+            })
+        })
+}
+
+async fn receive_authenticated_strategy_decision(
+    State(state): State<AutoTraderState>,
+    Json(authenticated): Json<strategy::AuthenticatedLiveStrategyDecision>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let now_ms = state.now_ms();
+    let Some(key) = state
+        .live_worker_attestation_keys
+        .lock()
+        .await
+        .get(&authenticated.worker_id)
+        .cloned()
+    else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Live-worker identity is not provisioned for attestation".into(),
+        ));
+    };
+    if !authenticated.verify(key.as_bytes(), now_ms) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Live-worker authentication, signature, or freshness check failed".into(),
+        ));
+    }
+    {
+        let mut seen = state.seen_worker_attestation_nonces.lock().await;
+        seen.retain(|_, issued_at_ms| now_ms.saturating_sub(*issued_at_ms) <= 10_000);
+        let nonce_key = (authenticated.worker_id.clone(), authenticated.nonce.clone());
+        if seen.contains_key(&nonce_key) {
+            return Err((StatusCode::CONFLICT, "Live-worker request replayed".into()));
+        }
+        if seen.len() >= 16_384 {
+            if let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, issued_at_ms)| **issued_at_ms)
+                .map(|(key, _)| key.clone())
+            {
+                seen.remove(&oldest);
+            }
+        }
+        seen.insert(nonce_key, authenticated.issued_at_ms);
+    }
+    receive_strategy_decision(State(state), Json(authenticated.report)).await
+}
+
 async fn receive_strategy_decision(
     State(state): State<AutoTraderState>,
     Json(mut report): Json<strategy::LiveStrategyDecisionReport>,
@@ -1542,6 +1727,24 @@ async fn receive_strategy_decision(
         return Err((
             StatusCode::CONFLICT,
             "Strategy or profile is no longer enabled".into(),
+        ));
+    }
+    if report.decision == strategy::LiveStrategyDecision::Enter
+        && report.strategy.is_live_insight()
+        && candidate_identity.is_some()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Candidate-identified decisions cannot receive live-worker strict-entry attestation".into(),
+        ));
+    }
+    if report.decision == strategy::LiveStrategyDecision::Enter
+        && report.strategy.is_live_insight()
+        && !live_worker_entry_evidence_is_valid(&report)
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Live worker entry identity or predicate evidence is invalid".into(),
         ));
     }
     let event_key = (
@@ -1697,6 +1900,16 @@ async fn receive_strategy_decision(
     // active profile above have been validated against AutoTrader settings.
     // It is the production-entry certificate for an accepted live evaluator
     // pass; Learning/Scout walk-forward history remains an optional input.
+    let Some(attested_parameters) = decision.get("strategy_parameters").cloned() else {
+        return Err((
+            StatusCode::CONFLICT,
+            "Live worker entry is missing its validated parameter set".into(),
+        ));
+    };
+    decision.insert(
+        "live_worker_attested_parameters".into(),
+        attested_parameters,
+    );
     decision.insert("live_worker_decision".into(), serde_json::json!("enter"));
     decision.insert(
         "live_worker_event_id".into(),
@@ -1721,6 +1934,19 @@ async fn receive_strategy_decision(
     decision.insert(
         "live_worker_parameter_hash".into(),
         serde_json::json!(report.parameter_hash),
+    );
+    decision.insert("live_worker_symbol".into(), serde_json::json!(report.symbol));
+    decision.insert(
+        "live_worker_direction".into(),
+        serde_json::json!(report.signal.direction),
+    );
+    decision.insert(
+        "live_worker_event_time_ms".into(),
+        serde_json::json!(report.event_time_ms),
+    );
+    decision.insert(
+        "live_worker_attestation_expires_at_ms".into(),
+        serde_json::json!(report.event_time_ms.saturating_add(10_000)),
     );
     decision.insert(
         "autotrader_live_worker_entry_authorization_version".into(),
@@ -2994,6 +3220,12 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
         latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
         seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
+        live_worker_attestation_keys: Arc::new(Mutex::new(
+            live_worker_attestation_keys_from_env().unwrap_or_else(|error| {
+                panic!("Could not load live-worker attestation keys: {error}")
+            }),
+        )),
+        seen_worker_attestation_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         enabled: Arc::new(AtomicBool::new(enabled)),
         entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
         settings: Arc::new(Mutex::new(settings)),

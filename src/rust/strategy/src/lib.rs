@@ -88,6 +88,7 @@ pub use input::{
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, GateEvaluationOutcome, GateEvaluationRecord,
+    AuthenticatedLiveStrategyDecision,
     LIVE_EVALUATION_CONTRACT_VERSION, LIVE_STRATEGY_EVENT_ID_VERSION, LearningProfileUpdated,
     LearningProfileVersion, LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput,
     LiveEvaluationRequest, LiveEvaluationResponse, LivePositionContext, LiveStrategyDecision,
@@ -100,7 +101,10 @@ pub use live_evaluation::{
 #[cfg(feature = "test-support")]
 pub use live_worker::serve_live_worker_with_clock_for_test;
 #[cfg(feature = "service")]
-pub use live_worker::{LiveWorkerConfig, serve_live_worker};
+pub use live_worker::{
+    LiveWorkerConfig, apply_live_worker_identity_to_report, record_strategy_evaluation_gate,
+    serve_live_worker,
+};
 pub use parameter_profiles::{
     confident_win_rate_edge, effective_parameter_values, legacy_strategy_parameter_name,
     scout_parameter_specs, signal_strategy_parameters, strategy_parameter_key,

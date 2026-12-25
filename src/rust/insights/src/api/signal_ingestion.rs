@@ -2499,8 +2499,8 @@ mod signal_ingestion_tests {
             let request: strategy::LiveStrategySocketRequest =
                 serde_json::from_slice(data.as_ref())?;
             let response = match request {
-                strategy::LiveStrategySocketRequest::ReportDecision(report) => {
-                    match self.0.report_decision(report).await {
+                strategy::LiveStrategySocketRequest::AuthenticatedReportDecision(report) => {
+                    match self.0.report_authenticated_decision(report).await {
                         Ok(status) if (200..300).contains(&status) => {
                             strategy::LiveStrategySocketResponse::DecisionAccepted {
                                 status,
@@ -3112,6 +3112,12 @@ mod signal_ingestion_tests {
                 Some(autotrader_clock),
             )
             .await?;
+        session
+            .provision_live_worker_attestation_key_for_test(
+                strategy::Strategy::LiveMomentum,
+                "test-live-worker-secret-key-32-bytes!",
+            )
+            .await;
         assert!(session.uses_isolated_fixture_storage());
         for symbol in SYMBOLS {
             session
@@ -3178,6 +3184,7 @@ mod signal_ingestion_tests {
                     metrics_listen_addr: metrics_address.to_string(),
                     insights_stream_url: format!("ws://{insights_address}"),
                     auto_trader_rsocket_url: format!("ws://{autotrader_address}"),
+                    attestation_key: "test-live-worker-secret-key-32-bytes!".into(),
                 },
                 worker_clock,
             )

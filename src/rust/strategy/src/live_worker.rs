@@ -93,6 +93,33 @@ fn apply_identity_to_signal(
         "live_worker_event_id".into(),
         serde_json::Value::String(identity.event_id.clone()),
     );
+    if let Some(strategy) = signal.strategy.as_ref() {
+        metadata.insert(
+            "live_worker_strategy".into(),
+            serde_json::Value::String(strategy.clone()),
+        );
+    }
+    if let Some(source_event_id) = identity
+        .event_id
+        .strip_prefix(&format!("strategy-insight:v{}:", identity.schema_version))
+    {
+        metadata.insert(
+            "live_worker_source_event_id".into(),
+            serde_json::Value::String(source_event_id.to_owned()),
+        );
+    }
+    metadata.insert(
+        "live_worker_symbol".into(),
+        serde_json::Value::String(signal.symbol.clone()),
+    );
+    metadata.insert(
+        "live_worker_direction".into(),
+        serde_json::Value::String(signal.direction.clone()),
+    );
+    metadata.insert(
+        "live_worker_event_time_ms".into(),
+        serde_json::Value::from(signal.timestamp),
+    );
     metadata.insert(
         "live_worker_event_identity_version".into(),
         serde_json::Value::from(identity.schema_version),
@@ -108,7 +135,7 @@ fn apply_identity_to_signal(
     signal.strategy_decision = Some(serde_json::Value::Object(metadata));
 }
 
-fn apply_identity_to_report(
+pub fn apply_live_worker_identity_to_report(
     report: &mut crate::LiveStrategyDecisionReport,
     identity: &crate::LiveStrategyEventIdentity,
 ) {
@@ -387,6 +414,8 @@ pub struct LiveWorkerConfig {
     pub metrics_listen_addr: String,
     pub insights_stream_url: String,
     pub auto_trader_rsocket_url: String,
+    /// Per-strategy secret shared with AutoTrader through deployment secrets.
+    pub attestation_key: String,
 }
 
 impl LiveWorkerConfig {
@@ -403,9 +432,14 @@ impl LiveWorkerConfig {
                 .unwrap_or_else(|_| "ws://insights:10004".into()),
             auto_trader_rsocket_url: std::env::var("AUTO_TRADER_RSOCKET_URL")
                 .unwrap_or_else(|_| "ws://auto-trader:10006".into()),
+            attestation_key: std::env::var("LIVE_WORKER_ATTESTATION_KEY")
+                .map_err(|_| anyhow::anyhow!("LIVE_WORKER_ATTESTATION_KEY is required"))?,
         };
         if config.max_in_flight == 0 || config.max_payload_bytes == 0 {
             bail!("Live worker limits must be positive");
+        }
+        if config.attestation_key.as_bytes().len() < 32 {
+            bail!("LIVE_WORKER_ATTESTATION_KEY must contain at least 32 bytes");
         }
         Ok(config)
     }
@@ -536,9 +570,25 @@ impl LiveWorker {
         &self,
         report: crate::LiveStrategyDecisionReport,
     ) -> anyhow::Result<()> {
+        static NONCE_COUNTER: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let issued_at_ms = (self.now_ms)();
+        let nonce = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            issued_at_ms,
+            NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let authenticated = crate::AuthenticatedLiveStrategyDecision::sign(
+            self.config.strategy,
+            self.config.attestation_key.as_bytes(),
+            issued_at_ms,
+            nonce,
+            report,
+        )?;
         match crate::request_live_strategy_socket(
             &self.config.auto_trader_rsocket_url,
-            &crate::LiveStrategySocketRequest::ReportDecision(report),
+            &crate::LiveStrategySocketRequest::AuthenticatedReportDecision(authenticated),
         )
         .await?
         {
@@ -1067,7 +1117,7 @@ impl LiveWorker {
                         .map(|(reference, opportunity, _)| (reference, opportunity))
                 },
             );
-            apply_identity_to_report(&mut report, &identity);
+            apply_live_worker_identity_to_report(&mut report, &identity);
             record_strategy_evaluation_gate(&mut report);
             let callback_stage = if priority_callback {
                 "AutoTrader entry/position callback"
@@ -1161,7 +1211,7 @@ impl LiveWorker {
                 dated_carry_candidate: None,
                 dated_carry_settlement: None,
             };
-            apply_identity_to_report(&mut report, &source_identity);
+            apply_live_worker_identity_to_report(&mut report, &source_identity);
             return self.report_dated_carry_decision(report).await;
         }
         if let Some(candidate) = update.dated_carry_candidate {
@@ -1236,7 +1286,7 @@ impl LiveWorker {
                 dated_carry_candidate: Some(candidate),
                 dated_carry_settlement: None,
             };
-            apply_identity_to_report(&mut report, &identity);
+            apply_live_worker_identity_to_report(&mut report, &identity);
             return self.report_dated_carry_decision(report).await;
         }
         if let Some(settlement) = update.dated_carry_settlement {
@@ -1319,7 +1369,7 @@ impl LiveWorker {
                 dated_carry_candidate: None,
                 dated_carry_settlement: Some(settlement),
             };
-            apply_identity_to_report(&mut report, &identity);
+            apply_live_worker_identity_to_report(&mut report, &identity);
             return self.report_dated_carry_decision(report).await;
         }
         Ok(())
@@ -1594,7 +1644,7 @@ impl LiveWorker {
                         binding,
                     );
                 }
-                apply_identity_to_report(&mut report, &identity);
+                apply_live_worker_identity_to_report(&mut report, &identity);
                 let report_time_ms = report.event_time_ms;
                 match self.report_decision(report).await {
                     Ok(()) => self.metrics.record_decision_report(report_time_ms, true),
@@ -1748,7 +1798,7 @@ impl LiveWorker {
     }
 }
 
-fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionReport) {
+pub fn record_strategy_evaluation_gate(report: &mut crate::LiveStrategyDecisionReport) {
     use crate::{GateEvaluationOutcome as Outcome, GateEvaluationRecord};
 
     let (outcome, terminal, reason_code) = match report.decision {
@@ -2428,6 +2478,12 @@ impl RSocket for Responder {
                 }
                 crate::LiveStrategySocketRequest::ReportDecision(_) => {
                     crate::LiveStrategySocketResponse::Rejected {
+                        status: 401,
+                        detail: "unauthenticated decision reports are rejected".into(),
+                    }
+                }
+                crate::LiveStrategySocketRequest::AuthenticatedReportDecision(_) => {
+                    crate::LiveStrategySocketResponse::Rejected {
                         status: 400,
                         detail: "live workers accept profile updates, not decision reports".into(),
                     }
@@ -2868,6 +2924,7 @@ mod tests {
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
             auto_trader_rsocket_url: "ws://127.0.0.1:1".into(),
+            attestation_key: "test-live-worker-secret-key-32-bytes!".into(),
         })
     }
 
@@ -3067,7 +3124,7 @@ mod tests {
                 dated_carry_candidate: None,
                 dated_carry_settlement: None,
             };
-            apply_identity_to_report(&mut report, identity);
+            apply_live_worker_identity_to_report(&mut report, identity);
             report
         };
         let first_report = report_for(&first, signal(1_000));
@@ -3155,11 +3212,28 @@ mod tests {
             let request: crate::LiveStrategySocketRequest =
                 serde_json::from_slice(request.data().context("empty test request")?)?;
             let response = match request {
-                crate::LiveStrategySocketRequest::ReportDecision(report) => {
-                    self.0.lock().await.push(report);
+                crate::LiveStrategySocketRequest::AuthenticatedReportDecision(authenticated)
+                    if authenticated.verify(
+                        b"test-live-worker-secret-key-32-bytes!",
+                        authenticated.issued_at_ms,
+                    ) =>
+                {
+                    self.0.lock().await.push(authenticated.report);
                     crate::LiveStrategySocketResponse::DecisionAccepted {
                         status: 204,
                         detail: None,
+                    }
+                }
+                crate::LiveStrategySocketRequest::AuthenticatedReportDecision(_) => {
+                    crate::LiveStrategySocketResponse::Rejected {
+                        status: 401,
+                        detail: "invalid test signature".into(),
+                    }
+                }
+                crate::LiveStrategySocketRequest::ReportDecision(_) => {
+                    crate::LiveStrategySocketResponse::Rejected {
+                        status: 401,
+                        detail: "unauthenticated test decision".into(),
                     }
                 }
                 crate::LiveStrategySocketRequest::ReportDiagnostic(_) => {
@@ -3216,6 +3290,7 @@ mod tests {
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
             auto_trader_rsocket_url: format!("ws://{address}"),
+            attestation_key: "test-live-worker-secret-key-32-bytes!".into(),
         };
         let worker = LiveWorker::new(worker_config.clone());
 
@@ -4154,6 +4229,7 @@ mod tests {
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
             auto_trader_rsocket_url: "ws://127.0.0.1:1".into(),
+            attestation_key: "test-live-worker-secret-key-32-bytes!".into(),
         };
         let server = tokio::spawn(async move { serve_live_worker(config).await });
         let url = format!("ws://{address}");

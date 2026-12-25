@@ -250,8 +250,12 @@ async fn dispatch_live_strategy_request(
     use strategy::{LiveStrategySocketRequest as Request, LiveStrategySocketResponse as Response};
 
     match socket_request {
-        Request::ReportDecision(report) => match socket_api {
-            Some(socket_api) => match socket_api.report_decision(report).await {
+        Request::ReportDecision(_) => Response::Rejected {
+            status: StatusCode::UNAUTHORIZED.as_u16(),
+            detail: "Live-worker decision report requires an authenticated worker envelope".into(),
+        },
+        Request::AuthenticatedReportDecision(report) => match socket_api {
+            Some(socket_api) => match socket_api.report_authenticated_decision(report).await {
                 Ok(status) if (200..300).contains(&status) => Response::DecisionAccepted {
                     status,
                     detail: None,
@@ -408,6 +412,39 @@ mod tests {
 
     async fn status() -> Json<Value> {
         Json(serde_json::json!({ "enabled": true }))
+    }
+
+    #[tokio::test]
+    async fn unsigned_internal_live_decision_is_rejected_before_handler_dispatch() {
+        let report = strategy::LiveStrategyDecisionReport {
+            contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "forged-event".into(),
+            event_identity_version: strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
+            episode_id: "forged-episode".into(),
+            strategy: strategy::Strategy::LiveMomentum,
+            symbol: "BTC-USDT".into(),
+            profile_id: "forged-profile".into(),
+            profile_version: 1,
+            parameter_hash: "forged-profile".into(),
+            event_time_ms: 1_800_000_000_000,
+            decision: strategy::LiveStrategyDecision::Enter,
+            reason: None,
+            walk_forward_evidence: None,
+            signal: strategy::StrategyMarketSignal::default(),
+            structure_evidence: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let response = dispatch_live_strategy_request(
+            &None,
+            strategy::LiveStrategySocketRequest::ReportDecision(report),
+        )
+        .await;
+        assert!(matches!(
+            response,
+            strategy::LiveStrategySocketResponse::Rejected { status: 401, .. }
+        ));
     }
 
     async fn echo_payload(Json(payload): Json<Value>) -> Json<Value> {

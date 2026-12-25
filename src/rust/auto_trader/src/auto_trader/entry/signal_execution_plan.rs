@@ -901,6 +901,11 @@ fn strategy_entry_walk_forward_gate(
     now_ms: u64,
 ) -> Result<(), String> {
     let settings = settings.entry_settings();
+    if strategy.is_some_and(|kind| {
+        has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)
+    }) {
+        return Ok(());
+    }
     if !exploratory {
         if let Some(reason) = learned_pause_block_reason(
             &settings,
@@ -1073,30 +1078,18 @@ fn signal_candidate_budget(
     exploratory_authorized: bool,
     now_ms: u64,
 ) -> f64 {
-    let settings = settings.entry_settings();
-    // Strictly eligible production strategies have their own configured
-    // per-strategy budget. Keep that normal budget independent of the
-    // exploration allocator, whose candidate weights intentionally depend on
-    // Learning/Scout evidence and exploratory authorization.
-    if !exploratory_authorized
-        && strategy.is_some_and(|kind| strict_strategy_entry_is_valid(signal, now_ms / 1_000))
-    {
-        let kind = strategy.expect("strict execution budget requires a strategy");
-        return (settings.daily_strategy_notional_limit
-            - allocated_notional_for_candidate(&settings, kind.as_str(), &signal.symbol))
-        .max(0.0);
-    }
     let candidates = shared_candidate_allocations(
-        &settings,
+        settings,
         dashboard,
         now_ms,
         Some((signal, exploratory_authorized)),
     );
     if let Ok(mut snapshot) = state.capital_allocation_snapshot.try_lock() {
         snapshot.as_of_ms = now_ms;
-        snapshot.pool_limit = settings.daily_notional_limit;
+        snapshot.pool_limit = settings.entry_settings().daily_notional_limit;
         snapshot.candidates = candidates.clone();
     }
+    let settings = settings.entry_settings();
     let key = configured_candidate_allocation_key(signal).or_else(|| {
         strategy.map(|strategy| {
             (
@@ -1106,9 +1099,18 @@ fn signal_candidate_budget(
             )
         })
     });
+    let allocated = strategy
+        .map(|strategy| {
+            allocated_notional_for_candidate(&settings, strategy.as_str(), &signal.symbol)
+        })
+        .unwrap_or(0.0);
+    let configured_strategy_remaining = strategy
+        .map(|_| (settings.daily_strategy_notional_limit - allocated).max(0.0))
+        .unwrap_or(f64::INFINITY);
     key.and_then(|key| candidates.get(&key))
         .map(|snapshot| snapshot.effective_allocation)
         .unwrap_or(0.0)
+        .min(configured_strategy_remaining)
 }
 
 /// QEPR candidates reuse the existing shared allocator only when AutoTrader's
@@ -1307,7 +1309,13 @@ fn shared_candidate_allocations(
             )
         });
         let edge = kind
-            .and_then(|kind| validated_strategy_entry_edge_at(signal, kind, now_ms).ok())
+            .and_then(|kind| {
+                if has_accepted_live_worker_entry(signal, kind, now_ms / 1_000) {
+                    Some(directional_budget_confidence(signal))
+                } else {
+                    validated_strategy_entry_edge_at(signal, kind, now_ms).ok()
+                }
+            })
             .filter(|edge| edge.is_finite() && *edge > 0.0);
         let selected_exploratory = selected_candidate.is_some_and(|(selected, allowed)| {
             allowed
@@ -1337,7 +1345,11 @@ fn shared_candidate_allocations(
         let weight = if strict_eligible {
             let kind = kind.expect("strict candidate requires a registered Strategy");
             let learning = if kind.is_live_insight() {
-                intraday_strategy_size_multiplier(&settings, kind, now_ms)
+                if has_accepted_live_worker_entry(signal, kind, now_ms / 1_000) {
+                    1.0
+                } else {
+                    intraday_strategy_size_multiplier(&settings, kind, now_ms)
+                }
             } else {
                 settings
                     .learned_strategy_size_multipliers
@@ -3110,7 +3122,10 @@ async fn prepare_signal_execution_plan(
     let settings = settings.entry_settings();
     let strategy = signal.strategy.as_deref().and_then(Strategy::from_name);
     let paper_learning_exploration = paper_learning_exploration_active(&settings, now_ms)
-        && strategy.is_some_and(|kind| kind.is_live_insight());
+        && strategy.is_some_and(|kind| {
+            kind.is_live_insight()
+                && !has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)
+        });
     let mut exploratory = exploratory || paper_learning_exploration;
     // Stale walk-forward data cannot justify a full-size strict entry, but it
     // should not veto a currently selected signal outright. Treat it as a

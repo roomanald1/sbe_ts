@@ -220,6 +220,8 @@ mod strategy_cleanup_integration_tests {
             latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
             latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
             seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
+            live_worker_attestation_keys: Arc::new(Mutex::new(BTreeMap::new())),
+            seen_worker_attestation_nonces: Arc::new(Mutex::new(BTreeMap::new())),
             enabled: Arc::new(AtomicBool::new(true)),
             entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
             settings: Arc::new(Mutex::new(settings)),
@@ -806,6 +808,12 @@ mod strategy_cleanup_integration_tests {
             vec![profile.clone(), second_profile.clone()],
         );
         let state = test_state(settings);
+        const ATTESTATION_KEY: &str = "test-live-worker-secret-key-32-bytes!";
+        state
+            .live_worker_attestation_keys
+            .lock()
+            .await
+            .insert(strategy.as_str().to_owned(), ATTESTATION_KEY.to_owned());
         let socket_api = AutoTraderSocketApi {
             state: state.clone(),
         };
@@ -841,30 +849,74 @@ mod strategy_cleanup_integration_tests {
             "learning_profile_symbol": profile.profile_symbol,
             "learning_profile_version": profile.version,
         }));
+        let first_report = strategy::LiveStrategyDecisionReport {
+            contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "socket-decision-test".into(),
+            event_identity_version: 0,
+            episode_id: String::new(),
+            strategy,
+            symbol: "BTC-USDT".into(),
+            profile_id: profile.profile_id.clone(),
+            profile_version: profile.version,
+            parameter_hash: profile.profile_id.clone(),
+            event_time_ms: timestamp,
+            decision: strategy::LiveStrategyDecision::Reject,
+            reason: Some("test rejection".into()),
+            walk_forward_evidence: None,
+            structure_evidence: None,
+            signal,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let forged_envelope = strategy::AuthenticatedLiveStrategyDecision::sign(
+            strategy,
+            b"unauthorised-internal-peer-secret-key",
+            timestamp,
+            "forged-worker-1234567890".into(),
+            first_report.clone(),
+        )
+        .unwrap();
+        let forged_status = socket_api
+            .report_authenticated_decision(forged_envelope)
+            .await
+            .unwrap_err();
+        assert_eq!(forged_status.0, axum::http::StatusCode::UNAUTHORIZED);
+        let mut stale_profile_report = first_report.clone();
+        stale_profile_report.profile_version += 1;
+        let stale_profile = strategy::AuthenticatedLiveStrategyDecision::sign(
+            strategy,
+            ATTESTATION_KEY.as_bytes(),
+            timestamp,
+            "test-worker-1234567890-stale-profile".into(),
+            stale_profile_report,
+        )
+        .unwrap();
+        let stale_profile_status = socket_api
+            .report_authenticated_decision(stale_profile)
+            .await
+            .unwrap_err();
+        assert_eq!(stale_profile_status.0, axum::http::StatusCode::CONFLICT);
+        assert!(state.latest_worker_decisions.lock().await.is_empty());
+        let first_envelope = strategy::AuthenticatedLiveStrategyDecision::sign(
+            strategy,
+            ATTESTATION_KEY.as_bytes(),
+            timestamp,
+            "test-worker-1234567890-first".into(),
+            first_report.clone(),
+        )
+        .unwrap();
         let status = socket_api
-            .report_decision(strategy::LiveStrategyDecisionReport {
-                contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
-                event_id: "socket-decision-test".into(),
-                event_identity_version: 0,
-                episode_id: String::new(),
-                strategy,
-                symbol: "BTC-USDT".into(),
-                profile_id: profile.profile_id.clone(),
-                profile_version: profile.version,
-                parameter_hash: profile.profile_id.clone(),
-                event_time_ms: timestamp,
-                decision: strategy::LiveStrategyDecision::Reject,
-                reason: Some("test rejection".into()),
-                walk_forward_evidence: None,
-                structure_evidence: None,
-                signal,
-                dated_carry_scan: None,
-                dated_carry_candidate: None,
-                dated_carry_settlement: None,
-            })
+            .report_authenticated_decision(first_envelope.clone())
             .await
             .unwrap();
         assert_eq!(status, axum::http::StatusCode::ACCEPTED.as_u16());
+        let replay_status = socket_api
+            .report_authenticated_decision(first_envelope)
+            .await
+            .unwrap_err();
+        assert_eq!(replay_status.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(state.latest_worker_decisions.lock().await.len(), 1);
         let mut second_signal = strategy::StrategyMarketSignal::default();
         second_signal.symbol = "BTC-USDT".into();
         second_signal.strategy = Some(strategy.as_str().into());
@@ -875,27 +927,36 @@ mod strategy_cleanup_integration_tests {
             "learning_profile_symbol": second_profile.profile_symbol,
             "learning_profile_version": second_profile.version,
         }));
+        let second_report = strategy::LiveStrategyDecisionReport {
+            contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "socket-decision-test".into(),
+            event_identity_version: 0,
+            episode_id: String::new(),
+            strategy,
+            symbol: "BTC-USDT".into(),
+            profile_id: second_profile.profile_id.clone(),
+            profile_version: second_profile.version,
+            parameter_hash: second_profile.profile_id.clone(),
+            event_time_ms: timestamp,
+            decision: strategy::LiveStrategyDecision::Reject,
+            reason: Some("second profile rejection".into()),
+            walk_forward_evidence: None,
+            structure_evidence: None,
+            signal: second_signal,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let second_envelope = strategy::AuthenticatedLiveStrategyDecision::sign(
+            strategy,
+            ATTESTATION_KEY.as_bytes(),
+            timestamp,
+            "test-worker-1234567890-second".into(),
+            second_report,
+        )
+        .unwrap();
         let second_status = socket_api
-            .report_decision(strategy::LiveStrategyDecisionReport {
-                contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
-                event_id: "socket-decision-test".into(),
-                event_identity_version: 0,
-                episode_id: String::new(),
-                strategy,
-                symbol: "BTC-USDT".into(),
-                profile_id: second_profile.profile_id.clone(),
-                profile_version: second_profile.version,
-                parameter_hash: second_profile.profile_id.clone(),
-                event_time_ms: timestamp,
-                decision: strategy::LiveStrategyDecision::Reject,
-                reason: Some("second profile rejection".into()),
-                walk_forward_evidence: None,
-                structure_evidence: None,
-                signal: second_signal,
-                dated_carry_scan: None,
-                dated_carry_candidate: None,
-                dated_carry_settlement: None,
-            })
+            .report_authenticated_decision(second_envelope)
             .await
             .unwrap();
         assert_eq!(second_status, axum::http::StatusCode::ACCEPTED.as_u16());

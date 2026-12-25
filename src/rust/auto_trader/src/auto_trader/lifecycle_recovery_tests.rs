@@ -4449,8 +4449,10 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
     state.settings_path = unique_path("state");
     state.dated_carry_path = unique_path("dated-carry");
     // This lifecycle installs a local Learning responder and uses its
-    // exploratory fallback; mirror the responder's enabled state.
+    // explicitly authorised exploratory path. Learning availability is not
+    // itself an execution authorisation.
     state.settings.lock().await.learning_enabled = true;
+    state.settings.lock().await.exploratory_execution_authorized = true;
     let epoch = paper_account_epoch::PaperAccountEpoch {
         epoch_id: "lifecycle-reset-epoch".into(),
         started_at_ms: 1,
@@ -9488,7 +9490,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     duplicate_decision["strategy_parameters"] = serde_json::json!(duplicate_parameters);
     duplicate_decision["learning_profile_id"] = serde_json::json!(duplicate_profile_id);
     duplicate_decision["learning_profile_version"] = serde_json::json!(1);
+    duplicate_decision["strategy_walk_forward"] = worker_decision
+        .get("strategy_walk_forward")
+        .cloned()
+        .expect("duplicate strict decision retains the original validated certificate");
     assert_eq!(duplicate_profile_id, trailing_profile_id);
+    prepare_strict_lifecycle_signal(&mut duplicate_dashboard.best[0]);
     let duplicate_worker_event = run_cycle_inner(&state, duplicate_dashboard).await.unwrap();
     assert_eq!(duplicate_worker_event.status, "skipped");
     assert_eq!(
@@ -9709,10 +9716,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         settings.enabled = true;
         settings.entries_paused = false;
         // Existing AutoTrader policy only authorizes bounded exploration
-        // allocations when Learning is enabled. Keep Learning read-only and
-        // promotion manual while exercising the QEPR identity adapter.
+        // allocations with its independent authorisation enabled. Keep
+        // Learning read-only and promotion manual while exercising the QEPR
+        // identity adapter.
         settings.learning_enabled = true;
         settings.learning_observation_only = true;
+        settings.exploratory_execution_authorized = true;
         settings.promotion_approval_mode = "manual".into();
     }
     let qepr_router = configured_candidate_router_for_test(qepr_state.clone());
@@ -12571,7 +12580,12 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     duplicate_decision["strategy_parameters"] = serde_json::json!(duplicate_parameters);
     duplicate_decision["learning_profile_id"] = serde_json::json!(duplicate_profile_id);
     duplicate_decision["learning_profile_version"] = serde_json::json!(1);
+    duplicate_decision["strategy_walk_forward"] = worker_decision
+        .get("strategy_walk_forward")
+        .cloned()
+        .expect("duplicate strict decision retains the original validated certificate");
     assert_eq!(duplicate_profile_id, trailing_profile_id);
+    prepare_strict_lifecycle_signal(&mut duplicate_dashboard.best[0]);
     let duplicate_worker_event = run_cycle_inner(&state, duplicate_dashboard).await.unwrap();
     assert_eq!(duplicate_worker_event.status, "skipped");
     assert_eq!(
@@ -12817,9 +12831,10 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
     state.settings_path = settings_path.clone();
     state.dated_carry_path = carry_path.clone();
     // This scenario starts a local Learning service and uses an explicitly
-    // exploratory benchmark signal; mirror that enabled service state so the
-    // production fallback gate reaches the lost-ack lifecycle under test.
+    // exploratory benchmark signal; authorize that path independently of
+    // Learning so the lost-ack lifecycle remains about persistence/recovery.
     state.settings.lock().await.learning_enabled = true;
+    state.settings.lock().await.exploratory_execution_authorized = true;
     let run_result = run_cycle_inner(
         &state,
         versioned_lifecycle_dashboard(fixture_index, "lost-ack-source-700201"),
