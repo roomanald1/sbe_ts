@@ -2516,6 +2516,39 @@ export class AutoTraderDiagnosticsModel {
     );
   }
 
+  async refreshDecisionExplorerStrategyIdentities() {
+    if (this.funnelView.timeRange === 'last_cycle') return;
+    const { fromMs, toMs } = this.decisionRange();
+    const query = new URLSearchParams({
+      from_ms: String(fromMs),
+      to_ms: String(toMs),
+      limit: '100',
+    });
+    try {
+      const response = await this.fetchDecisionExplorer(
+        `/autotrader/decisions?${query.toString()}`,
+      );
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        items?: DecisionExplorerRow[];
+      };
+      for (const item of data.items ?? []) {
+        const identity = item.event.strategy_id ?? item.event.strategy;
+        if (typeof identity === 'string' && identity.length)
+          this.decisionExplorerStrategyIdentities.add(identity);
+      }
+      this.decisionExplorer = {
+        ...this.decisionExplorer,
+        strategyIdentities: [...this.decisionExplorerStrategyIdentities].sort(),
+      };
+      this.state$.next(
+        this.project(this.source.state$.value, this.scoutSource.state$.value),
+      );
+    } catch {
+      // The selected decision source remains independent; keep identities already observed.
+    }
+  }
+
   async loadMoreDecisionExplorer() {
     const cursor = this.decisionExplorer.page?.nextCursor;
     if (!cursor || this.decisionExplorer.status !== 'available') return;

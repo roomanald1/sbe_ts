@@ -168,6 +168,45 @@ it('loads QEPR observations through the separate candidate-scoped read path', as
   model.stop();
 });
 
+it('loads live strategy identities independently from selected QEPR observations', async () => {
+  const calls: string[] = [];
+  const model = new AutoTraderDiagnosticsModel(
+    undefined,
+    () => 1_800_000_000_000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (path) => {
+      calls.push(path);
+      return Response.json({
+        items: [
+          { event: { strategy: 'live-momentum' } },
+          { event: { strategy: 'live-trade-flow' } },
+        ],
+      });
+    },
+  );
+  await model.refreshDecisionExplorer({
+    source: 'qepr_observation',
+    candidate_id: 'DAY001',
+    limit: '30',
+  });
+  const qeprItems = model.state$.value.decisionExplorer.items;
+  await model.refreshDecisionExplorerStrategyIdentities();
+  assert.match(calls.at(-1) ?? '', /\/autotrader\/decisions\?/);
+  assert.deepEqual(model.state$.value.decisionExplorer.strategyIdentities, [
+    'live-momentum',
+    'live-trade-flow',
+  ]);
+  assert.equal(model.state$.value.decisionExplorer.items, qeprItems);
+  model.stop();
+});
+
 it('keeps cursor pagination bounded and uses the applied custom UTC interval', async () => {
   const calls: string[] = [];
   const model = new AutoTraderDiagnosticsModel(

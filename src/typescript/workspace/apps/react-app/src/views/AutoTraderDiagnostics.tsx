@@ -1615,6 +1615,7 @@ function DecisionFunnelPanelContent({
     selectedRowId: null,
   },
   onRefreshDecisionExplorer,
+  onRefreshDecisionExplorerStrategyIdentities,
   onLoadMoreDecisionExplorer,
   onSelectDecisionExplorerRow,
   onSetCustomRange,
@@ -1669,6 +1670,7 @@ function DecisionFunnelPanelContent({
   onRefreshPersistedAutoTraderFunnel?: () => void;
   decisionExplorer?: DecisionExplorerState;
   onRefreshDecisionExplorer?: (filters?: Record<string, string>) => void;
+  onRefreshDecisionExplorerStrategyIdentities?: () => void;
   onLoadMoreDecisionExplorer?: () => void;
   onSelectDecisionExplorerRow?: (rowId: string | null) => void;
   onSetCustomRange?: (fromMs: number, toMs: number) => void;
@@ -1699,9 +1701,16 @@ function DecisionFunnelPanelContent({
       reason: '',
     });
   const refreshDecisionExplorerRef = useRef(onRefreshDecisionExplorer);
+  const refreshStrategyIdentitiesRef = useRef(
+    onRefreshDecisionExplorerStrategyIdentities,
+  );
   useEffect(() => {
     refreshDecisionExplorerRef.current = onRefreshDecisionExplorer;
   }, [onRefreshDecisionExplorer]);
+  useEffect(() => {
+    refreshStrategyIdentitiesRef.current =
+      onRefreshDecisionExplorerStrategyIdentities;
+  }, [onRefreshDecisionExplorerStrategyIdentities]);
   const timelineBuckets = useMemo(() => {
     const grouped = new Map<number, number>();
     for (const row of decisionExplorer.items) {
@@ -1850,6 +1859,7 @@ function DecisionFunnelPanelContent({
   }, []);
   useEffect(() => {
     const applyLocation = () => {
+      refreshStrategyIdentitiesRef.current?.();
       const params = new URLSearchParams(window.location.search);
       const strategy = params.get('strategy');
       const source = params.get('source');
@@ -5286,6 +5296,9 @@ export function AutoTraderDiagnostics() {
           decisionExplorer={state.decisionExplorer}
           onRefreshDecisionExplorer={(filters) =>
             model.refreshDecisionExplorer(filters)
+          }
+          onRefreshDecisionExplorerStrategyIdentities={() =>
+            model.refreshDecisionExplorerStrategyIdentities()
           }
           onLoadMoreDecisionExplorer={() => model.loadMoreDecisionExplorer()}
           onSelectDecisionExplorerRow={(rowId) =>
