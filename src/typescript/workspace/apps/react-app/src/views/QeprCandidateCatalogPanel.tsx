@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { uiReadRpc } from '../ui_read_api';
 import { qeprFinalSelection } from './qepr-final-selection-v1';
 import '../styles/qepr_candidate_catalog.css';
@@ -256,6 +256,7 @@ export function QeprCandidateCatalogPanel() {
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
     null,
   );
+  const inspectorRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -330,6 +331,14 @@ export function QeprCandidateCatalogPanel() {
       registrationFor(candidate)?.paperAuthorized === true,
   ).length;
 
+  useEffect(() => {
+    if (!selectedCandidateId) return;
+    inspectorRef.current?.scrollIntoView?.({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+  }, [selectedCandidateId]);
+
   return (
     <section
       className="qepr-catalog"
@@ -351,6 +360,17 @@ export function QeprCandidateCatalogPanel() {
               : 'Loading QEPR readiness…'}
         </span>
       </header>
+
+      <p className="qepr-catalog__execution-note" role="note">
+        QEPR candidates are observation-only: completed-candle entry and regime
+        rules are evaluated and recorded, but they cannot submit orders or
+        simulate an exit lifecycle. Paper-authorised:{' '}
+        {catalog ? formatCount(paperAuthorizedCount) : 'Unknown'}. Live strategy
+        orders are a separate population and do not demonstrate QEPR execution.
+        Expand the candidate list and choose <strong>Inspect rules</strong> to
+        review exact configured entry, regime and exit rules, parameters and
+        research evidence.
+      </p>
 
       <div className="qepr-catalog__summary" aria-label="QEPR portfolio counts">
         <div>
@@ -413,7 +433,7 @@ export function QeprCandidateCatalogPanel() {
       {displayCatalog && (
         <details className="qepr-catalog__candidates">
           <summary>
-            Browse candidates{' '}
+            Browse candidates &amp; inspect rules{' '}
             <span>{displayCatalog.candidates.length} selected</span>
           </summary>
           <div className="qepr-catalog__tools">
@@ -459,7 +479,7 @@ export function QeprCandidateCatalogPanel() {
             <table>
               <thead>
                 <tr>
-                  <th>ID</th>
+                  <th>Candidate · rules</th>
                   <th>Family · identity</th>
                   <th>Research mean / frequency</th>
                   <th>Readiness</th>
@@ -481,11 +501,15 @@ export function QeprCandidateCatalogPanel() {
                       <button
                         type="button"
                         className="qepr-catalog__candidate-link"
+                        aria-label={`Inspect ${candidate.candidateId} rules and parameters`}
                         onClick={() =>
                           setSelectedCandidateId(candidate.candidateId)
                         }
                       >
-                        {candidate.candidateId}
+                        <span>{candidate.candidateId}</span>
+                        <span className="qepr-catalog__inspect-hint">
+                          Inspect rules →
+                        </span>
                       </button>
                     </th>
                     <td>
@@ -531,6 +555,8 @@ export function QeprCandidateCatalogPanel() {
           </div>
           {selectedCandidate && (
             <aside
+              ref={inspectorRef}
+              tabIndex={-1}
               className="qepr-catalog__inspector"
               aria-label={`${selectedCandidate.candidateId} research and runtime details`}
             >
@@ -623,7 +649,7 @@ export function QeprCandidateCatalogPanel() {
                   </dd>
                 </div>
                 <div>
-                  <dt>Entry configuration</dt>
+                  <dt>Exact entry rules &amp; parameters</dt>
                   <dd>
                     <pre>
                       {qeprJsonOrUnavailable(
@@ -634,7 +660,7 @@ export function QeprCandidateCatalogPanel() {
                   </dd>
                 </div>
                 <div>
-                  <dt>Regime / gates</dt>
+                  <dt>Exact regime / gate rules &amp; parameters</dt>
                   <dd>
                     <pre>
                       {qeprJsonOrUnavailable(
@@ -646,7 +672,7 @@ export function QeprCandidateCatalogPanel() {
                   </dd>
                 </div>
                 <div>
-                  <dt>Exit, stop, take-profit and holding rules</dt>
+                  <dt>Exact exit, stop, target and holding rules</dt>
                   <dd>
                     <pre>
                       {qeprJsonOrUnavailable(
@@ -799,7 +825,7 @@ export function QeprCandidateCatalogPanel() {
                   </dd>
                 </div>
                 <div>
-                  <dt>Research configuration / native metadata</dt>
+                  <dt>Full exact configuration / native metadata</dt>
                   <dd>
                     {selectedCandidate.configuration ? (
                       <pre>

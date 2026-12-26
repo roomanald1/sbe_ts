@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { after, before } from 'node:test';
+import { readFileSync } from 'node:fs';
 import { createServer, type ViteDevServer } from 'vite';
 
 let viteServer: ViteDevServer;
@@ -37,6 +38,23 @@ after(async () => {
 });
 
 describe('QEPR candidate inspector formatting', () => {
+  it('makes observation-only execution scope and exact-rule inspection discoverable', () => {
+    const source = readFileSync(
+      new URL('./QeprCandidateCatalogPanel.tsx', import.meta.url),
+      'utf8',
+    );
+    assert.match(source, /QEPR candidates are observation-only/);
+    assert.match(source, /cannot submit orders/);
+    assert.match(source, /simulate an exit lifecycle/);
+    assert.match(source, /Paper-authorised:/);
+    assert.match(
+      source,
+      /Inspect \$\{candidate\.candidateId\} rules and parameters/,
+    );
+    assert.match(source, /Exact entry rules &amp; parameters/);
+    assert.match(source, /Exact exit, stop, target and holding rules/);
+  });
+
   it('maps all frozen candidate identity families without changing their IDs', () => {
     const cases = [
       ['DAY001', 'Daily explicit'],
