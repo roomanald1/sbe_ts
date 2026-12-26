@@ -173,6 +173,22 @@
   white-space: nowrap;
 }
 
+.qepr-catalog__decision-link {
+  display: inline-block;
+  margin-top: 0.2rem;
+  color: var(--muted, var(--ink));
+  font-size: 0.62rem;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+  white-space: nowrap;
+}
+
+.qepr-catalog__decision-link:focus-visible {
+  outline: 2px solid var(--focus, var(--link, #79adff));
+  outline-offset: 2px;
+}
+
 .qepr-catalog__inspector {
   margin-top: 0.65rem;
   padding: 0.7rem;

@@ -77,6 +77,14 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
     ? (value as Record<string, unknown>)
     : undefined;
 
+const decisionUrl = (candidateId: string) => {
+  const url = new URL(window.location.href);
+  url.searchParams.set('screen', 'decisions');
+  url.searchParams.set('source', 'qepr');
+  url.searchParams.set('strategy', candidateId);
+  return `${url.pathname}${url.search}${url.hash}`;
+};
+
 export const qeprResearchCandidate = (candidateId: string) =>
   qeprFinalSelection.candidates.find(
     (candidate) => candidate.candidateId === candidateId,
@@ -511,6 +519,13 @@ export function QeprCandidateCatalogPanel() {
                           Inspect rules →
                         </span>
                       </button>
+                      <a
+                        className="qepr-catalog__decision-link"
+                        href={decisionUrl(candidate.candidateId)}
+                        aria-label={`View ${candidate.candidateId} persisted observation decisions`}
+                      >
+                        View decisions →
+                      </a>
                     </th>
                     <td>
                       <strong>

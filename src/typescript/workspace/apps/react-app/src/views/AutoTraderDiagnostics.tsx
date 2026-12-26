@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { AgGridReact } from 'ag-grid-react';
 import {
   ClientSideRowModelModule,
@@ -23,6 +23,7 @@ import {
 } from '@workspace/ui-platform';
 import { FeedToolbar } from './FeedToolbar';
 import { TradeCandleInspector } from './TradeCandleInspector';
+import { uiReadRpc } from '../ui_read_api';
 import {
   AutoTraderDiagnosticsModel,
   candidateBlockerLabel,
@@ -1679,6 +1680,16 @@ function DecisionFunnelPanelContent({
   const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
+  const [strategySelection, setStrategySelection] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams(window.location.search);
+    const strategy = params.get('strategy');
+    const source = params.get('source');
+    return strategy ? `${source === 'qepr' ? 'qepr' : 'live'}:${strategy}` : '';
+  });
+  const [strategySearch, setStrategySearch] = useState('');
+  const [qeprStrategyIds, setQeprStrategyIds] = useState<string[]>([]);
+  const [qeprBlockers, setQeprBlockers] = useState<Record<string, string>>({});
   const [explorerFilters, setExplorerFilters] =
     useState<DecisionExplorerFilters>({
       strategy: '',
@@ -1687,6 +1698,10 @@ function DecisionFunnelPanelContent({
       outcome: '',
       reason: '',
     });
+  const refreshDecisionExplorerRef = useRef(onRefreshDecisionExplorer);
+  useEffect(() => {
+    refreshDecisionExplorerRef.current = onRefreshDecisionExplorer;
+  }, [onRefreshDecisionExplorer]);
   const timelineBuckets = useMemo(() => {
     const grouped = new Map<number, number>();
     for (const row of decisionExplorer.items) {
@@ -1792,8 +1807,123 @@ function DecisionFunnelPanelContent({
           : 0;
       });
   }, [selectedDecisionEvent]);
+  useEffect(() => {
+    let active = true;
+    void uiReadRpc('/autotrader/qepr-catalog')
+      .then((response) => (response.ok ? response.json() : null))
+      .then(
+        (
+          catalog: {
+            candidates?: { candidateId?: unknown; blockedReason?: unknown }[];
+          } | null,
+        ) => {
+          if (!active) return;
+          const candidates = catalog?.candidates ?? [];
+          setQeprStrategyIds(
+            candidates
+              .map((candidate) => candidate.candidateId)
+              .filter((id): id is string => typeof id === 'string')
+              .sort(),
+          );
+          setQeprBlockers(
+            Object.fromEntries(
+              candidates
+                .filter(
+                  (candidate) =>
+                    typeof candidate.candidateId === 'string' &&
+                    typeof candidate.blockedReason === 'string',
+                )
+                .map((candidate) => [
+                  candidate.candidateId,
+                  candidate.blockedReason as string,
+                ]),
+            ),
+          );
+        },
+      )
+      .catch(() => {
+        if (active) setQeprStrategyIds([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  useEffect(() => {
+    const applyLocation = () => {
+      const params = new URLSearchParams(window.location.search);
+      const strategy = params.get('strategy');
+      const source = params.get('source');
+      const selection = strategy
+        ? `${source === 'qepr' ? 'qepr' : 'live'}:${strategy}`
+        : '';
+      setStrategySelection(selection);
+      if (!strategy) {
+        refreshDecisionExplorerRef.current?.({});
+        return;
+      }
+      refreshDecisionExplorerRef.current?.(
+        source === 'qepr'
+          ? { source: 'qepr_observation', candidate_id: strategy, limit: '30' }
+          : { strategy },
+      );
+    };
+    applyLocation();
+    window.addEventListener('popstate', applyLocation);
+    return () => window.removeEventListener('popstate', applyLocation);
+  }, []);
+  const liveStrategyIds = useMemo(
+    () =>
+      decisionExplorer.strategyIdentities ??
+      Array.from(
+        new Set(
+          decisionExplorer.items
+            .map((row) => row.event.strategy_id ?? row.event.strategy)
+            .filter(
+              (value): value is string =>
+                typeof value === 'string' && value.length > 0,
+            ),
+        ),
+      ).sort(),
+    [decisionExplorer.items, decisionExplorer.strategyIdentities],
+  );
+  const setStrategyRoute = (value: string) => {
+    setStrategySelection(value);
+    const [source, ...identityParts] = value.split(':');
+    const identity = identityParts.join(':');
+    const url = new URL(window.location.href);
+    if (identity) {
+      url.searchParams.set('screen', 'decisions');
+      url.searchParams.set('strategy', identity);
+      url.searchParams.set('source', source === 'qepr' ? 'qepr' : 'live');
+    } else {
+      url.searchParams.delete('strategy');
+      url.searchParams.delete('source');
+    }
+    window.history.pushState({}, '', url);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  };
+  const visibleStrategies = (ids: string[]) =>
+    ids.filter((id) =>
+      id.toLowerCase().includes(strategySearch.trim().toLowerCase()),
+    );
+  const refreshSelectedStrategy = (filters: Record<string, string>) => {
+    const [source, ...identityParts] = strategySelection.split(':');
+    const identity = identityParts.join(':');
+    if (identity && source === 'qepr')
+      onRefreshDecisionExplorer?.({
+        source: 'qepr_observation',
+        candidate_id: identity,
+        limit: '30',
+      });
+    else
+      onRefreshDecisionExplorer?.({
+        ...filters,
+        ...(identity ? { strategy: identity } : {}),
+      });
+  };
   const identityLinkedInspector = Boolean(
-    selectedDecisionEvent?.event.decision_id ??
+    selectedDecisionEvent?.event.observationId ??
+      selectedDecisionEvent?.event.decision_id ??
       selectedDecisionEvent?.event.decisionId ??
       selectedDecisionEvent?.event.opportunity_id ??
       selectedDecisionEvent?.event.opportunityId,
@@ -2369,6 +2499,63 @@ function DecisionFunnelPanelContent({
 
   return (
     <div className="operator-decision-funnel">
+      <section
+        className="decision-strategy-navigation"
+        aria-label="Strategy decision navigation"
+      >
+        <label htmlFor="decision-strategy-search">Search strategies</label>
+        <input
+          id="decision-strategy-search"
+          aria-label="Search strategies"
+          value={strategySearch}
+          placeholder="Type a strategy identity"
+          onChange={(event) => setStrategySearch(event.target.value)}
+        />
+        <label htmlFor="decision-strategy-select">Strategy</label>
+        <select
+          id="decision-strategy-select"
+          aria-label="Strategy selector"
+          value={strategySelection}
+          onChange={(event) => setStrategyRoute(event.target.value)}
+        >
+          <option value="">All recorded strategy populations</option>
+          <optgroup label="Live strategies">
+            {visibleStrategies(liveStrategyIds).map((strategy) => (
+              <option key={`live:${strategy}`} value={`live:${strategy}`}>
+                {strategy}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="QEPR observation candidates">
+            {visibleStrategies(qeprStrategyIds).map((strategy) => (
+              <option key={`qepr:${strategy}`} value={`qepr:${strategy}`}>
+                {strategy}
+              </option>
+            ))}
+          </optgroup>
+        </select>
+        {strategySelection ? (
+          <strong>
+            {strategySelection.startsWith('qepr:')
+              ? 'QEPR observation'
+              : 'Live strategy'}{' '}
+            · {strategySelection.slice(strategySelection.indexOf(':') + 1)}
+          </strong>
+        ) : (
+          <span>All strategy populations</span>
+        )}
+        <small>
+          Funnel overview aggregates retain their source population; the
+          decision evidence below is filtered to this exact identity.
+        </small>
+        {strategySelection.startsWith('qepr:') && (
+          <small>
+            QEPR observation records are separate from live AutoTrader events
+            and paper execution. Retention is the latest recorded snapshot per
+            candidate, symbol and timeframe—not a full evaluation history.
+          </small>
+        )}
+      </section>
       <OperatorPanel
         bodyScrollable={false}
         status={
@@ -3616,7 +3803,7 @@ function DecisionFunnelPanelContent({
                           );
                           setExplorerFilters(filters);
                           setSelectedGateId(gate);
-                          onRefreshDecisionExplorer?.(filters);
+                          refreshSelectedStrategy(filters);
                         }}
                       >
                         <span className="decision-gate-name">
@@ -3761,7 +3948,7 @@ function DecisionFunnelPanelContent({
                     selectedGateId,
                   );
                   setExplorerFilters(filters);
-                  onRefreshDecisionExplorer?.(filters);
+                  refreshSelectedStrategy(filters);
                 }}
               >
                 View matching decisions →
@@ -3785,7 +3972,7 @@ function DecisionFunnelPanelContent({
                               reasonCode,
                             );
                             setExplorerFilters(filters);
-                            onRefreshDecisionExplorer?.(filters);
+                            refreshSelectedStrategy(filters);
                           }}
                         >
                           <span>{reason || reasonCode}</span>
@@ -3912,7 +4099,7 @@ function DecisionFunnelPanelContent({
             <button
               type="button"
               onClick={() =>
-                onRefreshDecisionExplorer?.({
+                refreshSelectedStrategy({
                   ...explorerFilters,
                   ...(decisionSearch ? { search: decisionSearch } : {}),
                 })
@@ -3921,44 +4108,46 @@ function DecisionFunnelPanelContent({
               Search recorded decisions
             </button>
           </div>
-          <section
-            className="decision-timeline"
-            aria-label="Timeline histogram of loaded decision event records"
-          >
-            <h3>Timeline · loaded event-page records</h3>
-            <p>
-              Bars count only loaded Read Service rows in five-minute UTC
-              buckets, not the full event population. Select a bucket to query
-              that exact interval.
-            </p>
-            {timelineBuckets.length ? (
-              <div className="decision-timeline-bars">
-                {timelineBuckets.map(([start, value]) => (
-                  <button
-                    type="button"
-                    key={start}
-                    aria-label={`Filter to five-minute bucket ${new Date(start).toISOString()}, ${value} loaded records`}
-                    title={`${new Date(start).toLocaleString()} · ${value} loaded records`}
-                    onClick={() => onSetCustomRange?.(start, start + 300_000)}
-                  >
-                    <span
-                      style={{
-                        height: `${Math.max(4, Math.min(100, value * 12))}%`,
-                      }}
-                    />
-                    <small>
-                      {new Date(start).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      })}
-                    </small>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <p role="status">No returned event timestamps to histogram.</p>
-            )}
-          </section>
+          {!strategySelection.startsWith('qepr:') && (
+            <section
+              className="decision-timeline"
+              aria-label="Timeline histogram of loaded decision event records"
+            >
+              <h3>Timeline · loaded event-page records</h3>
+              <p>
+                Bars count only loaded Read Service rows in five-minute UTC
+                buckets, not the full event population. Select a bucket to query
+                that exact interval.
+              </p>
+              {timelineBuckets.length ? (
+                <div className="decision-timeline-bars">
+                  {timelineBuckets.map(([start, value]) => (
+                    <button
+                      type="button"
+                      key={start}
+                      aria-label={`Filter to five-minute bucket ${new Date(start).toISOString()}, ${value} loaded records`}
+                      title={`${new Date(start).toLocaleString()} · ${value} loaded records`}
+                      onClick={() => onSetCustomRange?.(start, start + 300_000)}
+                    >
+                      <span
+                        style={{
+                          height: `${Math.max(4, Math.min(100, value * 12))}%`,
+                        }}
+                      />
+                      <small>
+                        {new Date(start).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p role="status">No returned event timestamps to histogram.</p>
+              )}
+            </section>
+          )}
           <p role="status">
             {decisionExplorer.status === 'loading'
               ? 'Loading recorded decisions…'
@@ -3966,6 +4155,14 @@ function DecisionFunnelPanelContent({
                 ? (decisionExplorer.error ?? 'Decision records unavailable.')
                 : `${decisionExplorer.items.length} records returned on loaded pages${decisionExplorer.page?.totalStatus === 'known' && decisionExplorer.page.totalMatching !== null ? ` · ${decisionExplorer.page.totalMatching.toLocaleString()} matching` : ' · matching total not yet known'}.`}
           </p>
+          {strategySelection.startsWith('qepr:') &&
+            decisionExplorer.status === 'available' && (
+              <p role="note">
+                Source: persisted QEPR observation snapshots. Entry, regime and
+                eligibility are the recorded aggregate outcomes; predicate-level
+                indicator values were not persisted.
+              </p>
+            )}
           {decisionExplorer.completeness &&
             (decisionExplorer.completeness.partial ||
               decisionExplorer.completeness.queryTruncated ||
@@ -4006,18 +4203,61 @@ function DecisionFunnelPanelContent({
                 </time>
                 <code>
                   {String(
-                    row.event.decision_id ??
+                    row.event.observationId ??
+                      row.event.decision_id ??
                       row.event.decisionId ??
-                      'Decision ID unavailable',
+                      'Decision / observation ID unavailable',
                   )}
                 </code>
                 <span>
-                  {String(row.event.strategy ?? 'Strategy unavailable')} ·{' '}
-                  {String(row.event.symbol ?? 'Symbol unavailable')}
+                  {row.event.sourcePopulation === 'qepr_observation'
+                    ? 'QEPR observation · '
+                    : 'Live execution evidence · '}
+                  {String(
+                    row.event.candidateId ??
+                      row.event.strategy_id ??
+                      row.event.strategy ??
+                      'Strategy unavailable',
+                  )}{' '}
+                  · {String(row.event.symbol ?? 'Symbol unavailable')} ·{' '}
+                  {String(row.event.timeframe ?? 'timeframe unknown')}
+                  {row.event.sourcePopulation === 'qepr_observation' && (
+                    <>
+                      {' '}
+                      · Entry{' '}
+                      {typeof row.event.entryConditionsMet === 'boolean'
+                        ? row.event.entryConditionsMet
+                          ? 'pass'
+                          : 'fail'
+                        : 'unknown'}{' '}
+                      · Regime{' '}
+                      {typeof row.event.regimeConditionsMet === 'boolean'
+                        ? row.event.regimeConditionsMet
+                          ? 'pass'
+                          : 'fail'
+                        : 'unknown'}{' '}
+                      · Eligible{' '}
+                      {typeof row.event.eligible === 'boolean'
+                        ? row.event.eligible
+                          ? 'yes'
+                          : 'no'
+                        : 'unknown'}
+                    </>
+                  )}
                 </span>
               </button>
             ))}
           </div>
+          {decisionExplorer.status === 'available' &&
+            decisionExplorer.items.length === 0 && (
+              <p className="decision-explorer-empty" role="status">
+                {strategySelection.startsWith('qepr:')
+                  ? `No retained QEPR observation records for ${strategySelection.slice(5)}. ${qeprBlockers[strategySelection.slice(5)] ?? 'The observation source has no candidate-specific blocker detail available.'}`
+                  : strategySelection
+                    ? `No persisted decisions for ${strategySelection.slice(strategySelection.indexOf(':') + 1)} in the selected time range.`
+                    : 'No persisted decisions match the current filters.'}
+              </p>
+            )}
           {decisionExplorer.page?.hasMore && (
             <button type="button" onClick={onLoadMoreDecisionExplorer}>
               Load next 100 records
@@ -4050,9 +4290,12 @@ function DecisionFunnelPanelContent({
               </button>
             </header>
             <p className="decision-inspector-coverage">
-              {identityLinkedInspector
-                ? 'Identity filter uses the exact recorded decision or opportunity ID.'
-                : 'This record has no canonical decision or opportunity identity to link other records.'}{' '}
+              {selectedDecisionEvent.event.sourcePopulation ===
+              'qepr_observation'
+                ? 'QEPR observation-only evidence. This is not an AutoTrader execution admission or paper order.'
+                : identityLinkedInspector
+                  ? 'Identity filter uses the exact recorded decision or opportunity ID.'
+                  : 'This record has no canonical decision or opportunity identity to link other records.'}{' '}
               {!decisionExplorer.completeness ||
               decisionExplorer.page?.hasMore ||
               decisionExplorer.completeness.partial ||
@@ -4074,10 +4317,16 @@ function DecisionFunnelPanelContent({
                 </dd>
               </div>
               <div>
-                <dt>Decision ID</dt>
+                <dt>
+                  {selectedDecisionEvent.event.sourcePopulation ===
+                  'qepr_observation'
+                    ? 'Observation ID'
+                    : 'Decision ID'}
+                </dt>
                 <dd>
                   {String(
-                    selectedDecisionEvent.event.decision_id ??
+                    selectedDecisionEvent.event.observationId ??
+                      selectedDecisionEvent.event.decision_id ??
                       selectedDecisionEvent.event.decisionId ??
                       'Missing source evidence',
                   )}
@@ -4094,10 +4343,16 @@ function DecisionFunnelPanelContent({
                 </dd>
               </div>
               <div>
-                <dt>Strategy</dt>
+                <dt>
+                  {selectedDecisionEvent.event.sourcePopulation ===
+                  'qepr_observation'
+                    ? 'Candidate identity'
+                    : 'Strategy identity'}
+                </dt>
                 <dd>
                   {String(
-                    selectedDecisionEvent.event.strategy_id ??
+                    selectedDecisionEvent.event.candidateId ??
+                      selectedDecisionEvent.event.strategy_id ??
                       selectedDecisionEvent.event.strategy ??
                       'Missing source evidence',
                   )}
@@ -4141,6 +4396,76 @@ function DecisionFunnelPanelContent({
                 </dd>
               </div>
             </dl>
+            {selectedDecisionEvent.event.sourcePopulation ===
+              'qepr_observation' && (
+              <section
+                className="decision-inspector-trace"
+                aria-label="Recorded QEPR observation outcomes"
+              >
+                <h3>Recorded observation outcome · not execution</h3>
+                <dl className="decision-inspector-identities">
+                  <div>
+                    <dt>Entry conditions</dt>
+                    <dd>
+                      {typeof selectedDecisionEvent.event.entryConditionsMet ===
+                      'boolean'
+                        ? selectedDecisionEvent.event.entryConditionsMet
+                          ? 'Pass'
+                          : 'Fail'
+                        : 'Unknown / Not recorded'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Regime conditions</dt>
+                    <dd>
+                      {typeof selectedDecisionEvent.event
+                        .regimeConditionsMet === 'boolean'
+                        ? selectedDecisionEvent.event.regimeConditionsMet
+                          ? 'Pass'
+                          : 'Fail'
+                        : 'Unknown / Not recorded'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Candidate eligible</dt>
+                    <dd>
+                      {typeof selectedDecisionEvent.event.eligible === 'boolean'
+                        ? selectedDecisionEvent.event.eligible
+                          ? 'Yes'
+                          : 'No'
+                        : 'Unknown / Not recorded'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Candle close</dt>
+                    <dd>
+                      {typeof selectedDecisionEvent.event.signalCloseTimeMs ===
+                      'number'
+                        ? new Date(
+                            selectedDecisionEvent.event.signalCloseTimeMs,
+                          ).toISOString()
+                        : 'Unknown / Not recorded'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Source candle</dt>
+                    <dd>
+                      {String(
+                        selectedDecisionEvent.event.sourceCandleIdentity ??
+                          'Unknown / Not recorded',
+                      )}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Predicate-level evidence</dt>
+                    <dd>
+                      Not recorded by the observation schema; no indicator
+                      values or per-predicate thresholds are reconstructed.
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+            )}
             <section
               className="decision-inspector-trace"
               aria-label="Recorded gate evaluations"
@@ -4223,9 +4548,19 @@ function DecisionFunnelPanelContent({
             {typeof selectedDecisionEvent.event.symbol === 'string' &&
             selectedDecisionEvent.event.symbol.length > 0 ? (
               <TradeCandleInspector
-                sourceLabel="Decision-time evidence"
+                sourceLabel={
+                  selectedDecisionEvent.event.sourcePopulation ===
+                  'qepr_observation'
+                    ? 'QEPR observation · decision-time evidence'
+                    : 'Decision-time evidence'
+                }
                 timestampLabel="Recorded event timestamp"
-                timeViewLabel="Decision timestamp"
+                timeViewLabel={
+                  selectedDecisionEvent.event.sourcePopulation ===
+                  'qepr_observation'
+                    ? 'Evaluated candle close'
+                    : 'Decision timestamp'
+                }
                 outcome={{
                   rowId: selectedDecisionEvent.rowId,
                   decisionId:
@@ -4236,7 +4571,17 @@ function DecisionFunnelPanelContent({
                         ? selectedDecisionEvent.event.decisionId
                         : null,
                   symbol: selectedDecisionEvent.event.symbol,
-                  decisionAt: selectedDecisionEvent.timestampMs,
+                  timeframe:
+                    typeof selectedDecisionEvent.event.timeframe === 'string'
+                      ? selectedDecisionEvent.event.timeframe
+                      : null,
+                  decisionAt:
+                    selectedDecisionEvent.event.sourcePopulation ===
+                      'qepr_observation' &&
+                    typeof selectedDecisionEvent.event.signalCloseTimeMs ===
+                      'number'
+                      ? selectedDecisionEvent.event.signalCloseTimeMs
+                      : selectedDecisionEvent.timestampMs,
                 }}
               />
             ) : (

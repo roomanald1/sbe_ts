@@ -1,5 +1,5 @@
 import { createPortal } from 'react-dom';
-import { Fragment, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Connection, ConnectionState } from '../connection';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
@@ -56,6 +56,11 @@ function loadSelectedWidgetId(): string {
 
 function loadSelectedScreen(): DashboardScreenTheme | null {
   try {
+    const routed = new URLSearchParams(window.location.search).get('screen');
+    const routeScreen = DASHBOARD_SCREEN_DEFINITIONS.find(
+      (screen) => screen.theme === routed,
+    )?.theme;
+    if (routeScreen) return routeScreen;
     const saved = window.localStorage.getItem(DASHBOARD_SELECTED_SCREEN_KEY);
     return (
       DASHBOARD_SCREEN_DEFINITIONS.find((screen) => screen.theme === saved)
@@ -79,6 +84,24 @@ export function FeedControls({
   const [selectedWidgetId, setSelectedWidgetId] =
     useState(loadSelectedWidgetId);
   const [selectedScreen, setSelectedScreen] = useState(loadSelectedScreen);
+  const [decisionStrategy, setDecisionStrategy] = useState(() =>
+    typeof window === 'undefined'
+      ? ''
+      : (new URLSearchParams(window.location.search).get('strategy') ?? ''),
+  );
+  useEffect(() => {
+    const syncScreenRoute = () => {
+      const params = new URLSearchParams(window.location.search);
+      const routed = params.get('screen');
+      const routeScreen = DASHBOARD_SCREEN_DEFINITIONS.find(
+        (screen) => screen.theme === routed,
+      )?.theme;
+      setSelectedScreen(routeScreen ?? loadSelectedScreen());
+      setDecisionStrategy(params.get('strategy') ?? '');
+    };
+    window.addEventListener('popstate', syncScreenRoute);
+    return () => window.removeEventListener('popstate', syncScreenRoute);
+  }, []);
   const dropPreviewRef = useRef<HTMLDivElement>(null);
   const layout = useDashboardLayout('', WORKSPACE_LAYOUT_CONFIG);
   const {
@@ -162,6 +185,9 @@ export function FeedControls({
   };
   const chooseScreen = (theme: DashboardScreenTheme) => {
     setSelectedScreen(theme);
+    const url = new URL(window.location.href);
+    url.searchParams.set('screen', theme);
+    window.history.pushState({}, '', url);
     try {
       window.localStorage.setItem(DASHBOARD_SELECTED_SCREEN_KEY, theme);
     } catch {
@@ -413,7 +439,7 @@ export function FeedControls({
                 <header className="dashboard-screen-heading">
                   <h1>
                     {selectedScreenTheme === 'decisions'
-                      ? 'AutoTrader · Decision Funnel'
+                      ? `AutoTrader · Decision Funnel${decisionStrategy ? ` · ${decisionStrategy}` : ''}`
                       : screenDefinition.label}
                   </h1>
                   <p>

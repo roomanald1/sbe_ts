@@ -116,6 +116,58 @@ it('queries bounded decision pages with UTC epoch boundaries and preserves unkno
   model.stop();
 });
 
+it('loads QEPR observations through the separate candidate-scoped read path', async () => {
+  const calls: string[] = [];
+  const model = new AutoTraderDiagnosticsModel(
+    undefined,
+    () => 1_800_000_000_000,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async (path) => {
+      calls.push(path);
+      return Response.json({
+        items: [
+          {
+            rowId: 'qepr:DAY001:btc-1d',
+            timestampMs: 1_799_999_999_000,
+            event: {
+              sourcePopulation: 'qepr_observation',
+              candidateId: 'DAY001',
+            },
+          },
+        ],
+        page: {
+          pageSize: 1,
+          hasMore: false,
+          nextCursor: null,
+          totalMatching: 1,
+          totalStatus: 'known',
+        },
+        sourceStatus: 'available',
+        retention: 'latest_retained_record_per_candidate_symbol_timeframe',
+      });
+    },
+  );
+  await model.refreshDecisionExplorer({
+    source: 'qepr_observation',
+    candidate_id: 'DAY001',
+    limit: '30',
+  });
+  assert.match(calls[0] ?? '', /^\/autotrader\/qepr-observations\?/);
+  assert.ok(calls[0]?.includes('candidate_id=DAY001'));
+  assert.equal(
+    model.state$.value.decisionExplorer.items[0]?.event.candidateId,
+    'DAY001',
+  );
+  model.stop();
+});
+
 it('keeps cursor pagination bounded and uses the applied custom UTC interval', async () => {
   const calls: string[] = [];
   const model = new AutoTraderDiagnosticsModel(

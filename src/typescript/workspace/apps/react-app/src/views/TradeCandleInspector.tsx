@@ -15,6 +15,7 @@ export type CandleInspectionSource = {
   decisionId?: string | null;
   tradeId?: string | null;
   symbol: string;
+  timeframe?: string | null;
   decisionAt?: number | null;
   openedAt?: number | null;
   closedAt?: number | null;
@@ -102,9 +103,12 @@ export function TradeCandleInspector({
         : (outcome.openedAt ?? endMs);
   const rangeStartMs = Math.max(requestedStartMs, endMs - HISTORY_LIMIT_MS);
   const rangeWasClamped = rangeStartMs > requestedStartMs;
+  const recordedInterval = ['1m', '5m', '15m', '1h', '4h', '1d'].find(
+    (candidate) => candidate === outcome.timeframe,
+  ) as CandleInterval | undefined;
   const interval =
     view === 'decision'
-      ? '5m'
+      ? (recordedInterval ?? '5m')
       : tradeOutcomeCandleInterval(Math.max(0, endMs - rangeStartMs));
   const config: CandlestickWidgetConfig = {
     exchange: 'binance',

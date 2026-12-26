@@ -51,6 +51,11 @@ describe('QEPR candidate inspector formatting', () => {
       source,
       /Inspect \$\{candidate\.candidateId\} rules and parameters/,
     );
+    assert.match(
+      source,
+      /View \$\{candidate\.candidateId\} persisted observation decisions/,
+    );
+    assert.match(source, /url\.searchParams\.set\('source', 'qepr'\)/);
     assert.match(source, /Exact entry rules &amp; parameters/);
     assert.match(source, /Exact exit, stop, target and holding rules/);
   });

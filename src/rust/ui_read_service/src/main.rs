@@ -631,6 +631,13 @@ struct DecisionExplorerQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct QeprObservationQuery {
+    candidate_id: String,
+    limit: Option<usize>,
+    cursor: Option<usize>,
+}
+
 async fn decision_explorer(
     State(state): State<AppState>,
     Query(query): Query<DecisionExplorerQuery>,
@@ -769,6 +776,110 @@ async fn qepr_candidate_catalog(
     })
     .await?;
     Ok(Json(result))
+}
+
+async fn qepr_observations(
+    State(state): State<AppState>,
+    Query(query): Query<QeprObservationQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let candidate_id = query.candidate_id.trim().to_owned();
+    if candidate_id.is_empty() || candidate_id.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"status":"error","reason":"invalid_candidate_id"})),
+        ));
+    }
+    let limit = query.limit.unwrap_or(30).clamp(1, 50);
+    let offset = query.cursor.unwrap_or(0).min(5_000);
+    let path = state.database_path.clone();
+    let result = run_read_blocking(&state, "autotrader.qepr_observations", move || {
+        load_qepr_observation_page(&path, &candidate_id, limit, offset)
+    })
+    .await?;
+    Ok(Json(result))
+}
+
+fn load_qepr_observation_page(
+    database_path: &PathBuf,
+    candidate_id: &str,
+    limit: usize,
+    offset: usize,
+) -> anyhow::Result<Value> {
+    let limit = limit.clamp(1, 50);
+    let offset = offset.min(5_000);
+    if !database_path.exists() {
+        return Ok(serde_json::json!({
+            "items": [], "page": {"pageSize":0,"hasMore":false,"nextCursor":null,"totalMatching":null,"totalStatus":"unknown"},
+            "sourceStatus":"unavailable", "retention":"unknown", "partial":true
+        }));
+    }
+    let connection = open_auto_trader_audit_read_connection(database_path)?;
+    let Some(records) = read_normalized_settings_field(&connection, "qepr_observation_records")?
+    else {
+        return Ok(serde_json::json!({
+            "items": [], "page": {"pageSize":0,"hasMore":false,"nextCursor":null,"totalMatching":null,"totalStatus":"unknown"},
+            "sourceStatus":"unavailable", "retention":"unknown", "partial":true
+        }));
+    };
+    let object = records.as_object().ok_or_else(|| {
+        anyhow::anyhow!("persisted QEPR observation records have an invalid shape")
+    })?;
+    let mut matched = object
+        .iter()
+        .filter(|(_, record)| {
+            record["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+        })
+        .map(|(key, record)| (key.as_str(), record))
+        .collect::<Vec<_>>();
+    matched.sort_by(|(left_key, left), (right_key, right)| {
+        right["evaluatedAtMs"]
+            .as_u64()
+            .cmp(&left["evaluatedAtMs"].as_u64())
+            .then_with(|| right_key.cmp(left_key))
+    });
+    let total = matched.len();
+    let page = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit + 1)
+        .collect::<Vec<_>>();
+    let has_more = page.len() > limit;
+    let records = page
+        .into_iter()
+        .take(limit)
+        .map(|(key, record)| {
+            let timestamp = record["evaluatedAtMs"].as_u64().unwrap_or_default();
+            serde_json::json!({
+                "rowId": format!("qepr:{}:{}", candidate_id, key),
+                "timestampMs": timestamp,
+                "event": {
+                    "sourcePopulation":"qepr_observation",
+                    "observationId": key,
+                    "candidateId": record["candidateConfigurationIdentity"]["candidateId"],
+                    "candidateConfigurationIdentity": record["candidateConfigurationIdentity"],
+                    "configurationHash": record["candidateConfigurationIdentity"]["contentHash"],
+                    "configurationVersion": record["candidateConfigurationIdentity"]["configurationVersion"],
+                    "symbol": record["symbol"],
+                    "timeframe": record["timeframe"],
+                    "evaluatedAtMs": record["evaluatedAtMs"],
+                    "signalCloseTimeMs": record["signalCloseTimeMs"],
+                    "entryConditionsMet": record["entryConditionsMet"],
+                    "regimeConditionsMet": record["regimeConditionsMet"],
+                    "eligible": record["eligible"],
+                    "sourceCandleIdentity": record["sourceCandleIdentity"]
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    let page_size = records.len();
+    Ok(serde_json::json!({
+        "items": records,
+        "page":{"pageSize":page_size,"hasMore":has_more,"nextCursor":if has_more { Some(offset.saturating_add(limit).to_string()) } else { None },"totalMatching":total,"totalStatus":"known"},
+        "sourceStatus":"available",
+        "retention":"latest_retained_record_per_candidate_symbol_timeframe",
+        "partial": total > 5_000,
+        "sourceCap":5_000
+    }))
 }
 
 const SETTINGS_FIELD_MAX_BYTES: i64 = 4 * 1024 * 1024;
@@ -1577,6 +1688,7 @@ fn app(state: AppState) -> Router {
             ("/api/ui/v1/autotrader/decisions", &["get"]),
             ("/api/ui/v1/autotrader/funnel", &["get"]),
             ("/api/ui/v1/autotrader/qepr-catalog", &["get"]),
+            ("/api/ui/v1/autotrader/qepr-observations", &["get"]),
             ("/api/ui/v1/autotrader/learning-summary", &["get"]),
             ("/api/ui/v1/learning/evidence-gains", &["get"]),
             ("/api/ui/v1/scout/decision-funnel", &["get"]),
@@ -1597,6 +1709,10 @@ fn app(state: AppState) -> Router {
             .route(
                 "/api/ui/v1/autotrader/qepr-catalog",
                 get(qepr_candidate_catalog),
+            )
+            .route(
+                "/api/ui/v1/autotrader/qepr-observations",
+                get(qepr_observations),
             )
             .route(
                 "/api/ui/v1/autotrader/learning-summary",
@@ -2928,6 +3044,61 @@ mod tests {
             .unwrap();
         assert_eq!(day001["registrationStatus"], "unknown");
         assert_eq!(day001["registrations"], serde_json::json!([]));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn qepr_observation_page_is_exact_candidate_scoped_and_bounded() {
+        let path = test_db("qepr-observations");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE setting_qepr_observation_records(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+            )
+            .unwrap();
+        let records = serde_json::json!({
+            "day001-btc-1d": {
+                "candidateConfigurationIdentity": {"candidateId":"DAY001","configurationVersion":1,"contentHash":"sha256:day001"},
+                "symbol":"BTCUSDT","timeframe":"1d","evaluatedAtMs":200,"signalCloseTimeMs":180,
+                "entryConditionsMet":false,"regimeConditionsMet":true,"eligible":false,"sourceCandleIdentity":"btc-1d-close-180"
+            },
+            "day001-eth-1d": {
+                "candidateConfigurationIdentity": {"candidateId":"DAY001","configurationVersion":1,"contentHash":"sha256:day001"},
+                "symbol":"ETHUSDT","timeframe":"1d","evaluatedAtMs":100,"signalCloseTimeMs":80,
+                "entryConditionsMet":true,"regimeConditionsMet":true,"eligible":true,"sourceCandleIdentity":"eth-1d-close-80"
+            },
+            "mr004-btc-1h": {
+                "candidateConfigurationIdentity": {"candidateId":"MR004","configurationVersion":1,"contentHash":"sha256:mr004"},
+                "symbol":"BTCUSDT","timeframe":"1h","evaluatedAtMs":300,"signalCloseTimeMs":280,
+                "entryConditionsMet":true,"regimeConditionsMet":true,"eligible":true,"sourceCandleIdentity":"btc-1h-close-280"
+            }
+        });
+        connection
+            .execute(
+                "INSERT INTO setting_qepr_observation_records(id,value) VALUES(1,?1)",
+                [records.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let page = load_qepr_observation_page(&path, "DAY001", 1, 0).unwrap();
+        assert_eq!(page["page"]["totalMatching"], 2);
+        assert_eq!(page["page"]["hasMore"], true);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["event"]["candidateId"], "DAY001");
+        assert_eq!(page["items"][0]["event"]["entryConditionsMet"], false);
+        assert_eq!(
+            page["items"][0]["event"]["sourceCandleIdentity"],
+            "btc-1d-close-180"
+        );
+        assert_eq!(
+            page["retention"],
+            "latest_retained_record_per_candidate_symbol_timeframe"
+        );
+        let next = load_qepr_observation_page(&path, "DAY001", 1, 1).unwrap();
+        assert_eq!(next["items"][0]["event"]["symbol"], "ETHUSDT");
+        assert!(load_qepr_observation_page(&path, "DAY001", 0, 0).is_ok());
         std::fs::remove_file(path).unwrap();
     }
 

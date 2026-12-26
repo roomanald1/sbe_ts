@@ -226,6 +226,7 @@ export type DecisionExplorerState = {
     reasonCountsTruncated?: boolean;
   } | null;
   selectedRowId: string | null;
+  strategyIdentities?: string[];
   error?: string;
 };
 
@@ -2199,6 +2200,7 @@ export class AutoTraderDiagnosticsModel {
   };
   private decisionExplorerRequest = 0;
   private decisionExplorerFilters: Record<string, string> = {};
+  private readonly decisionExplorerStrategyIdentities = new Set<string>();
   private readonly fetchDecisionExplorer: (path: string) => Promise<Response>;
 
   constructor(
@@ -2449,16 +2451,20 @@ export class AutoTraderDiagnosticsModel {
       this.project(this.source.state$.value, this.scoutSource.state$.value),
     );
     const { fromMs, toMs } = this.decisionRange();
-    const query = new URLSearchParams({
-      from_ms: String(fromMs),
-      to_ms: String(toMs),
-      limit: '100',
-    });
+    const qeprCandidateId =
+      filters.source === 'qepr_observation' ? filters.candidate_id : undefined;
+    const query = new URLSearchParams(
+      qeprCandidateId
+        ? { candidate_id: qeprCandidateId, limit: filters.limit ?? '30' }
+        : { from_ms: String(fromMs), to_ms: String(toMs), limit: '100' },
+    );
+    if (qeprCandidateId && filters.cursor) query.set('cursor', filters.cursor);
     for (const [key, value] of Object.entries(filters))
-      if (value) query.set(key, value);
+      if (value && !['source', 'candidate_id', 'limit', 'cursor'].includes(key))
+        query.set(key, value);
     try {
       const response = await this.fetchDecisionExplorer(
-        `/autotrader/decisions?${query.toString()}`,
+        `${qeprCandidateId ? '/autotrader/qepr-observations' : '/autotrader/decisions'}?${query.toString()}`,
       );
       if (!response.ok)
         throw new Error(
@@ -2472,6 +2478,11 @@ export class AutoTraderDiagnosticsModel {
       };
       if (request !== this.decisionExplorerRequest) return;
       const items = Array.isArray(data.items) ? data.items : [];
+      for (const item of items) {
+        const identity = item.event.strategy_id ?? item.event.strategy;
+        if (typeof identity === 'string' && identity.length)
+          this.decisionExplorerStrategyIdentities.add(identity);
+      }
       let selectedRowId = this.decisionExplorer.selectedRowId;
       if (
         selectedRowId &&
@@ -2486,6 +2497,7 @@ export class AutoTraderDiagnosticsModel {
         completeness: data.completeness ?? null,
         gateEvidence: data.gateEvidence ?? null,
         selectedRowId,
+        strategyIdentities: [...this.decisionExplorerStrategyIdentities].sort(),
       };
     } catch (error) {
       if (request !== this.decisionExplorerRequest) return;
@@ -2509,17 +2521,30 @@ export class AutoTraderDiagnosticsModel {
     if (!cursor || this.decisionExplorer.status !== 'available') return;
     const request = ++this.decisionExplorerRequest;
     const { fromMs, toMs } = this.decisionRange();
-    const query = new URLSearchParams({
-      from_ms: String(fromMs),
-      to_ms: String(toMs),
-      limit: '100',
-      cursor,
-    });
+    const qeprCandidateId =
+      this.decisionExplorerFilters.source === 'qepr_observation'
+        ? this.decisionExplorerFilters.candidate_id
+        : undefined;
+    const query = new URLSearchParams(
+      qeprCandidateId
+        ? {
+            candidate_id: qeprCandidateId,
+            limit: this.decisionExplorerFilters.limit ?? '30',
+            cursor,
+          }
+        : {
+            from_ms: String(fromMs),
+            to_ms: String(toMs),
+            limit: '100',
+            cursor,
+          },
+    );
     for (const [key, value] of Object.entries(this.decisionExplorerFilters))
-      if (value) query.set(key, value);
+      if (value && !['source', 'candidate_id', 'limit', 'cursor'].includes(key))
+        query.set(key, value);
     try {
       const response = await this.fetchDecisionExplorer(
-        `/autotrader/decisions?${query.toString()}`,
+        `${qeprCandidateId ? '/autotrader/qepr-observations' : '/autotrader/decisions'}?${query.toString()}`,
       );
       if (!response.ok)
         throw new Error(
@@ -2532,9 +2557,15 @@ export class AutoTraderDiagnosticsModel {
         gateEvidence?: DecisionExplorerState['gateEvidence'];
       };
       if (request !== this.decisionExplorerRequest) return;
+      for (const item of data.items ?? []) {
+        const identity = item.event.strategy_id ?? item.event.strategy;
+        if (typeof identity === 'string' && identity.length)
+          this.decisionExplorerStrategyIdentities.add(identity);
+      }
       this.decisionExplorer = {
         ...this.decisionExplorer,
         items: [...this.decisionExplorer.items, ...(data.items ?? [])],
+        strategyIdentities: [...this.decisionExplorerStrategyIdentities].sort(),
         page: data.page ?? null,
         completeness: data.completeness ?? this.decisionExplorer.completeness,
         gateEvidence: this.decisionExplorer.gateEvidence,

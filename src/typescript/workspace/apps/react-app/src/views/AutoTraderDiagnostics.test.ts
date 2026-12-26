@@ -487,6 +487,32 @@ function persistedFunnelState(
 }
 
 describe('DecisionFunnelPanel', () => {
+  it('provides grouped searchable strategy navigation without changing source populations', () => {
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        nowMs: 1_800_000_000_000,
+        decisionExplorer: {
+          status: 'available',
+          items: [],
+          page: null,
+          completeness: null,
+          gateEvidence: null,
+          selectedRowId: null,
+        },
+        onRefreshDecisionExplorer: () => {},
+      }),
+    );
+    assert.match(markup, /aria-label="Search strategies"/);
+    assert.match(markup, /aria-label="Strategy selector"/);
+    assert.match(markup, /<optgroup label="Live strategies">/);
+    assert.match(markup, /<optgroup label="QEPR observation candidates">/);
+    assert.match(
+      markup,
+      /Funnel overview aggregates retain their source population/,
+    );
+  });
+
   it('uses a compact canonical 24h summary and skips cycle rows by default', () => {
     const cycleCount = 1_000;
     const cycleRows = Array.from({ length: cycleCount }, (_, index) => {

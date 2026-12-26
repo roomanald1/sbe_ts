@@ -1004,3 +1004,27 @@
     min-height: 37px;
   }
 }
+.decision-strategy-navigation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem 0.7rem;
+  margin: 0 0 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line, var(--border));
+  border-radius: 0.45rem;
+  background: var(--surface-inset, var(--surface));
+}
+
+.decision-strategy-navigation input {
+  min-width: min(22rem, 70vw);
+}
+
+.decision-strategy-navigation select {
+  min-width: min(20rem, 70vw);
+}
+
+.decision-strategy-navigation small {
+  flex-basis: 100%;
+  color: var(--muted);
+}
