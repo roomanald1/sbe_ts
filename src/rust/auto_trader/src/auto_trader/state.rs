@@ -14,10 +14,6 @@ struct AutoTraderState {
     latest_worker_diagnostics:
         Arc<Mutex<BTreeMap<(String, String, String), strategy::LiveStrategyWorkerDiagnostic>>>,
     seen_worker_decision_events: Arc<Mutex<BTreeMap<(String, String, String, String), u64>>>,
-    /// Per-live-strategy HMAC keys loaded only from deployment environment.
-    live_worker_attestation_keys: Arc<Mutex<BTreeMap<String, String>>>,
-    /// Recently accepted transport nonces prevent replay of a signed envelope.
-    seen_worker_attestation_nonces: Arc<Mutex<BTreeMap<(String, String), u64>>>,
     enabled: Arc<AtomicBool>,
     entries_paused: Arc<AtomicBool>,
     settings: Arc<Mutex<Settings>>,
@@ -71,20 +67,6 @@ struct AutoTraderState {
     dated_carry_work_lock: Arc<Mutex<()>>,
     // Database path for persisted dated-carry operational state; not a market path.
     dated_carry_path: PathBuf,
-}
-
-fn live_worker_attestation_keys_from_env() -> anyhow::Result<BTreeMap<String, String>> {
-    let Ok(raw) = std::env::var("LIVE_WORKER_ATTESTATION_KEYS_JSON") else {
-        return Ok(BTreeMap::new());
-    };
-    let keys: BTreeMap<String, String> = serde_json::from_str(&raw)
-        .map_err(|error| anyhow::anyhow!("invalid LIVE_WORKER_ATTESTATION_KEYS_JSON: {error}"))?;
-    for (worker_id, key) in &keys {
-        Strategy::from_name(worker_id)
-            .ok_or_else(|| anyhow::anyhow!("attestation key is configured for unknown strategy worker {worker_id}"))?;
-        anyhow::ensure!(key.as_bytes().len() >= 32, "attestation key for {worker_id} is too short");
-    }
-    Ok(keys)
 }
 
 impl AutoTraderState {

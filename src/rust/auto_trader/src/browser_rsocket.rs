@@ -250,12 +250,8 @@ async fn dispatch_live_strategy_request(
     use strategy::{LiveStrategySocketRequest as Request, LiveStrategySocketResponse as Response};
 
     match socket_request {
-        Request::ReportDecision(_) => Response::Rejected {
-            status: StatusCode::UNAUTHORIZED.as_u16(),
-            detail: "Live-worker decision report requires an authenticated worker envelope".into(),
-        },
-        Request::AuthenticatedReportDecision(report) => match socket_api {
-            Some(socket_api) => match socket_api.report_authenticated_decision(report).await {
+        Request::ReportDecision(report) => match socket_api {
+            Some(socket_api) => match socket_api.report_decision(report).await {
                 Ok(status) if (200..300).contains(&status) => Response::DecisionAccepted {
                     status,
                     detail: None,
@@ -415,7 +411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsigned_internal_live_decision_is_rejected_before_handler_dispatch() {
+    async fn raw_live_decision_transport_requires_autotrader_handler() {
         let report = strategy::LiveStrategyDecisionReport {
             contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
             event_id: "forged-event".into(),
@@ -443,7 +439,7 @@ mod tests {
         .await;
         assert!(matches!(
             response,
-            strategy::LiveStrategySocketResponse::Rejected { status: 401, .. }
+            strategy::LiveStrategySocketResponse::Rejected { status: 503, .. }
         ));
     }
 

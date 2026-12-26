@@ -421,18 +421,6 @@ impl CorrelatedMarketOrderReadySession {
         self.socket_api.clone()
     }
 
-    pub async fn provision_live_worker_attestation_key_for_test(
-        &self,
-        strategy: Strategy,
-        key: impl Into<String>,
-    ) {
-        self.state
-            .live_worker_attestation_keys
-            .lock()
-            .await
-            .insert(strategy.as_str().to_owned(), key.into());
-    }
-
     pub fn uses_isolated_fixture_storage(&self) -> bool {
         self.settings_path.starts_with(std::env::temp_dir())
             && self
@@ -4494,8 +4482,6 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
         latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
         seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
-        live_worker_attestation_keys: Arc::new(Mutex::new(BTreeMap::new())),
-        seen_worker_attestation_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         enabled: Arc::new(AtomicBool::new(true)),
         entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
         settings: Arc::new(Mutex::new(settings)),

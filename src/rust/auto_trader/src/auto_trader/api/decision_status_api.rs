@@ -791,16 +791,6 @@ impl AutoTraderSocketApi {
             .map_err(|(status, message)| (status.as_u16(), message))
     }
 
-    pub async fn report_authenticated_decision(
-        &self,
-        report: strategy::AuthenticatedLiveStrategyDecision,
-    ) -> Result<u16, (u16, String)> {
-        receive_authenticated_strategy_decision(State(self.state.clone()), Json(report))
-            .await
-            .map(|status| status.as_u16())
-            .map_err(|(status, message)| (status.as_u16(), message))
-    }
-
     pub async fn report_worker_diagnostic(
         &self,
         diagnostic: strategy::LiveStrategyWorkerDiagnostic,

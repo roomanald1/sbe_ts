@@ -1584,50 +1584,6 @@ fn live_worker_entry_evidence_is_valid(
         })
 }
 
-async fn receive_authenticated_strategy_decision(
-    State(state): State<AutoTraderState>,
-    Json(authenticated): Json<strategy::AuthenticatedLiveStrategyDecision>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let now_ms = state.now_ms();
-    let Some(key) = state
-        .live_worker_attestation_keys
-        .lock()
-        .await
-        .get(&authenticated.worker_id)
-        .cloned()
-    else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Live-worker identity is not provisioned for attestation".into(),
-        ));
-    };
-    if !authenticated.verify(key.as_bytes(), now_ms) {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            "Live-worker authentication, signature, or freshness check failed".into(),
-        ));
-    }
-    {
-        let mut seen = state.seen_worker_attestation_nonces.lock().await;
-        seen.retain(|_, issued_at_ms| now_ms.saturating_sub(*issued_at_ms) <= 10_000);
-        let nonce_key = (authenticated.worker_id.clone(), authenticated.nonce.clone());
-        if seen.contains_key(&nonce_key) {
-            return Err((StatusCode::CONFLICT, "Live-worker request replayed".into()));
-        }
-        if seen.len() >= 16_384 {
-            if let Some(oldest) = seen
-                .iter()
-                .min_by_key(|(_, issued_at_ms)| **issued_at_ms)
-                .map(|(key, _)| key.clone())
-            {
-                seen.remove(&oldest);
-            }
-        }
-        seen.insert(nonce_key, authenticated.issued_at_ms);
-    }
-    receive_strategy_decision(State(state), Json(authenticated.report)).await
-}
-
 async fn receive_strategy_decision(
     State(state): State<AutoTraderState>,
     Json(mut report): Json<strategy::LiveStrategyDecisionReport>,
@@ -1735,7 +1691,7 @@ async fn receive_strategy_decision(
     {
         return Err((
             StatusCode::CONFLICT,
-            "Candidate-identified decisions cannot receive live-worker strict-entry attestation".into(),
+            "Candidate-identified decisions cannot receive strict-entry authorization".into(),
         ));
     }
     if report.decision == strategy::LiveStrategyDecision::Enter
@@ -1744,7 +1700,7 @@ async fn receive_strategy_decision(
     {
         return Err((
             StatusCode::CONFLICT,
-            "Live worker entry identity or predicate evidence is invalid".into(),
+                "Live strategy entry identity or predicate evidence is invalid".into(),
         ));
     }
     let event_key = (
@@ -1896,19 +1852,19 @@ async fn receive_strategy_decision(
             "Live worker entry is missing strategy decision evidence".into(),
         ));
     };
-    // This attestation is written only after the exact configured strategy and
-    // active profile above have been validated against AutoTrader settings.
+    // This authorization is written only after the exact configured strategy
+    // and active profile above have been validated against AutoTrader settings.
     // It is the production-entry certificate for an accepted live evaluator
     // pass; Learning/Scout walk-forward history remains an optional input.
-    let Some(attested_parameters) = decision.get("strategy_parameters").cloned() else {
+    let Some(validated_parameters) = decision.get("strategy_parameters").cloned() else {
         return Err((
             StatusCode::CONFLICT,
             "Live worker entry is missing its validated parameter set".into(),
         ));
     };
     decision.insert(
-        "live_worker_attested_parameters".into(),
-        attested_parameters,
+        "autotrader_validated_entry_parameters".into(),
+        validated_parameters,
     );
     decision.insert("live_worker_decision".into(), serde_json::json!("enter"));
     decision.insert(
@@ -1945,11 +1901,11 @@ async fn receive_strategy_decision(
         serde_json::json!(report.event_time_ms),
     );
     decision.insert(
-        "live_worker_attestation_expires_at_ms".into(),
+        "autotrader_strict_entry_authorization_expires_at_ms".into(),
         serde_json::json!(report.event_time_ms.saturating_add(10_000)),
     );
     decision.insert(
-        "autotrader_live_worker_entry_authorization_version".into(),
+        "autotrader_strict_entry_authorization_version".into(),
         serde_json::json!(1),
     );
     decision.insert(
@@ -3220,12 +3176,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         latest_worker_decisions: Arc::new(Mutex::new(BTreeMap::new())),
         latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
         seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
-        live_worker_attestation_keys: Arc::new(Mutex::new(
-            live_worker_attestation_keys_from_env().unwrap_or_else(|error| {
-                panic!("Could not load live-worker attestation keys: {error}")
-            }),
-        )),
-        seen_worker_attestation_nonces: Arc::new(Mutex::new(BTreeMap::new())),
         enabled: Arc::new(AtomicBool::new(enabled)),
         entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
         settings: Arc::new(Mutex::new(settings)),

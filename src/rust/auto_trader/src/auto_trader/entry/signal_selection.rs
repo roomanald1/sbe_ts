@@ -131,7 +131,7 @@ pub(in crate::auto_trader) fn has_accepted_live_worker_entry(
         return false;
     };
     let Some(parameters) = decision
-        .get("live_worker_attested_parameters")
+        .get("autotrader_validated_entry_parameters")
         .cloned()
         .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
     else {
@@ -146,7 +146,7 @@ pub(in crate::auto_trader) fn has_accepted_live_worker_entry(
         .unwrap_or(&signal.symbol);
     let expected_profile_id = strategy::profile_id(profile_symbol, strategy.as_str(), &parameters);
     let checks = [
-        decision.get("autotrader_live_worker_entry_authorization_version").and_then(serde_json::Value::as_u64) == Some(1),
+        decision.get("autotrader_strict_entry_authorization_version").and_then(serde_json::Value::as_u64) == Some(1),
         decision.get("live_worker_decision").and_then(serde_json::Value::as_str) == Some("enter"),
         decision.get("live_worker_strategy").and_then(serde_json::Value::as_str) == Some(strategy.as_str()),
         decision.get("live_worker_event_identity_version").and_then(serde_json::Value::as_u64) == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64),
@@ -163,7 +163,7 @@ pub(in crate::auto_trader) fn has_accepted_live_worker_entry(
         decision.get("live_worker_episode_id").and_then(serde_json::Value::as_str).is_some_and(|episode| !episode.trim().is_empty()),
         strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id).event_id == decision.get("live_worker_event_id").and_then(serde_json::Value::as_str).unwrap_or_default(),
         source_event_id.strip_prefix("insights-event:v1:sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())),
-        decision.get("live_worker_attestation_expires_at_ms").and_then(serde_json::Value::as_u64).is_some_and(|expires_at| now_seconds.saturating_mul(1_000) < expires_at),
+        decision.get("autotrader_strict_entry_authorization_expires_at_ms").and_then(serde_json::Value::as_u64).is_some_and(|expires_at| now_seconds.saturating_mul(1_000) < expires_at),
     ];
     checks.into_iter().all(|valid| valid)
 }
@@ -624,7 +624,7 @@ mod signal_selection_behavior_tests {
         let source_event_id = format!("insights-event:v1:sha256:{}", "a".repeat(64));
         let identity = strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
         approved.strategy_decision = Some(serde_json::json!({
-            "autotrader_live_worker_entry_authorization_version": 1,
+            "autotrader_strict_entry_authorization_version": 1,
             "live_worker_decision": "enter",
             "live_worker_strategy": "live-momentum",
             "live_worker_event_identity_version": identity.schema_version,
@@ -637,11 +637,11 @@ mod signal_selection_behavior_tests {
             "live_worker_symbol": "BTC-USDT",
             "live_worker_direction": approved.direction,
             "live_worker_event_time_ms": approved.timestamp,
-            "live_worker_attestation_expires_at_ms": (approved.timestamp / 1_000 + 10) * 1_000,
+            "autotrader_strict_entry_authorization_expires_at_ms": (approved.timestamp / 1_000 + 10) * 1_000,
             "learning_profile_id": profile_id,
             "learning_profile_symbol": "BTC-USDT",
             "learning_profile_version": 1,
-            "live_worker_attested_parameters": parameters.clone(),
+            "autotrader_validated_entry_parameters": parameters.clone(),
             "strategy_parameters": parameters
         }));
         assert!(has_accepted_live_worker_entry(
@@ -684,7 +684,7 @@ mod signal_selection_behavior_tests {
         let source_event_id = format!("insights-event:v1:sha256:{}", "b".repeat(64));
         let identity = strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
         approved.strategy_decision = Some(serde_json::json!({
-            "autotrader_live_worker_entry_authorization_version": 1,
+            "autotrader_strict_entry_authorization_version": 1,
             "live_worker_decision": "enter",
             "live_worker_strategy": "live-momentum",
             "live_worker_event_identity_version": identity.schema_version,
@@ -697,11 +697,11 @@ mod signal_selection_behavior_tests {
             "live_worker_symbol": "BTC-USDT",
             "live_worker_direction": approved.direction,
             "live_worker_event_time_ms": approved.timestamp,
-            "live_worker_attestation_expires_at_ms": approved.timestamp + 10_000,
+            "autotrader_strict_entry_authorization_expires_at_ms": approved.timestamp + 10_000,
             "learning_profile_id": profile_id,
             "learning_profile_symbol": "BTC-USDT",
             "learning_profile_version": 1,
-            "live_worker_attested_parameters": parameters.clone(),
+            "autotrader_validated_entry_parameters": parameters.clone(),
             "strategy_parameters": parameters
         }));
         let now = approved.timestamp / 1_000;
@@ -737,7 +737,7 @@ mod signal_selection_behavior_tests {
         ));
 
         let mut stale = approved.clone();
-        stale.strategy_decision.as_mut().unwrap()["live_worker_attestation_expires_at_ms"] =
+        stale.strategy_decision.as_mut().unwrap()["autotrader_strict_entry_authorization_expires_at_ms"] =
             serde_json::json!(now * 1_000);
         assert!(!has_accepted_live_worker_entry(
             &stale,

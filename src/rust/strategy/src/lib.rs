@@ -88,7 +88,6 @@ pub use input::{
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, GateEvaluationOutcome, GateEvaluationRecord,
-    AuthenticatedLiveStrategyDecision,
     LIVE_EVALUATION_CONTRACT_VERSION, LIVE_STRATEGY_EVENT_ID_VERSION, LearningProfileUpdated,
     LearningProfileVersion, LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput,
     LiveEvaluationRequest, LiveEvaluationResponse, LivePositionContext, LiveStrategyDecision,
