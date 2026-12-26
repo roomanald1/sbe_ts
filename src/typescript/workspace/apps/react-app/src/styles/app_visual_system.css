@@ -149,7 +149,7 @@
   }
 }
 
-/* The approved eight-screen reference uses a restrained accent per screen. */
+/* The approved dashboard screens use a restrained accent per screen. */
 .terminal:has(.market-dashboard[data-screen-theme='overview']),
 .market-dashboard[data-screen-theme='overview'],
 .dashboard-widget[data-screen-theme='overview'],
@@ -213,6 +213,19 @@
   --blue: #39c7b2;
   --blue-wash: #17473f;
   --blue-bright: #a4eee1;
+}
+
+.terminal:has(.market-dashboard[data-screen-theme='orders']),
+.market-dashboard[data-screen-theme='orders'],
+.dashboard-widget[data-screen-theme='orders'],
+.dashboard-view-menu[data-screen-theme='orders'],
+.dashboard-view-menu-item[data-screen-theme='orders'] {
+  --accent: #62a4ff;
+  --accent-soft: #1c4778;
+  --accent-glow: rgb(98 164 255 / 19%);
+  --blue: #62a4ff;
+  --blue-wash: #193b64;
+  --blue-bright: #b5d5ff;
 }
 
 .terminal:has(.market-dashboard[data-screen-theme='history']),

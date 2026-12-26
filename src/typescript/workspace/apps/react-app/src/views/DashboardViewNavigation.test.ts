@@ -30,7 +30,7 @@ describe('DashboardViewNavigation', () => {
     assert.match(html, /Scouts/);
   });
 
-  it('always exposes the eight approved single-widget screen destinations', () => {
+  it('always exposes the approved single-widget screen destinations', () => {
     const html = renderToStaticMarkup(
       createElement(DashboardViewNavigation, {
         selectedTheme: 'overview',
@@ -41,10 +41,11 @@ describe('DashboardViewNavigation', () => {
       assert.match(html, new RegExp(`data-screen-theme="${screen.theme}"`));
       assert.ok(html.includes(screen.label.replaceAll('&', '&amp;')));
     }
-    assert.equal(DASHBOARD_SCREEN_DEFINITIONS.length, 8);
+    assert.equal(DASHBOARD_SCREEN_DEFINITIONS.length, 9);
+    assert.match(html, /Orders &amp; Positions/);
   });
 
-  it('covers the eight approved screen palette families with real widgets', () => {
+  it('covers the approved screen palette families with real widgets', () => {
     for (const screen of DASHBOARD_SCREEN_DEFINITIONS) {
       assert.ok(screen.widgets.length > 0);
     }
@@ -56,6 +57,7 @@ describe('DashboardViewNavigation', () => {
         'market',
         'strategies',
         'portfolio',
+        'orders',
         'history',
         'learning',
         'scouts',
@@ -65,6 +67,7 @@ describe('DashboardViewNavigation', () => {
       getDashboardScreenTheme('auto-trader-diagnostics'),
       'decisions',
     );
+    assert.equal(getDashboardScreenTheme('orders-positions'), 'orders');
   });
 
   it('composes each screen from its requested real widget types without mutating saved layouts', () => {
@@ -86,9 +89,14 @@ describe('DashboardViewNavigation', () => {
     assert.deepEqual(saved, before);
     assert.deepEqual(
       resolved.map((widget) => widget.type),
-      ['portfolio-reconciliation', 'orders-positions', 'capital-allocation'],
+      ['portfolio-reconciliation', 'capital-allocation'],
     );
-    assert.equal(resolved[1], saved[0]);
+    const orders = resolveDashboardScreenWidgets('orders', saved);
+    assert.deepEqual(
+      orders.map((widget) => widget.type),
+      ['orders-positions'],
+    );
+    assert.equal(orders[0], saved[0]);
     assert.equal(
       resolved[0].id,
       'single-screen-portfolio-portfolio-reconciliation',

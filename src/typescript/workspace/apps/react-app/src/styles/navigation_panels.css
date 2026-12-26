@@ -280,6 +280,7 @@
 }
 
 .dashboard-screen-composition[data-screen-theme='strategies'] .dashboard-screen-panel[data-panel-index='0'],
+.dashboard-screen-composition[data-screen-theme='orders'] .dashboard-screen-panel[data-panel-index='0'],
 .dashboard-screen-composition[data-screen-theme='learning'] .dashboard-screen-panel[data-panel-index='0'],
 .dashboard-screen-composition[data-screen-theme='scouts'] .dashboard-screen-panel[data-panel-index='0'],
 .dashboard-screen-composition[data-screen-theme='decisions'] .dashboard-screen-panel[data-panel-index='0'] {

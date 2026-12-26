@@ -256,6 +256,46 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* In the single-screen dashboard the page is the scroll owner. Let Orders &
+   Positions contribute its full content height instead of shrinking to the
+   min-content height of the panel frame and clipping the active table body. */
+.market-dashboard.dashboard-single-view
+  .dashboard-screen-panel:has(.orders-positions-redesign) {
+  min-height: max-content;
+  overflow: visible;
+}
+
+.market-dashboard.dashboard-single-view
+  .dashboard-screen-panel:has(.orders-positions-redesign)
+  > .dashboard-widget-content {
+  min-height: max-content;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.market-dashboard.dashboard-single-view .orders-positions-redesign {
+  height: auto;
+  min-height: max-content;
+  flex: 0 0 auto;
+}
+
+.market-dashboard.dashboard-single-view
+  .orders-positions-redesign
+  > .operator-panel {
+  height: auto;
+  min-height: max-content;
+  overflow: visible;
+}
+
+.market-dashboard.dashboard-single-view
+  .orders-positions-redesign
+  .operator-panel__body {
+  height: auto;
+  min-height: auto;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
 .orders-positions-redesign .operator-panel {
   --operator-surface: var(--panel);
   --operator-surface-raised: var(--surface-raised);

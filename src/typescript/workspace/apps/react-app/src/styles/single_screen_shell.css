@@ -169,15 +169,18 @@
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-composition {
-  display: block;
-  flex: 0 0 auto;
-  min-height: max-content;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
   overflow: visible;
   padding: 0;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panels {
-  display: block;
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -379,4 +382,48 @@
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading p {
     display: none;
   }
+}
+
+/* Orders & Positions is a full-page, naturally flowing screen. The outer
+   dashboard content owns vertical scrolling; do not split the panel into a
+   one-row 1fr grid or let the heading consume half of the available height. */
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-composition {
+  flex: 0 0 auto;
+  min-height: max-content;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-heading {
+  flex: 0 0 auto;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-panels {
+  flex: 0 0 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto;
+  align-content: start;
+  min-height: max-content;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1;
+  grid-row: auto;
+  min-height: max-content;
+  overflow: visible;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-panel[data-panel-index='0']
+  > .dashboard-widget-content {
+  flex: 0 0 auto;
+  min-height: max-content;
+  overflow: visible;
+}
+
+.market-dashboard.dashboard-single-view[data-screen-theme='orders']
+  .orders-positions-heading {
+  display: none;
 }
