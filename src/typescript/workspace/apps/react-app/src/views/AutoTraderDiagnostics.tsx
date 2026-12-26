@@ -1704,6 +1704,7 @@ function DecisionFunnelPanelContent({
   const refreshStrategyIdentitiesRef = useRef(
     onRefreshDecisionExplorerStrategyIdentities,
   );
+  const strategyIdentitiesRequestedRef = useRef(false);
   useEffect(() => {
     refreshDecisionExplorerRef.current = onRefreshDecisionExplorer;
   }, [onRefreshDecisionExplorer]);
@@ -1859,7 +1860,10 @@ function DecisionFunnelPanelContent({
   }, []);
   useEffect(() => {
     const applyLocation = () => {
-      refreshStrategyIdentitiesRef.current?.();
+      if (!strategyIdentitiesRequestedRef.current) {
+        strategyIdentitiesRequestedRef.current = true;
+        refreshStrategyIdentitiesRef.current?.();
+      }
       const params = new URLSearchParams(window.location.search);
       const strategy = params.get('strategy');
       const source = params.get('source');
