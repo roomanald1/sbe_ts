@@ -888,6 +888,7 @@ describe('AutoTraderOutcomesModel', () => {
       signedQuantity: -2,
       entryPrice: 1,
       pnl: 2,
+      entryFees: 0,
       totalFees: 0.25,
       estimatedExitFeeRate: 0,
       estimatedExitSlippageBps: 0,
