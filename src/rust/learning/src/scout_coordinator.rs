@@ -3923,10 +3923,11 @@ fn aggregate_route_results_without_replay_failures(
 }
 
 fn worker_route_uses_parallel_fanout(path: &str, method: ScoutWorkerHttpMethod) -> bool {
-    (path != "/outcomes" || method == ScoutWorkerHttpMethod::Post) && matches!(
-        path,
-        "/outcomes" | "/replay/outcomes" | "/replay/searches" | "/replay/instances" | "/status"
-    )
+    (path != "/outcomes" || method == ScoutWorkerHttpMethod::Post)
+        && matches!(
+            path,
+            "/outcomes" | "/replay/outcomes" | "/replay/searches" | "/replay/instances" | "/status"
+        )
 }
 
 #[derive(Clone)]
@@ -6262,7 +6263,10 @@ mod tests {
     fn runtime_learning_off_drains_snapshot_publisher_and_skips_snapshot_work() {
         let mut publish_pending = true;
 
-        assert!(!snapshot_publisher_turn_enabled(&mut publish_pending, false));
+        assert!(!snapshot_publisher_turn_enabled(
+            &mut publish_pending,
+            false
+        ));
         assert!(!publish_pending);
         assert!(snapshot_publisher_turn_enabled(&mut publish_pending, true));
         assert!(!publish_pending);
@@ -7966,10 +7970,22 @@ mod tests {
 
     #[test]
     fn status_worker_route_uses_bounded_parallel_fanout() {
-        assert!(worker_route_uses_parallel_fanout("/status", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_uses_parallel_fanout("/configuration", ScoutWorkerHttpMethod::Get));
-        assert!(!worker_route_uses_parallel_fanout("/outcomes", ScoutWorkerHttpMethod::Get));
-        assert!(worker_route_uses_parallel_fanout("/outcomes", ScoutWorkerHttpMethod::Post));
+        assert!(worker_route_uses_parallel_fanout(
+            "/status",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_uses_parallel_fanout(
+            "/configuration",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!worker_route_uses_parallel_fanout(
+            "/outcomes",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(worker_route_uses_parallel_fanout(
+            "/outcomes",
+            ScoutWorkerHttpMethod::Post
+        ));
     }
 
     #[test]
