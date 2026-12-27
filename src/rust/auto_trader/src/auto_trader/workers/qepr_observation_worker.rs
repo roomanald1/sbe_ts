@@ -20,6 +20,32 @@ struct QeprObservationRecord {
     regime_conditions_met: bool,
     eligible: bool,
     source_candle_identity: String,
+    #[serde(default)]
+    evidence_schema_version: u16,
+    #[serde(default)]
+    gate_evidence: Vec<QeprGateEvidence>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QeprGateEvidence {
+    gate_id: String,
+    configured_expression: serde_json::Value,
+    observed_value: Option<serde_json::Value>,
+    outcome: String,
+    numeric_measurements_recorded: bool,
+    predicate_results: Vec<QeprPredicateEvidence>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QeprPredicateEvidence {
+    predicate_id: String,
+    component: strategy::core::StrategyComponent,
+    predicate: strategy::core::ComponentPredicate,
+    configured_parameters: BTreeMap<String, strategy::core::ComponentParameter>,
+    observed_value: Option<bool>,
+    outcome: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -36,36 +62,95 @@ const QEPR_OBSERVATION_RESEARCH_SOURCE: &str =
     "qepr-final-portfolio-selection-v1; retrospective selection, not paper/live authorization";
 const QEPR_REFERENCE_TRADES_SHA256: &str =
     "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6";
+const QEPR_GATE_EVIDENCE_MAX_BYTES: usize = 16_384;
 
 /// Only the 20 fixture-backed candidates whose existing parity evidence is
 /// complete are registered for read-only observation. DE005/DE008/DE010 and
 /// the three native-metadata candidates are intentionally absent.
 const QEPR_OBSERVATION_FIXTURES: [(&str, &str); 20] = [
-    ("DAY001", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day001.json")),
-    ("DAY004", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day004.json")),
-    ("DAY005", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day005.json")),
-    ("DAY009", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day009.json")),
-    ("DAY010", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day010.json")),
-    ("DE001", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de001.json")),
-    ("DE011", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de011.json")),
-    ("DE017", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de017.json")),
-    ("MR001", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr001.json")),
-    ("MR003", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr003.json")),
-    ("MR004", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr004.json")),
-    ("MR010", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr010.json")),
-    ("MR011", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr011.json")),
-    ("MR012", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr012.json")),
-    ("MR021", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr021.json")),
-    ("MR026", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr026.json")),
-    ("MT001", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt001.json")),
-    ("MT002", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt002.json")),
-    ("MT006", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt006.json")),
-    ("MT007", include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt007.json")),
+    (
+        "DAY001",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"),
+    ),
+    (
+        "DAY004",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day004.json"),
+    ),
+    (
+        "DAY005",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day005.json"),
+    ),
+    (
+        "DAY009",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day009.json"),
+    ),
+    (
+        "DAY010",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day010.json"),
+    ),
+    (
+        "DE001",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de001.json"),
+    ),
+    (
+        "DE011",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de011.json"),
+    ),
+    (
+        "DE017",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de017.json"),
+    ),
+    (
+        "MR001",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr001.json"),
+    ),
+    (
+        "MR003",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr003.json"),
+    ),
+    (
+        "MR004",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr004.json"),
+    ),
+    (
+        "MR010",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr010.json"),
+    ),
+    (
+        "MR011",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr011.json"),
+    ),
+    (
+        "MR012",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr012.json"),
+    ),
+    (
+        "MR021",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr021.json"),
+    ),
+    (
+        "MR026",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr026.json"),
+    ),
+    (
+        "MT001",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt001.json"),
+    ),
+    (
+        "MT002",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt002.json"),
+    ),
+    (
+        "MT006",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt006.json"),
+    ),
+    (
+        "MT007",
+        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt007.json"),
+    ),
 ];
 
-fn qepr_observation_identity_key(
-    identity: &strategy::CandidateConfigurationIdentity,
-) -> String {
+fn qepr_observation_identity_key(identity: &strategy::CandidateConfigurationIdentity) -> String {
     format!(
         "{}:v{}:{}",
         identity.candidate_id, identity.configuration_version, identity.content_hash
@@ -79,8 +164,21 @@ fn qepr_observation_record_key(
 ) -> String {
     format!(
         "{}|{}|{}|{}",
-        qepr_observation_identity_key(identity), symbol, timeframe, "latest"
+        qepr_observation_identity_key(identity),
+        symbol,
+        timeframe,
+        "latest"
     )
+}
+
+fn bounded_error_chain(error: &anyhow::Error) -> String {
+    let detail = error
+        .chain()
+        .take(6)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    detail.chars().take(1_024).collect()
 }
 
 fn seed_qepr_observation_registry(
@@ -89,13 +187,12 @@ fn seed_qepr_observation_registry(
 ) -> anyhow::Result<usize> {
     let mut inserted = 0;
     for (expected_id, raw) in QEPR_OBSERVATION_FIXTURES {
-        let configuration: strategy::core::StrategyConfiguration =
-            serde_json::from_str(raw).map_err(|error| {
+        let configuration: strategy::core::StrategyConfiguration = serde_json::from_str(raw)
+            .map_err(|error| {
                 anyhow::anyhow!("invalid embedded QEPR observation fixture {expected_id}: {error}")
             })?;
         anyhow::ensure!(
-            configuration.candidate_id == expected_id
-                && configuration.configuration_version > 0,
+            configuration.candidate_id == expected_id && configuration.configuration_version > 0,
             "QEPR observation fixture identity mismatch for {expected_id}"
         );
         let identity = strategy::CandidateConfigurationIdentity {
@@ -176,7 +273,10 @@ async fn evaluate_qepr_observation_candidates(
             }
         }
         let mut required_timeframes = BTreeSet::new();
-        configured_condition_timeframes(&registration.configuration.entry, &mut required_timeframes);
+        configured_condition_timeframes(
+            &registration.configuration.entry,
+            &mut required_timeframes,
+        );
         if let Some(regime) = &registration.configuration.regime {
             configured_condition_timeframes(regime, &mut required_timeframes);
         }
@@ -222,7 +322,7 @@ async fn evaluate_qepr_observation_candidates(
                 source_series_by_timeframe.insert(timeframe, series);
             }
             Err(error) => {
-                fetch_errors.insert(timeframe, error.to_string());
+                fetch_errors.insert(timeframe, bounded_error_chain(&error));
             }
         }
     }
@@ -273,7 +373,9 @@ async fn evaluate_qepr_observation_candidates(
                         candidate_configuration_identity: identity.clone(),
                         stage: "insights_market_data".to_owned(),
                         reason_code: "symbol_series_missing".to_owned(),
-                        explanation: format!("Insights omitted the configured {symbol} {timeframe} candle series."),
+                        explanation: format!(
+                            "Insights omitted the configured {symbol} {timeframe} candle series."
+                        ),
                         observed_at_ms: evaluation_time_ms,
                     },
                 ));
@@ -289,7 +391,9 @@ async fn evaluate_qepr_observation_candidates(
                         candidate_configuration_identity: identity.clone(),
                         stage: "insights_market_data".to_owned(),
                         reason_code: "completed_candle_missing".to_owned(),
-                        explanation: format!("Insights returned no completed {symbol} {timeframe} candle."),
+                        explanation: format!(
+                            "Insights returned no completed {symbol} {timeframe} candle."
+                        ),
                         observed_at_ms: evaluation_time_ms,
                     },
                 ));
@@ -309,7 +413,9 @@ async fn evaluate_qepr_observation_candidates(
                             candidate_configuration_identity: identity.clone(),
                             stage: "configured_evaluator".to_owned(),
                             reason_code: "evaluation_input_unavailable".to_owned(),
-                            explanation: format!("Configured evaluator did not produce an observation: {error:?}"),
+                            explanation: format!(
+                                "Configured evaluator did not produce an observation: {error:?}"
+                            ),
                             observed_at_ms: evaluation_time_ms,
                         },
                     ));
@@ -319,20 +425,21 @@ async fn evaluate_qepr_observation_candidates(
             if latest_candle.close_time_ms != evaluation.signal_close_time_ms {
                 continue;
             }
-            let references_causally_aligned = configuration
-                .market
-                .reference_markets
-                .iter()
-                .all(|reference_symbol| {
-                    series
-                        .iter()
-                        .find(|item| item.symbol == *reference_symbol)
-                        .and_then(|item| item.candles.last())
-                        .is_some_and(|reference_candle| {
-                            reference_candle.close_time_ms == evaluation.signal_close_time_ms
-                                && reference_candle.close_time_ms <= evaluation_time_ms
-                        })
-                });
+            let references_causally_aligned =
+                configuration
+                    .market
+                    .reference_markets
+                    .iter()
+                    .all(|reference_symbol| {
+                        series
+                            .iter()
+                            .find(|item| item.symbol == *reference_symbol)
+                            .and_then(|item| item.candles.last())
+                            .is_some_and(|reference_candle| {
+                                reference_candle.close_time_ms == evaluation.signal_close_time_ms
+                                    && reference_candle.close_time_ms <= evaluation_time_ms
+                            })
+                    });
             if !references_causally_aligned {
                 blockers.push((
                     identity_key.clone(),
@@ -346,10 +453,33 @@ async fn evaluate_qepr_observation_candidates(
                 ));
                 continue;
             }
-            let source_candle_identity = format!(
-                "{}:{}",
-                source_series.source_epoch, latest_record_id
-            );
+            let source_candle_identity =
+                format!("{}:{}", source_series.source_epoch, latest_record_id);
+            let entry_expression = serde_json::to_value(&configuration.entry)?;
+            let regime_expression = configuration
+                .regime
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?
+                .unwrap_or(serde_json::Value::Null);
+            let evidence_size = serde_json::to_vec(&entry_expression)?.len()
+                + serde_json::to_vec(&regime_expression)?.len()
+                + serde_json::to_vec(&evaluation.predicate_evidence)?.len();
+            if evidence_size > QEPR_GATE_EVIDENCE_MAX_BYTES {
+                blockers.push((
+                    identity_key.clone(),
+                    QeprObservationBlocker {
+                        candidate_configuration_identity: identity.clone(),
+                        stage: "evidence_persistence".to_owned(),
+                        reason_code: "predicate_evidence_limit_exceeded".to_owned(),
+                        explanation: format!(
+                            "Configured predicate evidence is {evidence_size} bytes, above the {QEPR_GATE_EVIDENCE_MAX_BYTES}-byte observation limit."
+                        ),
+                        observed_at_ms: evaluation_time_ms,
+                    },
+                ));
+                continue;
+            }
             new_records.push((
                 qepr_observation_record_key(&identity, symbol, &timeframe),
                 identity.clone(),
@@ -363,6 +493,66 @@ async fn evaluate_qepr_observation_candidates(
                     regime_conditions_met: evaluation.regime_conditions_met,
                     eligible: evaluation.eligible,
                     source_candle_identity,
+                    evidence_schema_version: 1,
+                    gate_evidence: vec![
+                        QeprGateEvidence {
+                            gate_id: "entry_conditions".to_owned(),
+                            configured_expression: entry_expression,
+                            observed_value: Some(serde_json::Value::Bool(
+                                evaluation.entry_conditions_met,
+                            )),
+                            outcome: if evaluation.entry_conditions_met {
+                                "pass".to_owned()
+                            } else {
+                                "fail".to_owned()
+                            },
+                            // The evaluator contract currently exposes the
+                            // leaf predicate result and configured parameters,
+                            // but not underlying numeric indicator values.
+                            // Keep that gap explicit rather than reconstructing
+                            // values from a possibly different candle window.
+                            numeric_measurements_recorded: false,
+                            predicate_results: evaluation
+                                .predicate_evidence
+                                .iter()
+                                .filter(|predicate| predicate.predicate_id.starts_with("entry:"))
+                                .map(|predicate| QeprPredicateEvidence {
+                                    predicate_id: predicate.predicate_id.clone(),
+                                    component: predicate.component,
+                                    predicate: predicate.predicate,
+                                    configured_parameters: predicate.parameters.clone(),
+                                    observed_value: predicate.observed_value,
+                                    outcome: predicate.outcome.to_owned(),
+                                })
+                                .collect(),
+                        },
+                        QeprGateEvidence {
+                            gate_id: "regime_conditions".to_owned(),
+                            configured_expression: regime_expression,
+                            observed_value: Some(serde_json::Value::Bool(
+                                evaluation.regime_conditions_met,
+                            )),
+                            outcome: if evaluation.regime_conditions_met {
+                                "pass".to_owned()
+                            } else {
+                                "fail".to_owned()
+                            },
+                            numeric_measurements_recorded: false,
+                            predicate_results: evaluation
+                                .predicate_evidence
+                                .iter()
+                                .filter(|predicate| predicate.predicate_id.starts_with("regime:"))
+                                .map(|predicate| QeprPredicateEvidence {
+                                    predicate_id: predicate.predicate_id.clone(),
+                                    component: predicate.component,
+                                    predicate: predicate.predicate,
+                                    configured_parameters: predicate.parameters.clone(),
+                                    observed_value: predicate.observed_value,
+                                    outcome: predicate.outcome.to_owned(),
+                                })
+                                .collect(),
+                        },
+                    ],
                 },
             ));
         }
@@ -383,7 +573,10 @@ async fn evaluate_qepr_observation_candidates(
     for (key, identity, record) in new_records {
         let identity_key = qepr_observation_identity_key(&identity);
         if !current_blocked_keys.contains(&identity_key)
-            && settings.qepr_observation_blockers.remove(&identity_key).is_some()
+            && settings
+                .qepr_observation_blockers
+                .remove(&identity_key)
+                .is_some()
         {
             changed = true;
         }
@@ -412,7 +605,10 @@ async fn evaluate_qepr_observation_candidates(
             .map(|(key, record)| (key.clone(), record.evaluated_at_ms))
             .collect::<Vec<_>>();
         records.sort_by_key(|(_, evaluated_at_ms)| *evaluated_at_ms);
-        for (key, _) in records.into_iter().take(settings.qepr_observation_records.len() - 5_000) {
+        for (key, _) in records
+            .into_iter()
+            .take(settings.qepr_observation_records.len() - 5_000)
+        {
             settings.qepr_observation_records.remove(&key);
         }
         changed = true;
@@ -434,11 +630,19 @@ mod qepr_observation_registry_tests {
     #[test]
     fn seeds_only_the_twenty_parity_validated_fixture_identities() {
         let mut settings = Settings::default();
-        assert_eq!(seed_qepr_observation_registry(&mut settings, 123).unwrap(), 20);
+        assert_eq!(
+            seed_qepr_observation_registry(&mut settings, 123).unwrap(),
+            20
+        );
         let ids = settings
             .qepr_observation_registry
             .values()
-            .map(|registration| registration.candidate_configuration_identity.candidate_id.clone())
+            .map(|registration| {
+                registration
+                    .candidate_configuration_identity
+                    .candidate_id
+                    .clone()
+            })
             .collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), 20);
         let unsupported_symbols = settings
@@ -453,7 +657,10 @@ mod qepr_observation_registry_tests {
                     .filter(|symbol| strategy::canonical_autotrader_symbol(symbol).is_none())
                     .map(move |symbol| {
                         (
-                            registration.candidate_configuration_identity.candidate_id.clone(),
+                            registration
+                                .candidate_configuration_identity
+                                .candidate_id
+                                .clone(),
                             symbol.clone(),
                         )
                     })
@@ -469,23 +676,47 @@ mod qepr_observation_registry_tests {
                 ("DAY010".to_owned(), "XLMUSDT".to_owned()),
             ])
         );
-        for blocked in ["DE005", "DE008", "DE010", "QEPR00270", "QEPR00459", "QEPR00743"] {
+        for blocked in [
+            "DE005",
+            "DE008",
+            "DE010",
+            "QEPR00270",
+            "QEPR00459",
+            "QEPR00743",
+        ] {
             assert!(!ids.contains(blocked));
         }
-        assert_eq!(seed_qepr_observation_registry(&mut settings, 456).unwrap(), 0);
+        assert_eq!(
+            seed_qepr_observation_registry(&mut settings, 456).unwrap(),
+            0
+        );
     }
 
     #[test]
     fn observation_registry_identity_hashes_match_embedded_fixtures() {
         let mut settings = Settings::default();
         seed_qepr_observation_registry(&mut settings, 123).unwrap();
-        assert!(settings.qepr_observation_registry.values().all(|registration| {
-            registration
-                .configuration
-                .content_hash()
-                .is_ok_and(|hash| {
+        assert!(settings
+            .qepr_observation_registry
+            .values()
+            .all(|registration| {
+                registration.configuration.content_hash().is_ok_and(|hash| {
                     hash == registration.candidate_configuration_identity.content_hash
                 })
-        }));
+            }));
+        let selected = settings
+            .qepr_observation_registry
+            .values()
+            .next()
+            .unwrap()
+            .candidate_configuration_identity
+            .clone();
+        assert!(frozen_qepr_candidate_is_registered(&settings, &selected));
+        let mut changed_hash = selected;
+        changed_hash.content_hash = format!("sha256:{}", "f".repeat(64));
+        assert!(!frozen_qepr_candidate_is_registered(
+            &settings,
+            &changed_hash
+        ));
     }
 }

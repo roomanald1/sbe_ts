@@ -3,7 +3,7 @@
 //! operational tooling.
 
 use anyhow::Context;
-use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
+use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +66,21 @@ pub struct ConfiguredCandleSeries {
     pub source_record_ids: Vec<String>,
     pub revision_of: Vec<Option<String>>,
     pub source_epoch: String,
+}
+
+const INSIGHTS_ROUTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const INSIGHTS_ROUTE_DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+// Insights can wait up to 30 seconds for FeedHandlers; reserve bounded
+// transport and serialization headroom beyond that downstream deadline.
+const QEPR_CANDLE_ROUTE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(35);
+
+fn insights_route_response_timeout(path: &str) -> Duration {
+    match path.split('?').next().unwrap_or(path) {
+        "/internal/strategy/configured-candidate-candles" => {
+            QEPR_CANDLE_ROUTE_RESPONSE_TIMEOUT
+        }
+        _ => INSIGHTS_ROUTE_DEFAULT_RESPONSE_TIMEOUT,
+    }
 }
 
 const CANDIDATE_CANDLE_MAX_STALENESS_MS: u64 = 301_000;
@@ -193,13 +208,16 @@ pub async fn insights_configured_candidate_candle_series(
             "end_time_ms": latest_closed_open_ms
         })),
     )
-    .await?;
+    .await
+    .context("QEPR completed-candle Insights route failed")?;
     anyhow::ensure!(
         response.status == 200,
-        "Insights configured-candidate candle route returned status {}",
-        response.status
+        "Insights configured-candidate candle route returned status {}: {}",
+        response.status,
+        bounded_route_response_body(&response.body)
     );
-    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)?;
+    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)
+        .context("Insights configured-candidate candle response did not match the candle contract")?;
     validate_configured_candle_envelope(
         envelope,
         &canonical_to_feed,
@@ -207,6 +225,14 @@ pub async fn insights_configured_candidate_candle_series(
         interval_ms,
         unix_now_ms(),
     )
+}
+
+fn bounded_route_response_body(body: &Value) -> String {
+    let detail = match body {
+        Value::String(value) => value.clone(),
+        value => value.to_string(),
+    };
+    detail.chars().take(1_024).collect()
 }
 
 fn configured_candidate_feed_symbol(symbol: &str) -> anyhow::Result<(String, String)> {
@@ -248,8 +274,7 @@ fn validate_configured_candle_envelope(
     let response_age_ms = now_ms.saturating_sub(envelope.fetched_at_ms);
     let response_future_by_ms = envelope.fetched_at_ms.saturating_sub(now_ms);
     anyhow::ensure!(
-        response_future_by_ms == 0
-            && response_age_ms <= CANDIDATE_CANDLE_MAX_STALENESS_MS,
+        response_future_by_ms == 0 && response_age_ms <= CANDIDATE_CANDLE_MAX_STALENESS_MS,
         "FeedHandlers candle response is stale or future-dated: fetched_at_ms={} now_ms={} age_ms={} future_by_ms={} max_staleness_ms={}",
         envelope.fetched_at_ms,
         now_ms,
@@ -792,20 +817,24 @@ pub async fn insights_request(
     static REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let endpoint = std::env::var("INSIGHTS_RPC_RSOCKET_URL")
         .context("INSIGHTS_RPC_RSOCKET_URL is required")?;
-    let response = strategy::request_scout_service_route(
+    let request_id = format!(
+        "autotrader-insights-rpc-{}",
+        REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let response = strategy::request_scout_service_route_with_timeouts(
         &endpoint,
         &strategy::ScoutCoordinatorRouteCommand {
-            request_id: format!(
-                "autotrader-insights-rpc-{}",
-                REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ),
+            request_id: request_id.clone(),
             strategy: None,
             method: scout_worker_method(method)?,
             path: path.to_owned(),
             payload: body.unwrap_or(Value::Null),
         },
+        INSIGHTS_ROUTE_CONNECT_TIMEOUT,
+        insights_route_response_timeout(path),
     )
-    .await?;
+    .await
+    .with_context(|| format!("Insights RSocket request {request_id} to {path} failed"))?;
     Ok(RpcResponse {
         status: response.status,
         body: response.body,
@@ -869,6 +898,38 @@ pub async fn learning_request(
 mod tests {
     use super::*;
 
+    #[test]
+    fn configured_candidate_candle_route_waits_longer_than_feed_handlers_bound() {
+        assert_eq!(
+            insights_route_response_timeout("/internal/strategy/configured-candidate-candles"),
+            Duration::from_secs(35)
+        );
+        assert_eq!(
+            insights_route_response_timeout(
+                "/internal/strategy/configured-candidate-candles?candidate=DAY001"
+            ),
+            Duration::from_secs(35)
+        );
+        assert_eq!(
+            insights_route_response_timeout("/internal/process-epoch"),
+            Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn route_response_diagnostic_is_bounded_and_keeps_backend_text() {
+        assert_eq!(
+            bounded_route_response_body(&Value::String(
+                "configured candidate market data unavailable: candle cache miss".into()
+            )),
+            "configured candidate market data unavailable: candle cache miss"
+        );
+        assert_eq!(
+            bounded_route_response_body(&Value::String("x".repeat(2_000))).len(),
+            1_024
+        );
+    }
+
     fn candle(open_time_ms: u64, id: &str) -> FeedCandle {
         FeedCandle {
             source_record_id: id.to_owned(),
@@ -931,39 +992,33 @@ mod tests {
     #[test]
     fn configured_candle_validation_rejects_stale_incomplete_and_gapped_series() {
         let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
-        assert!(
-            validate_configured_candle_envelope(
-                candle_envelope(vec![candle(0, "old")], 900_100),
-                &canonical,
-                "15m",
-                900_000,
-                400_000,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_configured_candle_envelope(
-                candle_envelope(vec![candle(0, "incomplete")], 899_999),
-                &canonical,
-                "15m",
-                900_000,
-                900_100,
-            )
-            .is_err()
-        );
-        assert!(
-            validate_configured_candle_envelope(
-                candle_envelope(
-                    vec![candle(0, "first"), candle(1_800_000, "gap")],
-                    2_000_000
-                ),
-                &canonical,
-                "15m",
-                900_000,
-                2_000_000,
-            )
-            .is_err()
-        );
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(vec![candle(0, "old")], 900_100),
+            &canonical,
+            "15m",
+            900_000,
+            400_000,
+        )
+        .is_err());
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(vec![candle(0, "incomplete")], 899_999),
+            &canonical,
+            "15m",
+            900_000,
+            900_100,
+        )
+        .is_err());
+        assert!(validate_configured_candle_envelope(
+            candle_envelope(
+                vec![candle(0, "first"), candle(1_800_000, "gap")],
+                2_000_000
+            ),
+            &canonical,
+            "15m",
+            900_000,
+            2_000_000,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1006,10 +1061,10 @@ mod tests {
         aligned
             .candles
             .insert("ETHUSDT".to_owned(), vec![candle(900_000, "eth-1")]);
-        assert!(
-            validate_configured_candle_envelope(aligned, &canonical, "15m", 900_000, 1_800_100,)
-                .is_err()
-        );
+        assert!(validate_configured_candle_envelope(
+            aligned, &canonical, "15m", 900_000, 1_800_100,
+        )
+        .is_err());
     }
 
     #[test]

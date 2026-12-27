@@ -785,6 +785,47 @@ mod market_event_rsocket_tests {
     }
 
     #[tokio::test]
+    async fn configured_candidate_candles_rsocket_allows_bounded_feed_latency() {
+        let app = Router::new().route(
+            "/internal/strategy/configured-candidate-candles",
+            post(|Json(request): Json<serde_json::Value>| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+                Json(serde_json::json!({"accepted": true, "request": request}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let server = tokio::spawn(run_insights_scout_rpc_server(app, address.to_string()));
+        wait_for_rsocket_listener(address).await;
+        let request_body = serde_json::json!({
+            "symbols": ["AVAXUSDT"],
+            "interval": "2h",
+            "limit": 1_000,
+            "start_time_ms": 100,
+            "end_time_ms": 200
+        });
+        let response = strategy::request_scout_service_route_with_timeouts(
+            &format!("ws://{address}"),
+            &strategy::ScoutCoordinatorRouteCommand {
+                request_id: "qepr-candle-bounded-latency-1".into(),
+                strategy: None,
+                method: strategy::ScoutWorkerHttpMethod::Post,
+                path: "/internal/strategy/configured-candidate-candles".into(),
+                payload: request_body.clone(),
+            },
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body["accepted"], true);
+        assert_eq!(response.body["request"], request_body);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn process_epoch_route_is_available_over_rsocket() {
         let app = Router::new().route(
             "/internal/process-epoch",
