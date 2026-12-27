@@ -125,6 +125,64 @@ pub(crate) fn summarize(
     })
 }
 
+/// Summarizes the post-exit portion of the same complete-candle interval.
+/// Values use entry price as denominator so they remain comparable with the
+/// lifetime excursion columns; they are market OHLC evidence, not executable returns.
+pub(crate) fn summarize_post_exit(
+    series: &CandleSeries,
+    entry_price: f64,
+    direction: f64,
+    exit_timestamp_ms: u64,
+) -> (Option<f64>, Option<f64>, usize) {
+    if !entry_price.is_finite() || entry_price <= 0.0 || !direction.is_finite() || direction == 0.0
+    {
+        return (None, None, 0);
+    }
+    let analyzed = series
+        .candles
+        .iter()
+        .filter(|candle| {
+            candle.timestamp_ms >= exit_timestamp_ms
+                && candle.timestamp_ms >= series.requested_start_ms
+                && candle
+                    .timestamp_ms
+                    .checked_add(series.interval_ms)
+                    .is_some_and(|bar_end| bar_end <= series.requested_end_ms)
+        })
+        .collect::<Vec<_>>();
+    if analyzed.is_empty() {
+        return (None, None, 0);
+    }
+    let (favorable, adverse) = if direction > 0.0 {
+        (
+            analyzed
+                .iter()
+                .map(|candle| candle.high)
+                .fold(f64::NEG_INFINITY, f64::max),
+            analyzed
+                .iter()
+                .map(|candle| candle.low)
+                .fold(f64::INFINITY, f64::min),
+        )
+    } else {
+        (
+            analyzed
+                .iter()
+                .map(|candle| candle.low)
+                .fold(f64::INFINITY, f64::min),
+            analyzed
+                .iter()
+                .map(|candle| candle.high)
+                .fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    (
+        Some((favorable / entry_price - 1.0) * direction.signum() * 100.0),
+        Some((adverse / entry_price - 1.0) * direction.signum() * 100.0),
+        analyzed.len(),
+    )
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct CacheKey {
     instrument: String,
@@ -479,6 +537,39 @@ mod tests {
             summary["uncertainty"]["fee_adjusted_returns_available"],
             false
         );
+    }
+
+    #[test]
+    fn post_exit_summary_uses_only_complete_candles_at_or_after_exit() {
+        let series = CandleSeries {
+            instrument: "BTC-USDT".into(),
+            bar: "1m",
+            interval_ms: 60_000,
+            requested_start_ms: 60_000,
+            requested_end_ms: 180_000,
+            candles: vec![
+                Candle {
+                    timestamp_ms: 60_000,
+                    open: 100.0,
+                    high: 110.0,
+                    low: 90.0,
+                    close: 100.0,
+                },
+                Candle {
+                    timestamp_ms: 120_000,
+                    open: 100.0,
+                    high: 104.0,
+                    low: 98.0,
+                    close: 101.0,
+                },
+            ],
+            coverage_complete: true,
+            missing_intervals: 0,
+        };
+        let (mfe, mae, count) = summarize_post_exit(&series, 100.0, -1.0, 120_000);
+        assert!((mfe.unwrap() - 2.0).abs() < 1e-9);
+        assert!((mae.unwrap() + 4.0).abs() < 1e-9);
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

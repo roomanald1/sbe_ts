@@ -395,6 +395,13 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 "missing_reasons":live_missing_reasons,
                 "restart_interrupted":observation["restart_interrupted"]
             });
+            if let Some(evidence) = extended
+                .get(trade_id)
+                .filter(|event| event["candle_history_evidence"].is_object())
+                .map(|event| event["candle_history_evidence"].clone())
+            {
+                live["candle_history_evidence"] = evidence;
+            }
             extended.insert(trade_id.to_owned(), live);
         }
         (

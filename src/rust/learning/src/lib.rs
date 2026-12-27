@@ -2684,7 +2684,11 @@ async fn accept_exit_timing_observation(
             })?;
         let existing_revision = existing["observation_revision"].as_u64().unwrap_or(1);
         if incoming_revision <= existing_revision {
-            return Ok(Json(serde_json::json!({"accepted":true,"duplicate":true})));
+            return Ok(Json(serde_json::json!({
+                "accepted":true,
+                "duplicate":true,
+                "candle_history_evidence":existing["candle_history_evidence"]
+            })));
         }
         if incoming_revision != existing_revision.saturating_add(1)
             || observation["trade_id"] != existing["trade_id"]
@@ -2737,7 +2741,7 @@ async fn accept_exit_timing_observation(
     if !duplicate {
         state
             .exit_timing_observations
-            .insert(event_id.clone(), observation);
+            .insert(event_id.clone(), observation.clone());
         while state.exit_timing_observations.len() > 10_000 {
             if let Some(oldest) = state
                 .exit_timing_observations
@@ -2757,9 +2761,11 @@ async fn accept_exit_timing_observation(
             updates.notify_one();
         }
     }
-    Ok(Json(
-        serde_json::json!({"accepted": true, "duplicate": duplicate}),
-    ))
+    Ok(Json(serde_json::json!({
+        "accepted": true,
+        "duplicate": duplicate,
+        "candle_history_evidence": observation["candle_history_evidence"]
+    })))
 }
 
 fn persist_exit_timing_observation(

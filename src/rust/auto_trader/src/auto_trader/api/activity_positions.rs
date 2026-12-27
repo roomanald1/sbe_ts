@@ -547,7 +547,7 @@ fn attach_live_extended_observations(
         let Some(observation) = observations.get(trade_id) else {
             continue;
         };
-        let metrics = &observation["extended_excursion"];
+        let candle_evidence = &observation["candle_history_evidence"];
         let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64();
         let status = observation["collection_status"]
             .as_str()
@@ -560,18 +560,16 @@ fn attach_live_extended_observations(
                     "collecting"
                 }
             });
-        row["extendedMfePercent"] = metrics["net_mfe_percent"].clone();
-        row["extendedMaePercent"] = metrics["net_mae_percent"].clone();
-        row["extendedGrossMfePercent"] = metrics["gross_mfe_percent"].clone();
-        row["extendedGrossMaePercent"] = metrics["gross_mae_percent"].clone();
-        row["extendedExcursionEvidence"] = metrics.clone();
+        row["extendedMfePercent"] = candle_evidence["post_exit_gross_mfe_percent"].clone();
+        row["extendedMaePercent"] = candle_evidence["post_exit_gross_mae_percent"].clone();
+        row["extendedGrossMfePercent"] = candle_evidence["post_exit_gross_mfe_percent"].clone();
+        row["extendedGrossMaePercent"] = candle_evidence["post_exit_gross_mae_percent"].clone();
+        row["extendedExcursionEvidence"] = candle_evidence.clone();
         row["exitTimestampMs"] = serde_json::json!(exit_timestamp_ms);
         row["extendedObservedAtMs"] = observation["observed_at_ms"].clone();
-        row["extendedMfeAtMs"] = metrics["gross_mfe_at_ms"].clone();
-        row["extendedMaeAtMs"] = metrics["gross_mae_at_ms"].clone();
         row["extendedObservation"] = serde_json::json!({
             "status":status,
-            "sampleCount":metrics["sample_count"],
+            "sampleCount":candle_evidence["post_exit_candle_count"],
             "elapsedMs":observation["elapsed_observation_ms"],
             "targetHorizonMs":observation["target_horizon_ms"].as_u64()
                 .or_else(|| observation["horizon_ms"].as_u64()),
@@ -579,8 +577,9 @@ fn attach_live_extended_observations(
             "complete":status == "complete",
             "missingReasons":observation["observation_coverage"]["missing_reasons"]
                 .as_array().cloned().unwrap_or_default(),
-            "netStatus":metrics["net_status"],
-            "netMissingReason":metrics["net_missing_reason"]
+            "source":candle_evidence["source"],
+            "coverageComplete":candle_evidence["coverage_complete"],
+            "measurement":"post_exit_gross_candle_ohlc"
         });
         let delivery_status = observation["delivery_status"].as_str().unwrap_or_else(|| {
             if status == "complete" {
@@ -870,6 +869,13 @@ mod closed_ledger_rows_tests {
                 "target_horizon_ms":60_000,
                 "collection_progress_percent":20.0,
                 "exit_timestamp_ms":1500,
+                "candle_history_evidence":{
+                    "post_exit_gross_mfe_percent":0.84,
+                    "post_exit_gross_mae_percent":-0.31,
+                    "post_exit_candle_count":9,
+                    "source":"okx_historical_candles",
+                    "coverage_complete":true
+                },
                 "exit_price":100.2,
                 "side":"sell",
                 "direction":1.0,
@@ -908,16 +914,12 @@ mod closed_ledger_rows_tests {
         assert!(rows[0].get("continuousPricePath").is_none());
         assert!(rows[0].get("price_path").is_none());
         assert!(rows[0].get("pre_exit_price_path").is_none());
-        assert_eq!(rows[0]["extendedMfePercent"], 0.92);
-        assert_eq!(rows[0]["extendedGrossMfePercent"], 1.1);
-        assert_eq!(rows[0]["extendedMfeAtMs"], 2100);
-        assert_eq!(rows[0]["extendedMaeAtMs"], 2200);
-        assert_eq!(rows[0]["extendedMaePercent"], -0.18);
+        assert_eq!(rows[0]["extendedMfePercent"], 0.84);
+        assert_eq!(rows[0]["extendedGrossMfePercent"], 0.84);
+        assert_eq!(rows[0]["extendedMaePercent"], -0.31);
         assert_eq!(rows[0]["extendedObservation"]["status"], "collecting");
         assert_eq!(rows[0]["extendedObservation"]["progressPercent"], 20.0);
         assert_eq!(rows[0]["learningIngestion"]["status"], "acknowledged");
-        assert_eq!(rows[0]["extendedMfeAtMs"], 2100);
-        assert_eq!(rows[0]["extendedMaeAtMs"], 2200);
     }
 
     #[test]

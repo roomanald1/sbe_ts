@@ -80,6 +80,19 @@ pub(crate) async fn capture_candle_evidence(
     .map_err(unavailable)?;
     observation["candle_history_evidence"] =
         crate::market_history::summarize(&series, entry_price, direction);
+    let (extended_mfe, extended_mae, extended_candle_count) =
+        crate::market_history::summarize_post_exit(
+            &series,
+            entry_price,
+            direction,
+            exit_timestamp_ms,
+        );
+    observation["candle_history_evidence"]["post_exit_gross_mfe_percent"] =
+        serde_json::json!(extended_mfe);
+    observation["candle_history_evidence"]["post_exit_gross_mae_percent"] =
+        serde_json::json!(extended_mae);
+    observation["candle_history_evidence"]["post_exit_candle_count"] =
+        serde_json::json!(extended_candle_count);
     discard_historical_path_payload(observation);
     Ok(())
 }

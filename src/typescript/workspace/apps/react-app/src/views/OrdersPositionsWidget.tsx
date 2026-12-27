@@ -70,6 +70,10 @@ function value(value: unknown): string {
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
+function signedTone(value: unknown): string {
+  if (!finite(value) || value === 0) return 'operator-muted';
+  return value > 0 ? 'operator-positive' : 'operator-negative';
+}
 function tradeDirectionOf(
   position: Pick<AutoTraderOutcome, 'direction' | 'side'>,
 ): 'Long' | 'Short' | null {
@@ -1554,22 +1558,35 @@ function ClosedPositionsTable({
           <th scope="col">R</th>
           <th scope="col">MFE</th>
           <th scope="col">MAE</th>
-          <th scope="col">Ext. MFE</th>
-          <th scope="col">Ext. MAE</th>
+          <th
+            scope="col"
+            title="Post-exit gross OHLC excursion relative to entry; not fee-adjusted or executable"
+          >
+            Ext. MFE
+          </th>
+          <th
+            scope="col"
+            title="Post-exit gross OHLC excursion relative to entry; not fee-adjusted or executable"
+          >
+            Ext. MAE
+          </th>
           <th scope="col">Exit</th>
-          <SortableHeader
-            label="Closed / evidence"
-            active={sort.key === 'closedAt'}
-            direction={sort.direction}
-            onSort={() => onSort?.('closedAt')}
-          />
         </tr>
       </thead>
       <tbody>
         {rows.map((position) => {
           const net = position.netPnlUsd;
           const path = position.executablePricePathEvidence;
-          const risk = position.initialRiskEvidence;
+          const excursionIsComplete = path?.complete === true;
+          const excursionTooltip = excursionIsComplete
+            ? 'Complete executable price-path evidence'
+            : 'Partial executable price-path evidence; observed extrema may understate the full-trade MFE/MAE';
+          const grossMfe =
+            position.grossMfePercent ?? path?.grossExecutableMfePercent;
+          const grossMae =
+            position.grossMaePercent ?? path?.grossExecutableMaePercent;
+          const extendedMfe = position.extendedMfePercent;
+          const extendedMae = position.extendedMaePercent;
           return (
             <tr key={position.rowId}>
               <td>
@@ -1588,38 +1605,55 @@ function ClosedPositionsTable({
                 </span>
               </td>
               <td>{tradeDirectionOf(position) ?? unavailable}</td>
-              <td
-                className={
-                  finite(net)
-                    ? net >= 0
-                      ? 'operator-positive'
-                      : 'operator-negative'
-                    : 'operator-muted'
-                }
-              >
+              <td className={signedTone(net)}>
                 {finite(net) ? money(net) : unavailable}
               </td>
-              <td>{unavailable}</td>
-              <td>{unavailable}</td>
-              <td>
-                {path?.complete && finite(path.grossExecutableMfePercent)
-                  ? `${number(path.grossExecutableMfePercent, 2)}%`
+              <td className={signedTone(position.realizedNetReturnPercent)}>
+                {finite(position.realizedNetReturnPercent)
+                  ? `${number(position.realizedNetReturnPercent, 4)}%`
                   : unavailable}
               </td>
-              <td>
-                {path?.complete && finite(path.grossExecutableMaePercent)
-                  ? `${number(path.grossExecutableMaePercent, 2)}%`
-                  : unavailable}
+              <td className={signedTone(position.realizedRMultiple)}>
+                {finite(position.realizedRMultiple) ? (
+                  `${number(position.realizedRMultiple, 4)}R`
+                ) : (
+                  <span
+                    title={
+                      position.initialRiskEvidence?.eligibilityStatus ??
+                      'Authoritative realized R evidence unavailable'
+                    }
+                  >
+                    {unavailable}
+                  </span>
+                )}
               </td>
               <td>
-                {finite(position.extendedMfePercent)
-                  ? `${number(position.extendedMfePercent, 2)}%`
-                  : unavailable}
+                <span className={signedTone(grossMfe)} title={excursionTooltip}>
+                  {finite(grossMfe)
+                    ? `${number(grossMfe, 2)}%${excursionIsComplete ? '' : '†'}`
+                    : unavailable}
+                </span>
               </td>
               <td>
-                {finite(position.extendedMaePercent)
-                  ? `${number(position.extendedMaePercent, 2)}%`
-                  : unavailable}
+                <span className={signedTone(grossMae)} title={excursionTooltip}>
+                  {finite(grossMae)
+                    ? `${number(grossMae, 2)}%${excursionIsComplete ? '' : '†'}`
+                    : unavailable}
+                </span>
+              </td>
+              <td>
+                <span className={signedTone(extendedMfe)}>
+                  {finite(extendedMfe)
+                    ? `${number(extendedMfe, 2)}%`
+                    : unavailable}
+                </span>
+              </td>
+              <td>
+                <span className={signedTone(extendedMae)}>
+                  {finite(extendedMae)
+                    ? `${number(extendedMae, 2)}%`
+                    : unavailable}
+                </span>
               </td>
               <td>
                 <span
@@ -1628,40 +1662,6 @@ function ClosedPositionsTable({
                 >
                   {value(position.exitReason)}
                 </span>
-              </td>
-              <td>
-                <span
-                  className="closed-evidence"
-                  title={
-                    (path?.complete ? 'Path complete' : 'Path incomplete') +
-                    (risk?.eligibleForRMultiple ? ' · R eligible' : '')
-                  }
-                >
-                  <time>{stamp(position.closedAt)}</time>
-                  {' · '}
-                  {path?.complete ? 'Path complete' : 'Path incomplete'}
-                  {risk?.eligibleForRMultiple ? ' · R eligible' : ''}
-                </span>
-                {position.extendedObservation && (
-                  <div
-                    className="closed-extended-progress"
-                    title={`${position.extendedObservation.missingReasons.join(', ')}`}
-                  >
-                    <small>
-                      {elapsedDuration(position.extendedObservation.elapsedMs)}{' '}
-                      /{' '}
-                      {elapsedDuration(
-                        position.extendedObservation.targetHorizonMs,
-                      )}{' '}
-                      · {position.extendedObservation.status}
-                    </small>
-                    <progress
-                      max="100"
-                      value={position.extendedObservation.progressPercent ?? 0}
-                      aria-label="Extended observation progress"
-                    />
-                  </div>
-                )}
               </td>
             </tr>
           );
@@ -2166,7 +2166,14 @@ export function OrdersPositionsPanel({
         ]
       : tab === 'closed'
         ? [
-            { label: 'Closed', value: closedRows.length },
+            {
+              label: 'Closed',
+              value: closedRows.length,
+              tone:
+                closedRows.length > 0
+                  ? ('positive' as const)
+                  : ('neutral' as const),
+            },
             {
               label: 'Net realised',
               value: closedNetComplete ? money(closedNetUsd) : unavailable,
@@ -2182,6 +2189,12 @@ export function OrdersPositionsPanel({
               label: 'Fees',
               value: closedFeesComplete ? money(closedFeesUsd) : unavailable,
               detail: closedFeesCoverage,
+              tone:
+                finite(closedFeesUsd) && closedFeesUsd > 0
+                  ? ('positive' as const)
+                  : finite(closedFeesUsd) && closedFeesUsd < 0
+                    ? ('negative' as const)
+                    : ('neutral' as const),
             },
             { label: 'Reconciled', value: unavailable },
           ]

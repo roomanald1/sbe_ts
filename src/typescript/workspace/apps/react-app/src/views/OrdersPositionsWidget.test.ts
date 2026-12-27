@@ -437,6 +437,20 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.doesNotMatch(html, /Gross \/ net unrealised P&amp;L/);
   });
 
+  it('does not present unavailable position evidence as confirmed zero activity', () => {
+    const html = render({
+      ...emptyState,
+      outcomesError: 'AutoTrader positions unavailable',
+    });
+    assert.match(html, /Positions unavailable · latest refresh failed/);
+    assert.match(
+      html,
+      /Position data unavailable; an empty result is not confirmed/,
+    );
+    assert.match(html, /Unavailable/);
+    assert.doesNotMatch(html, /No open positions reported/);
+  });
+
   it('isolates Scout lifecycle rows and summaries from PM and AutoTrader fields', () => {
     const scoutRows = [
       {
@@ -1444,6 +1458,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /MAE/);
     assert.match(html, /Ext\. MFE/);
     assert.match(html, /Ext\. MAE/);
+    assert.match(html, /1\.25%/);
+    assert.match(html, /0\.8R/);
     assert.match(html, /0\.92%/);
     assert.match(html, /-0\.18%/);
     assert.match(html, /12s elapsed \/ 1m target · 20% · collecting/);
@@ -1464,19 +1480,20 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Ext\. MFE/);
     assert.match(html, /Ext\. MAE/);
     assert.match(html, /Exit/);
-    assert.match(html, /Closed \/ evidence/);
+    assert.doesNotMatch(html, /Closed \/ evidence/);
     assert.match(
       html,
       /<time class="closed-at" aria-label="Closed at">[^<]+<\/time>/,
     );
-    assert.match(html, /<time>[^<]+<\/time>/);
     assert.match(html, /Net realised/);
     assert.match(html, /Net realised[\s\S]*?\$1\.250[\s\S]*?1\/1 rows/);
     assert.match(html, /Fees[\s\S]*?\$0\.030[\s\S]*?1\/1 rows/);
-    assert.match(html, /aria-sort="descending"/);
+    assert.match(html, /aria-sort="none"/);
     assert.match(html, /aria-label="Close position details"/);
     assert.ok(
-      html.includes(`<time>${new Date(1_500).toLocaleString()}</time>`),
+      html.includes(
+        `<time class="closed-at" aria-label="Closed at">${new Date(1_500).toLocaleString()}</time>`,
+      ),
     );
     assert.match(html, /profile-a \/ 3 \/ paper/);
     assert.match(html, /1\.25% · exit audit/);
@@ -1549,6 +1566,21 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /fill-1/);
   });
 
+  it('does not fill missing extended metrics from alternate gross fields', () => {
+    const closed = {
+      ...position({
+        rowId: 'ledger-summary:extended-no-source',
+        status: 'Closed',
+        closedAt: 1_500,
+        extendedGrossMfePercent: 0.77,
+        extendedGrossMaePercent: -0.44,
+      }),
+      fillDetails: [],
+    };
+    const html = render({ ...emptyState, closedPositions: [closed] }, 'closed');
+    assert.doesNotMatch(html, /0\.77%|-0\.44%/);
+  });
+
   it('keeps small nonzero USD P&L and fee values visible to three decimals', () => {
     const closed = {
       ...position({
@@ -1595,7 +1627,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     const html = render({ ...emptyState, closedPositions: [closed] }, 'closed');
     assert.match(html, /0\.11%/);
     assert.match(html, /0\.55%/);
-    assert.match(html, /Path complete · R eligible/);
+    assert.match(html, /Complete executable price-path evidence/);
     assert.doesNotMatch(html, /Accepted/);
   });
 

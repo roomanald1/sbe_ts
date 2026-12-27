@@ -249,7 +249,7 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
                 if response.body["accepted"] != true {
                     return Err("Learning returned no durable exit-timing acknowledgement".into());
                 }
-                Ok(())
+                Ok(response.body["candle_history_evidence"].clone())
             }
             .await;
             (event_id, revision, result)
@@ -257,11 +257,13 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
     }
 
     let mut acknowledged = BTreeMap::new();
+    let mut acknowledged_evidence = BTreeMap::new();
     let mut failures = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((event_id, revision, Ok(()))) => {
-                acknowledged.insert(event_id, revision);
+            Ok((event_id, revision, Ok(evidence))) => {
+                acknowledged.insert(event_id.clone(), revision);
+                acknowledged_evidence.insert(event_id, evidence);
             }
             Ok((event_id, revision, Err(error))) => {
                 failures.insert(event_id.clone(), (revision, error.clone()));
@@ -284,6 +286,7 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
     let changed = apply_exit_timing_feedback_results(
         &mut settings,
         &acknowledged,
+        &acknowledged_evidence,
         &failures,
         current_time_ms(),
     );
@@ -500,6 +503,7 @@ fn compact_exit_timing_feedback_for_delivery(
 fn apply_exit_timing_feedback_results(
     settings: &mut Settings,
     acknowledged: &BTreeMap<String, u64>,
+    acknowledged_evidence: &BTreeMap<String, serde_json::Value>,
     failures: &BTreeMap<String, (u64, String)>,
     acknowledged_at_ms: u64,
 ) -> bool {
@@ -528,6 +532,12 @@ fn apply_exit_timing_feedback_results(
             event["delivery_status"] = serde_json::json!("acknowledged");
             event["acknowledged_at_ms"] = serde_json::json!(acknowledged_at_ms);
             event["last_delivery_error"] = serde_json::Value::Null;
+            if acknowledged_evidence
+                .get(&event_id)
+                .is_some_and(|evidence| evidence.is_object())
+            {
+                event["candle_history_evidence"] = acknowledged_evidence[&event_id].clone();
+            }
             if let Some(created_at) = created_at_by_id.get(&(event_id.clone(), revision)) {
                 event["delivery_age_ms"] =
                     serde_json::json!(acknowledged_at_ms.saturating_sub(*created_at));
@@ -730,7 +740,13 @@ mod post_exit_feedback_tests {
 
         let failures =
             BTreeMap::from([("event-a".to_owned(), (1, "Learning rejected event".into()))]);
-        apply_exit_timing_feedback_results(&mut settings, &BTreeMap::new(), &failures, 2_100);
+        apply_exit_timing_feedback_results(
+            &mut settings,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &failures,
+            2_100,
+        );
         assert_eq!(
             settings.exit_timing_feedback_outbox[0]["delivery_status"],
             "rejected"
@@ -743,6 +759,7 @@ mod post_exit_feedback_tests {
         apply_exit_timing_feedback_results(
             &mut settings,
             &BTreeMap::from([("event-a".to_owned(), 1)]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             3_000,
         );
@@ -911,6 +928,7 @@ mod post_exit_feedback_tests {
         apply_exit_timing_feedback_results(
             &mut settings,
             &BTreeMap::from([("trade-revision".to_owned(), 1)]),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             2_000,
         );

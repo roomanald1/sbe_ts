@@ -777,13 +777,22 @@ export function applyInstanceTodayPnl(
   totals: Record<string, number | null>,
   usdRates: Record<string, number>,
 ): AutoTraderOutcome[] {
+  const usdRateFor = (currency: string): number | undefined => {
+    if (currency === 'USD') return 1;
+    const reportedRate = usdRates[currency];
+    if (typeof reportedRate === 'number' && Number.isFinite(reportedRate))
+      return reportedRate;
+    // Match AutoTrader's configured default quote rates when the market FX
+    // endpoint omits these stablecoins. Other missing currencies stay unknown.
+    return currency === 'USDT' || currency === 'USDC' ? 1 : undefined;
+  };
   const individualFeesUsd = (row: AutoTraderOutcome) => {
     const trade = row.ledgerTrade;
     const fee = trade?.fee;
     if (typeof fee !== 'number' || !Number.isFinite(fee)) return undefined;
     const currency =
       trade?.fee_currency || row.pnlQuoteCurrency || quoteCurrency(row.symbol);
-    const rate = currency === 'USD' ? 1 : usdRates[currency];
+    const rate = usdRateFor(currency);
     return typeof rate === 'number' && Number.isFinite(rate)
       ? Math.abs(fee) * rate
       : undefined;
@@ -804,7 +813,7 @@ export function applyInstanceTodayPnl(
       return { ...row, feesUsd: individualFeesUsd(row) };
     const todayTotal = totals[row.decisionId];
     const quote = row.pnlQuoteCurrency || quoteCurrency(row.symbol);
-    const rate = quote === 'USD' ? 1 : usdRates[quote];
+    const rate = usdRateFor(quote);
     const totalNetUsd =
       typeof row.netPnlUsd === 'number' && Number.isFinite(row.netPnlUsd)
         ? row.netPnlUsd
@@ -819,7 +828,7 @@ export function applyInstanceTodayPnl(
       (row.rowId.startsWith('ledger-summary:')
         ? ledgerFeesByTrade.get(`${row.decisionId}:${row.symbol}`)
         : undefined);
-    const feeRate = quote === 'USD' ? 1 : usdRates[quote];
+    const feeRate = usdRateFor(quote);
     const feesUsd =
       typeof feeQuote === 'number' &&
       Number.isFinite(feeQuote) &&
@@ -1105,13 +1114,16 @@ export function projectClosedExcursionEvidence(
               sourceStatus: 'canonical_lifetime_summary_unavailable',
             }
           : undefined;
+  const postExit = postExitObservation ?? exitAudit?.post_exit_observation;
   const extendedPath = projectExtendedPathStatus(
-    row.extendedObservation ??
-      postExitObservation ??
-      exitAudit?.post_exit_observation,
+    row.extendedObservation ?? postExit,
   );
   return {
     ...row,
+    extendedMfePercent: finiteAuditNumber(row.extendedMfePercent),
+    extendedMaePercent: finiteAuditNumber(row.extendedMaePercent),
+    extendedGrossMfePercent: finiteAuditNumber(row.extendedGrossMfePercent),
+    extendedGrossMaePercent: finiteAuditNumber(row.extendedGrossMaePercent),
     realizedNetReturnPercent:
       typeof exitAudit?.net_return_percent === 'number' &&
       Number.isFinite(exitAudit.net_return_percent)
