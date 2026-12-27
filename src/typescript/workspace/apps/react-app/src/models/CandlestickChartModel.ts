@@ -130,6 +130,11 @@ export type CandlestickWidgetConfig = {
   rangePreset?: CandleRangePreset;
   selectedAnalysisId?: string;
   drawingsVisible?: boolean;
+  volumeVisible?: boolean;
+  atrVisible?: boolean;
+  volatilityVisible?: boolean;
+  patternsVisible?: boolean;
+  depthVisible?: boolean;
 };
 export type CandleViewport = {
   startTimeMs: number;
@@ -347,6 +352,11 @@ export type CandlestickChartState = {
   activeTool?: DrawingType;
   snapToOhlc: boolean;
   drawingsVisible: boolean;
+  volumeVisible: boolean;
+  atrVisible: boolean;
+  volatilityVisible: boolean;
+  patternsVisible: boolean;
+  depthVisible: boolean;
   structureOccurrences: StructureOccurrenceOverlay[];
   undoAvailable: boolean;
   redoAvailable: boolean;
@@ -568,6 +578,11 @@ export class CandlestickChartModel {
       analyses,
       snapToOhlc: false,
       drawingsVisible: config.drawingsVisible ?? true,
+      volumeVisible: config.volumeVisible ?? true,
+      atrVisible: config.atrVisible ?? false,
+      volatilityVisible: config.volatilityVisible ?? false,
+      patternsVisible: config.patternsVisible ?? false,
+      depthVisible: config.depthVisible ?? false,
       structureOccurrences: [],
       undoAvailable: false,
       redoAvailable: false,
@@ -861,11 +876,22 @@ export class CandlestickChartModel {
     const selectedAnalysisId =
       config.selectedAnalysisId ?? current.selectedAnalysisId;
     const drawingsVisible = config.drawingsVisible ?? current.drawingsVisible;
+    const volumeVisible = config.volumeVisible ?? current.volumeVisible;
+    const atrVisible = config.atrVisible ?? current.atrVisible;
+    const volatilityVisible =
+      config.volatilityVisible ?? current.volatilityVisible;
+    const patternsVisible = config.patternsVisible ?? current.patternsVisible;
+    const depthVisible = config.depthVisible ?? current.depthVisible;
     this.props.config = { ...config };
     if (
       !changed &&
       selectedAnalysisId === current.selectedAnalysisId &&
-      drawingsVisible === current.drawingsVisible
+      drawingsVisible === current.drawingsVisible &&
+      volumeVisible === current.volumeVisible &&
+      atrVisible === current.atrVisible &&
+      volatilityVisible === current.volatilityVisible &&
+      patternsVisible === current.patternsVisible &&
+      depthVisible === current.depthVisible
     )
       return;
     this.patch({
@@ -877,6 +903,11 @@ export class CandlestickChartModel {
       rangePreset,
       selectedAnalysisId,
       drawingsVisible,
+      volumeVisible,
+      atrVisible,
+      volatilityVisible,
+      patternsVisible,
+      depthVisible,
       ...(changed ? { candles: [], viewport: undefined } : {}),
     });
     if (changed) void this.loadHistory();
@@ -967,6 +998,18 @@ export class CandlestickChartModel {
   setDrawingsVisible(drawingsVisible: boolean): void {
     this.patch({ drawingsVisible });
     this.updateConfig({ drawingsVisible });
+  }
+
+  setIndicatorVisible(
+    indicator:
+      | 'volumeVisible'
+      | 'atrVisible'
+      | 'volatilityVisible'
+      | 'patternsVisible'
+      | 'depthVisible',
+    visible: boolean,
+  ): void {
+    this.updateMarketConfig({ [indicator]: visible });
   }
   selectDrawing(selectedDrawingId?: string): void {
     this.patch({ selectedDrawingId });

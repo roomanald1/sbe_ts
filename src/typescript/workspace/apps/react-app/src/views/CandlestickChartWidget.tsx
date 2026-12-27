@@ -8,6 +8,8 @@ import {
 import { useBehaviorSnapshot } from '@workspace/ui-platform';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import type { Connection } from '../connection';
+import { formatForSymbol } from '../instrument_precision';
+import { decodeBookDepth, type BookDepth } from '../types/symbol_price';
 import {
   CANDLE_RANGE_PRESETS,
   CANDLE_SUPPORTED_INSTRUMENTS,
@@ -65,7 +67,279 @@ const TOOLS: { type: DrawingType; label: string }[] = [
   { type: 'text', label: 'Text' },
 ];
 
-const PLOT = { left: 58, right: 18, top: 16, bottom: 92 };
+const PLOT = { left: 58, right: 18, top: 16, bottom: 166 };
+
+type HarmonicPivot = { timeMs: number; price: number; high: boolean };
+type HarmonicPattern = {
+  id: string;
+  name: string;
+  pivots: HarmonicPivot[];
+  bullish: boolean;
+};
+
+type XabcdDefinition = {
+  id: string;
+  name: string;
+  abXa?: [number, number];
+  bcAb?: [number, number];
+  bcXa?: [number, number];
+  cdBc?: [number, number];
+  adXa?: [number, number];
+  cdXc?: [number, number];
+};
+
+// Catalogue-backed visual pattern definitions. These are chart annotations, not
+// strategy signals: the live source detector currently publishes HARM-ABCD only.
+const XABCD_PATTERNS: XabcdDefinition[] = [
+  {
+    id: 'HARM-GARTLEY',
+    name: 'Gartley',
+    abXa: [0.618, 0.618],
+    bcAb: [0.382, 0.886],
+    cdBc: [1.27, 1.618],
+    adXa: [0.786, 0.786],
+  },
+  {
+    id: 'HARM-BAT',
+    name: 'Bat',
+    abXa: [0.382, 0.5],
+    bcAb: [0.382, 0.886],
+    cdBc: [1.618, 2.618],
+    adXa: [0.886, 0.886],
+  },
+  {
+    id: 'HARM-BUTTERFLY',
+    name: 'Butterfly',
+    abXa: [0.786, 0.786],
+    bcAb: [0.382, 0.886],
+    cdBc: [1.618, 2.24],
+    adXa: [1.27, 1.618],
+  },
+  {
+    id: 'HARM-CRAB',
+    name: 'Crab',
+    abXa: [0.382, 0.618],
+    bcAb: [0.382, 0.886],
+    cdBc: [2.618, 3.618],
+    adXa: [1.618, 1.618],
+  },
+  {
+    id: 'HARM-DEEP-CRAB',
+    name: 'Deep Crab',
+    abXa: [0.886, 0.886],
+    bcAb: [0.382, 0.886],
+    cdBc: [2, 3.618],
+    adXa: [1.618, 1.618],
+  },
+  {
+    id: 'HARM-CYPHER',
+    name: 'Cypher',
+    abXa: [0.382, 0.618],
+    bcXa: [1.272, 1.414],
+    cdXc: [0.786, 0.786],
+  },
+  {
+    id: 'HARM-SHARK',
+    name: 'Shark',
+    abXa: [0.5, 0.886],
+    bcXa: [1.13, 1.618],
+    cdXc: [0.886, 1.13],
+  },
+  {
+    id: 'HARM-5ZERO',
+    name: '5-0',
+    abXa: [1.13, 1.618],
+    bcAb: [1.618, 2.24],
+    cdBc: [0.5, 0.5],
+  },
+];
+
+function atrSeries(candles: Candle[], period = 14): Array<number | undefined> {
+  const result: Array<number | undefined> = [];
+  let atr: number | undefined;
+  let seed = 0;
+  for (let index = 0; index < candles.length; index += 1) {
+    const current = candles[index];
+    const previous = candles[index - 1];
+    const trueRange = previous
+      ? Math.max(
+          current.high - current.low,
+          Math.abs(current.high - previous.close),
+          Math.abs(current.low - previous.close),
+        )
+      : current.high - current.low;
+    if (index < period) {
+      seed += trueRange;
+      result.push(undefined);
+      if (index === period - 1) {
+        atr = seed / period;
+        result[index] = atr;
+      }
+    } else {
+      atr = ((atr ?? trueRange) * (period - 1) + trueRange) / period;
+      result.push(atr);
+    }
+  }
+  return result;
+}
+
+function realizedVolatilitySeries(
+  candles: Candle[],
+  period = 20,
+): Array<number | undefined> {
+  const returns = candles.map((candle, index) => {
+    const previous = candles[index - 1];
+    return previous && previous.close > 0 && candle.close > 0
+      ? Math.log(candle.close / previous.close)
+      : undefined;
+  });
+  return candles.map((_, index) => {
+    const window = returns.slice(index - period + 1, index + 1);
+    if (window.length !== period || window.some((value) => value === undefined))
+      return undefined;
+    const valid = window as number[];
+    const mean = valid.reduce((sum, value) => sum + value, 0) / period;
+    const variance =
+      valid.reduce((sum, value) => sum + (value - mean) ** 2, 0) / period;
+    return Math.sqrt(variance) * 100;
+  });
+}
+
+function detectHarmonicPatterns(candles: Candle[]): HarmonicPattern[] {
+  const radius = 3;
+  const pivots: HarmonicPivot[] = [];
+  for (let index = radius; index < candles.length - radius; index += 1) {
+    const current = candles[index];
+    const local = candles.slice(index - radius, index + radius + 1);
+    const high = current.high >= Math.max(...local.map((item) => item.high));
+    const low = current.low <= Math.min(...local.map((item) => item.low));
+    if (high === low) continue;
+    const pivot = {
+      timeMs: current.open_time_ms,
+      price: high ? current.high : current.low,
+      high,
+    };
+    const previous = pivots.at(-1);
+    if (previous?.high === pivot.high) {
+      if (
+        (pivot.high && pivot.price > previous.price) ||
+        (!pivot.high && pivot.price < previous.price)
+      )
+        pivots[pivots.length - 1] = pivot;
+    } else pivots.push(pivot);
+  }
+
+  const patterns: HarmonicPattern[] = [];
+  for (let end = 4; end < pivots.length; end += 1) {
+    const points = pivots.slice(end - 4, end + 1);
+    const [x, a, b, c, d] = points;
+    const xa = Math.abs(a.price - x.price);
+    const ab = Math.abs(b.price - a.price);
+    const bc = Math.abs(c.price - b.price);
+    const cd = Math.abs(d.price - c.price);
+    const ad = Math.abs(d.price - a.price);
+    if (!xa || !ab || !bc || !cd || !ad) continue;
+    if (
+      !points.every(
+        (point, index) => index === 0 || point.high !== points[index - 1].high,
+      )
+    )
+      continue;
+    const ratios = {
+      abXa: ab / xa,
+      bcAb: bc / ab,
+      bcXa: bc / xa,
+      cdBc: cd / bc,
+      adXa: ad / xa,
+      cdXc: cd / Math.abs(c.price - x.price),
+    };
+    for (const definition of XABCD_PATTERNS) {
+      const inside = (value: number, range?: [number, number]) =>
+        !range ||
+        (Number.isFinite(value) &&
+          value >= range[0] * 0.97 &&
+          value <= range[1] * 1.03);
+      const valid =
+        inside(ratios.abXa, definition.abXa) &&
+        inside(ratios.bcAb, definition.bcAb) &&
+        inside(ratios.bcXa, definition.bcXa) &&
+        inside(ratios.cdBc, definition.cdBc) &&
+        inside(ratios.adXa, definition.adXa) &&
+        inside(ratios.cdXc, definition.cdXc);
+      if (valid)
+        patterns.push({
+          id: definition.id,
+          name: definition.name,
+          pivots: points,
+          bullish: x.high && a.price < x.price,
+        });
+    }
+  }
+  // The source-backed live HARM-ABCD detector uses four confirmed alternating
+  // swings, an in-range BC retracement and an approximately equal CD leg.
+  for (let end = 3; end < pivots.length; end += 1) {
+    const points = pivots.slice(end - 3, end + 1);
+    const [a, b, c, d] = points;
+    const ab = Math.abs(b.price - a.price);
+    const bc = Math.abs(c.price - b.price);
+    const cd = Math.abs(d.price - c.price);
+    if (
+      ab > 0 &&
+      points.every(
+        (point, index) => index === 0 || point.high !== points[index - 1].high,
+      ) &&
+      bc / ab >= 0.382 &&
+      bc / ab <= 0.886 &&
+      cd / ab >= 0.9 &&
+      cd / ab <= 1.1
+    ) {
+      patterns.push({
+        id: 'HARM-ABCD',
+        name: 'ABCD',
+        pivots: points,
+        bullish: a.high,
+      });
+    }
+  }
+  // Three-Drive is a seven-pivot pattern rather than XABCD. Match three
+  // alternating drives with approximately equal retracements and extensions.
+  for (let end = 6; end < pivots.length; end += 1) {
+    const points = pivots.slice(end - 6, end + 1);
+    if (
+      !points.every(
+        (point, index) => index === 0 || point.high !== points[index - 1].high,
+      )
+    )
+      continue;
+    const drives = [
+      Math.abs(points[1].price - points[0].price),
+      Math.abs(points[3].price - points[2].price),
+      Math.abs(points[5].price - points[4].price),
+    ];
+    const retracements = [
+      Math.abs(points[2].price - points[1].price) / drives[0],
+      Math.abs(points[4].price - points[3].price) / drives[1],
+    ];
+    if (
+      drives[0] > 0 &&
+      drives[1] > 0 &&
+      drives[2] > 0 &&
+      drives[1] / drives[0] >= 0.85 &&
+      drives[1] / drives[0] <= 1.15 &&
+      drives[2] / drives[1] >= 0.85 &&
+      drives[2] / drives[1] <= 1.15 &&
+      retracements.every((value) => value >= 0.382 && value <= 0.886)
+    ) {
+      patterns.push({
+        id: 'HARM-3DRIVE',
+        name: '3-Drive',
+        pivots: points,
+        bullish: points[0].high,
+      });
+    }
+  }
+  return patterns.slice(-8);
+}
 
 function plotDimensions(width: number, height: number) {
   return {
@@ -234,6 +508,27 @@ function dateTimeInput(ms: number): string {
     .slice(0, 16);
 }
 
+function formatChartTime(ms: number, visibleSpanMs: number): string {
+  const options: Intl.DateTimeFormatOptions =
+    visibleSpanMs >= 365 * 86_400_000
+      ? { month: 'short', year: '2-digit' }
+      : visibleSpanMs >= 7 * 86_400_000
+        ? { day: '2-digit', month: 'short' }
+        : visibleSpanMs >= 86_400_000
+          ? {
+              day: '2-digit',
+              month: 'short',
+              hour: '2-digit',
+              minute: '2-digit',
+              hourCycle: 'h23',
+            }
+          : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  return new Intl.DateTimeFormat('en-GB', {
+    ...options,
+    timeZone: 'UTC',
+  }).format(ms);
+}
+
 export function CandlestickChartWidget({
   widget,
   connection,
@@ -311,6 +606,8 @@ export function CandlestickChartWidget({
   const [annotationText, setAnnotationText] = useState('Annotation');
   const [hoveredTime, setHoveredTime] = useState<number>();
   const [hoveredPoint, setHoveredPoint] = useState<ChartPoint>();
+  const [marketDepth, setMarketDepth] = useState<BookDepth>();
+  const [marketDepthError, setMarketDepthError] = useState<string>();
   const sizeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -320,6 +617,34 @@ export function CandlestickChartWidget({
   }, [model, widget.collapsed]);
   useEffect(() => model.setAnalyses(analyses), [model, analyses]);
   useEffect(() => model.ensureAnalysisStore(analyses), [model, analyses]);
+  useEffect(() => {
+    setMarketDepth(undefined);
+    setMarketDepthError(undefined);
+    if (!state.depthVisible || !connection) return;
+    const key = `market-chart-depth:${widgetId}`;
+    const feed = connection.openBook(key, state.instrument);
+    const dataSubscription = feed.data.subscribe((raw) => {
+      if (raw === undefined) {
+        setMarketDepth(undefined);
+        return;
+      }
+      const book = decodeBookDepth(raw);
+      if (
+        book &&
+        book.symbol.replace('-', '').toUpperCase() ===
+          state.instrument.replace('-', '').toUpperCase()
+      )
+        setMarketDepth(book);
+    });
+    const errorSubscription = feed.error.subscribe((error) =>
+      setMarketDepthError(error),
+    );
+    return () => {
+      dataSubscription.unsubscribe();
+      errorSubscription.unsubscribe();
+      connection.closeBook(key, feed);
+    };
+  }, [connection, state.depthVisible, state.instrument, widgetId]);
   useEffect(() => {
     model.setPersistenceCallbacks(
       (next) => onWidgetConfigChange(widgetId, next),
@@ -391,6 +716,11 @@ export function CandlestickChartWidget({
     1,
     ...candles.map((item) => item.base_volume ?? 0),
   );
+  const atrValues = atrSeries(candles);
+  const volatilityValues = realizedVolatilitySeries(candles);
+  const harmonicPatterns = state.patternsVisible
+    ? detectHarmonicPatterns(candles)
+    : [];
   const xStep =
     scales && candles.length > 1
       ? scales.x(candles[1].open_time_ms) - scales.x(candles[0].open_time_ms)
@@ -777,6 +1107,59 @@ export function CandlestickChartWidget({
         >
           Drawings
         </button>
+        <button
+          type="button"
+          aria-label="Toggle volume"
+          aria-pressed={state.volumeVisible}
+          onClick={() =>
+            model.setIndicatorVisible('volumeVisible', !state.volumeVisible)
+          }
+        >
+          Volume
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle ATR"
+          aria-pressed={state.atrVisible}
+          onClick={() =>
+            model.setIndicatorVisible('atrVisible', !state.atrVisible)
+          }
+        >
+          ATR (14)
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle realized volatility"
+          aria-pressed={state.volatilityVisible}
+          onClick={() =>
+            model.setIndicatorVisible(
+              'volatilityVisible',
+              !state.volatilityVisible,
+            )
+          }
+        >
+          Volatility (20)
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle harmonic patterns"
+          aria-pressed={state.patternsVisible}
+          onClick={() =>
+            model.setIndicatorVisible('patternsVisible', !state.patternsVisible)
+          }
+        >
+          Harmonics
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle market depth"
+          aria-pressed={state.depthVisible}
+          onClick={() =>
+            model.setIndicatorVisible('depthVisible', !state.depthVisible)
+          }
+        >
+          Market depth
+        </button>
         {selectedDrawing && (
           <>
             <label>
@@ -906,6 +1289,64 @@ export function CandlestickChartWidget({
                   </g>
                 );
               })}
+              <g
+                data-time-axis="utc"
+                aria-label="Chart dates and times in UTC"
+                pointerEvents="none"
+              >
+                {Array.from({ length: 6 }, (_, index) => {
+                  const fraction = index / 5;
+                  const timeMs =
+                    viewport.startTimeMs +
+                    (viewport.endTimeMs - viewport.startTimeMs) * fraction;
+                  const x = scales.x(timeMs);
+                  const plotBottom = PLOT.top + scales.plot.height;
+                  return (
+                    <g key={`time-tick:${index}`}>
+                      <line
+                        x1={x}
+                        x2={x}
+                        y1={PLOT.top}
+                        y2={plotBottom}
+                        stroke="var(--muted)"
+                        strokeWidth="1"
+                        opacity=".2"
+                      />
+                      <line
+                        x1={x}
+                        x2={x}
+                        y1={plotBottom}
+                        y2={plotBottom + 5}
+                        stroke="var(--ink)"
+                      />
+                      <text
+                        x={x}
+                        y={plotBottom + 17}
+                        textAnchor={
+                          index === 0 ? 'start' : index === 5 ? 'end' : 'middle'
+                        }
+                        fill="var(--ink)"
+                        fontSize="11"
+                        fontWeight="600"
+                      >
+                        {formatChartTime(
+                          timeMs,
+                          viewport.endTimeMs - viewport.startTimeMs,
+                        )}
+                      </text>
+                    </g>
+                  );
+                })}
+                <text
+                  x={width - PLOT.right}
+                  y={PLOT.top + scales.plot.height + 30}
+                  textAnchor="end"
+                  fill="var(--muted)"
+                  fontSize="9"
+                >
+                  UTC
+                </text>
+              </g>
               {candles
                 .filter(
                   (candle) =>
@@ -922,9 +1363,9 @@ export function CandlestickChartWidget({
                     Math.abs(scales.y(candle.open) - scales.y(candle.close)),
                   );
                   const volumeHeight =
-                    candle.base_volume == null
+                    !state.volumeVisible || candle.base_volume == null
                       ? 0
-                      : (candle.base_volume / maxVolume) * 52;
+                      : (candle.base_volume / maxVolume) * 40;
                   return (
                     <g
                       key={`${candle.open_time_ms}:${candle.live ? 'live' : 'closed'}`}
@@ -948,13 +1389,192 @@ export function CandlestickChartWidget({
                       {volumeHeight > 0 && (
                         <rect
                           x={x - candleWidth / 2}
-                          y={height - 64 - volumeHeight}
+                          y={height - 12 - volumeHeight}
                           width={candleWidth}
                           height={volumeHeight}
                           fill={color}
                           opacity="0.55"
                         />
                       )}
+                    </g>
+                  );
+                })}
+              {state.atrVisible &&
+                (() => {
+                  const visible = candles
+                    .map((candle, index) => ({
+                      candle,
+                      value: atrValues[index],
+                    }))
+                    .filter(
+                      ({ candle, value }) =>
+                        value !== undefined &&
+                        candle.open_time_ms >= viewport.startTimeMs &&
+                        candle.open_time_ms <= viewport.endTimeMs,
+                    );
+                  if (!visible.length) return null;
+                  const values = visible.map((item) => item.value!);
+                  const min = Math.min(...values);
+                  const max = Math.max(...values);
+                  const span = Math.max(max - min, max * 0.05, Number.EPSILON);
+                  const top = height - 130;
+                  const panelHeight = 22;
+                  const path = visible
+                    .map(({ candle, value }, index) => {
+                      const x = scales.x(candle.open_time_ms);
+                      const y =
+                        top +
+                        panelHeight -
+                        ((value! - min) / span) * panelHeight;
+                      return `${index ? 'L' : 'M'}${x},${y}`;
+                    })
+                    .join(' ');
+                  return (
+                    <g pointerEvents="none" data-indicator="atr">
+                      <line
+                        x1={PLOT.left}
+                        x2={width - PLOT.right}
+                        y1={top + panelHeight + 2}
+                        y2={top + panelHeight + 2}
+                        stroke="var(--muted)"
+                        opacity=".45"
+                      />
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke="var(--amber)"
+                        strokeWidth="1.5"
+                      />
+                      <text
+                        x={PLOT.left + 3}
+                        y={top + 10}
+                        fill="var(--amber)"
+                        fontSize="10"
+                      >
+                        ATR(14) {values.at(-1)?.toPrecision(4)}
+                      </text>
+                    </g>
+                  );
+                })()}
+              {state.volatilityVisible &&
+                (() => {
+                  const visible = candles
+                    .map((candle, index) => ({
+                      candle,
+                      value: volatilityValues[index],
+                    }))
+                    .filter(
+                      ({ candle, value }) =>
+                        value !== undefined &&
+                        candle.open_time_ms >= viewport.startTimeMs &&
+                        candle.open_time_ms <= viewport.endTimeMs,
+                    );
+                  if (!visible.length) return null;
+                  const values = visible.map((item) => item.value!);
+                  const min = Math.min(...values);
+                  const max = Math.max(...values);
+                  const span = Math.max(max - min, max * 0.05, Number.EPSILON);
+                  const top = height - 101;
+                  const panelHeight = 22;
+                  const path = visible
+                    .map(({ candle, value }, index) => {
+                      const x = scales.x(candle.open_time_ms);
+                      const y =
+                        top +
+                        panelHeight -
+                        ((value! - min) / span) * panelHeight;
+                      return `${index ? 'L' : 'M'}${x},${y}`;
+                    })
+                    .join(' ');
+                  return (
+                    <g
+                      pointerEvents="none"
+                      data-indicator="realized-volatility"
+                    >
+                      <line
+                        x1={PLOT.left}
+                        x2={width - PLOT.right}
+                        y1={top + panelHeight + 2}
+                        y2={top + panelHeight + 2}
+                        stroke="var(--muted)"
+                        opacity=".45"
+                      />
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke="var(--blue-bright)"
+                        strokeWidth="1.5"
+                      />
+                      <text
+                        x={PLOT.left + 3}
+                        y={top + 10}
+                        fill="var(--blue-bright)"
+                        fontSize="10"
+                      >
+                        Realized vol (20) {values.at(-1)?.toFixed(3)}%
+                      </text>
+                    </g>
+                  );
+                })()}
+              {harmonicPatterns
+                .filter((pattern) =>
+                  pattern.pivots.some(
+                    (pivot) =>
+                      pivot.timeMs >= viewport.startTimeMs &&
+                      pivot.timeMs <= viewport.endTimeMs,
+                  ),
+                )
+                .map((pattern, index) => {
+                  const points = pattern.pivots;
+                  const path = points
+                    .map(
+                      (pivot, pointIndex) =>
+                        `${pointIndex ? 'L' : 'M'}${scales.x(pivot.timeMs)},${scales.y(pivot.price)}`,
+                    )
+                    .join(' ');
+                  const d = points[points.length - 1];
+                  const color = pattern.bullish
+                    ? 'var(--green)'
+                    : 'var(--coral)';
+                  return (
+                    <g
+                      key={`${pattern.id}:${index}:${d.timeMs}`}
+                      pointerEvents="none"
+                      data-pattern={pattern.id.toLowerCase()}
+                    >
+                      <path
+                        d={path}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth="2"
+                        strokeDasharray="5 3"
+                      />
+                      {points.map((pivot, pointIndex) => (
+                        <g key={pointIndex}>
+                          <circle
+                            cx={scales.x(pivot.timeMs)}
+                            cy={scales.y(pivot.price)}
+                            r="3"
+                            fill={color}
+                          />
+                          <text
+                            x={scales.x(pivot.timeMs) + 4}
+                            y={scales.y(pivot.price) - 5}
+                            fill={color}
+                            fontSize="10"
+                          >
+                            {'XABCD'[pointIndex]}
+                          </text>
+                        </g>
+                      ))}
+                      <text
+                        x={scales.x(d.timeMs) + 8}
+                        y={scales.y(d.price) + 12}
+                        fill={color}
+                        fontSize="10"
+                      >
+                        {pattern.bullish ? 'Bullish' : 'Bearish'} {pattern.name}
+                      </text>
                     </g>
                   );
                 })}
@@ -1159,10 +1779,18 @@ export function CandlestickChartWidget({
                 (() => {
                   const candle = nearestCandle(candles, hoveredTime);
                   if (!candle) return null;
-                  const x = scales.x(candle.open_time_ms);
-                  const y = PLOT.top + scales.plot.height + 12;
+                  const y = PLOT.top + 14;
                   return (
-                    <text x={x} y={y} fill="var(--ink)" fontSize="10">
+                    <text
+                      x={width - PLOT.right - 4}
+                      y={y}
+                      textAnchor="end"
+                      fill="var(--ink)"
+                      stroke="var(--paper)"
+                      strokeWidth="4"
+                      paintOrder="stroke"
+                      fontSize="10"
+                    >
                       {new Date(candle.open_time_ms).toISOString().slice(0, 16)}
                       Z · O {candle.open} H {candle.high} L {candle.low} C{' '}
                       {candle.close} · V {candle.base_volume ?? '—'}
@@ -1193,6 +1821,77 @@ export function CandlestickChartWidget({
           />
         </svg>
       </div>
+      {state.depthVisible && (
+        <section
+          className="candlestick-market-depth"
+          aria-label="Live market depth"
+        >
+          <header>
+            <strong>Market depth · OKX feed</strong>
+            <span role="status">
+              {marketDepthError ??
+                (!connection || !state.liveConnected
+                  ? 'Feed disconnected'
+                  : !marketDepth
+                    ? 'Waiting for order-book data…'
+                    : Date.now() - marketDepth.timestamp > 5_000
+                      ? 'Stale order-book data'
+                      : `Live · ${new Date(marketDepth.timestamp).toISOString()}`)}
+            </span>
+          </header>
+          {marketDepth && (
+            <div className="candlestick-depth-sides">
+              {(['bids', 'asks'] as const).map((side) => {
+                const levels = marketDepth[side].slice(0, 5);
+                const maxDepth = Math.max(
+                  1,
+                  ...levels.map((level) => level.cumulativeSize),
+                );
+                return (
+                  <div
+                    className={`candlestick-depth-side is-${side}`}
+                    key={side}
+                  >
+                    <strong>{side === 'bids' ? 'Bids' : 'Asks'}</strong>
+                    {levels.map((level) => (
+                      <div
+                        className="candlestick-depth-level"
+                        key={`${level.price}:${level.size}`}
+                      >
+                        <span
+                          className="candlestick-depth-fill"
+                          style={{
+                            width: `${(level.cumulativeSize / maxDepth) * 100}%`,
+                          }}
+                          aria-hidden="true"
+                        />
+                        <span className="candlestick-depth-price">
+                          {formatForSymbol(
+                            level.price,
+                            state.instrument,
+                            'price',
+                          )}
+                        </span>
+                        <span className="candlestick-depth-size">
+                          {formatForSymbol(
+                            level.size,
+                            state.instrument,
+                            'quantity',
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <small>
+            Depth is from the existing OKX live order-book feed; candle history
+            is {state.exchange}. The exchange sources are shown separately.
+          </small>
+        </section>
+      )}
       <p className="candlestick-source-note">
         Historical candles: FeedHandlers shared cache · Live bars use shared
         quote updates; live volume is unavailable.

@@ -55,6 +55,47 @@
 .candlestick-drawing-toolbar button:disabled { cursor: default; opacity: .45; }
 .candlestick-chart-canvas { min-height: 300px; flex: 1 1 auto; }
 .candlestick-chart-canvas svg { display: block; width: 100%; height: 100%; min-height: 300px; touch-action: none; cursor: crosshair; }
+.candlestick-market-depth {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-inset);
+}
+.candlestick-market-depth > header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+.candlestick-market-depth > header span,
+.candlestick-market-depth > small { color: var(--muted); font-size: 10px; }
+.candlestick-depth-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.candlestick-depth-side { display: grid; gap: 3px; min-width: 0; }
+.candlestick-depth-side > strong { font-size: 10px; }
+.candlestick-depth-side.is-bids > strong,
+.candlestick-depth-side.is-bids .candlestick-depth-price { color: var(--green); }
+.candlestick-depth-side.is-asks > strong,
+.candlestick-depth-side.is-asks .candlestick-depth-price { color: var(--coral); }
+.candlestick-depth-level {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  min-height: 20px;
+  align-items: center;
+  padding: 2px 5px;
+  border-bottom: 1px solid var(--line);
+  font: 10px/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.candlestick-depth-fill { position: absolute; inset: 0 0 0 auto; opacity: .12; pointer-events: none; }
+.is-bids .candlestick-depth-fill { background: var(--green); }
+.is-asks .candlestick-depth-fill { background: var(--coral); }
+.candlestick-depth-level > span:not(.candlestick-depth-fill) { z-index: 1; }
+.candlestick-depth-size { text-align: right; }
 .candlestick-source-note { margin: 0; color: var(--ink); font-size: 10px; }
 
 .trade-candle-inspector {
