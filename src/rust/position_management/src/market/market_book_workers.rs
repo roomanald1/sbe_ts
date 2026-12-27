@@ -53,15 +53,28 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
         };
         for barrier in barriers {
             let source_bound_adjustment = barrier_requires_source_backed_mark(&barrier);
-            let mark = if source_bound_adjustment {
-                source_backed_marks.get(&barrier.symbol)
+            let selected_mark = if source_bound_adjustment {
+                source_backed_marks.get(&barrier.symbol).cloned()
             } else {
-                live_marks.get(&barrier.symbol)
+                // Static protective barriers may use the independently
+                // source-verified REST mark when it is newer than the
+                // stream cache. The stream is an optimization; losing or
+                // stalling it must not suppress an otherwise evidenced stop.
+                select_unadjusted_barrier_mark(
+                    &barrier.symbol,
+                    live_marks.get(&barrier.symbol).cloned(),
+                    store.market_mark(&barrier.symbol),
+                    now,
+                )
             };
-            let Some(mark) = mark else {
+            let Some(mark) = selected_mark.as_ref() else {
                 continue;
             };
-            let live_mark = live_marks.get(&barrier.symbol).unwrap_or(mark);
+            let live_mark = if source_bound_adjustment {
+                live_marks.get(&barrier.symbol).unwrap_or(mark)
+            } else {
+                mark
+            };
             if barrier
                 .retry_after
                 .is_some_and(|retry_after| now < retry_after)
@@ -143,10 +156,18 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                 // authoritative current ledger value while holding the same
                 // mutex used by the adjustment route and matcher.
                 let current_barrier = &ledger.barrier_orders[index];
+                let Ok(claim_now) = store.now_ms() else {
+                    continue;
+                };
                 let current_mark = if barrier_requires_source_backed_mark(&current_barrier) {
                     store.source_backed_execution_market_mark(&barrier.symbol)
                 } else {
-                    store.execution_market_mark(&barrier.symbol)
+                    select_unadjusted_barrier_mark(
+                        &barrier.symbol,
+                        store.execution_market_mark(&barrier.symbol),
+                        store.market_mark(&barrier.symbol),
+                        claim_now,
+                    )
                 };
                 let Some(current_mark) = current_mark else {
                     continue;
@@ -159,7 +180,7 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                     let Some(live_mark) = store.execution_market_mark(&barrier.symbol) else {
                         continue;
                     };
-                    if now.saturating_sub(live_mark.updated_at_ms) > 5_000
+                    if claim_now.saturating_sub(live_mark.updated_at_ms) > 5_000
                         || live_mark.updated_at_ms < current_mark.updated_at_ms
                     {
                         continue;
@@ -333,6 +354,51 @@ fn same_mark_observation(left: &MarketMark, right: &MarketMark) -> bool {
         && left.ask == right.ask
 }
 
+fn select_unadjusted_barrier_mark(
+    symbol: &str,
+    streamed: Option<MarketMark>,
+    verified: Option<MarketMark>,
+    now_ms: u64,
+) -> Option<MarketMark> {
+    let fresh = |mark: &MarketMark| {
+        mark.updated_at_ms > 0
+            && mark.updated_at_ms <= now_ms
+            && now_ms.saturating_sub(mark.updated_at_ms) <= 5_000
+            && mark
+                .bid
+                .is_some_and(|price| price.is_finite() && price > 0.0)
+            && mark
+                .ask
+                .is_some_and(|price| price.is_finite() && price >= mark.bid.unwrap())
+    };
+    let streamed = streamed.filter(fresh);
+    let verified = verified.filter(|mark| {
+        fresh(mark)
+            && mark.source_evidence_checked
+            && mark.source_evidence_verified
+            && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
+            && mark.symbol.as_deref() == Some(symbol)
+            && mark
+                .source_epoch
+                .as_deref()
+                .zip(mark.source_cursor)
+                .is_some_and(|(epoch, cursor)| {
+                    let expected_record_id = format!("paper-book:v1:{epoch}:{symbol}:{cursor}");
+                    !epoch.is_empty()
+                        && cursor > 0
+                        && mark.source_record_id.as_deref() == Some(expected_record_id.as_str())
+                })
+    });
+
+    match (streamed, verified) {
+        (Some(streamed), Some(verified)) if verified.updated_at_ms >= streamed.updated_at_ms => {
+            Some(verified)
+        }
+        (Some(streamed), _) => Some(streamed),
+        (None, verified) => verified,
+    }
+}
+
 fn barrier_requires_source_backed_mark(barrier: &BarrierOrder) -> bool {
     barrier.trigger_adjustments.iter().any(|adjustment| {
         adjustment.observed_source_epoch.is_some()
@@ -452,6 +518,63 @@ mod barrier_lineage_tests {
         .unwrap()
     }
 
+    fn verified_mark(epoch: &str, cursor: u64, timestamp: u64) -> MarketMark {
+        let mut mark = mark(epoch, cursor, timestamp);
+        mark.source_evidence_checked = true;
+        mark.source_evidence_verified = true;
+        mark
+    }
+
+    #[test]
+    fn static_barrier_uses_newer_verified_mark_when_stream_is_stale_or_behind() {
+        let stream = mark("e1", 10, 1_000);
+        let verified = verified_mark("e1", 12, 1_500);
+        let selected =
+            select_unadjusted_barrier_mark("BTC-USDT", Some(stream), Some(verified.clone()), 2_000)
+                .unwrap();
+        assert!(same_mark_observation(&selected, &verified));
+        let barrier: BarrierOrder = serde_json::from_value(serde_json::json!({
+            "id":"b", "symbol":"BTC-USDT", "side":"sell", "quantity":1.0,
+            "remaining_quantity":1.0, "filled_quantity":0.0, "trigger_price":90.0,
+            "trigger_direction":"below", "created_at":1, "status":"armed"
+        }))
+        .unwrap();
+        assert!(barrier_price_reached(&barrier, 90.0, &selected));
+    }
+
+    #[test]
+    fn static_barrier_never_falls_back_to_unverified_or_wrong_symbol_rest_mark() {
+        let stream = mark("e1", 10, 1_900);
+        let mut unverified = mark("e1", 12, 1_950);
+        unverified.bid = Some(80.0);
+        let selected = select_unadjusted_barrier_mark(
+            "BTC-USDT",
+            Some(stream.clone()),
+            Some(unverified),
+            2_000,
+        )
+        .unwrap();
+        assert!(same_mark_observation(&selected, &stream));
+
+        let wrong_symbol = verified_mark("e1", 13, 1_960);
+        let selected = select_unadjusted_barrier_mark("ETH-USDT", None, Some(wrong_symbol), 2_000);
+        assert!(selected.is_none());
+    }
+
+    #[test]
+    fn static_barrier_falls_back_when_stream_mark_is_stale() {
+        let stale_stream = mark("e1", 10, 1_000);
+        let verified = verified_mark("e1", 12, 1_950);
+        let selected = select_unadjusted_barrier_mark(
+            "BTC-USDT",
+            Some(stale_stream),
+            Some(verified.clone()),
+            2_000,
+        )
+        .unwrap();
+        assert!(same_mark_observation(&selected, &verified));
+    }
+
     #[test]
     fn adjustment_threshold_waits_for_source_cursor_or_new_epoch_timestamp() {
         let barrier = barrier(adjustment("e1", 12, 100));
@@ -499,7 +622,11 @@ mod barrier_lineage_tests {
         next_adjustment_arrived.bid = Some(94.0);
         let supported = supported_trigger_price(&barrier, &next_adjustment_arrived);
         assert_eq!(supported, 96.0);
-        assert!(barrier_price_reached(&barrier, supported, &next_adjustment_arrived));
+        assert!(barrier_price_reached(
+            &barrier,
+            supported,
+            &next_adjustment_arrived
+        ));
     }
 
     #[test]
