@@ -34,6 +34,21 @@ describe('paper execution evidence', () => {
       ),
       null,
     );
+    assert.equal(
+      exactActivityStrategyForOrderId(
+        [
+          ...orders,
+          {
+            client_order_id: 'autotrader:v1:opportunity:1',
+            exchange_order_id: 'exchange-1',
+            strategy: 'live-momentum',
+            status: 'filled',
+          },
+        ],
+        'exchange-1',
+      ),
+      'live-momentum',
+    );
   });
 
   it('retains AutoTrader resting orders when PM has not reconciled their identity', () => {

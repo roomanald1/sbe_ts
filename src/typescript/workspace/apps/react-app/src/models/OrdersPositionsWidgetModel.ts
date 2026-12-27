@@ -116,6 +116,7 @@ export type ActivityOrderIdentity = {
   symbol?: string | null;
   side?: string | null;
   execution_order_id?: string | null;
+  exchange_order_id?: string | null;
   client_order_id?: string | null;
   parent_order_id?: string | null;
   decision_id?: string | null;
@@ -137,11 +138,59 @@ export function exactActivityStrategyForOrderId(
 ): string | null {
   const matches = activityOrders.filter(
     (order) =>
-      order.execution_order_id === orderId || order.client_order_id === orderId,
+      order.execution_order_id === orderId ||
+      order.exchange_order_id === orderId ||
+      order.client_order_id === orderId,
   );
-  if (matches.length !== 1) return null;
-  const strategy = matches[0].strategy?.trim();
-  return strategy || null;
+  const strategies = new Set(
+    matches
+      .map((order) => order.strategy?.trim())
+      .filter((strategy): strategy is string => Boolean(strategy)),
+  );
+  return strategies.size === 1 &&
+    matches.every((order) => order.strategy?.trim())
+    ? [...strategies][0]
+    : null;
+}
+
+function parseAutoTraderAuditOrderIdentities(
+  payload: unknown,
+): ActivityOrderIdentity[] | null {
+  if (!payload || typeof payload !== 'object' || !('items' in payload))
+    return null;
+  const items = (payload as { items?: unknown }).items;
+  if (!Array.isArray(items)) return null;
+  return items.flatMap((item): ActivityOrderIdentity[] => {
+    if (!item || typeof item !== 'object') return [];
+    const row = item as Record<string, unknown>;
+    const hasIdentity =
+      typeof row.client_order_id === 'string' ||
+      typeof row.exchange_order_id === 'string' ||
+      typeof row.execution_order_id === 'string';
+    if (!hasIdentity) return [];
+    return [
+      {
+        timestamp: finiteNumber(row.timestamp) ? row.timestamp : null,
+        symbol: typeof row.symbol === 'string' ? row.symbol : null,
+        execution_order_id:
+          typeof row.execution_order_id === 'string'
+            ? row.execution_order_id
+            : null,
+        exchange_order_id:
+          typeof row.exchange_order_id === 'string'
+            ? row.exchange_order_id
+            : null,
+        client_order_id:
+          typeof row.client_order_id === 'string' ? row.client_order_id : null,
+        parent_order_id:
+          typeof row.parent_order_id === 'string' ? row.parent_order_id : null,
+        decision_id:
+          typeof row.decision_id === 'string' ? row.decision_id : null,
+        strategy: typeof row.strategy === 'string' ? row.strategy : null,
+        status: typeof row.status === 'string' ? row.status : null,
+      },
+    ];
+  });
 }
 
 export type ActivityOnlyTerminalOrder = {
@@ -1493,11 +1542,14 @@ export class OrdersPositionsWidgetModel {
       pmError: undefined,
     });
     const windowStartMs = this.now() - 24 * 60 * 60 * 1000;
-    const [pmResult, fillResult] = await Promise.allSettled([
+    const [pmResult, fillResult, auditResult] = await Promise.allSettled([
       this.fetcher(
         `/positions/orders/history?limit=${ORDERS_POSITIONS_HISTORY_LIMIT}`,
       ),
       uiReadRpc(`/paper-exchange/fills?since_ms=${windowStartMs}&limit=100`),
+      uiReadRpc(
+        `/autotrader/audit?execution=true&since=${windowStartMs}&limit=500`,
+      ),
     ]);
     const current = this.state$.value;
     let next = { ...current, loading: false };
@@ -1550,6 +1602,31 @@ export class OrdersPositionsWidgetModel {
         status === undefined
           ? 'Paper Exchange fill history unavailable'
           : `Paper Exchange fill history unavailable (${status})`;
+    }
+    if (auditResult.status === 'fulfilled' && auditResult.value.ok) {
+      try {
+        const auditOrders = parseAutoTraderAuditOrderIdentities(
+          await auditResult.value.json(),
+        );
+        if (auditOrders) {
+          const mergedOrders = [...current.activityOrders, ...auditOrders];
+          const uniqueByIdentity = new Map<string, ActivityOrderIdentity>();
+          mergedOrders.forEach((order, index) => {
+            const identities = [
+              order.execution_order_id,
+              order.exchange_order_id,
+              order.client_order_id,
+            ].filter((identity): identity is string => Boolean(identity));
+            const key = identities.sort().join('|') || `unidentified:${index}`;
+            const previous = uniqueByIdentity.get(key);
+            if ((previous?.timestamp ?? 0) <= (order.timestamp ?? 0))
+              uniqueByIdentity.set(key, order);
+          });
+          next.activityOrders = [...uniqueByIdentity.values()];
+        }
+      } catch {
+        // Keep the exact identities already supplied by the outcomes model.
+      }
     }
     this.state$.next(next);
     this.requestInFlight = false;
