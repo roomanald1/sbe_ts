@@ -2,10 +2,40 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildActivityOnlyActiveOrders,
+  exactActivityStrategyForOrderId,
   parsePaperExchangeFillEvidence,
 } from './OrdersPositionsWidgetModel';
 
 describe('paper execution evidence', () => {
+  it('links fill strategy by an exact execution or client order identity only', () => {
+    const orders = [
+      {
+        execution_order_id: 'exchange-1',
+        client_order_id: 'autotrader:v1:opportunity:1',
+        strategy: 'live-momentum',
+      },
+    ];
+    assert.equal(
+      exactActivityStrategyForOrderId(orders, 'autotrader:v1:opportunity:1'),
+      'live-momentum',
+    );
+    assert.equal(
+      exactActivityStrategyForOrderId(orders, 'exchange-1'),
+      'live-momentum',
+    );
+    assert.equal(exactActivityStrategyForOrderId(orders, 'unknown'), null);
+    assert.equal(
+      exactActivityStrategyForOrderId(
+        [
+          ...orders,
+          { client_order_id: 'autotrader:v1:opportunity:1', strategy: 'other' },
+        ],
+        'autotrader:v1:opportunity:1',
+      ),
+      null,
+    );
+  });
+
   it('retains AutoTrader resting orders when PM has not reconciled their identity', () => {
     const rows = buildActivityOnlyActiveOrders(
       [

@@ -12,6 +12,7 @@ import {
   barriersForPosition,
   buildActivityOnlyActiveOrders,
   buildActivityOnlyTerminalOrders,
+  exactActivityStrategyForOrderId,
   linkActivityOrder,
   projectOpenPositionBreakevenMove,
   projectOpenPositionCurrentMove,
@@ -2529,11 +2530,10 @@ export function OrdersPositionsPanel({
                 </thead>
                 <tbody>
                   {state.paperFillEvidence.items.map((fill) => {
-                    const matches = state.activityOrders.filter(
-                      (order) => order.execution_order_id === fill.orderId,
+                    const strategy = exactActivityStrategyForOrderId(
+                      state.activityOrders,
+                      fill.orderId,
                     );
-                    const strategy =
-                      matches.length === 1 ? matches[0].strategy : undefined;
                     const fee = fill.quoteEvidence?.fee;
                     return (
                       <tr key={fill.executionId}>

@@ -130,6 +130,20 @@ export type ActivityOrderIdentity = {
   fee_liquidity?: string | null;
 };
 
+/** Return a strategy only when one exact AutoTrader order identity matches. */
+export function exactActivityStrategyForOrderId(
+  activityOrders: readonly ActivityOrderIdentity[],
+  orderId: string,
+): string | null {
+  const matches = activityOrders.filter(
+    (order) =>
+      order.execution_order_id === orderId || order.client_order_id === orderId,
+  );
+  if (matches.length !== 1) return null;
+  const strategy = matches[0].strategy?.trim();
+  return strategy || null;
+}
+
 export type ActivityOnlyTerminalOrder = {
   key: string;
   activity: ActivityOrderIdentity;
