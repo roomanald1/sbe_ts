@@ -188,6 +188,12 @@
   min-height: 0;
 }
 
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='overview']) .dashboard-screen-heading {
+  min-height: 0;
+  flex: 0 0 auto;
+  margin-bottom: 6px;
+}
+
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panel > .dashboard-widget-content {
   min-height: 0;
 }

@@ -11,6 +11,7 @@ export type DashboardScreenTheme =
   | 'market'
   | 'strategies'
   | 'portfolio'
+  | 'allocation'
   | 'orders'
   | 'history'
   | 'learning'
@@ -25,8 +26,8 @@ export const DASHBOARD_SCREEN_DEFINITIONS: {
   {
     theme: 'overview',
     label: 'Overview',
-    description: 'Portfolio performance and active strategy snapshot.',
-    widgets: ['portfolio-reconciliation', 'auto-trader-strategy-performance'],
+    description: 'Portfolio performance and reconciliation.',
+    widgets: ['portfolio-reconciliation'],
   },
   {
     theme: 'decisions',
@@ -49,8 +50,15 @@ export const DASHBOARD_SCREEN_DEFINITIONS: {
   {
     theme: 'portfolio',
     label: 'Trading & Portfolio',
-    description: 'Portfolio reconciliation, open orders and allocation.',
-    widgets: ['portfolio-reconciliation', 'capital-allocation'],
+    description: 'Portfolio performance and reconciliation.',
+    widgets: ['portfolio-reconciliation'],
+  },
+  {
+    theme: 'allocation',
+    label: 'Capital Allocation',
+    description:
+      'Shared-pool capital, deployed exposure and candidate eligibility.',
+    widgets: ['capital-allocation'],
   },
   {
     theme: 'orders',
@@ -93,7 +101,7 @@ const THEME_BY_WIDGET: Partial<
   fills: 'portfolio',
   risk: 'portfolio',
   hedging: 'portfolio',
-  'capital-allocation': 'portfolio',
+  'capital-allocation': 'allocation',
   'orders-positions': 'orders',
   'dated-carry': 'portfolio',
   'auto-trader': 'portfolio',

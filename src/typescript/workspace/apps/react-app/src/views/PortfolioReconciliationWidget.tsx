@@ -83,36 +83,72 @@ function statusClass(
   return 'is-unavailable';
 }
 
-function reportedReturnChart(intervals: PortfolioInterval[]) {
+function reportedEquityCurve(intervals: PortfolioInterval[]) {
   const points = intervals
     .filter(
       (interval) =>
-        interval.completeness === 'complete' && interval.returnPercent !== null,
+        interval.completeness === 'complete' &&
+        interval.returnPercent !== null &&
+        interval.endMs !== null &&
+        interval.returnPercent >= -100,
     )
+    .sort((a, b) => (a.endMs ?? 0) - (b.endMs ?? 0))
     .slice(-40);
   if (points.length < 2)
     return (
-      <p>Completed contribution-adjusted return history is unavailable.</p>
+      <p>
+        Complete PM interval history is not yet sufficient to show an equity
+        curve.
+      </p>
     );
-  const values = points.map((point) => point.returnPercent as number);
+  const indexed: Array<{ endMs: number; value: number; segment: number }> = [];
+  let previousEnd: number | null = null;
+  let value = 100;
+  let segment = 0;
+  for (const point of points) {
+    const contiguous =
+      point.startMs !== null &&
+      previousEnd !== null &&
+      point.startMs === previousEnd;
+    if (!contiguous) {
+      segment += 1;
+      value = 100;
+    }
+    value *= 1 + (point.returnPercent as number) / 100;
+    indexed.push({ endMs: point.endMs as number, value, segment });
+    previousEnd = point.endMs;
+  }
+  const values = indexed.map((point) => point.value);
   const min = Math.min(...values);
   const max = Math.max(...values);
-  const span = max - min || 1;
-  const coordinates = values
-    .map((value, index) => {
-      const x = 8 + (index / (values.length - 1)) * 284;
-      const y = 92 - ((value - min) / span) * 82;
-      return `${x},${y}`;
-    })
-    .join(' ');
+  const rawSpan = max - min;
+  const span = Math.max(rawSpan, Math.abs(max) * 0.02, 1);
+  const domainMin = min - (span - rawSpan) / 2;
+  const domainMax = max + (span - rawSpan) / 2;
+  const coordinates = indexed.map((point, index) => {
+    const x = 8 + (index / (values.length - 1)) * 284;
+    const y = 88 - ((point.value - domainMin) / (domainMax - domainMin)) * 76;
+    return { segment: point.segment, coordinate: `${x},${y}` };
+  });
+  const baselineY = 88 - ((100 - domainMin) / (domainMax - domainMin)) * 76;
+  const lineBySegment = new Map<number, string[]>();
+  for (const point of coordinates) {
+    const line = lineBySegment.get(point.segment) ?? [];
+    line.push(point.coordinate);
+    lineBySegment.set(point.segment, line);
+  }
+  const range = `${new Date(points[0].endMs as number).toLocaleDateString()} – ${new Date(points[points.length - 1].endMs as number).toLocaleDateString()}`;
   return (
-    <figure aria-label="Portfolio return history" style={{ margin: '8px 0' }}>
+    <figure
+      aria-label="Portfolio indexed equity curve"
+      style={{ margin: '8px 0' }}
+    >
       <svg
         role="img"
-        aria-label="Authoritative complete interval returns"
+        aria-label="Authoritative complete interval returns shown as indexed equity"
         viewBox="0 0 300 100"
         width="100%"
-        height="96"
+        height="190"
         style={{
           color: 'var(--ink)',
           background: 'var(--surface)',
@@ -121,22 +157,30 @@ function reportedReturnChart(intervals: PortfolioInterval[]) {
       >
         <line
           x1="8"
-          y1="92"
+          y1={baselineY}
           x2="292"
-          y2="92"
+          y2={baselineY}
           stroke="var(--muted)"
           strokeWidth="1"
+          strokeDasharray="3 4"
         />
-        <polyline
-          points={coordinates}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.8"
-        />
+        {[...lineBySegment].map(([key, line]) => (
+          <polyline
+            key={key}
+            points={line.join(' ')}
+            fill="none"
+            stroke="var(--green)"
+            strokeWidth="2.4"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+          />
+        ))}
       </svg>
       <figcaption style={mutedStyle}>
-        PM-reported complete interval returns only; {points.length} intervals.
-        No returns are inferred from flat cash or incomplete intervals.
+        {range} · indexed to 100 at the start of each contiguous complete
+        PM-return run; {points.length} intervals. Gaps restart the index. This
+        is not account-currency equity, and incomplete intervals are not
+        inferred.
       </figcaption>
     </figure>
   );
@@ -720,13 +764,13 @@ export function PortfolioReconciliationPanel({
           </section>
           <section
             className="portfolio-overview-chart"
-            aria-label="Portfolio interval return history"
+            aria-label="Portfolio indexed equity curve"
           >
             <header>
-              <strong>Contribution-adjusted interval return</strong>
+              <strong>Equity curve (indexed)</strong>
               <span>Last 40 complete intervals</span>
             </header>
-            {reportedReturnChart(state.intervals)}
+            {reportedEquityCurve(state.intervals)}
           </section>
 
           <section
@@ -995,7 +1039,7 @@ export function PortfolioReconciliationPanel({
             </span>
           </div>
 
-          {reportedReturnChart(visiblePortfolioIntervals(state))}
+          {reportedEquityCurve(visiblePortfolioIntervals(state))}
 
           {visiblePortfolioIntervals(state).length > 0 ? (
             <CompactTable label="Portfolio valuation interval reconciliation">

@@ -279,6 +279,11 @@
   grid-row: 2;
 }
 
+.dashboard-screen-composition[data-screen-theme='overview'] .dashboard-screen-panel[data-panel-index='0'] {
+  grid-column: 1 / -1;
+  grid-row: 1 / -1;
+}
+
 .dashboard-screen-composition[data-screen-theme='strategies'] .dashboard-screen-panel[data-panel-index='0'],
 .dashboard-screen-composition[data-screen-theme='orders'] .dashboard-screen-panel[data-panel-index='0'],
 .dashboard-screen-composition[data-screen-theme='learning'] .dashboard-screen-panel[data-panel-index='0'],

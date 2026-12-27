@@ -19,6 +19,7 @@ export type EvidenceStatus =
 export type PortfolioInterval = {
   raw: JsonObject;
   evidenceId: string | null;
+  startMs?: number | null;
   endMs: number | null;
   completeness: EvidenceStatus;
   independentStatus: EvidenceStatus;
@@ -148,6 +149,7 @@ export function projectPortfolioIntervals(payload: unknown): {
       {
         raw,
         evidenceId: text(raw.evidence_id),
+        startMs: finite(raw.interval_start_utc_ms),
         endMs: finite(raw.interval_end_utc_ms),
         completeness: complete
           ? rawStatus === 'stale'
