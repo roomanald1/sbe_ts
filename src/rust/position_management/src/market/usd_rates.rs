@@ -13,6 +13,43 @@ struct UsdRatesResponse {
     synthetic: bool,
 }
 
+fn with_stablecoin_usd_defaults(mut snapshot: UsdRatesResponse) -> UsdRatesResponse {
+    for currency in ["USDT", "USDC"] {
+        let has_usable_rate = snapshot
+            .rates
+            .get(currency)
+            .is_some_and(|rate| rate.is_finite() && *rate > 0.0);
+        if !has_usable_rate {
+            snapshot.rates.insert(currency.to_owned(), 1.0);
+            snapshot.updated_at_by_currency.remove(currency);
+            snapshot.source_record_id_by_currency.remove(currency);
+        }
+    }
+    snapshot.rates.insert("USD".to_owned(), 1.0);
+    snapshot
+}
+
+fn stablecoin_usd_fallback_snapshot() -> UsdRatesResponse {
+    UsdRatesResponse {
+        rates: BTreeMap::from([
+            ("USD".to_owned(), 1.0),
+            ("USDT".to_owned(), 1.0),
+            ("USDC".to_owned(), 1.0),
+        ]),
+        updated_at: 0,
+        updated_at_by_currency: BTreeMap::from([("USD".to_owned(), 0)]),
+        source_record_id_by_currency: BTreeMap::new(),
+        source_system: "stablecoin-parity-default".to_owned(),
+        synthetic: true,
+    }
+}
+
+fn latest_ui_usd_rates() -> UsdRatesResponse {
+    latest_stream_usd_rates()
+        .map(with_stablecoin_usd_defaults)
+        .unwrap_or_else(stablecoin_usd_fallback_snapshot)
+}
+
 fn default_fx_source_system() -> String {
     "OKX".to_owned()
 }
@@ -182,9 +219,8 @@ async fn get_usd_rates() -> Result<Json<UsdRatesResponse>, (StatusCode, String)>
             });
         }
         refresh_order_usd_rate_snapshot();
-        return Ok(Json(cached_usd_rates_with_stream(
-            stream_rates.as_ref(),
-            &rates,
+        return Ok(Json(with_stablecoin_usd_defaults(
+            cached_usd_rates_with_stream(stream_rates.as_ref(), &rates),
         )));
     }
     if let Some(stream) = stream_rates {
@@ -194,15 +230,20 @@ async fn get_usd_rates() -> Result<Json<UsdRatesResponse>, (StatusCode, String)>
             Ok(fallback) => {
                 *cache.lock().await = Some((Instant::now(), fallback.clone()));
                 refresh_order_usd_rate_snapshot();
-                return Ok(Json(merge_usd_rate_snapshots(&stream, &fallback)));
+                return Ok(Json(with_stablecoin_usd_defaults(
+                    merge_usd_rate_snapshots(&stream, &fallback),
+                )));
             }
-            Err(_) => return Ok(Json(stream)),
+            Err(_) => return Ok(Json(with_stablecoin_usd_defaults(stream))),
         }
     }
-    let rates = fetch_usd_rates().await?;
+    let rates = match fetch_usd_rates().await {
+        Ok(rates) => rates,
+        Err(_) => return Ok(Json(stablecoin_usd_fallback_snapshot())),
+    };
     *cache.lock().await = Some((Instant::now(), rates.clone()));
     refresh_order_usd_rate_snapshot();
-    Ok(Json(rates))
+    Ok(Json(with_stablecoin_usd_defaults(rates)))
 }
 
 // Order submission must never wait for an external rate request. The background
@@ -346,7 +387,8 @@ async fn fetch_usd_rates() -> Result<UsdRatesResponse, (StatusCode, String)> {
 mod tests {
     use super::{
         ArcSwapOption, UsdRatesResponse, cached_usd_rates_with_stream,
-        paper_exchange_fx_evidence_events,
+        paper_exchange_fx_evidence_events, stablecoin_usd_fallback_snapshot,
+        with_stablecoin_usd_defaults,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -405,6 +447,26 @@ mod tests {
         assert_eq!(events[0]["source_timestamp_utc_ms"], 200_000);
         assert_eq!(events[0]["event_type"], "fx_mark");
         assert_eq!(events[0]["rate_usd"], 0.999);
+    }
+
+    #[test]
+    fn stablecoin_ui_defaults_are_available_without_fabricating_execution_fx_evidence() {
+        let market = with_stablecoin_usd_defaults(rates(
+            &[("USD", 1.0), ("USDT", 0.999), ("BTC", 68_000.0)],
+            200_000,
+            &[("USDT", 200_000), ("BTC", 200_000)],
+        ));
+        assert_eq!(market.rates["USDT"], 0.999);
+        assert_eq!(market.rates["USDC"], 1.0);
+        assert_eq!(market.updated_at_by_currency.get("USDC"), None);
+        assert_eq!(market.source_record_id_by_currency.get("USDC"), None);
+
+        let fallback = stablecoin_usd_fallback_snapshot();
+        assert_eq!(fallback.rates["USD"], 1.0);
+        assert_eq!(fallback.rates["USDT"], 1.0);
+        assert_eq!(fallback.rates["USDC"], 1.0);
+        assert!(fallback.synthetic);
+        assert!(fallback.source_record_id_by_currency.is_empty());
     }
 
     #[test]

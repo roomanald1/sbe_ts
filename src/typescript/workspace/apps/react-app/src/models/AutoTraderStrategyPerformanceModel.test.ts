@@ -11,6 +11,7 @@ import {
   projectStrategyOutcomeHistory,
   projectAuditPerformanceMetrics,
   projectAuditPerformanceByStrategy,
+  projectClosedLedgerPerformanceByStrategy,
   projectScoutOutcomeCounts,
   projectStrategyPerformanceOutcomeWindow,
   STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS,
@@ -135,6 +136,57 @@ test('loss-only cohorts report zero win rate and zero payoff instead of a blank'
   assert.equal(metrics.winRate, 0);
   assert.equal(metrics.profitFactor, 0);
   assert.equal(metrics.payoff, 0);
+});
+
+test('closed ledger performance sums only canonical summary rows and keeps missing P&L unknown', () => {
+  const rows = [
+    {
+      ...closedAuditOutcome('summary-a'),
+      strategy: 'momentum',
+      netPnlUsd: 4.25,
+    },
+    {
+      ...closedAuditOutcome('ledger-trade:fill-a'),
+      strategy: 'momentum',
+      netPnlUsd: null,
+    },
+    {
+      ...closedAuditOutcome('summary-b'),
+      strategy: 'mean-reversion',
+      netPnlUsd: null,
+    },
+  ] as AutoTraderOutcome[];
+
+  assert.deepEqual(
+    projectClosedLedgerPerformanceByStrategy(rows, ['momentum', 'carry']).map(
+      ({ strategy, closedRows, missingNetPnlRows, netPnlUsd }) => ({
+        strategy,
+        closedRows,
+        missingNetPnlRows,
+        netPnlUsd,
+      }),
+    ),
+    [
+      {
+        strategy: 'carry',
+        closedRows: 0,
+        missingNetPnlRows: 0,
+        netPnlUsd: null,
+      },
+      {
+        strategy: 'mean-reversion',
+        closedRows: 1,
+        missingNetPnlRows: 1,
+        netPnlUsd: null,
+      },
+      {
+        strategy: 'momentum',
+        closedRows: 1,
+        missingNetPnlRows: 0,
+        netPnlUsd: 4.25,
+      },
+    ],
+  );
 });
 
 test('unavailable financial metrics name their missing authoritative evidence', () => {

@@ -356,6 +356,54 @@ export function projectAuditPerformanceByStrategy(
     .sort((a, b) => a.strategy.localeCompare(b.strategy));
 }
 
+export type ClosedLedgerPerformanceRow = {
+  strategy: string;
+  closedRows: number;
+  missingNetPnlRows: number;
+  netPnlUsd: number | null;
+};
+
+/** Projects strategy P&L from canonical closed ledger rows, not lifecycle audit
+ * rows. A partial sum is intentionally unavailable when any trade lacks net P&L. */
+export function projectClosedLedgerPerformanceByStrategy(
+  rows: readonly AutoTraderOutcome[],
+  strategyUniverse: readonly string[] = [],
+): ClosedLedgerPerformanceRow[] {
+  const grouped = new Map<string, AutoTraderOutcome[]>();
+  for (const row of rows) {
+    // The closed-ledger response includes one canonical summary row plus its
+    // component fill rows. Fill rows are useful for drill-down, but do not
+    // represent independent closed trades and intentionally have no net P&L.
+    if (row.status !== 'Closed' || row.rowId.startsWith('ledger-trade:'))
+      continue;
+    const strategy = row.strategy || 'Unattributed';
+    const cohort = grouped.get(strategy) ?? [];
+    cohort.push(row);
+    grouped.set(strategy, cohort);
+  }
+  return [...new Set([...strategyUniverse, ...grouped.keys()])]
+    .map((strategy) => {
+      const cohort = grouped.get(strategy) ?? [];
+      const values = cohort
+        .map((row) => row.netPnlUsd)
+        .filter(
+          (value): value is number =>
+            typeof value === 'number' && Number.isFinite(value),
+        );
+      const missingNetPnlRows = cohort.length - values.length;
+      return {
+        strategy,
+        closedRows: cohort.length,
+        missingNetPnlRows,
+        netPnlUsd:
+          cohort.length > 0 && missingNetPnlRows === 0
+            ? values.reduce((sum, value) => sum + value, 0)
+            : null,
+      };
+    })
+    .sort((a, b) => a.strategy.localeCompare(b.strategy));
+}
+
 export type StrategyCoverageHeatmap = {
   symbols: string[];
   rows: Array<{

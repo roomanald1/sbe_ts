@@ -709,7 +709,7 @@ fn position_ui_events(
                         Err(broadcast::error::RecvError::Closed) => return None,
                     },
                     _ = rates_refresh.tick() => {
-                        let rates = serde_json::to_value(latest_stream_usd_rates()).unwrap_or(serde_json::Value::Null);
+                        let rates = serde_json::to_value(latest_ui_usd_rates()).unwrap_or(serde_json::Value::Null);
                         let account = account_ui_snapshot(&store, &rates).await;
                         let mut changes = serde_json::Map::new();
                         if previous.as_ref().and_then(|p| p.get("usd_rates")) != Some(&rates) { changes.insert("usd_rates".into(), rates.clone()); }
@@ -772,9 +772,7 @@ async fn position_ui_snapshot(store: &Arc<PositionStore>) -> serde_json::Value {
             next_offset: None,
             has_older: None,
         };
-        let rates = latest_stream_usd_rates()
-            .map(|rates| rates.rates)
-            .unwrap_or_default();
+        let rates = latest_ui_usd_rates().rates;
         let account = account_snapshot_with_rates(store, &ledger, &rates).ok();
         (
             positions,
@@ -808,7 +806,7 @@ async fn position_ui_snapshot(store: &Arc<PositionStore>) -> serde_json::Value {
         "account": account,
         "fee_rates": fee_rates,
         "vwap_runs": vwap_runs,
-        "usd_rates": latest_stream_usd_rates(),
+        "usd_rates": latest_ui_usd_rates(),
         "operational_positions": operational_positions,
     })
 }

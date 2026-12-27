@@ -26,6 +26,8 @@ import {
   AutoTraderStrategyPerformanceModel,
   STRATEGY_PERFORMANCE_COLUMN_GROUPS,
   projectAuditPerformanceByStrategy,
+  projectClosedLedgerPerformanceByStrategy,
+  projectStrategyPerformanceOutcomeWindow,
   projectStrategyCoverageHeatmap,
   projectStrategyOutcomeCoverage,
   projectStrategyOutcomeHistory,
@@ -421,6 +423,29 @@ export function AutoTraderStrategyPerformanceWidget({
     () => projectAuditPerformanceByStrategy(closedRows, allStrategies),
     [closedRows],
   );
+  const closedLedgerWindow = useMemo(
+    () =>
+      projectStrategyPerformanceOutcomeWindow(
+        state.closedLedgerRows,
+        viewState.performanceTimeRange,
+        viewState.performanceWindowEndMs,
+        viewState.performanceCustomRange,
+      ).rows,
+    [
+      state.closedLedgerRows,
+      viewState.performanceCustomRange,
+      viewState.performanceTimeRange,
+      viewState.performanceWindowEndMs,
+    ],
+  );
+  const closedLedgerPerformanceByStrategy = useMemo(
+    () =>
+      projectClosedLedgerPerformanceByStrategy(
+        closedLedgerWindow,
+        allStrategies,
+      ),
+    [allStrategies, closedLedgerWindow],
+  );
   const selectedStrategy = viewState.selectedStrategy;
   const selectedStrategyRows = useMemo(
     () =>
@@ -759,8 +784,10 @@ export function AutoTraderStrategyPerformanceWidget({
   const [catalogueMarket, setCatalogueMarket] = useState('all');
   const catalogueMarkets = useMemo(
     () =>
-      [...new Set(closedRows.map((row) => row.symbol).filter(Boolean))].sort(),
-    [closedRows],
+      [
+        ...new Set(closedLedgerWindow.map((row) => row.symbol).filter(Boolean)),
+      ].sort(),
+    [closedLedgerWindow],
   );
   const catalogueStatusByStrategy = useMemo(
     () => new Map(strategyWinRates.map((row) => [row.strategy, row])),
@@ -768,7 +795,7 @@ export function AutoTraderStrategyPerformanceWidget({
   );
   const catalogueRows = useMemo(() => {
     const query = catalogueQuery.trim().toLocaleLowerCase();
-    return auditPerformanceByStrategy.filter(({ strategy }) => {
+    return closedLedgerPerformanceByStrategy.filter(({ strategy }) => {
       const label = strategyLabel(strategy as Strategy).toLocaleLowerCase();
       const row = catalogueStatusByStrategy.get(strategy);
       if (
@@ -784,7 +811,7 @@ export function AutoTraderStrategyPerformanceWidget({
         return false;
       if (
         catalogueMarket !== 'all' &&
-        !closedRows.some(
+        !closedLedgerWindow.some(
           (outcome) =>
             outcome.strategy === strategy && outcome.symbol === catalogueMarket,
         )
@@ -793,12 +820,12 @@ export function AutoTraderStrategyPerformanceWidget({
       return true;
     });
   }, [
-    auditPerformanceByStrategy,
+    closedLedgerPerformanceByStrategy,
+    closedLedgerWindow,
     catalogueMarket,
     catalogueQuery,
     catalogueStatus,
     catalogueStatusByStrategy,
-    closedRows,
   ]);
   const entryReturnProfiles =
     settings.decisionParameters?.strategy_profiles ?? [];
@@ -1823,17 +1850,17 @@ export function AutoTraderStrategyPerformanceWidget({
                 {catalogueRows.length} strategies
               </span>
             </div>
-            <CompactTable label="Strategy catalogue and returned performance evidence">
+            <CompactTable label="Strategy catalogue and closed ledger performance">
               <thead>
                 <tr>
                   <th scope="col">Strategy</th>
                   <th scope="col">Status</th>
-                  <th scope="col">Returned closed rows</th>
-                  <th scope="col">Audit net P&amp;L</th>
+                  <th scope="col">Closed ledger rows</th>
+                  <th scope="col">Closed net P&amp;L</th>
                 </tr>
               </thead>
               <tbody>
-                {catalogueRows.map(({ strategy, closedAuditRows, metrics }) => (
+                {catalogueRows.map(({ strategy, closedRows, netPnlUsd }) => (
                   <tr key={strategy}>
                     <th scope="row">
                       <span className="v36-strategy-catalogue__strategy-name">
@@ -1895,11 +1922,11 @@ export function AutoTraderStrategyPerformanceWidget({
                         }
                       />
                     </td>
-                    <td>{closedAuditRows.toLocaleString()}</td>
-                    <td data-tone={outcomeTone(metrics.netPnlUsd)}>
-                      {metrics.netPnlUsd === null
+                    <td>{closedRows.toLocaleString()}</td>
+                    <td data-tone={outcomeTone(netPnlUsd)}>
+                      {netPnlUsd === null
                         ? 'Unavailable'
-                        : `${signedUsd(metrics.netPnlUsd)} · audit only`}
+                        : signedUsd(netPnlUsd)}
                     </td>
                   </tr>
                 ))}
