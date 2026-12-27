@@ -188,14 +188,28 @@
   min-height: 0;
 }
 
-.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='overview']) .dashboard-screen-heading {
+.terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panel > .dashboard-widget-content {
+  min-height: 0;
+}
+
+/* Keep the Trading & Portfolio content close to the top of its viewport.
+   Its dense summary panels should begin immediately below the page title. */
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='portfolio'])
+  .dashboard-single-content {
+  padding-top: 0;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='portfolio'])
+  .dashboard-screen-heading {
+  min-height: 0;
+  margin-bottom: 0;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='overview'])
+  .dashboard-screen-heading {
   min-height: 0;
   flex: 0 0 auto;
   margin-bottom: 6px;
-}
-
-.terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panel > .dashboard-widget-content {
-  min-height: 0;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-view-select-wrap {
@@ -400,6 +414,11 @@
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='orders'])
+  .dashboard-screen-heading {
+  flex: 0 0 auto;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='history'])
   .dashboard-screen-heading {
   flex: 0 0 auto;
 }

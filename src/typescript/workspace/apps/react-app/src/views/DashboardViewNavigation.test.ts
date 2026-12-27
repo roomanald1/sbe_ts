@@ -41,8 +41,9 @@ describe('DashboardViewNavigation', () => {
       assert.match(html, new RegExp(`data-screen-theme="${screen.theme}"`));
       assert.ok(html.includes(screen.label.replaceAll('&', '&amp;')));
     }
-    assert.equal(DASHBOARD_SCREEN_DEFINITIONS.length, 9);
+    assert.equal(DASHBOARD_SCREEN_DEFINITIONS.length, 10);
     assert.match(html, /Orders &amp; Positions/);
+    assert.match(html, /Capital Allocation/);
   });
 
   it('covers the approved screen palette families with real widgets', () => {
@@ -57,6 +58,7 @@ describe('DashboardViewNavigation', () => {
         'market',
         'strategies',
         'portfolio',
+        'allocation',
         'orders',
         'history',
         'learning',
@@ -84,12 +86,17 @@ describe('DashboardViewNavigation', () => {
       },
     ] as DashboardWidget<DashboardWidgetType>[];
     const before = structuredClone(saved);
-    const resolved = resolveDashboardScreenWidgets('portfolio', saved);
+    const portfolio = resolveDashboardScreenWidgets('portfolio', saved);
+    assert.deepEqual(
+      portfolio.map((widget) => widget.type),
+      ['portfolio-reconciliation'],
+    );
+    const resolved = resolveDashboardScreenWidgets('allocation', saved);
 
     assert.deepEqual(saved, before);
     assert.deepEqual(
       resolved.map((widget) => widget.type),
-      ['portfolio-reconciliation', 'capital-allocation'],
+      ['capital-allocation'],
     );
     const orders = resolveDashboardScreenWidgets('orders', saved);
     assert.deepEqual(
@@ -97,9 +104,6 @@ describe('DashboardViewNavigation', () => {
       ['orders-positions'],
     );
     assert.equal(orders[0], saved[0]);
-    assert.equal(
-      resolved[0].id,
-      'single-screen-portfolio-portfolio-reconciliation',
-    );
+    assert.equal(resolved[0].id, 'single-screen-allocation-capital-allocation');
   });
 });
