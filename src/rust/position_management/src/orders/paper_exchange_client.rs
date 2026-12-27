@@ -14,6 +14,8 @@ use std::{
 
 const PAPER_EXCHANGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PAPER_EXCHANGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_000);
 
 #[derive(Serialize)]
 struct PaperExchangeRequest {
@@ -48,6 +50,13 @@ fn default_paper_exchange_endpoint() -> String {
 }
 
 async fn get_paper_exchange_client(endpoint: &str) -> anyhow::Result<Arc<Client>> {
+    get_paper_exchange_client_with_timeout(endpoint, PAPER_EXCHANGE_CONNECT_TIMEOUT).await
+}
+
+async fn get_paper_exchange_client_with_timeout(
+    endpoint: &str,
+    connect_timeout: Duration,
+) -> anyhow::Result<Arc<Client>> {
     if let Some(client) = paper_exchange_clients()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -57,7 +66,7 @@ async fn get_paper_exchange_client(endpoint: &str) -> anyhow::Result<Arc<Client>
         return Ok(client);
     }
     let connected = tokio::time::timeout(
-        PAPER_EXCHANGE_CONNECT_TIMEOUT,
+        connect_timeout,
         RSocketFactory::connect()
             .transport(WebsocketClientTransport::from(endpoint))
             .acceptor(Box::new(|| Box::new(EchoRSocket)))
@@ -102,14 +111,33 @@ async fn paper_exchange_request_at(
     path: &str,
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    let client = get_paper_exchange_client(endpoint).await?;
+    paper_exchange_request_at_with_timeout(
+        endpoint,
+        method,
+        path,
+        body,
+        PAPER_EXCHANGE_CONNECT_TIMEOUT,
+        PAPER_EXCHANGE_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+async fn paper_exchange_request_at_with_timeout(
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> anyhow::Result<Value> {
+    let client = get_paper_exchange_client_with_timeout(endpoint, connect_timeout).await?;
     let request = PaperExchangeRequest {
         method: method.to_owned(),
         path: path.to_owned(),
         body,
     };
     let response = tokio::time::timeout(
-        PAPER_EXCHANGE_REQUEST_TIMEOUT,
+        request_timeout,
         client.request_response(
             Payload::builder()
                 .set_data(serde_json::to_vec(&request)?)
@@ -130,7 +158,7 @@ async fn paper_exchange_request_at(
         Err(_) => {
             invalidate_paper_exchange_client(endpoint, &client);
             anyhow::bail!(
-                "Paper Exchange {method} {path} RSocket request timed out after {PAPER_EXCHANGE_REQUEST_TIMEOUT:?}"
+                "Paper Exchange {method} {path} RSocket request timed out after {request_timeout:?}"
             );
         }
     };
@@ -156,6 +184,27 @@ pub(super) async fn paper_exchange_get(path: &str) -> anyhow::Result<Value> {
 
 pub(super) async fn paper_exchange_get_at(endpoint: &str, path: &str) -> anyhow::Result<Value> {
     paper_exchange_request_at(endpoint, "GET", path, None).await
+}
+
+/// Best-effort display enrichment must not hold an otherwise valid position
+/// snapshot behind the longer execution-path Paper Exchange deadline.
+pub(super) async fn paper_exchange_display_get_at(
+    endpoint: &str,
+    path: &str,
+) -> anyhow::Result<Value> {
+    paper_exchange_request_at_with_timeout(
+        endpoint,
+        "GET",
+        path,
+        None,
+        PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT,
+        PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT,
+    )
+    .await
+}
+
+pub(super) async fn paper_exchange_display_get(path: &str) -> anyhow::Result<Value> {
+    paper_exchange_display_get_at(&default_paper_exchange_endpoint(), path).await
 }
 
 pub(super) async fn paper_exchange_post(path: &str, body: Value) -> anyhow::Result<Value> {
@@ -280,5 +329,13 @@ mod endpoint_tests {
         first_server.abort();
         second_server.abort();
         clear_paper_exchange_client_for_tests();
+    }
+
+    #[test]
+    fn display_reads_have_shorter_deadlines_than_execution_requests() {
+        assert!(PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT < PAPER_EXCHANGE_CONNECT_TIMEOUT);
+        assert!(PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT < PAPER_EXCHANGE_REQUEST_TIMEOUT);
+        assert_eq!(PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT, Duration::from_millis(1_000));
     }
 }

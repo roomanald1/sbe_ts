@@ -1590,6 +1590,31 @@ async fn current_operational_settled_execution_evidence(
     paper_exchange_endpoint: &str,
     execution_ids: &[String],
 ) -> std::collections::HashMap<String, serde_json::Value> {
+    current_operational_settled_execution_evidence_inner(
+        paper_exchange_endpoint,
+        execution_ids,
+        false,
+    )
+    .await
+}
+
+async fn current_operational_settled_execution_evidence_for_display(
+    paper_exchange_endpoint: &str,
+    execution_ids: &[String],
+) -> std::collections::HashMap<String, serde_json::Value> {
+    current_operational_settled_execution_evidence_inner(
+        paper_exchange_endpoint,
+        execution_ids,
+        true,
+    )
+    .await
+}
+
+async fn current_operational_settled_execution_evidence_inner(
+    paper_exchange_endpoint: &str,
+    execution_ids: &[String],
+    bounded_display_read: bool,
+) -> std::collections::HashMap<String, serde_json::Value> {
     const MAX_EXECUTION_IDS: usize = 128;
     if execution_ids.is_empty() || execution_ids.len() > MAX_EXECUTION_IDS {
         return std::collections::HashMap::new();
@@ -1617,10 +1642,12 @@ async fn current_operational_settled_execution_evidence(
     if path.len() > 8_192 {
         return std::collections::HashMap::new();
     }
-    let Some(snapshot) =
-        paper_exchange_client::paper_exchange_get_at(paper_exchange_endpoint, &path)
-            .await
-            .ok()
+    let snapshot_result = if bounded_display_read {
+        paper_exchange_client::paper_exchange_display_get_at(paper_exchange_endpoint, &path).await
+    } else {
+        paper_exchange_client::paper_exchange_get_at(paper_exchange_endpoint, &path).await
+    };
+    let Some(snapshot) = snapshot_result.ok()
     else {
         return std::collections::HashMap::new();
     };
@@ -2339,7 +2366,9 @@ async fn current_operational_fee_schedules(
             "/internal/financial/fee-schedules?symbols={}&at_utc_ms={at_ms}",
             uncached.join(",")
         );
-        let snapshot = paper_exchange_client::paper_exchange_get(&path).await.ok();
+        let snapshot = paper_exchange_client::paper_exchange_display_get(&path)
+            .await
+            .ok();
         snapshot.and_then(|snapshot| {
             if snapshot
                 .get("captured_at_utc_ms")
@@ -2878,7 +2907,11 @@ async fn get_operational_positions(
     let rates = if summary.positions.is_empty() {
         None
     } else {
-        get_usd_rates().await.ok().map(|response| response.0)
+        tokio::time::timeout(std::time::Duration::from_secs(1), get_usd_rates())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|response| response.0)
     };
     let marks = store.market_marks_snapshot();
     // Mark the snapshot cut after cloning the mark map. A source quote captured
@@ -2896,7 +2929,6 @@ async fn get_operational_positions(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let fee_schedules = current_operational_fee_schedules(&active_symbols, captured_at_ms).await;
     let active_entry_execution_ids = summary
         .positions
         .iter()
@@ -2915,11 +2947,13 @@ async fn get_operational_positions(
         })
         .collect::<Vec<_>>();
     let paper_exchange_endpoint = store.paper_exchange_endpoint();
-    let entry_execution_evidence = current_operational_settled_execution_evidence(
+    let (fee_schedules, entry_execution_evidence) = tokio::join!(
+        current_operational_fee_schedules(&active_symbols, captured_at_ms),
+        current_operational_settled_execution_evidence_for_display(
         &paper_exchange_endpoint,
         &active_entry_execution_ids,
-    )
-    .await;
+        ),
+    );
     let positions: Vec<OperationalPositionResponse> = summary.positions.into_iter().filter(|position| position.quantity.abs() > EPSILON).map(|position| {
         let mut reasons = Vec::new();
         let parsed_symbol = position.symbol.split_once('-');
