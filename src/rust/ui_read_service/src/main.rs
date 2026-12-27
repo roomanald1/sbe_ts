@@ -26,6 +26,7 @@ use tokio::sync::Semaphore;
 struct AppState {
     database_path: PathBuf,
     position_database_path: PathBuf,
+    paper_exchange_database_path: PathBuf,
     learning_database_path: PathBuf,
     scout_database_root: PathBuf,
     read_slots: Arc<Semaphore>,
@@ -37,6 +38,8 @@ struct AppState {
 const PM_RISK_METRICS_MAX_ROWS: usize = 10_000;
 const PM_RISK_METRICS_MAX_ROW_BYTES: usize = 1024 * 1024;
 const PM_RISK_METRICS_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PAPER_FILL_SCAN_CAP: usize = 10_000;
+const PAPER_FILL_PAGE_MAX: usize = 500;
 
 thread_local! {
     static ACTIVE_READ_ROUTE: Cell<&'static str> = const { Cell::new("unattributed") };
@@ -91,6 +94,19 @@ fn position_database_path() -> anyhow::Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from("/data/positions.json"))
         .with_extension("sqlite");
     let active = match std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+        Some(marker) => {
+            paper_account_epoch::state_path_for_marker(&base, &PathBuf::from(marker))?.0
+        }
+        None => base,
+    };
+    Ok(active)
+}
+
+fn paper_exchange_database_path() -> anyhow::Result<PathBuf> {
+    let base = std::env::var_os("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/paper/paper_exchange_matches.sqlite"));
+    let active = match std::env::var_os("PAPER_EXCHANGE_ACCOUNT_EPOCH_FILE") {
         Some(marker) => {
             paper_account_epoch::state_path_for_marker(&base, &PathBuf::from(marker))?.0
         }
@@ -1565,6 +1581,173 @@ async fn portfolio_risk_metrics(
     Ok(Json(result))
 }
 
+#[derive(Deserialize)]
+struct PaperExchangeFillQuery {
+    since_ms: Option<i64>,
+    before_cursor: Option<i64>,
+    limit: Option<usize>,
+}
+
+fn read_paper_exchange_fill_page(
+    path: &PathBuf,
+    since_ms: Option<i64>,
+    before_cursor: Option<i64>,
+    requested_limit: usize,
+    retrieved_at_ms: i64,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        path.exists(),
+        "persisted Paper Exchange ledger is unavailable"
+    );
+    let connection = open_read_only(path)?;
+    let tables: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='match_fills')
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='match_requests')
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='match_ledger_meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        tables,
+        "persisted Paper Exchange ledger schema is unavailable"
+    );
+    let source_epoch: String = connection.query_row(
+        "SELECT source_epoch FROM match_ledger_meta WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+
+    let limit = requested_limit.clamp(1, PAPER_FILL_PAGE_MAX);
+    let mut params = Vec::<rusqlite::types::Value>::new();
+    let before_clause = if let Some(cursor) = before_cursor {
+        params.push(rusqlite::types::Value::Integer(cursor));
+        format!("WHERE f.source_cursor < ?{}", params.len())
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT f.source_cursor, f.source_execution_id, f.order_id, f.symbol, f.side,
+                f.quantity, f.price, f.recorded_at_utc_ms, f.quote_json, r.execution_origin
+         FROM match_fills f JOIN match_requests r ON r.source_cursor=f.request_cursor
+         {before_clause}
+         ORDER BY f.source_cursor DESC LIMIT {}",
+        PAPER_FILL_SCAN_CAP + 1
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(params.iter()))?;
+    let (mut scanned, mut sqlite_step_us, mut row_materialization_us) =
+        (Vec::with_capacity(256), 0u128, 0u128);
+    loop {
+        let started = Instant::now();
+        let next = rows.next()?;
+        sqlite_step_us = sqlite_step_us.saturating_add(started.elapsed().as_micros());
+        let Some(row) = next else { break };
+        let started = Instant::now();
+        let record = (
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, f64>(5)?,
+            row.get::<_, f64>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, String>(9)?,
+        );
+        row_materialization_us =
+            row_materialization_us.saturating_add(started.elapsed().as_micros());
+        scanned.push(record);
+    }
+    eprintln!(
+        "ui_read_stage route=paper_exchange.fills stage=sqlite_step elapsed_us={sqlite_step_us} row_materialization elapsed_us={row_materialization_us} scanned_rows={}",
+        scanned.len()
+    );
+    let scan_truncated = scanned.len() > PAPER_FILL_SCAN_CAP;
+    let scanned_len = scanned.len().min(PAPER_FILL_SCAN_CAP);
+    let decode_started = Instant::now();
+    let mut fills = scanned
+        .into_iter()
+        .take(PAPER_FILL_SCAN_CAP)
+        .filter(|row| row.9 != "match_probe" && since_ms.is_none_or(|since| row.7 >= since))
+        .map(|row| {
+            let quote = serde_json::from_str::<Value>(&row.8).unwrap_or_else(|_| Value::Null);
+            serde_json::json!({
+                "sourceCursor":row.0,
+                "executionId":row.1,
+                "orderId":row.2,
+                "symbol":row.3,
+                "side":row.4,
+                "quantity":row.5,
+                "price":row.6,
+                "timestampMs":row.7,
+                "quoteEvidence":quote,
+                "executionOrigin":row.9,
+            })
+        })
+        .collect::<Vec<_>>();
+    eprintln!(
+        "ui_read_stage route=paper_exchange.fills stage=fill_evidence_decode elapsed_us={} returned_rows={}",
+        decode_started.elapsed().as_micros(),
+        fills.len()
+    );
+    let scan_complete = !scan_truncated;
+    let total_matching = scan_complete.then_some(fills.len());
+    let has_more = fills.len() > limit || !scan_complete;
+    fills.truncate(limit);
+    let next_cursor = has_more
+        .then(|| fills.last().and_then(|fill| fill["sourceCursor"].as_i64()))
+        .flatten();
+    let status = if scan_complete {
+        "available"
+    } else {
+        "partial"
+    };
+    Ok(serde_json::json!({
+        "apiVersion":"v1",
+        "sourceStatus":status,
+        "source":"paper_exchange.match_fills",
+        "sourceEpoch":source_epoch,
+        "retrievedAtMs":retrieved_at_ms,
+        "windowStartMs":since_ms,
+        "items":fills,
+        "totalMatching":total_matching,
+        "totalStatus":if scan_complete { "complete" } else { "partial" },
+        "hasMore":has_more,
+        "nextCursor":next_cursor,
+        "scanTruncated":!scan_complete,
+        "scannedRows":scanned_len,
+        "scanLimit":PAPER_FILL_SCAN_CAP,
+        "pageLimit":limit,
+        "excludedExecutionOrigins":["match_probe"],
+        "provenance":{"databaseMode":"read_only","queryTimeoutMs":3000,"ordering":"source_cursor_desc"}
+    }))
+}
+
+async fn paper_exchange_fills(
+    State(state): State<AppState>,
+    Query(query): Query<PaperExchangeFillQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if query.since_ms.is_some_and(|since| since < 0)
+        || query.before_cursor.is_some_and(|cursor| cursor <= 0)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"status":"error","reason":"invalid_cursor_or_window"})),
+        ));
+    }
+    let path = state.paper_exchange_database_path.clone();
+    let since_ms = query.since_ms;
+    let before_cursor = query.before_cursor;
+    let limit = query.limit.unwrap_or(100);
+    let retrieved_at_ms = unix_now_ms();
+    let result = run_read_blocking(&state, "paper_exchange.fills", move || {
+        read_paper_exchange_fill_page(&path, since_ms, before_cursor, limit, retrieved_at_ms)
+    })
+    .await?;
+    Ok(Json(result))
+}
+
 fn load_pm_portfolio_risk_metrics(
     path: &PathBuf,
     annual_risk_free_rate: f64,
@@ -1694,6 +1877,7 @@ fn app(state: AppState) -> Router {
             ("/api/ui/v1/scout/decision-funnel", &["get"]),
             ("/api/ui/v1/scout/outcomes", &["get"]),
             ("/api/ui/v1/position-management/execution-paths", &["get"]),
+            ("/api/ui/v1/paper-exchange/fills", &["get"]),
             (
                 "/api/ui/v1/position-management/portfolio-risk-metrics",
                 &["get"],
@@ -1731,6 +1915,7 @@ fn app(state: AppState) -> Router {
                 "/api/ui/v1/position-management/execution-paths",
                 get(execution_paths),
             )
+            .route("/api/ui/v1/paper-exchange/fills", get(paper_exchange_fills))
             .route(
                 "/api/ui/v1/position-management/portfolio-risk-metrics",
                 get(portfolio_risk_metrics),
@@ -1745,6 +1930,7 @@ async fn main() -> anyhow::Result<()> {
     let app = app(AppState {
         database_path: settings_database_path()?,
         position_database_path: position_database_path()?,
+        paper_exchange_database_path: paper_exchange_database_path()?,
         learning_database_path: learning_database_path(),
         scout_database_root: scout_database_root(),
         read_slots: Arc::new(Semaphore::new(UI_READ_CONCURRENCY_LIMIT)),
@@ -1779,6 +1965,7 @@ mod tests {
         AppState {
             database_path: PathBuf::new(),
             position_database_path: PathBuf::new(),
+            paper_exchange_database_path: PathBuf::new(),
             learning_database_path: PathBuf::new(),
             scout_database_root: PathBuf::new(),
             read_slots: Arc::new(Semaphore::new(capacity)),
@@ -1896,6 +2083,7 @@ mod tests {
         let response = app(AppState {
             database_path: path,
             position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            paper_exchange_database_path: PathBuf::from("/missing/paper_exchange.sqlite"),
             learning_database_path: learning_path,
             scout_database_root: PathBuf::from("/missing/scout/workers"),
             read_slots: Arc::new(Semaphore::new(2)),
@@ -1922,6 +2110,7 @@ mod tests {
         let response = app(AppState {
             database_path: PathBuf::from("/missing/autotrader.sqlite"),
             position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            paper_exchange_database_path: PathBuf::from("/missing/paper_exchange.sqlite"),
             learning_database_path: PathBuf::from("/missing/learning.sqlite"),
             scout_database_root: root,
             read_slots: Arc::new(Semaphore::new(2)),
@@ -1944,6 +2133,7 @@ mod tests {
         let response = app(AppState {
             database_path: PathBuf::from("/missing/autotrader.sqlite"),
             position_database_path: path,
+            paper_exchange_database_path: PathBuf::from("/missing/paper_exchange.sqlite"),
             learning_database_path: PathBuf::from("/missing/learning.sqlite"),
             scout_database_root: PathBuf::from("/missing/scout/workers"),
             read_slots: Arc::new(Semaphore::new(2)),
@@ -2059,6 +2249,7 @@ mod tests {
         let response = app(AppState {
             database_path: path,
             position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            paper_exchange_database_path: PathBuf::from("/missing/paper_exchange.sqlite"),
             learning_database_path: PathBuf::from("/missing/learning.sqlite"),
             scout_database_root: PathBuf::from("/missing/scout/workers"),
             read_slots: Arc::new(Semaphore::new(1)),
@@ -2075,6 +2266,100 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn get_with_paper_exchange_database(path: PathBuf, uri: &str) -> (StatusCode, Value) {
+        let response = app(AppState {
+            database_path: PathBuf::from("/missing/autotrader.sqlite"),
+            position_database_path: PathBuf::from("/missing/positions.sqlite"),
+            paper_exchange_database_path: path,
+            learning_database_path: PathBuf::from("/missing/learning.sqlite"),
+            scout_database_root: PathBuf::from("/missing/scout/workers"),
+            read_slots: Arc::new(Semaphore::new(1)),
+            blocking_tasks: Arc::new(Semaphore::new(UI_READ_CONCURRENCY_LIMIT)),
+        })
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn paper_exchange_fixture(path: &PathBuf, now: i64) {
+        let _ = std::fs::remove_file(path);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE match_ledger_meta (id INTEGER PRIMARY KEY, source_epoch TEXT NOT NULL);
+                 INSERT INTO match_ledger_meta(id,source_epoch) VALUES (1,'paper-epoch-1');
+                 CREATE TABLE match_requests (
+                    source_cursor INTEGER PRIMARY KEY, order_id TEXT NOT NULL,
+                    execution_origin TEXT NOT NULL
+                 );
+                 CREATE TABLE match_fills (
+                    source_cursor INTEGER PRIMARY KEY, source_execution_id TEXT NOT NULL,
+                    request_cursor INTEGER NOT NULL, order_id TEXT NOT NULL, symbol TEXT NOT NULL,
+                    side TEXT NOT NULL, quantity REAL NOT NULL, price REAL NOT NULL,
+                    recorded_at_utc_ms INTEGER NOT NULL, quote_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        for (cursor, origin, at, id, order) in [
+            (1, "match_probe", now, "probe-fill", "probe-order"),
+            (2, "paper_execution", now - 20, "execution-2", "order-2"),
+            (3, "paper_execution", now - 10, "execution-3", "order-3"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO match_requests(source_cursor,order_id,execution_origin) VALUES(?1,?2,?3)",
+                    rusqlite::params![cursor, order, origin],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO match_fills(source_cursor,source_execution_id,request_cursor,order_id,symbol,side,quantity,price,recorded_at_utc_ms,quote_json)
+                     VALUES(?1,?2,?1,?3,'BTC-USDT','buy',0.25,42000.5,?4,'{\"fee\":0.01}')",
+                    rusqlite::params![cursor, id, order, at],
+                )
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_exchange_fill_history_excludes_probes_and_reports_bounded_page() {
+        let path = test_db("paper-exchange-fills");
+        let now = unix_now_ms();
+        paper_exchange_fixture(&path, now);
+        let (status, body) = get_with_paper_exchange_database(
+            path.clone(),
+            &format!(
+                "/api/ui/v1/paper-exchange/fills?since_ms={}&limit=1",
+                now - 100
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sourceStatus"], "available");
+        assert_eq!(body["sourceEpoch"], "paper-epoch-1");
+        assert_eq!(body["totalMatching"], 2);
+        assert_eq!(body["hasMore"], true);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body["items"][0]["executionId"], "execution-3");
+        assert_eq!(body["items"][0]["quoteEvidence"]["fee"], 0.01);
+        assert_eq!(body["excludedExecutionOrigins"][0], "match_probe");
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let rows: i64 = connection
+            .query_row("SELECT COUNT(*) FROM match_fills", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 3, "the read endpoint must not mutate the ledger");
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

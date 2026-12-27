@@ -21,6 +21,7 @@ import {
   resolveDashboardScreenWidgets,
   type DashboardScreenTheme,
 } from '../dashboard/screen_visual_theme';
+import { dashboardScreenUrl } from '../dashboard/strategy_route';
 import {
   DEFAULT_WIDGET_HEIGHT,
   DEFAULT_WIDGET_WIDTH,
@@ -96,9 +97,18 @@ export function FeedControls({
       const routeScreen = DASHBOARD_SCREEN_DEFINITIONS.find(
         (screen) => screen.theme === routed,
       )?.theme;
+      if (routeScreen && routeScreen !== 'decisions')
+        window.history.replaceState(
+          {},
+          '',
+          dashboardScreenUrl(window.location.href, routeScreen),
+        );
       setSelectedScreen(routeScreen ?? loadSelectedScreen());
-      setDecisionStrategy(params.get('strategy') ?? '');
+      setDecisionStrategy(
+        routeScreen === 'decisions' ? (params.get('strategy') ?? '') : '',
+      );
     };
+    syncScreenRoute();
     window.addEventListener('popstate', syncScreenRoute);
     return () => window.removeEventListener('popstate', syncScreenRoute);
   }, []);
@@ -185,8 +195,7 @@ export function FeedControls({
   };
   const chooseScreen = (theme: DashboardScreenTheme) => {
     setSelectedScreen(theme);
-    const url = new URL(window.location.href);
-    url.searchParams.set('screen', theme);
+    const url = dashboardScreenUrl(window.location.href, theme);
     window.history.pushState({}, '', url);
     try {
       window.localStorage.setItem(DASHBOARD_SELECTED_SCREEN_KEY, theme);

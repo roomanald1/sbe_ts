@@ -7,6 +7,7 @@ import {
   type StructurePolicyReference,
 } from './AutoTraderOutcomesModel';
 import { positionFetch } from '../position_api';
+import { uiReadRpc } from '../ui_read_api';
 import {
   AutoTraderScoutModel,
   type AutoTraderScoutPosition,
@@ -79,6 +80,35 @@ export type TerminalOrderPath = {
   order?: LifecycleOrder | null;
   terminal_reason?: string | null;
   terminal_at_ms?: number | null;
+};
+
+export type PaperExchangeFill = {
+  sourceCursor: number;
+  executionId: string;
+  orderId: string;
+  symbol: string;
+  side: string;
+  quantity: number;
+  price: number;
+  timestampMs: number;
+  quoteEvidence: Record<string, unknown> | null;
+  executionOrigin: string;
+};
+
+export type PaperExchangeFillEvidence = {
+  sourceStatus: 'available' | 'partial';
+  sourceEpoch: string;
+  retrievedAtMs: number;
+  windowStartMs: number | null;
+  items: PaperExchangeFill[];
+  totalMatching: number | null;
+  totalStatus: 'complete' | 'partial';
+  hasMore: boolean;
+  nextCursor: number | null;
+  scanTruncated: boolean;
+  scannedRows: number;
+  scanLimit: number;
+  pageLimit: number;
 };
 
 export type ActivityOrderIdentity = {
@@ -182,6 +212,8 @@ export type OrdersPositionsState = {
   scoutCounts: { open: number; completed: number };
   scoutOpenByStrategy: Array<{ strategy: string; count: number }>;
   activityOrders: ActivityOrderIdentity[];
+  paperFillEvidence?: PaperExchangeFillEvidence | null;
+  paperFillError?: string;
   history: LifecycleHistory;
   fetchedAtMs: number | null;
   openSort?: PositionSort;
@@ -945,6 +977,7 @@ const emptyState: OrdersPositionsState = {
   scoutCounts: { open: 0, completed: 0 },
   scoutOpenByStrategy: [],
   activityOrders: [],
+  paperFillEvidence: null,
   history: emptyHistory,
   fetchedAtMs: null,
   openSort: { key: 'symbol', direction: 'asc' },
@@ -1110,6 +1143,125 @@ export function buildActivityOnlyTerminalOrders(
     rows,
     sourceCount: sorted.length,
     truncated: sorted.length > rows.length,
+  };
+}
+
+const ACTIVE_ORDER_STATUSES = new Set([
+  'active',
+  'accepted',
+  'open',
+  'pending',
+  'partially_filled',
+  'resting',
+]);
+
+/** Preserve exact AutoTrader order identities when PM has not reconciled them yet. */
+export function buildActivityOnlyActiveOrders(
+  activityOrders: readonly ActivityOrderIdentity[],
+  pmOrders: readonly LifecycleOrder[],
+): LifecycleOrder[] {
+  const latestByIdentity = new Map<string, ActivityOrderIdentity>();
+  for (const activity of activityOrders) {
+    const identity =
+      activity.execution_order_id ??
+      activity.client_order_id ??
+      activity.parent_order_id;
+    if (!identity) continue;
+    const previous = latestByIdentity.get(identity);
+    if ((previous?.timestamp ?? 0) <= (activity.timestamp ?? 0))
+      latestByIdentity.set(identity, activity);
+  }
+  return [...latestByIdentity.values()]
+    .filter((activity) => {
+      const status = activity.status?.trim().toLowerCase();
+      return (
+        !!status &&
+        ACTIVE_ORDER_STATUSES.has(status) &&
+        !activityHasUniquePmRecord(activity, pmOrders)
+      );
+    })
+    .sort((left, right) => (right.timestamp ?? 0) - (left.timestamp ?? 0))
+    .map((activity) => ({
+      id:
+        activity.execution_order_id ??
+        activity.client_order_id ??
+        activity.parent_order_id,
+      client_order_id: activity.client_order_id,
+      parent_order_id: activity.parent_order_id,
+      symbol: activity.symbol,
+      side: activity.side,
+      quantity: activity.quantity,
+      timestamp: activity.timestamp,
+      status: activity.status,
+      lifecycle: { source: 'auto_trader_activity', execution_mode: 'paper' },
+    }));
+}
+
+export function parsePaperExchangeFillEvidence(
+  payload: unknown,
+): PaperExchangeFillEvidence | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+    return null;
+  const value = payload as Record<string, unknown>;
+  if (
+    !['available', 'partial'].includes(String(value.sourceStatus)) ||
+    typeof value.sourceEpoch !== 'string' ||
+    typeof value.retrievedAtMs !== 'number' ||
+    !Array.isArray(value.items) ||
+    !['complete', 'partial'].includes(String(value.totalStatus))
+  )
+    return null;
+  const items = value.items.flatMap((raw): PaperExchangeFill[] => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    const item = raw as Record<string, unknown>;
+    if (
+      typeof item.sourceCursor !== 'number' ||
+      typeof item.executionId !== 'string' ||
+      typeof item.orderId !== 'string' ||
+      typeof item.symbol !== 'string' ||
+      typeof item.side !== 'string' ||
+      typeof item.quantity !== 'number' ||
+      typeof item.price !== 'number' ||
+      typeof item.timestampMs !== 'number' ||
+      typeof item.executionOrigin !== 'string'
+    )
+      return [];
+    return [
+      {
+        sourceCursor: item.sourceCursor,
+        executionId: item.executionId,
+        orderId: item.orderId,
+        symbol: item.symbol,
+        side: item.side,
+        quantity: item.quantity,
+        price: item.price,
+        timestampMs: item.timestampMs,
+        quoteEvidence:
+          item.quoteEvidence && typeof item.quoteEvidence === 'object'
+            ? (item.quoteEvidence as Record<string, unknown>)
+            : null,
+        executionOrigin: item.executionOrigin,
+      },
+    ];
+  });
+  const numeric = (field: string): number | null =>
+    typeof value[field] === 'number' && Number.isFinite(value[field])
+      ? (value[field] as number)
+      : null;
+  return {
+    sourceStatus: value.sourceStatus as 'available' | 'partial',
+    sourceEpoch: value.sourceEpoch,
+    retrievedAtMs: value.retrievedAtMs,
+    windowStartMs: numeric('windowStartMs'),
+    items,
+    totalMatching: numeric('totalMatching'),
+    totalStatus: value.totalStatus as 'complete' | 'partial',
+    hasMore: value.hasMore === true,
+    nextCursor: numeric('nextCursor'),
+    scanTruncated: value.scanTruncated === true,
+    scannedRows: numeric('scannedRows') ?? items.length,
+    scanLimit: numeric('scanLimit') ?? items.length,
+    pageLimit: numeric('pageLimit') ?? items.length,
   };
 }
 
@@ -1326,33 +1478,127 @@ export class OrdersPositionsWidgetModel {
       loading: this.state$.value.fetchedAtMs === null,
       pmError: undefined,
     });
-    try {
-      const response = await this.fetcher(
+    const windowStartMs = this.now() - 24 * 60 * 60 * 1000;
+    const [pmResult, fillResult] = await Promise.allSettled([
+      this.fetcher(
         `/positions/orders/history?limit=${ORDERS_POSITIONS_HISTORY_LIMIT}`,
-      );
+      ),
+      uiReadRpc(`/paper-exchange/fills?since_ms=${windowStartMs}&limit=100`),
+    ]);
+    const current = this.state$.value;
+    let next = { ...current, loading: false };
+    if (pmResult.status === 'fulfilled' && pmResult.value.ok) {
+      try {
+        const history = parseLifecycleHistory(await pmResult.value.json());
+        if (!history) throw new Error('PM order history contract unavailable');
+        next = {
+          ...next,
+          pmAvailable: true,
+          pmError: undefined,
+          history,
+          fetchedAtMs: this.now(),
+        };
+      } catch (error) {
+        next.pmAvailable = false;
+        next.pmError =
+          error instanceof Error
+            ? error.message
+            : 'PM order history unavailable';
+      }
+    } else {
+      const status =
+        pmResult.status === 'fulfilled' ? pmResult.value.status : undefined;
+      next.pmAvailable = false;
+      next.pmError =
+        status === undefined
+          ? 'PM order history unavailable'
+          : `PM order history unavailable (${status})`;
+    }
+    if (fillResult.status === 'fulfilled' && fillResult.value.ok) {
+      try {
+        const evidence = parsePaperExchangeFillEvidence(
+          await fillResult.value.json(),
+        );
+        if (!evidence)
+          throw new Error('Paper Exchange fill contract unavailable');
+        next.paperFillEvidence = evidence;
+        next.paperFillError = undefined;
+      } catch (error) {
+        next.paperFillError =
+          error instanceof Error
+            ? error.message
+            : 'Paper Exchange fill history unavailable';
+      }
+    } else {
+      const status =
+        fillResult.status === 'fulfilled' ? fillResult.value.status : undefined;
+      next.paperFillError =
+        status === undefined
+          ? 'Paper Exchange fill history unavailable'
+          : `Paper Exchange fill history unavailable (${status})`;
+    }
+    this.state$.next(next);
+    this.requestInFlight = false;
+  }
+
+  async loadMorePaperFills() {
+    const previous = this.state$.value.paperFillEvidence;
+    if (!previous?.hasMore || previous.nextCursor === null) return;
+    const since = previous.windowStartMs;
+    const query = new URLSearchParams({
+      before_cursor: String(previous.nextCursor),
+      limit: String(previous.pageLimit),
+    });
+    if (since !== null) query.set('since_ms', String(since));
+    try {
+      const response = await uiReadRpc(`/paper-exchange/fills?${query}`);
       if (!response.ok)
-        throw new Error(`PM order history unavailable (${response.status})`);
-      const history = parseLifecycleHistory(await response.json());
-      if (!history) throw new Error('PM order history contract unavailable');
+        throw new Error(
+          `Paper Exchange fill history unavailable (${response.status})`,
+        );
+      const nextPage = parsePaperExchangeFillEvidence(await response.json());
+      if (!nextPage)
+        throw new Error('Paper Exchange fill contract unavailable');
+      const identities = new Set(
+        previous.items.map((fill) => fill.executionId),
+      );
       this.state$.next({
         ...this.state$.value,
-        loading: false,
-        pmAvailable: true,
-        pmError: undefined,
-        history,
-        fetchedAtMs: this.now(),
+        paperFillEvidence: {
+          ...nextPage,
+          sourceStatus:
+            previous.sourceStatus === 'partial' ||
+            nextPage.sourceStatus === 'partial'
+              ? 'partial'
+              : 'available',
+          totalMatching:
+            previous.totalMatching === null || nextPage.totalMatching === null
+              ? null
+              : previous.totalMatching,
+          totalStatus:
+            previous.totalStatus === 'partial' ||
+            nextPage.totalStatus === 'partial'
+              ? 'partial'
+              : 'complete',
+          scanTruncated: previous.scanTruncated || nextPage.scanTruncated,
+          scannedRows: previous.scannedRows + nextPage.scannedRows,
+          items: [
+            ...previous.items,
+            ...nextPage.items.filter(
+              (fill) => !identities.has(fill.executionId),
+            ),
+          ],
+        },
+        paperFillError: undefined,
       });
     } catch (error) {
       this.state$.next({
         ...this.state$.value,
-        loading: false,
-        pmError:
+        paperFillError:
           error instanceof Error
             ? error.message
-            : 'PM order history unavailable',
+            : 'Paper Exchange fill history unavailable',
       });
-    } finally {
-      this.requestInFlight = false;
     }
   }
 }

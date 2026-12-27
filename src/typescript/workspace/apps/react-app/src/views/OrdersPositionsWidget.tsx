@@ -10,6 +10,7 @@ import {
 } from '@workspace/ui-platform';
 import {
   barriersForPosition,
+  buildActivityOnlyActiveOrders,
   buildActivityOnlyTerminalOrders,
   linkActivityOrder,
   projectOpenPositionBreakevenMove,
@@ -33,10 +34,17 @@ import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
 import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
 import { TradeCandleInspector } from './TradeCandleInspector';
 
-type Tab = 'positions' | 'active' | 'protection' | 'history' | 'closed';
+type Tab =
+  | 'positions'
+  | 'active'
+  | 'protection'
+  | 'history'
+  | 'closed'
+  | 'fills';
 const viewTabs: Array<{ id: Tab; label: string }> = [
   { id: 'positions', label: 'Open' },
   { id: 'active', label: 'Orders' },
+  { id: 'fills', label: 'Fills' },
   { id: 'closed', label: 'Closed' },
   { id: 'protection', label: 'Protection' },
 ];
@@ -1722,10 +1730,18 @@ function OrderTable({
               </td>
               <td
                 className={statusTone(
-                  active ? 'active' : terminal?.terminal_reason,
+                  active
+                    ? typeof order.status === 'string'
+                      ? order.status
+                      : 'active'
+                    : terminal?.terminal_reason,
                 )}
               >
-                {active ? 'Active' : value(terminal?.terminal_reason)}
+                {active
+                  ? typeof order.status === 'string'
+                    ? order.status
+                    : 'Active'
+                  : value(terminal?.terminal_reason)}
               </td>
               <td>{duration(order.timestamp, nowMs)}</td>
               <td>
@@ -2073,6 +2089,7 @@ export function OrdersPositionsPanel({
   onPopulationChange,
   onScoutStatusChange,
   onScoutPageChange,
+  onLoadMorePaperFills,
 }: {
   state: OrdersPositionsState;
   nowMs?: number;
@@ -2082,6 +2099,7 @@ export function OrdersPositionsPanel({
   onPopulationChange?: (population: 'autotrader' | 'scouts') => void;
   onScoutStatusChange?: (status: 'open' | 'closed') => void;
   onScoutPageChange?: (page: number) => void;
+  onLoadMorePaperFills?: () => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const population = state.population;
@@ -2118,6 +2136,13 @@ export function OrdersPositionsPanel({
     ...state.history.orders,
     ...state.history.activeOrders,
   ]);
+  const activeOrders = [
+    ...state.history.activeOrders,
+    ...buildActivityOnlyActiveOrders(
+      state.activityOrders,
+      state.history.activeOrders,
+    ),
+  ];
   const metrics =
     population === 'scouts'
       ? [
@@ -2162,9 +2187,22 @@ export function OrdersPositionsPanel({
         : [
             {
               label: 'Open',
-              value: openRows.length,
+              value: state.outcomesError
+                ? openRows.length
+                  ? `${openRows.length} · stale`
+                  : 'Unavailable'
+                : openRows.length,
             },
-            { label: 'Pending', value: state.history.activeOrders.length },
+            {
+              label: 'Pending',
+              value: state.outcomesError
+                ? activeOrders.length
+                  ? `${activeOrders.length} · partial`
+                  : 'Unavailable'
+                : activeOrders.length,
+              detail:
+                'Position Management active orders plus exact-ID AutoTrader resting submissions',
+            },
             {
               label: 'Exposure',
               value: finite(state.operationalSummary?.grossExposureUsd)
@@ -2237,7 +2275,8 @@ export function OrdersPositionsPanel({
       >
         {population === 'autotrader' && state.outcomesError && (
           <p role="status" className="operator-muted">
-            Positions unavailable · {state.outcomesError}
+            Positions unavailable · latest refresh failed; any retained rows or
+            counts are stale. {state.outcomesError}
           </p>
         )}
         {population === 'scouts' &&
@@ -2306,7 +2345,12 @@ export function OrdersPositionsPanel({
             onClick={() => {
               onPopulationChange?.('scouts');
               onScoutStatusChange?.(tab === 'closed' ? 'closed' : 'open');
-              if (tab === 'active' || tab === 'history' || tab === 'protection')
+              if (
+                tab === 'active' ||
+                tab === 'history' ||
+                tab === 'protection' ||
+                tab === 'fills'
+              )
                 setTab('positions');
             }}
           >
@@ -2425,7 +2469,9 @@ export function OrdersPositionsPanel({
             <p role="status" className="operator-muted">
               {state.outcomesLoading
                 ? 'Loading positions…'
-                : 'No open positions reported.'}
+                : state.outcomesError
+                  ? 'Position data unavailable; an empty result is not confirmed.'
+                  : 'No open positions reported.'}
             </p>
           ))}
         {population === 'autotrader' &&
@@ -2445,18 +2491,97 @@ export function OrdersPositionsPanel({
           ))}
         {population === 'autotrader' &&
           tab === 'active' &&
-          (state.pmAvailable ? (
+          (activeOrders.length ? (
             <OrderTable
-              rows={state.history.activeOrders}
+              rows={activeOrders}
               state={state}
               nowMs={nowMs}
               active
             />
           ) : (
             <p role="status" className="operator-muted">
-              Active-order state unavailable.
+              {state.pmAvailable
+                ? 'No active or resting orders reported by Position Management or AutoTrader.'
+                : 'Active-order state unavailable from Position Management and AutoTrader.'}
             </p>
           ))}
+        {population === 'autotrader' && tab === 'fills' && (
+          <>
+            <p role="status" className="operator-muted">
+              {state.paperFillError
+                ? `Paper Exchange fill ledger unavailable: ${state.paperFillError}`
+                : state.paperFillEvidence
+                  ? `Paper Exchange ledger · ${state.paperFillEvidence.totalStatus === 'complete' && state.paperFillEvidence.totalMatching !== null ? `${state.paperFillEvidence.totalMatching} fills in the 24-hour window` : `at least ${state.paperFillEvidence.items.length} fills; evidence is partial`} · retrieved ${stamp(state.paperFillEvidence.retrievedAtMs)} · epoch ${state.paperFillEvidence.sourceEpoch}`
+                  : 'Loading Paper Exchange fill evidence…'}
+            </p>
+            {state.paperFillEvidence?.items.length ? (
+              <CompactTable label="Paper Exchange fills">
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Symbol / side</th>
+                    <th>Strategy</th>
+                    <th>Quantity</th>
+                    <th>Price</th>
+                    <th>Fee</th>
+                    <th>Execution / order identity</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {state.paperFillEvidence.items.map((fill) => {
+                    const matches = state.activityOrders.filter(
+                      (order) => order.execution_order_id === fill.orderId,
+                    );
+                    const strategy =
+                      matches.length === 1 ? matches[0].strategy : undefined;
+                    const fee = fill.quoteEvidence?.fee;
+                    return (
+                      <tr key={fill.executionId}>
+                        <td>
+                          <time>{stamp(fill.timestampMs)}</time>
+                        </td>
+                        <td>
+                          <strong>{fill.symbol}</strong>
+                          <br />
+                          {fill.side.toUpperCase()}
+                        </td>
+                        <td>
+                          {strategy ??
+                            'Unknown · no exact AutoTrader order mapping'}
+                        </td>
+                        <td>{number(fill.quantity, 8)}</td>
+                        <td>{number(fill.price, 8)}</td>
+                        <td>
+                          {finite(fee)
+                            ? number(fee, 8)
+                            : 'Not recorded in Paper Exchange quote evidence'}
+                        </td>
+                        <td>
+                          {fill.executionId}
+                          <br />
+                          {fill.orderId}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </CompactTable>
+            ) : (
+              <p role="status" className="operator-muted">
+                {state.paperFillError
+                  ? 'No fill count is available because the source could not be read.'
+                  : state.paperFillEvidence?.totalStatus === 'complete'
+                    ? 'No Paper Exchange fills were recorded in this 24-hour window.'
+                    : 'Paper Exchange fill count is unknown because the evidence scan is partial.'}
+              </p>
+            )}
+            {state.paperFillEvidence?.hasMore && (
+              <button type="button" onClick={onLoadMorePaperFills}>
+                Load older Paper Exchange fills
+              </button>
+            )}
+          </>
+        )}
         {population === 'autotrader' &&
           tab === 'protection' &&
           (state.history.activeBarrierOrders.length ||
@@ -2575,6 +2700,7 @@ export function OrdersPositionsWidget() {
       onPopulationChange={(population) => model.setPopulation(population)}
       onScoutStatusChange={(status) => model.setScoutStatus(status)}
       onScoutPageChange={(page) => model.setScoutPage(page)}
+      onLoadMorePaperFills={() => void model.loadMorePaperFills()}
     />
   );
 }

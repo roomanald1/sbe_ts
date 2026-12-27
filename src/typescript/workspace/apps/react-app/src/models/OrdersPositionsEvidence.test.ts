@@ -1,0 +1,113 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildActivityOnlyActiveOrders,
+  parsePaperExchangeFillEvidence,
+} from './OrdersPositionsWidgetModel';
+
+describe('paper execution evidence', () => {
+  it('retains AutoTrader resting orders when PM has not reconciled their identity', () => {
+    const rows = buildActivityOnlyActiveOrders(
+      [
+        {
+          timestamp: 100,
+          symbol: 'BTC-USDT',
+          side: 'buy',
+          execution_order_id: 'paper-order-1',
+          client_order_id: 'client-1',
+          strategy: 'live-momentum',
+          status: 'resting',
+          quantity: 0.01,
+        },
+        {
+          timestamp: 101,
+          symbol: 'ETH-USDT',
+          side: 'buy',
+          execution_order_id: 'paper-order-2',
+          strategy: 'live-trade-flow',
+          status: 'resting',
+        },
+        {
+          timestamp: 102,
+          symbol: 'DOGE-USDT',
+          side: 'sell',
+          execution_order_id: 'paper-order-4',
+          strategy: 'live-order-book',
+          status: 'resting',
+        },
+        {
+          timestamp: 103,
+          symbol: 'SOL-USDT',
+          side: 'buy',
+          execution_order_id: 'paper-order-3',
+          status: 'cancelled',
+        },
+      ],
+      [{ id: 'paper-order-2', symbol: 'ETH-USDT', side: 'buy', quantity: 1 }],
+    );
+
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].id, 'paper-order-4');
+    assert.equal(rows[1].id, 'paper-order-1');
+    assert.equal(rows[1].status, 'resting');
+    assert.equal(rows[1].lifecycle?.source, 'auto_trader_activity');
+  });
+
+  it('parses complete and partial Paper Exchange fill evidence without fabricating totals', () => {
+    const base = {
+      sourceEpoch: 'paper-epoch',
+      retrievedAtMs: 500,
+      windowStartMs: 100,
+      items: [
+        {
+          sourceCursor: 8,
+          executionId: 'fill-8',
+          orderId: 'order-8',
+          symbol: 'BTC-USDT',
+          side: 'buy',
+          quantity: 0.2,
+          price: 42_000,
+          timestampMs: 490,
+          quoteEvidence: { book_updated_at_ms: 489 },
+          executionOrigin: 'paper_execution',
+        },
+      ],
+      hasMore: false,
+      nextCursor: null,
+      scanTruncated: false,
+      scannedRows: 1,
+      scanLimit: 10_000,
+      pageLimit: 100,
+    };
+    const complete = parsePaperExchangeFillEvidence({
+      ...base,
+      sourceStatus: 'available',
+      totalStatus: 'complete',
+      totalMatching: 1,
+    });
+    assert.equal(complete?.totalMatching, 1);
+    assert.equal(complete?.items[0].executionId, 'fill-8');
+
+    const partial = parsePaperExchangeFillEvidence({
+      ...base,
+      sourceStatus: 'partial',
+      totalStatus: 'partial',
+      totalMatching: null,
+      scanTruncated: true,
+      hasMore: true,
+      nextCursor: 8,
+    });
+    assert.equal(partial?.totalMatching, null);
+    assert.equal(partial?.totalStatus, 'partial');
+    assert.equal(
+      parsePaperExchangeFillEvidence({
+        ...base,
+        sourceStatus: 'available',
+        totalStatus: 'complete',
+        totalMatching: 0,
+        items: [{}],
+      })?.items.length,
+      0,
+    );
+  });
+});

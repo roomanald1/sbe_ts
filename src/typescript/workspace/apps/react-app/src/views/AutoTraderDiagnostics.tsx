@@ -55,6 +55,10 @@ import {
   decisionGateReasonFilter,
   filterFunnelCycles,
 } from '../models/AutoTraderDiagnosticsModel';
+import {
+  decisionStrategySelection,
+  decisionStrategyUrl,
+} from '../dashboard/strategy_route';
 
 ModuleRegistry.registerModules([ClientSideRowModelModule]);
 const diagnosticsGridTheme = themeQuartz.withParams({
@@ -1684,10 +1688,7 @@ function DecisionFunnelPanelContent({
   const [customTo, setCustomTo] = useState('');
   const [strategySelection, setStrategySelection] = useState(() => {
     if (typeof window === 'undefined') return '';
-    const params = new URLSearchParams(window.location.search);
-    const strategy = params.get('strategy');
-    const source = params.get('source');
-    return strategy ? `${source === 'qepr' ? 'qepr' : 'live'}:${strategy}` : '';
+    return decisionStrategySelection(window.location.search);
   });
   const [strategySearch, setStrategySearch] = useState('');
   const [qeprStrategyIds, setQeprStrategyIds] = useState<string[]>([]);
@@ -1867,9 +1868,7 @@ function DecisionFunnelPanelContent({
       const params = new URLSearchParams(window.location.search);
       const strategy = params.get('strategy');
       const source = params.get('source');
-      const selection = strategy
-        ? `${source === 'qepr' ? 'qepr' : 'live'}:${strategy}`
-        : '';
+      const selection = decisionStrategySelection(window.location.search);
       setStrategySelection(selection);
       if (!strategy) {
         refreshDecisionExplorerRef.current?.({});
@@ -1902,17 +1901,7 @@ function DecisionFunnelPanelContent({
   );
   const setStrategyRoute = (value: string) => {
     setStrategySelection(value);
-    const [source, ...identityParts] = value.split(':');
-    const identity = identityParts.join(':');
-    const url = new URL(window.location.href);
-    if (identity) {
-      url.searchParams.set('screen', 'decisions');
-      url.searchParams.set('strategy', identity);
-      url.searchParams.set('source', source === 'qepr' ? 'qepr' : 'live');
-    } else {
-      url.searchParams.delete('strategy');
-      url.searchParams.delete('source');
-    }
+    const url = decisionStrategyUrl(window.location.href, value);
     window.history.pushState({}, '', url);
     window.dispatchEvent(new PopStateEvent('popstate'));
   };
@@ -2533,6 +2522,7 @@ function DecisionFunnelPanelContent({
           onChange={(event) => setStrategyRoute(event.target.value)}
         >
           <option value="">All recorded strategy populations</option>
+          <option value="live:*">All live strategies</option>
           <optgroup label="Live strategies">
             {visibleStrategies(liveStrategyIds).map((strategy) => (
               <option key={`live:${strategy}`} value={`live:${strategy}`}>
@@ -2548,7 +2538,9 @@ function DecisionFunnelPanelContent({
             ))}
           </optgroup>
         </select>
-        {strategySelection ? (
+        {strategySelection === 'live:*' ? (
+          <strong>All live strategies · execution evidence only</strong>
+        ) : strategySelection ? (
           <strong>
             {strategySelection.startsWith('qepr:')
               ? 'QEPR observation'
@@ -2557,6 +2549,11 @@ function DecisionFunnelPanelContent({
           </strong>
         ) : (
           <span>All strategy populations</span>
+        )}
+        {strategySelection.startsWith('qepr:') && (
+          <p className="operator-muted">
+            QEPR observation-only records; this view excludes live execution.
+          </p>
         )}
         <small>
           Funnel overview aggregates retain their source population; the
