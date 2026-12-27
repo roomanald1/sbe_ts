@@ -153,6 +153,24 @@ export function exactActivityStrategyForOrderId(
     : null;
 }
 
+function mergeActivityOrderIdentities(
+  orders: readonly ActivityOrderIdentity[],
+): ActivityOrderIdentity[] {
+  const unique = new Map<string, ActivityOrderIdentity>();
+  orders.forEach((order, index) => {
+    const identities = [
+      order.execution_order_id,
+      order.exchange_order_id,
+      order.client_order_id,
+    ].filter((identity): identity is string => Boolean(identity));
+    const key = identities.sort().join('|') || `unidentified:${index}`;
+    const previous = unique.get(key);
+    if ((previous?.timestamp ?? 0) <= (order.timestamp ?? 0))
+      unique.set(key, order);
+  });
+  return [...unique.values()];
+}
+
 function parseAutoTraderAuditOrderIdentities(
   payload: unknown,
 ): ActivityOrderIdentity[] | null {
@@ -1421,6 +1439,8 @@ export class OrdersPositionsWidgetModel {
   private scoutsSubscription?: Subscription;
   private refreshTimer?: ReturnType<typeof setInterval>;
   private requestInFlight = false;
+  private paperAuditOrders: ActivityOrderIdentity[] = [];
+  private paperAuditLastAttemptAt = 0;
 
   constructor(
     outcomes = new AutoTraderOutcomesModel(),
@@ -1474,7 +1494,10 @@ export class OrdersPositionsWidgetModel {
         closedPositions: groupClosedPositionRows(
           state.closedLedgerRows.filter((row) => row.status === 'Closed'),
         ),
-        activityOrders: state.strategyOrders ?? [],
+        activityOrders: mergeActivityOrderIdentities([
+          ...(state.strategyOrders ?? []),
+          ...this.paperAuditOrders,
+        ]),
         outcomesLoading: state.loading,
         outcomesError: state.error,
         operationalSummary: state.operationalSummary ?? null,
@@ -1542,14 +1565,18 @@ export class OrdersPositionsWidgetModel {
       pmError: undefined,
     });
     const windowStartMs = this.now() - 24 * 60 * 60 * 1000;
+    const shouldReadAudit = this.now() - this.paperAuditLastAttemptAt >= 30_000;
+    if (shouldReadAudit) this.paperAuditLastAttemptAt = this.now();
     const [pmResult, fillResult, auditResult] = await Promise.allSettled([
       this.fetcher(
         `/positions/orders/history?limit=${ORDERS_POSITIONS_HISTORY_LIMIT}`,
       ),
       uiReadRpc(`/paper-exchange/fills?since_ms=${windowStartMs}&limit=100`),
-      uiReadRpc(
-        `/autotrader/audit?execution=true&since=${windowStartMs}&limit=500`,
-      ),
+      shouldReadAudit
+        ? uiReadRpc(
+            `/autotrader/audit?execution=true&since=${windowStartMs}&limit=500`,
+          )
+        : Promise.resolve(undefined),
     ]);
     const current = this.state$.value;
     let next = { ...current, loading: false };
@@ -1603,26 +1630,17 @@ export class OrdersPositionsWidgetModel {
           ? 'Paper Exchange fill history unavailable'
           : `Paper Exchange fill history unavailable (${status})`;
     }
-    if (auditResult.status === 'fulfilled' && auditResult.value.ok) {
+    if (auditResult.status === 'fulfilled' && auditResult.value?.ok) {
       try {
         const auditOrders = parseAutoTraderAuditOrderIdentities(
           await auditResult.value.json(),
         );
         if (auditOrders) {
-          const mergedOrders = [...current.activityOrders, ...auditOrders];
-          const uniqueByIdentity = new Map<string, ActivityOrderIdentity>();
-          mergedOrders.forEach((order, index) => {
-            const identities = [
-              order.execution_order_id,
-              order.exchange_order_id,
-              order.client_order_id,
-            ].filter((identity): identity is string => Boolean(identity));
-            const key = identities.sort().join('|') || `unidentified:${index}`;
-            const previous = uniqueByIdentity.get(key);
-            if ((previous?.timestamp ?? 0) <= (order.timestamp ?? 0))
-              uniqueByIdentity.set(key, order);
-          });
-          next.activityOrders = [...uniqueByIdentity.values()];
+          this.paperAuditOrders = auditOrders;
+          next.activityOrders = mergeActivityOrderIdentities([
+            ...current.activityOrders,
+            ...this.paperAuditOrders,
+          ]);
         }
       } catch {
         // Keep the exact identities already supplied by the outcomes model.
