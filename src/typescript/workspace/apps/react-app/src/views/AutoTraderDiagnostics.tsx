@@ -4468,10 +4468,89 @@ function DecisionFunnelPanelContent({
                     </dd>
                   </div>
                   <div>
-                    <dt>Predicate-level evidence</dt>
+                    <dt>Recorded gate evidence</dt>
                     <dd>
-                      Not recorded by the observation schema; no indicator
-                      values or per-predicate thresholds are reconstructed.
+                      {Array.isArray(
+                        selectedDecisionEvent.event.gateEvidence,
+                      ) &&
+                      selectedDecisionEvent.event.gateEvidence.length > 0 ? (
+                        <div>
+                          <p>
+                            Evidence schema v
+                            {String(
+                              selectedDecisionEvent.event
+                                .evidenceSchemaVersion ?? 'Unknown',
+                            )}
+                            . Leaf predicate outcomes and configured parameters
+                            are persisted; numeric indicator measurements are
+                            not reconstructed.
+                          </p>
+                          <ol>
+                            {selectedDecisionEvent.event.gateEvidence.map(
+                              (raw, index) => {
+                                if (
+                                  raw === null ||
+                                  typeof raw !== 'object' ||
+                                  Array.isArray(raw)
+                                )
+                                  return null;
+                                const evidence = raw as Record<string, unknown>;
+                                return (
+                                  <li
+                                    key={`${String(evidence.gateId)}-${index}`}
+                                  >
+                                    <strong>
+                                      {String(
+                                        evidence.gateId ?? 'Unknown gate',
+                                      )}
+                                      :{' '}
+                                      {String(
+                                        evidence.outcome ??
+                                          'Unknown / Not recorded',
+                                      )}
+                                    </strong>
+                                    <p>
+                                      Recorded expression / configured
+                                      parameters:
+                                    </p>
+                                    <pre>
+                                      {JSON.stringify(
+                                        evidence.configuredExpression ?? null,
+                                        null,
+                                        2,
+                                      )}
+                                    </pre>
+                                    <p>
+                                      Observed gate result:{' '}
+                                      {evidence.observedValue === true
+                                        ? 'true'
+                                        : evidence.observedValue === false
+                                          ? 'false'
+                                          : 'Unknown / Not recorded'}
+                                      . Leaf predicate results and their
+                                      configured parameters:
+                                    </p>
+                                    <pre>
+                                      {JSON.stringify(
+                                        evidence.predicateResults ?? [],
+                                        null,
+                                        2,
+                                      )}
+                                    </pre>
+                                    <p>
+                                      Numeric indicator measurements are not
+                                      recorded; no values are inferred from
+                                      another candle window.
+                                    </p>
+                                  </li>
+                                );
+                              },
+                            )}
+                          </ol>
+                        </div>
+                      ) : (
+                        'Not recorded by this observation schema; no indicator values or per-predicate thresholds are reconstructed.'
+                      )}
                     </dd>
                   </div>
                 </dl>

@@ -193,15 +193,18 @@ fn capital_allocation_status(
         }
         let used = candidate_used_notional(settings, strategy, symbol);
         let reserved = candidate_reserved_notional(settings, strategy, symbol);
+        let effective_allocation = candidate.effective_allocation.max(used + reserved);
         rows.push(CapitalAllocationRow {
             strategy: strategy.clone(),
             symbol: symbol.clone(),
             horizon: horizon.clone(),
-            effective_allocation: candidate.effective_allocation,
+            // A current candidate budget must never understate capital already
+            // committed to this strategy/symbol.
+            effective_allocation,
             reserved,
             used,
-            utilization: (candidate.effective_allocation > 0.0)
-                .then_some((used + reserved) / candidate.effective_allocation),
+            utilization: (effective_allocation > 0.0)
+                .then_some((used + reserved) / effective_allocation),
             evidence_eligible: candidate.evidence_eligible,
             state: candidate.state.clone(),
             reason: candidate.reason.clone(),
@@ -209,10 +212,64 @@ fn capital_allocation_status(
     }
     for strategy in &settings.strategies {
         let name = strategy.as_str();
-        if candidates.keys().any(|(candidate, _, _)| candidate == name) {
-            continue;
+        let horizon = if strategy.is_live_insight() {
+            "intraday"
+        } else {
+            "daily"
+        };
+        let mut symbols = std::collections::BTreeSet::new();
+        for (symbol, positions) in &settings.strategy_positions {
+            if positions.contains_key(name) {
+                symbols.insert(symbol.clone());
+            }
         }
-        if strategy.is_dated_carry() && settings.dated_carry_reserved_usd > 0.0 {
+        if settings.strategy_positions.is_empty() {
+            for (symbol, position) in &settings.positions {
+                if position.strategy.as_deref() == Some(name) {
+                    symbols.insert(symbol.clone());
+                }
+            }
+        }
+        for order in &settings.orders {
+            if order.strategy.as_deref() == Some(name)
+                && order.purpose == "signal"
+                && matches!(
+                    order.status.as_str(),
+                    "submitting" | "accepted" | "resting" | "partially_filled"
+                )
+                && order.quantity > order.filled_quantity + 1e-12
+            {
+                symbols.insert(order.symbol.clone());
+            }
+        }
+        for symbol in symbols {
+            let key = (name.to_owned(), symbol.clone(), horizon.to_owned());
+            if candidates.contains_key(&key) {
+                continue;
+            }
+            let used = candidate_used_notional(settings, name, &symbol);
+            let reserved = candidate_reserved_notional(settings, name, &symbol);
+            let committed = used + reserved;
+            if committed <= 0.0 {
+                continue;
+            }
+            rows.push(CapitalAllocationRow {
+                strategy: name.to_owned(),
+                symbol,
+                horizon: horizon.to_owned(),
+                effective_allocation: committed,
+                reserved,
+                used,
+                utilization: Some(1.0),
+                evidence_eligible: None,
+                state: "committed".to_owned(),
+                reason: "Existing strategy position or active signal order is committed from the shared pool; no fresh candidate budget is reported for this row".to_owned(),
+            });
+        }
+        if strategy.is_dated_carry()
+            && settings.dated_carry_reserved_usd > 0.0
+            && !rows.iter().any(|row| row.strategy == name)
+        {
             let committed = settings.dated_carry_reserved_usd;
             rows.push(CapitalAllocationRow {
                 strategy: name.to_owned(),
@@ -228,15 +285,13 @@ fn capital_allocation_status(
             });
             continue;
         }
+        if rows.iter().any(|row| row.strategy == name) {
+            continue;
+        }
         rows.push(CapitalAllocationRow {
             strategy: name.to_owned(),
             symbol: "*".to_owned(),
-            horizon: if strategy.is_live_insight() {
-                "intraday"
-            } else {
-                "daily"
-            }
-            .to_owned(),
+            horizon: horizon.to_owned(),
             effective_allocation: 0.0,
             reserved: 0.0,
             used: 0.0,

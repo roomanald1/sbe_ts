@@ -1520,6 +1520,34 @@ fn signal_decision_id(signal: &Signal) -> String {
     if let Some(assignment) = scout_assignment_for_signal(signal) {
         return format!("scout-arm:v1:{}", assignment.request_id);
     }
+    // QEPR observations can be seen before their next-open execution boundary
+    // and reevaluated on later AutoTrader cycles. Their decision identity must
+    // remain tied to the exact frozen config and source candle, not the cycle
+    // that happened to observe them, so reservation/order retries are
+    // idempotent across refreshes and process restarts.
+    if signal.strategy.as_deref() == Some("qepr_candidate") {
+        let decision = signal.strategy_decision.as_ref();
+        let identity = decision
+            .and_then(|value| value.get("candidate_configuration_identity"))
+            .and_then(|value| {
+                serde_json::from_value::<strategy::CandidateConfigurationIdentity>(value.clone())
+                    .ok()
+            });
+        let source_candle_identity = decision
+            .and_then(|value| value.get("qepr_strict_entry_evidence"))
+            .and_then(|value| value.get("source_candle_identity"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 512);
+        if let (Some(identity), Some(source_candle_identity)) = (identity, source_candle_identity) {
+            return format!(
+                "qepr-decision:v1:{}:v{}:{}:{}",
+                identity.candidate_id,
+                identity.configuration_version,
+                identity.content_hash,
+                source_candle_identity,
+            );
+        }
+    }
     let worker_event_id = signal
         .strategy_decision
         .as_ref()
@@ -2146,10 +2174,7 @@ mod strategy_rejection_gate_payload_tests {
         assert_eq!(gates[1]["gateId"], "cycle_selection");
         assert_eq!(gates[1]["outcome"], "failed");
         assert_eq!(gates[1]["reasonCode"], "cycle_selection_rejected");
-        assert_eq!(
-            gates[1]["reason"],
-            "exploratory_execution_not_authorized"
-        );
+        assert_eq!(gates[1]["reason"], "exploratory_execution_not_authorized");
         assert_eq!(gates[1]["decisionId"], "strategy-insight:v1:decision-17");
         assert_eq!(
             gates[1]["opportunityId"],
@@ -2157,10 +2182,7 @@ mod strategy_rejection_gate_payload_tests {
         );
         assert_eq!(gates[1]["eventTimestampMs"], 5678);
         assert_eq!(gates[1]["terminal"], true);
-        assert_eq!(
-            payload["reason"],
-            "exploratory_execution_not_authorized"
-        );
+        assert_eq!(payload["reason"], "exploratory_execution_not_authorized");
     }
 
     #[test]

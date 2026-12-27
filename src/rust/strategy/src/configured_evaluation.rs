@@ -160,6 +160,21 @@ pub struct CandidateEntryEvaluation {
     pub entry_conditions_met: bool,
     pub regime_conditions_met: bool,
     pub eligible: bool,
+    pub predicate_evidence: Vec<CandidatePredicateEvidence>,
+}
+
+/// Bounded leaf-level evidence for one configured predicate. `parameters`
+/// retains the exact configured thresholds; the observed value is the
+/// predicate result against the completed candle series (or unknown if that
+/// leaf could not be evaluated independently).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CandidatePredicateEvidence {
+    pub predicate_id: String,
+    pub component: StrategyComponent,
+    pub predicate: ComponentPredicate,
+    pub parameters: BTreeMap<String, ComponentParameter>,
+    pub observed_value: Option<bool>,
+    pub outcome: &'static str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +256,33 @@ pub fn evaluate_candidate_entry(
         )?,
         None => true,
     };
+    let mut predicate_evidence = Vec::new();
+    collect_predicate_evidence(
+        "entry",
+        "root",
+        &configuration.entry,
+        candles,
+        current_index,
+        market_data,
+        symbol,
+        &configuration.market.signal_timeframe,
+        &configured_universe,
+        &mut predicate_evidence,
+    );
+    if let Some(regime) = &configuration.regime {
+        collect_predicate_evidence(
+            "regime",
+            "root",
+            regime,
+            candles,
+            current_index,
+            market_data,
+            symbol,
+            &configuration.market.signal_timeframe,
+            &configured_universe,
+            &mut predicate_evidence,
+        );
+    }
     let identity = CandidateConfigurationIdentity {
         candidate_id: configuration.candidate_id.clone(),
         configuration_version: configuration.configuration_version,
@@ -258,7 +300,101 @@ pub fn evaluate_candidate_entry(
         entry_conditions_met,
         regime_conditions_met,
         eligible: entry_conditions_met && regime_conditions_met,
+        predicate_evidence,
     })
+}
+
+fn collect_predicate_evidence(
+    gate: &str,
+    path: &str,
+    expression: &ConditionExpression,
+    candles: &[ConfiguredCandle],
+    index: usize,
+    market_data: &CandidateMarketData,
+    primary_symbol: &str,
+    timeframe: &str,
+    configured_universe: &[String],
+    output: &mut Vec<CandidatePredicateEvidence>,
+) {
+    match expression {
+        ConditionExpression::All(children) | ConditionExpression::Any(children) => {
+            for (child_index, child) in children.iter().enumerate() {
+                collect_predicate_evidence(
+                    gate,
+                    &format!("{path}.{child_index}"),
+                    child,
+                    candles,
+                    index,
+                    market_data,
+                    primary_symbol,
+                    timeframe,
+                    configured_universe,
+                    output,
+                );
+            }
+        }
+        ConditionExpression::Not(child) => {
+            collect_predicate_evidence(
+                gate,
+                &format!("{path}.not"),
+                child,
+                candles,
+                index,
+                market_data,
+                primary_symbol,
+                timeframe,
+                configured_universe,
+                output,
+            );
+        }
+        ConditionExpression::RisingEdge(child) => {
+            collect_predicate_evidence(
+                gate,
+                &format!("{path}.rising_edge"),
+                child,
+                candles,
+                index,
+                market_data,
+                primary_symbol,
+                timeframe,
+                configured_universe,
+                output,
+            );
+        }
+        ConditionExpression::Component(component) => {
+            let leaf = ConditionExpression::Component(component.clone());
+            let observed_value = evaluate_expression(
+                &leaf,
+                candles,
+                index,
+                market_data,
+                primary_symbol,
+                timeframe,
+                configured_universe,
+            )
+            .ok();
+            let component_name = serde_json::to_value(component.component)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown_component".to_owned());
+            let predicate_name = serde_json::to_value(component.predicate)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown_predicate".to_owned());
+            output.push(CandidatePredicateEvidence {
+                predicate_id: format!("{gate}:{path}:{component_name}:{predicate_name}"),
+                component: component.component,
+                predicate: component.predicate,
+                parameters: component.parameters.clone(),
+                observed_value,
+                outcome: match observed_value {
+                    Some(true) => "pass",
+                    Some(false) => "fail",
+                    None => "unknown",
+                },
+            });
+        }
+    }
 }
 
 /// Evaluate the configured, ordered exit policy against the latest completed
@@ -2217,6 +2353,14 @@ mod tests {
         assert!(evaluated.entry_conditions_met);
         assert!(evaluated.regime_conditions_met);
         assert_eq!(evaluated.signal_close_time_ms, 28_800_000);
+        assert_eq!(evaluated.predicate_evidence.len(), 2);
+        assert_eq!(evaluated.predicate_evidence[0].outcome, "pass");
+        assert_eq!(evaluated.predicate_evidence[0].observed_value, Some(true));
+        assert_eq!(evaluated.predicate_evidence[0].parameters["lookback"], ComponentParameter::Integer(2));
+        assert_eq!(
+            evaluated.predicate_evidence[1].predicate_id,
+            "regime:root:higher_timeframe_trend:bull_trend"
+        );
     }
 
     #[test]

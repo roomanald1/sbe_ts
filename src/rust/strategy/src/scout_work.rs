@@ -624,7 +624,12 @@ pub async fn request_scout_service_route_with_timeouts(
         request_timeout,
     )
     .await
-    .with_context(|| format!("Scout service route request to {} failed", request.path))?;
+    .with_context(|| {
+        format!(
+            "Scout service route request {} to {} failed",
+            request.request_id, request.path
+        )
+    })?;
     #[cfg(not(feature = "live_socket_client"))]
     let response = {
         let client = tokio::time::timeout(

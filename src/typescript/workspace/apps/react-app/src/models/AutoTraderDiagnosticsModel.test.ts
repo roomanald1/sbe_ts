@@ -139,6 +139,16 @@ it('loads QEPR observations through the separate candidate-scoped read path', as
             event: {
               sourcePopulation: 'qepr_observation',
               candidateId: 'DAY001',
+              evidenceSchemaVersion: 1,
+              gateEvidence: [
+                {
+                  gateId: 'entry_conditions',
+                  configuredExpression: { predicate: 'price_above' },
+                  observedValue: false,
+                  outcome: 'fail',
+                  numericMeasurementsRecorded: false,
+                },
+              ],
             },
           },
         ],
@@ -164,6 +174,15 @@ it('loads QEPR observations through the separate candidate-scoped read path', as
   assert.equal(
     model.state$.value.decisionExplorer.items[0]?.event.candidateId,
     'DAY001',
+  );
+  assert.equal(
+    (
+      model.state$.value.decisionExplorer.items[0]?.event
+        .gateEvidence as Array<{
+        outcome: string;
+      }>
+    )[0]?.outcome,
+    'fail',
   );
   model.stop();
 });

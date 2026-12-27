@@ -882,7 +882,9 @@ fn load_qepr_observation_page(
                     "entryConditionsMet": record["entryConditionsMet"],
                     "regimeConditionsMet": record["regimeConditionsMet"],
                     "eligible": record["eligible"],
-                    "sourceCandleIdentity": record["sourceCandleIdentity"]
+                    "sourceCandleIdentity": record["sourceCandleIdentity"],
+                    "evidenceSchemaVersion": record["evidenceSchemaVersion"],
+                    "gateEvidence": record["gateEvidence"]
                 }
             })
         })
@@ -3346,7 +3348,8 @@ mod tests {
             "day001-btc-1d": {
                 "candidateConfigurationIdentity": {"candidateId":"DAY001","configurationVersion":1,"contentHash":"sha256:day001"},
                 "symbol":"BTCUSDT","timeframe":"1d","evaluatedAtMs":200,"signalCloseTimeMs":180,
-                "entryConditionsMet":false,"regimeConditionsMet":true,"eligible":false,"sourceCandleIdentity":"btc-1d-close-180"
+                "entryConditionsMet":false,"regimeConditionsMet":true,"eligible":false,"sourceCandleIdentity":"btc-1d-close-180",
+                "evidenceSchemaVersion":1,"gateEvidence":[{"gateId":"entry_conditions","observedValue":false,"outcome":"fail","numericMeasurementsRecorded":false}]
             },
             "day001-eth-1d": {
                 "candidateConfigurationIdentity": {"candidateId":"DAY001","configurationVersion":1,"contentHash":"sha256:day001"},
@@ -3373,6 +3376,11 @@ mod tests {
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
         assert_eq!(page["items"][0]["event"]["candidateId"], "DAY001");
         assert_eq!(page["items"][0]["event"]["entryConditionsMet"], false);
+        assert_eq!(page["items"][0]["event"]["evidenceSchemaVersion"], 1);
+        assert_eq!(
+            page["items"][0]["event"]["gateEvidence"][0]["outcome"],
+            "fail"
+        );
         assert_eq!(
             page["items"][0]["event"]["sourceCandleIdentity"],
             "btc-1d-close-180"

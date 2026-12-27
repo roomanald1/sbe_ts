@@ -146,24 +146,82 @@ pub(in crate::auto_trader) fn has_accepted_live_worker_entry(
         .unwrap_or(&signal.symbol);
     let expected_profile_id = strategy::profile_id(profile_symbol, strategy.as_str(), &parameters);
     let checks = [
-        decision.get("autotrader_strict_entry_authorization_version").and_then(serde_json::Value::as_u64) == Some(1),
-        decision.get("live_worker_decision").and_then(serde_json::Value::as_str) == Some("enter"),
-        decision.get("live_worker_strategy").and_then(serde_json::Value::as_str) == Some(strategy.as_str()),
-        decision.get("live_worker_event_identity_version").and_then(serde_json::Value::as_u64) == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64),
-        decision.get("live_worker_event_id").and_then(serde_json::Value::as_str).is_some_and(|identity| !identity.trim().is_empty()),
-        decision.get("live_worker_profile_id").and_then(serde_json::Value::as_str).is_some_and(|profile| !profile.trim().is_empty()),
-        decision.get("live_worker_parameter_hash").and_then(serde_json::Value::as_str) == Some(expected_profile_id.as_str()),
+        decision
+            .get("autotrader_strict_entry_authorization_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(1),
+        decision
+            .get("live_worker_decision")
+            .and_then(serde_json::Value::as_str)
+            == Some("enter"),
+        decision
+            .get("live_worker_strategy")
+            .and_then(serde_json::Value::as_str)
+            == Some(strategy.as_str()),
+        decision
+            .get("live_worker_event_identity_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(strategy::LIVE_STRATEGY_EVENT_ID_VERSION as u64),
+        decision
+            .get("live_worker_event_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|identity| !identity.trim().is_empty()),
+        decision
+            .get("live_worker_profile_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|profile| !profile.trim().is_empty()),
+        decision
+            .get("live_worker_parameter_hash")
+            .and_then(serde_json::Value::as_str)
+            == Some(expected_profile_id.as_str()),
         profile_id == Some(expected_profile_id.as_str()),
-        decision.get("live_worker_profile_version").and_then(serde_json::Value::as_u64).is_some_and(|version| decision.get("learning_profile_version").and_then(serde_json::Value::as_u64) == Some(version)),
-        decision.get("learning_profile_id").and_then(serde_json::Value::as_str).is_some_and(|profile| !profile.trim().is_empty()),
+        decision
+            .get("live_worker_profile_version")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|version| {
+                decision
+                    .get("learning_profile_version")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(version)
+            }),
+        decision
+            .get("learning_profile_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|profile| !profile.trim().is_empty()),
         profile_symbol == signal.symbol,
-        decision.get("live_worker_symbol").and_then(serde_json::Value::as_str) == Some(signal.symbol.as_str()),
-        decision.get("live_worker_direction").and_then(serde_json::Value::as_str) == Some(signal.direction.as_str()),
-        decision.get("live_worker_event_time_ms").and_then(serde_json::Value::as_u64) == Some(signal.timestamp),
-        decision.get("live_worker_episode_id").and_then(serde_json::Value::as_str).is_some_and(|episode| !episode.trim().is_empty()),
-        strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id).event_id == decision.get("live_worker_event_id").and_then(serde_json::Value::as_str).unwrap_or_default(),
-        source_event_id.strip_prefix("insights-event:v1:sha256:").is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())),
-        decision.get("autotrader_strict_entry_authorization_expires_at_ms").and_then(serde_json::Value::as_u64).is_some_and(|expires_at| now_seconds.saturating_mul(1_000) < expires_at),
+        decision
+            .get("live_worker_symbol")
+            .and_then(serde_json::Value::as_str)
+            == Some(signal.symbol.as_str()),
+        decision
+            .get("live_worker_direction")
+            .and_then(serde_json::Value::as_str)
+            == Some(signal.direction.as_str()),
+        decision
+            .get("live_worker_event_time_ms")
+            .and_then(serde_json::Value::as_u64)
+            == Some(signal.timestamp),
+        decision
+            .get("live_worker_episode_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|episode| !episode.trim().is_empty()),
+        strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id).event_id
+            == decision
+                .get("live_worker_event_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+        source_event_id
+            .strip_prefix("insights-event:v1:sha256:")
+            .is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            }),
+        decision
+            .get("autotrader_strict_entry_authorization_expires_at_ms")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|expires_at| now_seconds.saturating_mul(1_000) < expires_at),
     ];
     checks.into_iter().all(|valid| valid)
 }
@@ -197,11 +255,10 @@ pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
                 && !identity.candidate_id.trim().is_empty()
                 && evaluation_matches_signal
             {
-                // A valid approved configuration is not itself strict
-                // performance evidence. Route it through AutoTrader's
-                // existing bounded exploration pool until an explicit
-                // candidate evidence adapter exists.
-                return Some("configured_candidate_requires_exploration_allocation".into());
+                if qepr_strict_entry_evidence_is_valid(signal, &identity, evaluation) {
+                    return None;
+                }
+                return Some("qepr_strict_entry_evidence_missing_or_invalid".into());
             }
             return Some("configured_candidate_evaluation_invalid".into());
         }
@@ -222,6 +279,56 @@ pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
         return None;
     }
     validated_strategy_entry_edge_at(signal, strategy, now_seconds.saturating_mul(1_000)).err()
+}
+
+fn qepr_strict_entry_evidence_is_valid(
+    signal: &Signal,
+    identity: &strategy::CandidateConfigurationIdentity,
+    evaluation: Option<&serde_json::Value>,
+) -> bool {
+    let decision = signal.strategy_decision.as_ref();
+    let Some(evaluation) = evaluation else {
+        return false;
+    };
+    let Some(evidence) = decision.and_then(|value| value.get("qepr_strict_entry_evidence")) else {
+        return false;
+    };
+    let evidence_identity = evidence
+        .get("candidate_configuration_identity")
+        .and_then(|value| {
+            serde_json::from_value::<strategy::CandidateConfigurationIdentity>(value.clone()).ok()
+        });
+    let source_candle_identity = evidence
+        .get("source_candle_identity")
+        .and_then(serde_json::Value::as_str);
+    evidence
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+        && evidence
+            .get("selection_mode")
+            .and_then(serde_json::Value::as_str)
+            == Some("strict_paper")
+        && evidence_identity.as_ref() == Some(identity)
+        && evidence
+            .get("paper_parity_gate_enabled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && evidence
+            .get("completed_candle")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && source_candle_identity.is_some_and(|value| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        })
+        && evaluation
+            .get("evaluated_at_ms")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|evaluated_at_ms| evaluated_at_ms >= signal.timestamp)
+        && evaluation
+            .get("timeframe")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|timeframe| !timeframe.trim().is_empty())
 }
 
 fn validated_scout_lower_bound(signal: &Signal) -> f64 {
@@ -401,8 +508,7 @@ fn select_cycle_signal<'a>(
             .iter()
             .filter(|signal| signal.strategy_candidate || signal.strategy.is_some())
             .filter_map(|signal| {
-                strict_strategy_entry_rejection(signal, input.now)
-                    .map(|reason| (signal, reason))
+                strict_strategy_entry_rejection(signal, input.now).map(|reason| (signal, reason))
             })
             .max_by(|(left, _), (right, _)| left.strength.total_cmp(&right.strength));
         let reason = match strict_failure {
@@ -420,10 +526,10 @@ fn select_cycle_signal<'a>(
         .iter()
         .copied()
         .filter(|signal| {
-            if signal.strategy.as_deref() == Some("qepr_candidate")
-                && strict_strategy_entry_rejection(signal, input.now).as_deref()
-                    != Some("configured_candidate_requires_exploration_allocation")
-            {
+            // QEPR has its own exact-hash strict-paper adapter. It is never
+            // eligible for exploratory allocation, even if that policy is
+            // enabled for unrelated exploratory candidates.
+            if signal.strategy.as_deref() == Some("qepr_candidate") {
                 return false;
             }
             let context = market_context(signal);
@@ -594,9 +700,11 @@ mod signal_selection_behavior_tests {
             Ok(_) => panic!("exploration was not explicitly authorized"),
             Err(error) => error,
         };
-        assert!(error.reason.as_deref().unwrap_or_default().contains(
-            "exploratory_execution_not_authorized"
-        ));
+        assert!(error
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("exploratory_execution_not_authorized"));
     }
 
     #[test]
@@ -644,28 +752,33 @@ mod signal_selection_behavior_tests {
             "autotrader_validated_entry_parameters": parameters.clone(),
             "strategy_parameters": parameters
         }));
-        assert!(has_accepted_live_worker_entry(
-            &approved,
-            Strategy::LiveMomentum,
-            approved.timestamp / 1_000
-        ), "constructed accepted metadata should validate: {:?}", approved.strategy_decision);
-        assert_eq!(strict_strategy_entry_rejection(&approved, approved.timestamp / 1_000), None);
+        assert!(
+            has_accepted_live_worker_entry(
+                &approved,
+                Strategy::LiveMomentum,
+                approved.timestamp / 1_000
+            ),
+            "constructed accepted metadata should validate: {:?}",
+            approved.strategy_decision
+        );
+        assert_eq!(
+            strict_strategy_entry_rejection(&approved, approved.timestamp / 1_000),
+            None
+        );
         let signals = vec![approved.clone()];
         let fresh = vec![&approved];
         let selection_dashboard = dashboard();
-        let mut selection_input = input(
-            &selection_dashboard,
-            &signals,
-            &fresh,
-            50.0,
-        );
+        let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
         selection_input.now = approved.timestamp / 1_000;
         selection_input.exploratory_execution_authorized = false;
         let selected = match select_cycle_signal(selection_input) {
             Ok(selected) => selected,
             Err(error) => panic!(
                 "approved worker entry must stay strict: {}",
-                error.reason.as_deref().unwrap_or("unknown selection failure")
+                error
+                    .reason
+                    .as_deref()
+                    .unwrap_or("unknown selection failure")
             ),
         };
         assert!(!selected.exploratory);
@@ -705,7 +818,11 @@ mod signal_selection_behavior_tests {
             "strategy_parameters": parameters
         }));
         let now = approved.timestamp / 1_000;
-        assert!(has_accepted_live_worker_entry(&approved, Strategy::LiveMomentum, now));
+        assert!(has_accepted_live_worker_entry(
+            &approved,
+            Strategy::LiveMomentum,
+            now
+        ));
 
         let mut mismatched_symbol = approved.clone();
         mismatched_symbol.symbol = "ETH-USDT".into();
@@ -737,7 +854,8 @@ mod signal_selection_behavior_tests {
         ));
 
         let mut stale = approved.clone();
-        stale.strategy_decision.as_mut().unwrap()["autotrader_strict_entry_authorization_expires_at_ms"] =
+        stale.strategy_decision.as_mut().unwrap()
+            ["autotrader_strict_entry_authorization_expires_at_ms"] =
             serde_json::json!(now * 1_000);
         assert!(!has_accepted_live_worker_entry(
             &stale,
@@ -781,7 +899,11 @@ mod signal_selection_behavior_tests {
             now
         ));
         approved.strategy_candidate = false;
-        assert!(has_accepted_live_worker_entry(&approved, Strategy::LiveMomentum, now));
+        assert!(has_accepted_live_worker_entry(
+            &approved,
+            Strategy::LiveMomentum,
+            now
+        ));
     }
 
     #[test]
@@ -807,7 +929,10 @@ mod signal_selection_behavior_tests {
         let reason = error.reason.as_deref().unwrap_or_default();
         assert!(reason.contains("strict_entry_rejected"), "{reason}");
         assert!(reason.contains("walk_forward_missing"), "{reason}");
-        assert!(reason.contains("exploratory_execution_not_authorized"), "{reason}");
+        assert!(
+            reason.contains("exploratory_execution_not_authorized"),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -831,7 +956,7 @@ mod signal_selection_behavior_tests {
     }
 
     #[test]
-    fn configured_candidate_requires_explicit_exploration_until_strict_evidence_adapter_exists() {
+    fn qepr_candidate_with_exact_strict_entry_evidence_reaches_normal_selection() {
         let mut configured = signal(0.9, 0.9, Some("qepr_candidate"), true);
         configured.strategy_decision = Some(serde_json::json!({
             "candidate_configuration_identity": {
@@ -840,35 +965,62 @@ mod signal_selection_behavior_tests {
                 "contentHash":format!("sha256:{}", "a".repeat(64))
             },
             "configured_candidate_evaluation": {
+                "timeframe":"1d",
+                "evaluated_at_ms":100,
                 "signal_close_time_ms":100,
                 "entry_conditions_met":true,
                 "regime_conditions_met":true
+            },
+            "qepr_strict_entry_evidence": {
+                "schema_version":1,
+                "selection_mode":"strict_paper",
+                "candidate_configuration_identity": {
+                    "candidateId":"DAY001",
+                    "configurationVersion":1,
+                    "contentHash":format!("sha256:{}", "a".repeat(64))
+                },
+                "source_candle_identity":"epoch:source-record",
+                "paper_parity_gate_enabled":true,
+                "completed_candle":true
             }
         }));
-        assert_eq!(
-            strict_strategy_entry_rejection(&configured, 100).as_deref(),
-            Some("configured_candidate_requires_exploration_allocation")
-        );
+        assert_eq!(strict_strategy_entry_rejection(&configured, 100), None);
 
         let signals = vec![configured.clone()];
         let fresh = vec![&configured];
         let selection_dashboard = dashboard();
         let mut selection_input = input(&selection_dashboard, &signals, &fresh, 50.0);
         selection_input.exploratory_execution_authorized = false;
-        assert!(select_cycle_signal(selection_input).is_err());
-
-        let selected = select_cycle_signal(input(&selection_dashboard, &signals, &fresh, 50.0))
-            .unwrap_or_else(|_| panic!("configured candidate uses the existing exploratory pool"));
-        assert!(selected.exploratory);
+        let selected = select_cycle_signal(selection_input).unwrap_or_else(|_| {
+            panic!("authenticated strict QEPR evidence must reach normal selection")
+        });
+        assert!(!selected.exploratory);
         assert_eq!(selected.signal.strategy.as_deref(), Some("qepr_candidate"));
 
-        let mut malformed = configured;
-        malformed.strategy_decision.as_mut().unwrap()["candidate_configuration_identity"] =
-            serde_json::json!({
-                "candidateId":"DAY001",
-                "configurationVersion":1,
-                "contentHash":"not-a-hash"
-            });
+        let mut observation_only = configured.clone();
+        observation_only.strategy_decision.as_mut().unwrap()["qepr_strict_entry_evidence"]
+            ["paper_parity_gate_enabled"] = serde_json::Value::Bool(false);
+        assert_eq!(
+            strict_strategy_entry_rejection(&observation_only, 100).as_deref(),
+            Some("qepr_strict_entry_evidence_missing_or_invalid")
+        );
+        let observation_signals = vec![observation_only.clone()];
+        let observation_fresh = vec![&observation_only];
+        let mut exploratory_input = input(
+            &selection_dashboard,
+            &observation_signals,
+            &observation_fresh,
+            50.0,
+        );
+        exploratory_input.exploratory_execution_authorized = true;
+        assert!(select_cycle_signal(exploratory_input).is_err());
+
+        let mut malformed = configured.clone();
+        malformed.strategy_decision.as_mut().unwrap()["candidate_configuration_identity"] = serde_json::json!({
+            "candidateId":"DAY001",
+            "configurationVersion":1,
+            "contentHash":"not-a-hash"
+        });
         let malformed_signals = vec![malformed.clone()];
         let malformed_fresh = vec![&malformed];
         assert!(select_cycle_signal(input(

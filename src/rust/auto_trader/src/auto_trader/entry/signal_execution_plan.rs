@@ -901,9 +901,7 @@ fn strategy_entry_walk_forward_gate(
     now_ms: u64,
 ) -> Result<(), String> {
     let settings = settings.entry_settings();
-    if strategy.is_some_and(|kind| {
-        has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)
-    }) {
+    if strategy.is_some_and(|kind| has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)) {
         return Ok(());
     }
     if !exploratory {
@@ -1256,9 +1254,7 @@ fn shared_candidate_allocations(
     let settings = settings.entry_settings();
     const MAX_CANDIDATES: usize = 256;
     let available = (settings.daily_notional_limit - allocated_notional(&settings)).max(0.0);
-    if available <= 0.0 {
-        return BTreeMap::new();
-    }
+    let mut result = BTreeMap::new();
     let enabled = settings
         .strategies
         .iter()
@@ -1292,6 +1288,40 @@ fn shared_candidate_allocations(
             && now_ms - signal.timestamp <= signal_max_age_seconds(signal) * 1_000
     }) {
         let configured_key = configured_candidate_allocation_key(signal);
+        if signal.strategy.as_deref() == Some("qepr_candidate") {
+            let strict = configured_key.is_some()
+                && strict_strategy_entry_rejection(signal, now_ms / 1_000).is_none();
+            if strict {
+                let key = configured_key.expect("validated QEPR signal has an allocation key");
+                // signal_candidate_budget subtracts this candidate's already
+                // committed exposure after reading the snapshot. Add that
+                // exposure back here so QEPR receives the shared pool's
+                // remaining capacity, not a second candidate-specific cap.
+                let candidate_committed =
+                    allocated_notional_for_candidate(&settings, &key.0, &key.1);
+                result.insert(
+                    key,
+                    CapitalAllocationCandidateSnapshot {
+                        effective_allocation: available + candidate_committed,
+                        evidence_eligible: Some(true),
+                        state: if available > 0.0 {
+                            "qepr_shared_strict".to_owned()
+                        } else {
+                            "capacity_exhausted".to_owned()
+                        },
+                        reason: if available > 0.0 {
+                            "Individually authorized QEPR candidate competes for the single shared pool; durable order reservation and existing risk gates are binding".to_owned()
+                        } else {
+                            "The shared QEPR pool has no remaining daily notional capacity after existing usage and reservations".to_owned()
+                        },
+                    },
+                );
+            }
+            // Observation-only or exploratory QEPR decisions never receive
+            // candidate allocation. Strict QEPR candidates use the shared
+            // pool above, without per-candidate weights or sublimits.
+            continue;
+        }
         let kind = signal
             .strategy
             .as_deref()
@@ -1383,9 +1413,8 @@ fn shared_candidate_allocations(
         }
     }
     if weights.is_empty() {
-        return BTreeMap::new();
+        return result;
     }
-    let mut result = BTreeMap::new();
     let strict_weight_total = weights
         .values()
         .filter(|(_, strict)| *strict)
@@ -3123,8 +3152,7 @@ async fn prepare_signal_execution_plan(
     let strategy = signal.strategy.as_deref().and_then(Strategy::from_name);
     let paper_learning_exploration = paper_learning_exploration_active(&settings, now_ms)
         && strategy.is_some_and(|kind| {
-            kind.is_live_insight()
-                && !has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)
+            kind.is_live_insight() && !has_accepted_live_worker_entry(signal, kind, now_ms / 1_000)
         });
     let mut exploratory = exploratory || paper_learning_exploration;
     // Stale walk-forward data cannot justify a full-size strict entry, but it
@@ -3701,15 +3729,13 @@ mod risk_adjusted_monthly_momentum_sizing_tests {
             0.4
         );
         assert!(signal_strategy_order_size_multiplier(strategy, None).is_err());
-        assert!(
-            signal_strategy_order_size_multiplier(
-                strategy,
-                Some(&serde_json::json!({
-                    "strategy_order_size_multiplier": 2.0
-                }))
-            )
-            .is_err()
-        );
+        assert!(signal_strategy_order_size_multiplier(
+            strategy,
+            Some(&serde_json::json!({
+                "strategy_order_size_multiplier": 2.0
+            }))
+        )
+        .is_err());
         assert_eq!(
             signal_strategy_order_size_multiplier(Some(Strategy::Donchian55Btc200), None).unwrap(),
             1.0
@@ -4344,18 +4370,16 @@ mod signal_execution_budget_tests {
             validated_strategy_entry_edge_at(selection.signal, strategy, now_ms).unwrap_err(),
             "walk_forward_history_coverage_incomplete_or_unknown"
         );
-        assert!(
-            strategy_entry_walk_forward_gate(
-                &Settings::default(),
-                selection.signal,
-                Some(strategy),
-                false,
-                false,
-                selection.exploratory,
-                now_ms,
-            )
-            .is_ok()
-        );
+        assert!(strategy_entry_walk_forward_gate(
+            &Settings::default(),
+            selection.signal,
+            Some(strategy),
+            false,
+            false,
+            selection.exploratory,
+            now_ms,
+        )
+        .is_ok());
 
         let mut settings = Settings::default();
         settings.strategies = vec![strategy];
@@ -4378,7 +4402,7 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn configured_candidate_identity_uses_only_the_existing_exploration_pool() {
+    fn authorized_qepr_candidates_compete_for_one_shared_strict_pool() {
         let now_ms = 2_000_000_000_000;
         let identity = strategy::CandidateConfigurationIdentity {
             candidate_id: "DAY001".into(),
@@ -4396,32 +4420,58 @@ mod signal_execution_budget_tests {
             strategy: Some("qepr_candidate".into()),
             strategy_decision: Some(serde_json::json!({
                 "candidate_configuration_identity": identity,
-                "configured_candidate_evaluation": {"timeframe":"1d"}
+                "configured_candidate_evaluation": {
+                    "timeframe":"1d",
+                    "evaluated_at_ms":now_ms,
+                    "signal_close_time_ms":now_ms,
+                    "entry_conditions_met":true,
+                    "regime_conditions_met":true
+                },
+                "qepr_strict_entry_evidence": {
+                    "schema_version":1,
+                    "selection_mode":"strict_paper",
+                    "candidate_configuration_identity": {
+                        "candidateId":"DAY001",
+                        "configurationVersion":3,
+                        "contentHash":format!("sha256:{}", "a".repeat(64))
+                    },
+                    "source_candle_identity":"epoch:source-record",
+                    "paper_parity_gate_enabled":true,
+                    "completed_candle":true
+                }
             })),
             ..Signal::default()
         };
         let mut settings = Settings::default();
         settings.daily_notional_limit = 500.0;
-        settings.exploration_percent = 10.0;
-        let dashboard = dashboard(vec![candidate.clone()]);
+        settings.dated_carry_reserved_usd = 125.0;
+        let candidate_dashboard = dashboard(vec![candidate.clone()]);
 
-        // A configured candidate does not become strict merely because it has
-        // an approved config identity. Only the existing selector's explicit
-        // exploratory authorization routes it into the bounded exploration
-        // pool; otherwise there is no candidate allocation.
-        assert!(
-            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, false)),)
-                .is_empty()
+        let allocations = shared_candidate_allocations(
+            &settings,
+            &candidate_dashboard,
+            now_ms,
+            Some((&candidate, false)),
         );
-        let allocations =
-            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, true)));
         let key = configured_candidate_allocation_key(&candidate).unwrap();
         let allocation = allocations
             .get(&key)
-            .expect("QEPR identity has a candidate-isolated exploration allocation");
-        assert_eq!(allocation.state, "exploratory");
-        assert!(allocation.effective_allocation > 0.0);
-        assert!(allocation.effective_allocation <= 50.0);
+            .expect("authorized QEPR identity participates in the shared strict pool");
+        assert_eq!(allocation.state, "qepr_shared_strict");
+        assert_eq!(allocation.effective_allocation, 375.0);
+        assert!(allocation.reason.contains("single shared pool"));
+
+        let mut observation_only = candidate.clone();
+        observation_only.strategy_decision.as_mut().unwrap()["qepr_strict_entry_evidence"]
+            ["paper_parity_gate_enabled"] = serde_json::Value::Bool(false);
+        let observation_dashboard = dashboard(vec![observation_only.clone()]);
+        let observation_allocations = shared_candidate_allocations(
+            &settings,
+            &observation_dashboard,
+            now_ms,
+            Some((&observation_only, true)),
+        );
+        assert!(observation_allocations.is_empty());
 
         candidate.strategy_decision.as_mut().unwrap()["candidate_configuration_identity"] = serde_json::json!({
         "candidateId":"DAY009",
@@ -4468,15 +4518,13 @@ mod signal_execution_budget_tests {
         let settings = Settings::default();
         let dashboard = dashboard(vec![valid.clone()]);
 
-        assert!(
-            shared_candidate_allocations(
-                &settings,
-                &dashboard,
-                now_ms,
-                Some((&selected_without_identity, true)),
-            )
-            .is_empty()
-        );
+        assert!(shared_candidate_allocations(
+            &settings,
+            &dashboard,
+            now_ms,
+            Some((&selected_without_identity, true)),
+        )
+        .is_empty());
     }
 
     fn context_return_key(signal: &Signal) -> String {
@@ -5323,13 +5371,11 @@ mod signal_execution_budget_tests {
             .unwrap(),
             0.5
         );
-        assert!(
-            signal_strategy_order_size_multiplier(
-                strategy,
-                Some(&serde_json::json!({"strategy_order_size_multiplier":0.0}))
-            )
-            .is_err()
-        );
+        assert!(signal_strategy_order_size_multiplier(
+            strategy,
+            Some(&serde_json::json!({"strategy_order_size_multiplier":0.0}))
+        )
+        .is_err());
         assert_eq!(
             signal_strategy_order_size_multiplier(None, None).unwrap(),
             1.0
@@ -5346,13 +5392,11 @@ mod signal_execution_budget_tests {
             .unwrap(),
             1.1
         );
-        assert!(
-            signal_agreement_size_multiplier(
-                Some(Strategy::Donchian20Btc200),
-                Some(&serde_json::json!({"strategy_agreement_size_multiplier":1.3}))
-            )
-            .is_err()
-        );
+        assert!(signal_agreement_size_multiplier(
+            Some(Strategy::Donchian20Btc200),
+            Some(&serde_json::json!({"strategy_agreement_size_multiplier":1.3}))
+        )
+        .is_err());
     }
 
     #[test]
@@ -5418,11 +5462,9 @@ mod signal_execution_budget_tests {
                 .sum::<f64>(),
             baseline_total
         );
-        assert!(
-            with_legacy
-                .values()
-                .all(|allocation| allocation.effective_allocation > 0.0)
-        );
+        assert!(with_legacy
+            .values()
+            .all(|allocation| allocation.effective_allocation > 0.0));
     }
 
     #[test]
@@ -5436,10 +5478,13 @@ mod signal_execution_budget_tests {
         candidate.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
         let dashboard = dashboard(vec![candidate.clone()]);
         assert!(shared_candidate_allocations(&settings, &dashboard, now_ms, None).is_empty());
-        assert!(
-            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, false)),)
-                .is_empty()
-        );
+        assert!(shared_candidate_allocations(
+            &settings,
+            &dashboard,
+            now_ms,
+            Some((&candidate, false)),
+        )
+        .is_empty());
 
         let authorized =
             shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, true)));
@@ -5494,39 +5539,33 @@ mod signal_execution_budget_tests {
             portfolio_reduction_quantity(&settings, "ETH-USDT", strategy.as_str()),
             2.0
         );
-        assert!(
-            learned_pause_block_reason(
-                &settings,
-                Some(strategy),
-                &signal(strategy.as_str(), 1.0, 0),
-                true,
-                "bullish",
-                0
-            )
-            .is_some()
-        );
-        assert!(
-            learned_pause_block_reason(
-                &settings,
-                Some(strategy),
-                &signal(strategy.as_str(), 1.0, 0),
-                false,
-                "bearish",
-                0
-            )
-            .is_some()
-        );
-        assert!(
-            learned_pause_block_reason(
-                &settings,
-                Some(strategy),
-                &signal(strategy.as_str(), 1.0, 0),
-                true,
-                "bearish",
-                0
-            )
-            .is_none()
-        );
+        assert!(learned_pause_block_reason(
+            &settings,
+            Some(strategy),
+            &signal(strategy.as_str(), 1.0, 0),
+            true,
+            "bullish",
+            0
+        )
+        .is_some());
+        assert!(learned_pause_block_reason(
+            &settings,
+            Some(strategy),
+            &signal(strategy.as_str(), 1.0, 0),
+            false,
+            "bearish",
+            0
+        )
+        .is_some());
+        assert!(learned_pause_block_reason(
+            &settings,
+            Some(strategy),
+            &signal(strategy.as_str(), 1.0, 0),
+            true,
+            "bearish",
+            0
+        )
+        .is_none());
         settings
             .daily_strategy_budgets
             .insert(strategy.as_str().into(), 200.0);
@@ -5577,28 +5616,24 @@ mod signal_execution_budget_tests {
         settings.paper_learning_exploration_until_ms = 10_000;
         let candidate = signal(strategy.as_str(), 0.8, 100_000);
 
-        assert!(
-            learned_pause_block_reason(
-                &settings,
-                Some(strategy),
-                &candidate,
-                false,
-                "bullish",
-                10_000,
-            )
-            .is_none()
-        );
-        assert!(
-            learned_pause_block_reason(
-                &settings,
-                Some(strategy),
-                &candidate,
-                false,
-                "bullish",
-                9_999,
-            )
-            .is_none()
-        );
+        assert!(learned_pause_block_reason(
+            &settings,
+            Some(strategy),
+            &candidate,
+            false,
+            "bullish",
+            10_000,
+        )
+        .is_none());
+        assert!(learned_pause_block_reason(
+            &settings,
+            Some(strategy),
+            &candidate,
+            false,
+            "bullish",
+            9_999,
+        )
+        .is_none());
     }
 
     #[test]
@@ -6206,8 +6241,8 @@ mod signal_execution_budget_tests {
             &candidate, &settings, 100_000
         ));
         candidate.direction = "bullish".into();
-        candidate.strategy_decision.as_mut().unwrap()["strategy_parameters"]["minimum_flow_imbalance"] =
-            serde_json::json!(0.3);
+        candidate.strategy_decision.as_mut().unwrap()["strategy_parameters"]
+            ["minimum_flow_imbalance"] = serde_json::json!(0.3);
         assert!(!has_recent_profile_loss_cluster(
             &candidate, &settings, 100_000
         ));
@@ -6216,8 +6251,8 @@ mod signal_execution_budget_tests {
             .get_mut(&key)
             .unwrap()[1]
             .1 = 0.1;
-        candidate.strategy_decision.as_mut().unwrap()["strategy_parameters"]["minimum_flow_imbalance"] =
-            serde_json::json!(0.2);
+        candidate.strategy_decision.as_mut().unwrap()["strategy_parameters"]
+            ["minimum_flow_imbalance"] = serde_json::json!(0.2);
         assert!(!has_recent_profile_loss_cluster(
             &candidate, &settings, 100_000
         ));
@@ -7463,7 +7498,8 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
             .await
             .expect("a missing exact policy reference retains the ordinary entry plan");
         assert_eq!(
-            missing_reference_plan.exit_parameter_provenance["structure_policy_application"]["status"],
+            missing_reference_plan.exit_parameter_provenance["structure_policy_application"]
+                ["status"],
             "baseline_no_policy_reference"
         );
 

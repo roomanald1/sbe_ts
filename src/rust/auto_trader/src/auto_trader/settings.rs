@@ -326,14 +326,11 @@ fn approved_candidate_identity(
         .configuration
         .content_hash()
         .map_err(|_| "candidate configuration cannot be canonically hashed".to_owned())?;
-    let approval_matches = candidate
-        .approval
-        .as_ref()
-        .is_some_and(|approval| {
-            !approval.approver_id.trim().is_empty()
-                && approval.approved_at_ms > 0
-                && approval.approved_content_hash == recomputed_hash
-        });
+    let approval_matches = candidate.approval.as_ref().is_some_and(|approval| {
+        !approval.approver_id.trim().is_empty()
+            && approval.approved_at_ms > 0
+            && approval.approved_content_hash == recomputed_hash
+    });
     let activation_matches = candidate
         .activation
         .as_ref()
@@ -349,7 +346,10 @@ fn approved_candidate_identity(
         || !approval_matches
         || !activation_matches
     {
-        return Err("candidate must be manually approved and activated for its exact current content hash".into());
+        return Err(
+            "candidate must be manually approved and activated for its exact current content hash"
+                .into(),
+        );
     }
     Ok(candidate.identity())
 }
@@ -361,14 +361,11 @@ fn loaded_candidate_identity(
         .configuration
         .content_hash()
         .map_err(|_| "candidate configuration cannot be canonically hashed".to_owned())?;
-    let approval_matches = candidate
-        .approval
-        .as_ref()
-        .is_some_and(|approval| {
-            !approval.approver_id.trim().is_empty()
-                && approval.approved_at_ms > 0
-                && approval.approved_content_hash == recomputed_hash
-        });
+    let approval_matches = candidate.approval.as_ref().is_some_and(|approval| {
+        !approval.approver_id.trim().is_empty()
+            && approval.approved_at_ms > 0
+            && approval.approved_content_hash == recomputed_hash
+    });
     if candidate.content_hash != recomputed_hash
         || candidate.configuration.candidate_id.trim().is_empty()
         || candidate.configuration.configuration_version == 0
@@ -380,7 +377,9 @@ fn loaded_candidate_identity(
         || candidate.promotion_state != strategy::PromotionState::Approved
         || !approval_matches
     {
-        return Err("candidate must be an exact manually approved, loaded, disabled configuration".into());
+        return Err(
+            "candidate must be an exact manually approved, loaded, disabled configuration".into(),
+        );
     }
     Ok(candidate.identity())
 }
@@ -439,10 +438,32 @@ fn candidate_paper_parity_gate_enabled(
             })
 }
 
+/// Execution eligibility for QEPR is additionally bound to the exact
+/// selected-candidate identity held by the separate observation registry.
+/// Observation registration never grants execution; it only proves frozen
+/// portfolio membership for the independently approved executable copy.
+fn frozen_qepr_candidate_is_registered(
+    settings: &Settings,
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> bool {
+    settings
+        .qepr_observation_registry
+        .values()
+        .any(|registration| {
+            registration.candidate_configuration_identity == *identity
+                && registration.configuration.candidate_id == identity.candidate_id
+                && registration
+                    .configuration
+                    .content_hash()
+                    .is_ok_and(|hash| hash == identity.content_hash)
+                && registration.configuration.source == strategy::CandidateSource::QeprFrozen
+        })
+}
+
 fn valid_evidence_hash(value: &str) -> bool {
-    value
-        .strip_prefix("sha256:")
-        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn configured_candidate_observation_key(
@@ -461,10 +482,7 @@ fn configured_candidate_observation_key(
 }
 
 impl Settings {
-    fn start_new_paper_account_epoch(
-        &mut self,
-        epoch: &paper_account_epoch::PaperAccountEpoch,
-    ) {
+    fn start_new_paper_account_epoch(&mut self, epoch: &paper_account_epoch::PaperAccountEpoch) {
         self.paper_account_epoch_id = epoch.epoch_id.clone();
         self.paper_account_epoch_started_at_ms = epoch.started_at_ms;
         // A reset must leave the account inert until the operator explicitly
@@ -1532,8 +1550,12 @@ mod paper_account_epoch_reset_tests {
         settings
             .strategy_parameter_overrides
             .insert("BTC-USDT".into(), 1.25);
-        settings.exploratory_event_reservations.insert("old-event".into(), 5);
-        settings.daily_strategy_signal_cursors.insert("BTC-USDT".into(), 9);
+        settings
+            .exploratory_event_reservations
+            .insert("old-event".into(), 5);
+        settings
+            .daily_strategy_signal_cursors
+            .insert("BTC-USDT".into(), 9);
         settings.learning.insert(
             "old-strategy".into(),
             LearningStats {
@@ -1553,7 +1575,10 @@ mod paper_account_epoch_reset_tests {
         settings.start_new_paper_account_epoch(&epoch);
 
         assert_eq!(settings.paper_account_epoch_id, "reset-test-epoch");
-        assert_eq!(settings.paper_account_epoch_started_at_ms, epoch.started_at_ms);
+        assert_eq!(
+            settings.paper_account_epoch_started_at_ms,
+            epoch.started_at_ms
+        );
         assert_eq!(settings.strategies, strategy_config);
         assert!(settings.enabled);
         assert!(settings.entries_paused);
@@ -1565,7 +1590,10 @@ mod paper_account_epoch_reset_tests {
         assert!(settings.learned_context_stats.is_empty());
         assert!(settings.learned_context_thresholds.is_empty());
         assert!(settings.learned_execution_stats.is_empty());
-        assert_eq!(settings.strategy_parameter_overrides.get("BTC-USDT"), Some(&1.25));
+        assert_eq!(
+            settings.strategy_parameter_overrides.get("BTC-USDT"),
+            Some(&1.25)
+        );
         assert!(settings.orders.is_empty());
         assert!(settings.positions.is_empty());
         assert!(settings.strategy_positions.is_empty());

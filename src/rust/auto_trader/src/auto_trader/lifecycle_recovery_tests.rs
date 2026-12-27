@@ -252,7 +252,10 @@ impl RSocket for DeterministicBookFeed {
             .saturating_mul(DAY_MS);
         let mut rows = Vec::new();
         for index in 0..=53_u64 {
-            let open_time_ms = anchor_ms.saturating_sub(51 * DAY_MS) + index * DAY_MS;
+            // The frozen DAY001 rule is a rising edge above SMA(50): include
+            // 51 completed candles before the entry candle so the prior close
+            // is below SMA(50) and the next close crosses above it.
+            let open_time_ms = anchor_ms.saturating_sub(52 * DAY_MS) + index * DAY_MS;
             if open_time_ms < start_time_ms || open_time_ms > end_time_ms {
                 continue;
             }
@@ -268,10 +271,14 @@ impl RSocket for DeterministicBookFeed {
                 100.0
             };
             let close: f64 = match index {
-                50 => 101.0,
-                51 => 102.0,
+                50 => 99.0,
+                51 => 101.0,
                 52 => 99.0,
-                53 => 101.0,
+                // The post-entry completed candle must invalidate the frozen
+                // DAY001 long rule (close back below its SMA50) so the test
+                // exercises the configured exit, rather than only the
+                // independent protective-stop barrier.
+                53 => 99.0,
                 _ => 100.0,
             };
             rows.push(serde_json::json!({
@@ -9647,55 +9654,23 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     paper_clock.store(qepr_entry_boundary_ms.saturating_sub(1), Ordering::Release);
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    let sma50 = strategy::ConditionExpression::Component(strategy::ComponentConfiguration {
-        component: strategy::StrategyComponent::Sma,
-        version: 1,
-        predicate: strategy::ComponentPredicate::PriceAbove,
-        parameters: [(
-            "lookback".to_owned(),
-            strategy::ComponentParameter::Integer(50),
-        )]
-        .into_iter()
-        .collect(),
-        direction: Some(strategy::TradeDirection::Long),
-    });
-    let qepr_configuration = strategy::StrategyConfiguration {
-        schema_version: strategy::STRATEGY_CONFIGURATION_SCHEMA_VERSION,
-        candidate_id: "DAY001".into(),
-        configuration_version: 1,
-        parent: None,
-        source: strategy::CandidateSource::QeprFrozen,
-        signal_timing: strategy::SignalTiming::CompletedCandle,
-        market: strategy::MarketDefinition {
-            symbols: vec!["BTC-USDT".into()],
-            universe: None,
-            signal_timeframe: "1d".into(),
-            direction: strategy::TradeDirection::Long,
-            reference_markets: vec![],
-            minimum_warmup_bars: 50,
-        },
-        entry: sma50.clone(),
-        regime: Some(sma50),
-        exits: strategy::ExitPolicy {
-            ordered_rules: vec![strategy::ExitRule {
-                component: strategy::ExitComponent::SignalInvalidation,
-                parameters: BTreeMap::new(),
-            }],
-            simultaneous_resolution: strategy::SimultaneousExitResolution::FirstInOrder,
-            signal_invalidation_condition: None,
-        },
-        // DAY001 has no authoritative per-candidate sizing parameters. The
-        // shared AutoTrader allocation and platform hard controls remain the
-        // sizing authority for this disabled-by-default configuration.
-        risk: strategy::CandidateRiskSettings::default(),
-        provenance: Some(strategy::ResearchProvenance {
-            reference: "test-only deterministic completed-candle lifecycle".into(),
-            artifact_hashes: BTreeMap::new(),
-        }),
-    };
+    let mut frozen_registry = Settings::default();
+    assert_eq!(
+        seed_qepr_observation_registry(&mut frozen_registry, qepr_entry_boundary_ms).unwrap(),
+        20,
+        "lifecycle authorization uses the actual frozen QEPR observation portfolio"
+    );
+    let selected_day001 = frozen_registry
+        .qepr_observation_registry
+        .values()
+        .find(|registration| registration.candidate_configuration_identity.candidate_id == "DAY001")
+        .expect("the frozen portfolio contains DAY001");
+    let qepr_configuration = selected_day001.configuration.clone();
+    let selected_day001_identity = selected_day001.candidate_configuration_identity.clone();
     let mut qepr_candidate = strategy::ConfiguredCandidate::new(qepr_configuration.clone())
-        .expect("DAY001 test configuration hashes canonically");
+        .expect("frozen DAY001 configuration hashes canonically");
     let qepr_hash = qepr_configuration.content_hash().unwrap();
+    assert_eq!(qepr_hash, selected_day001_identity.content_hash);
     qepr_candidate.validation_state = strategy::ConfigurationValidationState::SchemaValid;
     qepr_candidate.promotion_state = strategy::PromotionState::Approved;
     qepr_candidate.approval = Some(strategy::ConfigurationApproval {
@@ -9715,14 +9690,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         let mut settings = qepr_state.settings.lock().await;
         settings.enabled = true;
         settings.entries_paused = false;
-        // Existing AutoTrader policy only authorizes bounded exploration
-        // allocations with its independent authorisation enabled. Keep
-        // Learning read-only and promotion manual while exercising the QEPR
-        // identity adapter.
-        settings.learning_enabled = true;
+        // Strict QEPR execution is independent of research services and never
+        // borrows exploratory authorization.
+        settings.learning_enabled = false;
         settings.learning_observation_only = true;
-        settings.exploratory_execution_authorized = true;
+        settings.exploratory_execution_authorized = false;
         settings.promotion_approval_mode = "manual".into();
+        settings.qepr_observation_registry = frozen_registry.qepr_observation_registry.clone();
     }
     let qepr_router = configured_candidate_router_for_test(qepr_state.clone());
     let (load_status, load_receipt) = configured_candidate_http_post(
@@ -9737,6 +9711,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     let candidate_identity = load_receipt["candidateConfigurationIdentity"].clone();
     assert_eq!(load_receipt["loaded"]["contentHash"], qepr_hash);
+    assert_eq!(
+        serde_json::from_value::<strategy::CandidateConfigurationIdentity>(
+            candidate_identity.clone()
+        )
+        .unwrap(),
+        selected_day001_identity,
+        "executable configuration remains bound to the exact selected QEPR identity"
+    );
     let empty_dashboard: Dashboard =
         serde_json::from_value(serde_json::json!({"best": [], "markets": {}})).unwrap();
     let _closed_gate_cycle = run_cycle_inner(&qepr_state, empty_dashboard.clone()).await;
@@ -9849,8 +9831,11 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     paper_clock.store(qepr_entry_boundary_ms, Ordering::Release);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let _entry_cycle = run_cycle_inner(&qepr_state, empty_dashboard.clone()).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let entry_cycle = match run_cycle_inner(&qepr_state, empty_dashboard.clone()).await {
+        Ok(result) => result,
+        Err((status, message)) => panic!("DAY001 entry cycle returned {status}: {message}"),
+    };
+    let qepr_order_result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if qepr_state.settings.lock().await.orders.iter().any(|order| {
                 order.strategy.as_deref() == Some("qepr_candidate")
@@ -9862,8 +9847,29 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("real PM accepts the DAY001 post-only order on the non-crossing next-open book");
+    .await;
+    if qepr_order_result.is_err() {
+        let settings = qepr_state.settings.lock().await;
+        let diagnostic = entry_cycle
+            .entry_diagnostic
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .unwrap();
+        let observations = settings
+            .configured_candidate_observations
+            .values()
+            .filter(|observation| {
+                observation.candidate_configuration_identity.candidate_id == "DAY001"
+            })
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        panic!(
+            "real PM did not accept DAY001; cycle status={} reason={:?} entry diagnostic: {diagnostic:?}; observations: {observations:?}",
+            entry_cycle.status, entry_cycle.reason,
+        );
+    }
     let qepr_resting_limit = qepr_state
         .settings
         .lock()

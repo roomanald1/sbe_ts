@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -247,7 +247,12 @@ pub async fn configured_candidate_candles(request_body: Value) -> Result<Value> 
         std::time::Duration::from_secs(30),
     )
     .await
-    .context("FeedHandlers QEPR observation candle request failed")?;
+    .with_context(|| {
+        format!(
+            "FeedHandlers QEPR observation candle request {} to {} failed",
+            command.request_id, command.path
+        )
+    })?;
     ensure!(
         response.status == 200,
         "FeedHandlers QEPR observation candle request returned status {}",

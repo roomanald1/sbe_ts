@@ -1799,6 +1799,14 @@ async fn submit_selected_signal_attempt(
     };
     let candidate_configuration = if let Some(identity) = candidate_identity.as_ref() {
         let settings = request.state.settings.lock().await;
+        if request.signal.strategy.as_deref() == Some("qepr_candidate")
+            && !frozen_qepr_candidate_is_registered(&settings, identity)
+        {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "QEPR configuration identity is not present in the exact frozen selected portfolio",
+            ));
+        }
         let Some(candidate) = resolve_loaded_candidate_configuration(&settings, identity)
             .or_else(|| resolve_approved_candidate_configuration(&settings, identity))
         else {
@@ -1811,6 +1819,14 @@ async fn submit_selected_signal_attempt(
             return Ok(skipped_for_signal(
                 request.signal,
                 "Candidate paper/parity gate is not enabled for this exact configuration identity",
+            ));
+        }
+        if request.signal.strategy.as_deref() == Some("qepr_candidate")
+            && strict_strategy_entry_rejection(request.signal, request.now).is_some()
+        {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "QEPR strict-entry evidence is missing or invalid",
             ));
         }
         Some(candidate.configuration.clone())
@@ -2037,9 +2053,7 @@ async fn submit_selected_signal_attempt(
         .strategy
         .as_deref()
         .and_then(Strategy::from_name)
-        .is_some_and(|kind| {
-            has_accepted_live_worker_entry(signal, kind, request.now_ms / 1_000)
-        });
+        .is_some_and(|kind| has_accepted_live_worker_entry(signal, kind, request.now_ms / 1_000));
     if !exploratory && !hash_bound_configured_candidate && !attested_live_worker_entry {
         if let Some(reason) =
             strict_net_edge_blocker(strategy_edge, contextual_net_edge, reducing_rebalance)
@@ -2256,8 +2270,10 @@ async fn submit_selected_signal_attempt(
         let reservation_lock_started = Instant::now();
         let mut settings = state.settings.lock().await;
         if let Some(identity) = candidate_identity.as_ref() {
-            if (resolve_loaded_candidate_configuration(&settings, identity).is_none()
-                && resolve_approved_candidate_configuration(&settings, identity).is_none())
+            if (request.signal.strategy.as_deref() == Some("qepr_candidate")
+                && !frozen_qepr_candidate_is_registered(&settings, identity))
+                || (resolve_loaded_candidate_configuration(&settings, identity).is_none()
+                    && resolve_approved_candidate_configuration(&settings, identity).is_none())
                 || !candidate_paper_parity_gate_enabled(&settings, identity)
             {
                 return Ok(skipped_for_signal(
@@ -2979,7 +2995,7 @@ async fn submit_selected_signal_attempt(
 #[cfg(test)]
 mod paper_account_epoch_signal_tests {
     use super::{
-        Signal, candidate_configuration_identity_for_signal, signal_predates_paper_account_epoch,
+        candidate_configuration_identity_for_signal, signal_predates_paper_account_epoch, Signal,
     };
 
     #[test]
@@ -3253,13 +3269,11 @@ mod selected_signal_order_fee_tests {
             .expect("disabled Scout assignment is a durable no-order receipt");
         assert_eq!(receipt.disposition, "no_order");
         assert_eq!(receipt.reserved_notional_usd, 0.0);
-        assert!(
-            receipt
-                .reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("disabled")
-        );
+        assert!(receipt
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("disabled"));
         let persisted = read_settings_database(&path).unwrap().unwrap();
         assert_eq!(persisted.scout_execution_assignments.len(), 1);
         assert!(
@@ -3371,27 +3385,23 @@ mod selected_signal_order_fee_tests {
         );
         assert!(order_body.get("fill_id").is_none());
         let mut crossing_body = serde_json::json!({"order_type":"ioc"});
-        assert!(
-            apply_scout_passive_retest_request(
-                &mut crossing_body,
-                &assignment,
-                100.0,
-                1_500,
-                1_100,
-                &decision_mark,
-            )
-            .is_err()
-        );
-        assert!(
-            scout_passive_retest_request_metadata(
-                &assignment,
-                100.0,
-                assignment.expires_at_ms + 1,
-                1_100,
-                &decision_mark,
-            )
-            .is_err()
-        );
+        assert!(apply_scout_passive_retest_request(
+            &mut crossing_body,
+            &assignment,
+            100.0,
+            1_500,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
+        assert!(scout_passive_retest_request_metadata(
+            &assignment,
+            100.0,
+            assignment.expires_at_ms + 1,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
 
         let mut invalid_source = assignment;
         invalid_source.attribution.context.as_mut().unwrap().level = None;
@@ -3585,11 +3595,9 @@ mod selected_signal_order_fee_tests {
             "scout-arm-no-order:v1:restart-abstention-request"
         );
         assert!(!recovered.execution_feedback_outbox[0].filled);
-        assert!(
-            recovered.execution_feedback_outbox[0]
-                .execution_order_id
-                .is_none()
-        );
+        assert!(recovered.execution_feedback_outbox[0]
+            .execution_order_id
+            .is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3651,12 +3659,10 @@ mod selected_signal_order_fee_tests {
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
         assert!(!evidence.is_source_lineage_complete());
-        assert!(
-            evidence
-                .blockers
-                .iter()
-                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
-        );
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
         assert!(!recovered.execution_feedback_outbox[0].filled);
         assert!(matches!(
             recovered.scout_execution_assignments["unsupported-retest-request"]
@@ -3799,10 +3805,8 @@ mod selected_signal_order_fee_tests {
             assignment.attribution
         );
         assert!(assignment.attribution.has_verified_parameters());
-        assert!(
-            Strategy::from_name(&assignment.strategy)
-                .is_some_and(|strategy| strategy.is_live_insight())
-        );
+        assert!(Strategy::from_name(&assignment.strategy)
+            .is_some_and(|strategy| strategy.is_live_insight()));
         assert!(strategy::core::feedback::valid_source_insight_event_id(
             &assignment.source_insight_event_id
         ));
@@ -3948,12 +3952,10 @@ mod selected_signal_order_fee_tests {
             evidence.disposition,
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
-        assert!(
-            evidence
-                .blockers
-                .iter()
-                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
-        );
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
         assert!(!evidence.certification_eligible);
         assert!(matches!(
             receipt.action,
@@ -4084,8 +4086,8 @@ mod selected_signal_order_fee_tests {
         assert_eq!(expired.audit["baseline_preserved"], true);
 
         let mut mismatched_policy = signal;
-        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]["policy_hash"] =
-            serde_json::json!(format!("sha256:{}", "d".repeat(64)));
+        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]
+            ["policy_hash"] = serde_json::json!(format!("sha256:{}", "d".repeat(64)));
         let mismatched = resolve_rev_sfp_entry_policy(
             &settings,
             &mismatched_policy,
@@ -4199,41 +4201,35 @@ mod selected_signal_order_fee_tests {
         );
 
         let stale_decision = serde_json::json!({"live_worker_event_id":"invalid\nevent"});
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&stale_decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&stale_decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
 
         signal.candle_reversals[0].detected_at_ms = Some(1_799_999_999_999);
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
 
         signal.candle_reversals[0].detected_at_ms = Some(1_800_000_000_020);
         signal.candle_reversals[0].market_stream_status = "stale".into();
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
     }
 
     #[test]
@@ -4454,12 +4450,10 @@ mod selected_signal_order_fee_tests {
             "live_worker_event_id": "event-2"
         });
         assert!(source_episode_id_for_decision(Some(&malformed)).is_err());
-        assert!(
-            source_episode_id_for_decision(Some(&serde_json::json!({
-                "live_worker_event_identity_version": 65_536
-            })))
-            .is_err()
-        );
+        assert!(source_episode_id_for_decision(Some(&serde_json::json!({
+            "live_worker_event_identity_version": 65_536
+        })))
+        .is_err());
         assert_eq!(source_episode_id_for_decision(None).unwrap(), None);
     }
 

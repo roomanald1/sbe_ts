@@ -103,16 +103,23 @@ async fn evaluate_loaded_configured_candidates(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let mut symbols_by_timeframe = BTreeMap::<String, BTreeSet<String>>::new();
+    // Research configurations retain their exact source spelling (for example
+    // BTCUSDT), while service routes use the canonical AutoTrader symbol
+    // (BTC-USDT). Group requests by canonical symbol, then alias the returned
+    // evidence back to the exact configured spelling for evaluation and
+    // identity-linked observations.
+    let mut symbols_by_timeframe = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
     for (_, configuration) in &candidates {
-        let candidate_symbols = configuration
+        let configured_symbols = configuration
             .market
             .symbols
             .iter()
             .chain(configuration.market.reference_markets.iter())
-            .filter(|symbol| strategy::is_autotrader_symbol_allowed(symbol.as_str()))
-            .cloned()
-            .collect::<BTreeSet<_>>();
+            .filter_map(|symbol| {
+                strategy::canonical_autotrader_symbol(symbol)
+                    .map(|canonical| (canonical.to_owned(), symbol.clone()))
+            })
+            .collect::<Vec<_>>();
         let mut required_timeframes =
             BTreeSet::from([configuration.market.signal_timeframe.clone()]);
         configured_condition_timeframes(&configuration.entry, &mut required_timeframes);
@@ -120,47 +127,78 @@ async fn evaluate_loaded_configured_candidates(
             configured_condition_timeframes(regime, &mut required_timeframes);
         }
         for timeframe in required_timeframes {
-            symbols_by_timeframe
-                .entry(timeframe)
-                .or_default()
-                .extend(candidate_symbols.iter().cloned());
+            let aliases = symbols_by_timeframe.entry(timeframe).or_default();
+            for (canonical, configured) in &configured_symbols {
+                aliases
+                    .entry(canonical.clone())
+                    .or_default()
+                    .insert(configured.clone());
+            }
         }
     }
     let mut market_data = strategy::CandidateMarketData::default();
     let mut source_series_by_timeframe = BTreeMap::new();
-    for (timeframe, symbols) in symbols_by_timeframe {
-        if symbols.is_empty() {
+    for (timeframe, symbol_aliases) in symbols_by_timeframe {
+        if symbol_aliases.is_empty() {
             continue;
         }
-        let symbols = symbols.into_iter().collect::<Vec<_>>();
-        let Ok(series) = crate::service_rpc::configured_candidate_candle_series(
+        let symbols = symbol_aliases.keys().cloned().collect::<Vec<_>>();
+        let series = match crate::service_rpc::configured_candidate_candle_series(
             &symbols,
             &timeframe,
             1_000,
             evaluation_time_ms,
         )
         .await
-        else {
-            continue;
+        {
+            Ok(series) => series,
+            Err(error) => {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate candle fetch failed timeframe={} symbols={} cause={}",
+                    timeframe,
+                    symbols.join(","),
+                    error
+                        .chain()
+                        .take(6)
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(": ")
+                );
+                continue;
+            }
         };
+        let mut configured_series = Vec::new();
         for item in &series {
-            market_data.insert(
-                item.symbol.clone(),
-                item.timeframe.clone(),
-                item.candles.clone(),
-            );
+            let Some(aliases) = symbol_aliases.get(&item.symbol) else {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate candle response skipped timeframe={} symbol={} reason=unexpected_symbol",
+                    timeframe,
+                    item.symbol
+                );
+                continue;
+            };
+            for alias in aliases {
+                market_data.insert(alias.clone(), item.timeframe.clone(), item.candles.clone());
+                let mut aliased_item = item.clone();
+                aliased_item.symbol.clone_from(alias);
+                configured_series.push(aliased_item);
+            }
         }
-        source_series_by_timeframe.insert(timeframe.clone(), series);
+        source_series_by_timeframe.insert(timeframe.clone(), configured_series);
     }
 
     let (gate_snapshot, previous_observations) = {
         let settings = state.settings.lock().await;
         let gates = candidates
             .iter()
-            .map(|(identity, _)| {
+            .map(|(identity, configuration)| {
+                let frozen_selected = configuration.source != strategy::CandidateSource::QeprFrozen
+                    || frozen_qepr_candidate_is_registered(&settings, identity);
                 (
                     candidate_configuration_registry_key(identity),
-                    candidate_paper_parity_gate_enabled(&settings, identity),
+                    frozen_selected && candidate_paper_parity_gate_enabled(&settings, identity),
                 )
             })
             .collect::<BTreeMap<_, _>>();
@@ -171,6 +209,13 @@ async fn evaluate_loaded_configured_candidates(
     for (identity, configuration) in candidates {
         let Some(series) = source_series_by_timeframe.get(&configuration.market.signal_timeframe)
         else {
+            crate::service_log!(
+                "WARN",
+                "Configured candidate evaluation skipped candidate={} version={} timeframe={} reason=source_series_missing",
+                identity.candidate_id,
+                identity.configuration_version,
+                configuration.market.signal_timeframe
+            );
             continue;
         };
         let gate_enabled = gate_snapshot
@@ -179,22 +224,50 @@ async fn evaluate_loaded_configured_candidates(
             .unwrap_or(false);
         for symbol in &configuration.market.symbols {
             let Some(source_series) = series.iter().find(|item| &item.symbol == symbol) else {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate evaluation skipped candidate={} version={} timeframe={} symbol={} reason=symbol_series_missing",
+                    identity.candidate_id,
+                    identity.configuration_version,
+                    configuration.market.signal_timeframe,
+                    symbol
+                );
                 continue;
             };
             let (Some(latest_candle), Some(latest_record_id)) = (
                 source_series.candles.last(),
                 source_series.source_record_ids.last(),
             ) else {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate evaluation skipped candidate={} version={} timeframe={} symbol={} reason=empty_candle_series",
+                    identity.candidate_id,
+                    identity.configuration_version,
+                    configuration.market.signal_timeframe,
+                    symbol
+                );
                 continue;
             };
             let source_identity = format!("{}:{latest_record_id}", source_series.source_epoch);
-            let Ok(evaluation) = strategy::evaluate_candidate_entry(
+            let evaluation = match strategy::evaluate_candidate_entry(
                 &configuration,
                 symbol,
                 &market_data,
                 evaluation_time_ms,
-            ) else {
-                continue;
+            ) {
+                Ok(evaluation) => evaluation,
+                Err(error) => {
+                    crate::service_log!(
+                        "WARN",
+                        "Configured candidate evaluation unavailable candidate={} version={} timeframe={} symbol={} cause={}",
+                        identity.candidate_id,
+                        identity.configuration_version,
+                        configuration.market.signal_timeframe,
+                        symbol,
+                        format!("{error:?}")
+                    );
+                    continue;
+                }
             };
             let references_causally_aligned =
                 configuration
@@ -212,6 +285,14 @@ async fn evaluate_loaded_configured_candidates(
                             })
                     });
             if !references_causally_aligned {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate evaluation skipped candidate={} version={} timeframe={} symbol={} reason=reference_candle_not_causally_aligned",
+                    identity.candidate_id,
+                    identity.configuration_version,
+                    configuration.market.signal_timeframe,
+                    symbol
+                );
                 continue;
             }
             let observation_key = configured_candidate_observation_key(
@@ -219,16 +300,22 @@ async fn evaluate_loaded_configured_candidates(
                 symbol,
                 &configuration.market.signal_timeframe,
             );
-            if previous_observations
-                .get(&observation_key)
-                .is_some_and(|previous| {
-                    (previous.source_candle_identity == source_identity
-                        && previous.paper_parity_gate_enabled == gate_enabled)
-                        || previous.signal_close_time_ms > evaluation.signal_close_time_ms
-                })
-            {
+            let previous = previous_observations.get(&observation_key);
+            if previous.is_some_and(|previous| {
+                previous.signal_close_time_ms > evaluation.signal_close_time_ms
+            }) {
                 continue;
             }
+            // Observation persistence is deduplicated by source candle and
+            // gate state, but the same completed candle may first be seen
+            // before its next-open execution boundary. Do not let that
+            // read-only observation consume the later executable signal;
+            // AutoTrader's canonical opportunity/reservation identity remains
+            // the idempotency boundary for actual order admission.
+            let observation_already_recorded = previous.is_some_and(|previous| {
+                previous.source_candle_identity == source_identity
+                    && previous.paper_parity_gate_enabled == gate_enabled
+            });
             let observation = ConfiguredCandidateObservation {
                 candidate_configuration_identity: identity.clone(),
                 symbol: symbol.clone(),
@@ -239,14 +326,28 @@ async fn evaluate_loaded_configured_candidates(
                 regime_conditions_met: evaluation.regime_conditions_met,
                 eligible: evaluation.eligible,
                 paper_parity_gate_enabled: gate_enabled,
-                source_candle_identity: source_identity,
+                source_candle_identity: source_identity.clone(),
             };
             if latest_candle.close_time_ms != evaluation.signal_close_time_ms {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate evaluation skipped candidate={} version={} timeframe={} symbol={} reason=latest_candle_not_evaluated evaluated_close_ms={} latest_close_ms={}",
+                    identity.candidate_id,
+                    identity.configuration_version,
+                    configuration.market.signal_timeframe,
+                    symbol,
+                    evaluation.signal_close_time_ms,
+                    latest_candle.close_time_ms
+                );
                 continue;
             }
-            observations.push((observation_key, observation));
+            if !observation_already_recorded {
+                observations.push((observation_key, observation));
+            }
             if gate_enabled {
-                if let Ok(Some(signal)) = configured_candidate_entry_signal(&evaluation) {
+                if let Ok(Some(signal)) =
+                    configured_candidate_entry_signal(&evaluation, &source_identity, gate_enabled)
+                {
                     signals.push(signal);
                 }
             }
@@ -580,6 +681,8 @@ fn candidate_attributed_strategy_key(
 
 fn configured_candidate_entry_signal(
     evaluation: &strategy::CandidateEntryEvaluation,
+    source_candle_identity: &str,
+    paper_parity_gate_enabled: bool,
 ) -> Result<Option<Signal>, &'static str> {
     if evaluation.symbol.trim().is_empty()
         || evaluation.timeframe.trim().is_empty()
@@ -587,6 +690,10 @@ fn configured_candidate_entry_signal(
         || evaluation.signal_close_time_ms > evaluation.evaluated_at_ms
         || evaluation.identity.candidate_id.trim().is_empty()
         || evaluation.identity.configuration_version == 0
+        || source_candle_identity.trim().is_empty()
+        || source_candle_identity.len() > 512
+        || source_candle_identity.chars().any(char::is_control)
+        || !paper_parity_gate_enabled
         || evaluation.eligible
             != (evaluation.entry_conditions_met && evaluation.regime_conditions_met)
     {
@@ -595,12 +702,17 @@ fn configured_candidate_entry_signal(
     if !evaluation.eligible {
         return Ok(None);
     }
+    let runtime_symbol = strategy::canonical_autotrader_symbol(&evaluation.symbol)
+        .ok_or("configured_candidate_symbol_not_allowed")?;
     let direction = match evaluation.direction {
         strategy::TradeDirection::Long => "bullish",
         strategy::TradeDirection::Short => "bearish",
     };
     let signal = Signal {
-        symbol: evaluation.symbol.clone(),
+        // Keep the frozen config symbol in the bound evidence below, but use
+        // AutoTrader's canonical symbol for all execution-path allowlists and
+        // portfolio/symbol exposure checks.
+        symbol: runtime_symbol.to_owned(),
         direction: direction.to_owned(),
         strength: 1.0,
         timestamp: evaluation.signal_close_time_ms,
@@ -612,11 +724,20 @@ fn configured_candidate_entry_signal(
             "candidate_configuration_identity": evaluation.identity,
             "configured_candidate_evaluation": {
                 "timeframe": evaluation.timeframe,
+                "configured_symbol": evaluation.symbol,
                 "evaluated_at_ms": evaluation.evaluated_at_ms,
                 "signal_close_time_ms": evaluation.signal_close_time_ms,
                 "entry_conditions_met": evaluation.entry_conditions_met,
                 "regime_conditions_met": evaluation.regime_conditions_met,
-            }
+            },
+            "qepr_strict_entry_evidence": {
+                "schema_version": 1,
+                "selection_mode": "strict_paper",
+                "candidate_configuration_identity": evaluation.identity,
+                "source_candle_identity": source_candle_identity,
+                "paper_parity_gate_enabled": paper_parity_gate_enabled,
+                "completed_candle": true
+            },
         })),
         ..Signal::default()
     };
@@ -2414,11 +2535,8 @@ async fn run_cycle_inner(
         .collect::<Vec<_>>();
     let threshold_refresh_started = Instant::now();
     let learning_thresholds = request_learning_context_thresholds(state, &learning_signals).await;
-    let exploratory_execution_authorized = state
-        .settings
-        .lock()
-        .await
-        .exploratory_execution_authorized;
+    let exploratory_execution_authorized =
+        state.settings.lock().await.exploratory_execution_authorized;
     let observed_candidate_detail_count = learning_signals.len();
     entry_diagnostic.candidate_details = learning_signals
         .iter()
@@ -3296,11 +3414,26 @@ mod parallel_daily_cycle_tests {
         assert!(evaluation.eligible);
         assert_eq!(evaluation.identity.candidate_id, "DAY001");
         assert_eq!(evaluation.timeframe, "1d");
-        let signal = configured_candidate_entry_signal(&evaluation)
-            .unwrap()
-            .unwrap();
+        let mut signal =
+            configured_candidate_entry_signal(&evaluation, "epoch:source-record", true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(signal.symbol, "BTC-USDT");
         assert_eq!(signal.direction, "bullish");
         assert_eq!(signal.timestamp, 51 * bar_ms);
+        assert_eq!(
+            signal.strategy_decision.as_ref().unwrap()["configured_candidate_evaluation"]["configured_symbol"],
+            "BTCUSDT",
+            "the exact research spelling stays in evidence while execution uses the runtime canonical symbol"
+        );
+        let source_bound_decision_id = signal_decision_id(&signal);
+        signal.strategy_decision.as_mut().unwrap()["entry_cycle_id"] =
+            serde_json::json!("later-autotrader-cycle");
+        assert_eq!(
+            signal_decision_id(&signal),
+            source_bound_decision_id,
+            "same frozen candidate and source candle retain one idempotent decision across cycles"
+        );
         assert_eq!(
             signal.strategy_decision.as_ref().unwrap()["candidate_configuration_identity"]["candidateId"],
             "DAY001"
@@ -3378,9 +3511,10 @@ mod parallel_daily_cycle_tests {
             entry_conditions_met: false,
             regime_conditions_met: true,
             eligible: true,
+            predicate_evidence: Vec::new(),
         };
         assert_eq!(
-            configured_candidate_entry_signal(&evaluation),
+            configured_candidate_entry_signal(&evaluation, "epoch:source-record", true),
             Err("invalid_configured_candidate_evaluation")
         );
     }

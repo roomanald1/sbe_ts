@@ -1078,7 +1078,9 @@ async fn evaluate_configured_candidate_position_exit(
     else {
         return None;
     };
-    if !configuration.market.symbols.iter().any(|allowed| allowed == symbol) {
+    if !configuration.market.symbols.iter().any(|allowed| {
+        strategy::canonical_autotrader_symbol(allowed) == Some(symbol)
+    }) {
         return None;
     }
     let series = match crate::service_rpc::configured_candidate_candle_series(
