@@ -69,7 +69,7 @@ type QeprCandidate = {
     entriesPaused?: boolean | null;
     autoTraderEnabled?: boolean | null;
     entryPermitted?: boolean | null;
-    legacyEntriesEnabled?: boolean | null;
+    portfolioStatus?: 'enabled' | 'disabled' | 'blocked' | 'paused' | string;
     exploratoryExecutionEnabled?: boolean | null;
     lastEvaluationAtMs?: number | null;
     lastDecision?: {
@@ -367,6 +367,22 @@ export function QeprCandidateCatalogPanel() {
   const controls = knownCandidates.find(
     (candidate) => candidate.execution,
   )?.execution;
+  const historicalCandidates = knownCandidates.filter(
+    (candidate) => candidate.sourceKind === 'historical',
+  );
+  const historicalEntriesStatus =
+    historicalCandidates.length > 0 &&
+    historicalCandidates.every(
+      (candidate) =>
+        candidate.execution?.portfolioStatus === 'disabled' &&
+        candidate.execution.entryPermitted === false,
+    )
+      ? 'Disabled'
+      : historicalCandidates.some(
+            (candidate) => candidate.execution?.entryPermitted === true,
+          )
+        ? 'Enabled'
+        : 'Unknown';
 
   useEffect(() => {
     if (!selectedCandidateId) return;
@@ -421,13 +437,8 @@ export function QeprCandidateCatalogPanel() {
           : controls.entriesPaused
             ? 'On'
             : 'Off'}{' '}
-        · Legacy new entries:{' '}
-        {controls?.legacyEntriesEnabled == null
-          ? 'Unknown'
-          : controls.legacyEntriesEnabled
-            ? 'Enabled'
-            : 'Disabled'}{' '}
-        · Exploratory execution:{' '}
+        · Historical new entries: {historicalEntriesStatus} · Exploratory
+        execution:{' '}
         {controls?.exploratoryExecutionEnabled == null
           ? 'Unknown'
           : controls.exploratoryExecutionEnabled

@@ -53,6 +53,8 @@ describe('QEPR candidate inspector formatting', () => {
     );
     assert.match(source, /approvalExpiresAtMs/);
     assert.match(source, /entryPermitted/);
+    assert.match(source, /Historical new entries: \{historicalEntriesStatus\}/);
+    assert.doesNotMatch(source, /Legacy new entries:/);
     assert.match(source, /attributedActivityStatus/);
     assert.match(
       source,
