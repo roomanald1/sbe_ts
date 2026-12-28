@@ -282,8 +282,14 @@ async fn enable_candidate_paper_parity_gate(
             approved_by: approval.approver_id.clone(),
             paper_evidence_id: approval.paper_execution_evidence.evidence_id.clone(),
             paper_evidence_hash: approval.paper_execution_evidence.content_hash.clone(),
-            parity_evidence_id: approval.research_runtime_parity_evidence.evidence_id.clone(),
-            parity_evidence_hash: approval.research_runtime_parity_evidence.content_hash.clone(),
+            parity_evidence_id: approval
+                .research_runtime_parity_evidence
+                .evidence_id
+                .clone(),
+            parity_evidence_hash: approval
+                .research_runtime_parity_evidence
+                .content_hash
+                .clone(),
             enabled_at_ms: state.now_ms().max(1),
             approval: Some(approval),
         };
@@ -328,23 +334,44 @@ async fn set_candidate_paper_parity_gate_state(
         let candidate = settings
             .approved_candidate_configurations
             .get(&key)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "candidate identity is not registered".into()))?;
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "candidate identity is not registered".into(),
+                )
+            })?;
         if loaded_candidate_identity(candidate).as_ref()
             != Ok(&request.candidate_configuration_identity)
         {
-            return Err((StatusCode::CONFLICT, "candidate identity/hash is not the exact loaded configuration".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "candidate identity/hash is not the exact loaded configuration".into(),
+            ));
         }
         let existing = settings
             .candidate_paper_parity_gates
             .get_mut(&key)
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "candidate has no paper approval receipt".into()))?;
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    "candidate has no paper approval receipt".into(),
+                )
+            })?;
         if existing.candidate_configuration_identity.as_ref()
             != Some(&request.candidate_configuration_identity)
             || existing.approval.as_ref().is_none_or(|approval| {
-                validate_qepr_paper_approval(approval, &request.candidate_configuration_identity, state.now_ms()).is_err()
+                validate_qepr_paper_approval(
+                    approval,
+                    &request.candidate_configuration_identity,
+                    state.now_ms(),
+                )
+                .is_err()
             })
         {
-            return Err((StatusCode::CONFLICT, "candidate paper approval is invalid or expired".into()));
+            return Err((
+                StatusCode::CONFLICT,
+                "candidate paper approval is invalid or expired".into(),
+            ));
         }
         existing.enabled = request.enabled;
         if request.enabled {
@@ -378,13 +405,18 @@ async fn get_configured_candidate_runtime_state(
         .values()
         .filter_map(|candidate| {
             let identity = loaded_candidate_identity(candidate).ok()?;
-            let gate = settings.candidate_paper_parity_gates
+            let gate = settings
+                .candidate_paper_parity_gates
                 .get(&candidate_configuration_registry_key(&identity));
-            let approved = gate.and_then(|receipt| receipt.approval.as_ref())
-                .is_some_and(|approval| validate_qepr_paper_approval(approval, &identity, now_ms).is_ok());
+            let approved = gate
+                .and_then(|receipt| receipt.approval.as_ref())
+                .is_some_and(|approval| {
+                    validate_qepr_paper_approval(approval, &identity, now_ms).is_ok()
+                });
             let gate_enabled = gate.is_some_and(|receipt| receipt.enabled);
-            let strict_eligible = candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms)
-                && frozen_qepr_candidate_is_registered(&settings, &identity);
+            let strict_eligible =
+                candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms)
+                    && frozen_qepr_candidate_is_registered(&settings, &identity);
             Some(ConfiguredCandidateRuntimeState {
                 candidate_configuration_identity: identity,
                 loaded: true,
@@ -395,7 +427,11 @@ async fn get_configured_candidate_runtime_state(
             })
         })
         .collect::<Vec<_>>();
-    rows.sort_by(|a, b| a.candidate_configuration_identity.candidate_id.cmp(&b.candidate_configuration_identity.candidate_id));
+    rows.sort_by(|a, b| {
+        a.candidate_configuration_identity
+            .candidate_id
+            .cmp(&b.candidate_configuration_identity.candidate_id)
+    });
     Json(rows)
 }
 
@@ -403,8 +439,47 @@ async fn get_configured_candidate_registrations(
     State(state): State<AutoTraderState>,
 ) -> Json<Vec<strategy::ConfiguredCandidate>> {
     let settings = state.settings.lock().await;
-    let mut rows = settings.approved_candidate_configurations.values().cloned().collect::<Vec<_>>();
-    rows.sort_by(|a, b| a.configuration.candidate_id.cmp(&b.configuration.candidate_id));
+    let mut rows = settings
+        .approved_candidate_configurations
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        a.configuration
+            .candidate_id
+            .cmp(&b.configuration.candidate_id)
+    });
+    Json(rows)
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrozenQeprCandidateConfiguration {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    configuration: strategy::core::StrategyConfiguration,
+    research_source: String,
+    research_reference_trade_sha256: String,
+}
+
+async fn get_frozen_qepr_candidate_configurations(
+    State(state): State<AutoTraderState>,
+) -> Json<Vec<FrozenQeprCandidateConfiguration>> {
+    let settings = state.settings.lock().await;
+    let mut rows = settings
+        .qepr_observation_registry
+        .values()
+        .map(|registration| FrozenQeprCandidateConfiguration {
+            candidate_configuration_identity: registration.candidate_configuration_identity.clone(),
+            configuration: registration.configuration.clone(),
+            research_source: registration.research_source.clone(),
+            research_reference_trade_sha256: registration.research_reference_trade_sha256.clone(),
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        a.candidate_configuration_identity
+            .candidate_id
+            .cmp(&b.candidate_configuration_identity.candidate_id)
+    });
     Json(rows)
 }
 
@@ -412,8 +487,21 @@ async fn get_configured_candidate_paper_approvals(
     State(state): State<AutoTraderState>,
 ) -> Json<Vec<CandidatePaperParityGateReceipt>> {
     let settings = state.settings.lock().await;
-    let mut rows = settings.candidate_paper_parity_gates.values().cloned().collect::<Vec<_>>();
-    rows.sort_by(|a, b| a.candidate_configuration_identity.as_ref().map(|i| &i.candidate_id).cmp(&b.candidate_configuration_identity.as_ref().map(|i| &i.candidate_id)));
+    let mut rows = settings
+        .candidate_paper_parity_gates
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        a.candidate_configuration_identity
+            .as_ref()
+            .map(|i| &i.candidate_id)
+            .cmp(
+                &b.candidate_configuration_identity
+                    .as_ref()
+                    .map(|i| &i.candidate_id),
+            )
+    });
     Json(rows)
 }
 
@@ -1200,12 +1288,13 @@ mod configured_candidate_registry_tests {
             now_ms.saturating_sub(1),
             now_ms.saturating_add(60_000),
         );
-        let request: CandidatePaperParityGateRequest = serde_json::from_value(
-            serde_json::json!({"approval": approval_fixture}),
-        )
-        .expect("explicit paper approval request is accepted");
+        let request: CandidatePaperParityGateRequest =
+            serde_json::from_value(serde_json::json!({"approval": approval_fixture}))
+                .expect("explicit paper approval request is accepted");
         let approval = request.approval;
-        assert!(!candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms));
+        assert!(!candidate_paper_parity_gate_enabled_at(
+            &settings, &identity, now_ms
+        ));
         settings.candidate_paper_parity_gates.insert(
             key.clone(),
             CandidatePaperParityGateReceipt {
@@ -1214,19 +1303,29 @@ mod configured_candidate_registry_tests {
                 approved_by: approval.approver_id.clone(),
                 paper_evidence_id: approval.paper_execution_evidence.evidence_id.clone(),
                 paper_evidence_hash: approval.paper_execution_evidence.content_hash.clone(),
-                parity_evidence_id: approval.research_runtime_parity_evidence.evidence_id.clone(),
-                parity_evidence_hash: approval.research_runtime_parity_evidence.content_hash.clone(),
+                parity_evidence_id: approval
+                    .research_runtime_parity_evidence
+                    .evidence_id
+                    .clone(),
+                parity_evidence_hash: approval
+                    .research_runtime_parity_evidence
+                    .content_hash
+                    .clone(),
                 enabled_at_ms: now_ms,
                 approval: Some(approval.clone()),
             },
         );
-        assert!(candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms));
+        assert!(candidate_paper_parity_gate_enabled_at(
+            &settings, &identity, now_ms
+        ));
         settings
             .candidate_paper_parity_gates
             .get_mut(&key)
             .expect("registered gate receipt")
             .enabled = false;
-        assert!(!candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms));
+        assert!(!candidate_paper_parity_gate_enabled_at(
+            &settings, &identity, now_ms
+        ));
         settings
             .candidate_paper_parity_gates
             .get_mut(&key)
@@ -1239,7 +1338,9 @@ mod configured_candidate_registry_tests {
         ));
         let mut stale = identity.clone();
         stale.content_hash = format!("sha256:{}", "c".repeat(64));
-        assert!(!candidate_paper_parity_gate_enabled_at(&settings, &stale, now_ms));
+        assert!(!candidate_paper_parity_gate_enabled_at(
+            &settings, &stale, now_ms
+        ));
 
         let mut tampered = approval;
         tampered.source_event_count = 0;

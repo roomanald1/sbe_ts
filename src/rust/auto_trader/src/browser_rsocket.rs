@@ -387,6 +387,10 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             )
             | (
                 &Method::GET,
+                "/internal/strategy/configured-candidates/frozen"
+            )
+            | (
+                &Method::GET,
                 "/internal/strategy/configured-candidates/paper-approvals"
             )
             | (
@@ -699,6 +703,10 @@ mod tests {
         assert!(is_allowed_route(
             &Method::GET,
             "/internal/strategy/configured-candidates/state"
+        ));
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/internal/strategy/configured-candidates/frozen"
         ));
         assert!(is_allowed_route(
             &Method::GET,

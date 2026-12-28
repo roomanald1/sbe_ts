@@ -1443,9 +1443,7 @@ async fn resolve_execution_outcome_horizon(
     }
 }
 
-fn live_worker_entry_evidence_is_valid(
-    report: &strategy::LiveStrategyDecisionReport,
-) -> bool {
+fn live_worker_entry_evidence_is_valid(report: &strategy::LiveStrategyDecisionReport) -> bool {
     if !report.strategy.is_live_insight()
         || report.signal.symbol != report.symbol
         || report.signal.strategy.as_deref() != Some(report.strategy.as_str())
@@ -1471,11 +1469,8 @@ fn live_worker_entry_evidence_is_valid(
         return false;
     };
     let profile_symbol = text("learning_profile_symbol").unwrap_or(&report.symbol);
-    let configured_profile_id = strategy::profile_id(
-        profile_symbol,
-        report.strategy.as_str(),
-        &parameters,
-    );
+    let configured_profile_id =
+        strategy::profile_id(profile_symbol, report.strategy.as_str(), &parameters);
     if text("live_worker_event_id") != Some(report.event_id.as_str())
         || text("live_worker_strategy") != Some(report.strategy.as_str())
         || text("live_worker_symbol") != Some(report.symbol.as_str())
@@ -1529,7 +1524,11 @@ fn live_worker_entry_evidence_is_valid(
         return false;
     }
     let measurements = report.strategy.entry_rejection_gate_measurements(&input);
-    if measurements.is_empty() || measurements.iter().any(|measurement| measurement.status != "passed") {
+    if measurements.is_empty()
+        || measurements
+            .iter()
+            .any(|measurement| measurement.status != "passed")
+    {
         return false;
     }
     let Some(gates) = metadata
@@ -1539,17 +1538,22 @@ fn live_worker_entry_evidence_is_valid(
         return false;
     };
     let gate_matches = |gate: &serde_json::Value| {
-        gate.get("decisionId").and_then(serde_json::Value::as_str)
-            == Some(report.event_id.as_str())
+        gate.get("decisionId").and_then(serde_json::Value::as_str) == Some(report.event_id.as_str())
             && gate.get("attemptId").and_then(serde_json::Value::as_str)
                 == Some(report.event_id.as_str())
             && gate.get("strategyId").and_then(serde_json::Value::as_str)
                 == Some(report.strategy.as_str())
-            && gate.get("configurationVersion").and_then(serde_json::Value::as_u64)
+            && gate
+                .get("configurationVersion")
+                .and_then(serde_json::Value::as_u64)
                 == Some(report.profile_version)
-            && gate.get("configurationHash").and_then(serde_json::Value::as_str)
+            && gate
+                .get("configurationHash")
+                .and_then(serde_json::Value::as_str)
                 == Some(report.parameter_hash.as_str())
-            && gate.get("eventTimestampMs").and_then(serde_json::Value::as_u64)
+            && gate
+                .get("eventTimestampMs")
+                .and_then(serde_json::Value::as_u64)
                 == Some(report.event_time_ms)
     };
     let evaluator_gate_id = format!("strategy_evaluator:{}", report.strategy.as_str());
@@ -1558,7 +1562,10 @@ fn live_worker_entry_evidence_is_valid(
             && gate.get("gateId").and_then(serde_json::Value::as_str)
                 == Some(evaluator_gate_id.as_str())
             && gate.get("outcome").and_then(serde_json::Value::as_str) == Some("passed")
-            && gate.get("observedValue").and_then(serde_json::Value::as_str) == Some("enter")
+            && gate
+                .get("observedValue")
+                .and_then(serde_json::Value::as_str)
+                == Some("enter")
     });
     evaluator_passed
         && measurements.iter().all(|measurement| {
@@ -1572,12 +1579,18 @@ fn live_worker_entry_evidence_is_valid(
                     && gate.get("gateId").and_then(serde_json::Value::as_str)
                         == Some(gate_id.as_str())
                     && gate.get("outcome").and_then(serde_json::Value::as_str) == Some("passed")
-                    && gate.get("observedValue").and_then(serde_json::Value::as_f64)
+                    && gate
+                        .get("observedValue")
+                        .and_then(serde_json::Value::as_f64)
                         == measurement.observed
-                    && gate.get("threshold").and_then(|value| value.get("operator"))
+                    && gate
+                        .get("threshold")
+                        .and_then(|value| value.get("operator"))
                         .and_then(serde_json::Value::as_str)
                         == Some(measurement.operator.as_str())
-                    && gate.get("threshold").and_then(|value| value.get("value"))
+                    && gate
+                        .get("threshold")
+                        .and_then(|value| value.get("value"))
                         .and_then(serde_json::Value::as_f64)
                         == Some(measurement.required)
             })
@@ -1591,14 +1604,12 @@ async fn receive_strategy_decision(
     if !strategy::is_autotrader_symbol_allowed(&report.symbol) {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let candidate_identity = report
-        .candidate_configuration_identity()
-        .map_err(|_| {
-            (
-                StatusCode::BAD_REQUEST,
-                "Invalid candidate configuration identity".into(),
-            )
-        })?;
+    let candidate_identity = report.candidate_configuration_identity().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid candidate configuration identity".into(),
+        )
+    })?;
     if let Some(identity) = candidate_identity.as_ref() {
         let settings = state.settings.lock().await;
         let registered = resolve_approved_candidate_configuration(&settings, identity).is_some()
@@ -1700,7 +1711,7 @@ async fn receive_strategy_decision(
     {
         return Err((
             StatusCode::CONFLICT,
-                "Live strategy entry identity or predicate evidence is invalid".into(),
+            "Live strategy entry identity or predicate evidence is invalid".into(),
         ));
     }
     let event_key = (
@@ -1891,7 +1902,10 @@ async fn receive_strategy_decision(
         "live_worker_parameter_hash".into(),
         serde_json::json!(report.parameter_hash),
     );
-    decision.insert("live_worker_symbol".into(), serde_json::json!(report.symbol));
+    decision.insert(
+        "live_worker_symbol".into(),
+        serde_json::json!(report.symbol),
+    );
     decision.insert(
         "live_worker_direction".into(),
         serde_json::json!(report.signal.direction),
@@ -3532,6 +3546,10 @@ fn register_configured_candidate_routes(
         .route(
             "/internal/strategy/configured-candidates/state",
             get(get_configured_candidate_runtime_state),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/frozen",
+            get(get_frozen_qepr_candidate_configurations),
         )
         .route(
             "/internal/strategy/configured-candidates/paper-approvals",
