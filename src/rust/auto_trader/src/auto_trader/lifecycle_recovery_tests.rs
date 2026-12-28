@@ -6279,6 +6279,9 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let exchange_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let exchange_address = exchange_listener.local_addr().unwrap();
     let exchange_endpoint = format!("ws://{exchange_address}");
+    let paper_exchange_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paper_exchange_address = paper_exchange_listener.local_addr().unwrap();
+    let paper_exchange_endpoint = format!("ws://{paper_exchange_address}");
 
     let first_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first_pm_address = first_pm_listener.local_addr().unwrap();
@@ -6304,6 +6307,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             "PAPER_EXCHANGE_FEE_SCHEDULE_VERSION",
             "PAPER_OKX_SPOT_MAKER_FEE_RATE",
             "PAPER_OKX_SPOT_TAKER_FEE_RATE",
+            QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV,
         ]
         .into_iter()
         .map(|name| (name, std::env::var_os(name)))
@@ -6316,6 +6320,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     // cannot select the same just-released address.
     drop((
         exchange_listener,
+        paper_exchange_listener,
         first_pm_listener,
         second_pm_listener,
         feed_listener,
@@ -6435,6 +6440,26 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     assert_eq!(sourced_book["bids"][0]["size"], 10.0);
     assert_eq!(sourced_book["asks"][0]["price"], 100.02);
     assert_eq!(sourced_book["asks"][0]["size"], 10.0);
+    let paper_service_router = paper_router.clone();
+    let paper_service_market = Arc::clone(&paper_market);
+    let paper_exchange_server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(
+                paper_exchange_address.to_string(),
+            ))
+            .acceptor(Box::new(move |_, _| {
+                Ok(Box::new(
+                    paper_exchange::rsocket_adapter::PaperExchangeRSocketResponder::new(
+                        paper_service_router.clone(),
+                        Arc::clone(&paper_service_market),
+                    ),
+                ))
+            }))
+            .serve()
+            .await
+            .expect("production Paper Exchange RSocket adapter serves the real router");
+    });
+    let _paper_exchange_abort = AbortOnDrop(paper_exchange_server.abort_handle());
     let (learning_router, learning_coordinator) =
         learning::router_with_scout_coordinator(learning_db_path.clone(), "")
             .expect("test uses the real Learning coordinator and HTTP routes");
@@ -6452,7 +6477,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .acceptor(Box::new(move |_, _| Ok(Box::new(service.clone()))))
             .serve()
             .await
-            .expect("local Paper Exchange and Learning test services must run");
+            .expect("local Learning test service must run");
     });
     let _exchange_learning_abort = AbortOnDrop(exchange_and_learning_server.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -9561,7 +9586,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .count();
     assert_eq!(
         matches_after_retry, main_match_count_before_retry,
-        "duplicate main entry after PM restart must not rematch"
+        "duplicate main entry after PM restart must not create another Paper Exchange ledger fill"
     );
 
     let after_duplicate = crate::service_rpc::position_request("GET", "/positions/trades", None)
@@ -9680,6 +9705,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     });
     let qepr_settings_path = unique_path("qepr-day001-paper-lifecycle");
     artifact_cleanup.add(qepr_settings_path.clone());
+    // Route the QEPR segment through the exact production Paper Exchange
+    // responder used by main.rs; the earlier legacy lifecycle assertions keep
+    // their existing responder fixture above.
+    unsafe {
+        std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", &paper_exchange_endpoint);
+    }
     let mut qepr_state = strategy_cleanup_integration_tests::test_state(Settings::default());
     qepr_state.settings_path = qepr_settings_path.clone();
     qepr_state.dated_carry_path = unique_path("qepr-day001-paper-lifecycle-carry");
@@ -9709,14 +9740,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         load_status, 200,
         "DAY001 remains load-only and disabled: {load_receipt}"
     );
-    let candidate_identity = load_receipt["candidateConfigurationIdentity"].clone();
+    let candidate_identity: strategy::CandidateConfigurationIdentity =
+        serde_json::from_value(load_receipt["candidateConfigurationIdentity"].clone())
+            .expect("configured candidate receipt contains typed identity");
     assert_eq!(load_receipt["loaded"]["contentHash"], qepr_hash);
     assert_eq!(
-        serde_json::from_value::<strategy::CandidateConfigurationIdentity>(
-            candidate_identity.clone()
-        )
-        .unwrap(),
-        selected_day001_identity,
+        candidate_identity, selected_day001_identity,
         "executable configuration remains bound to the exact selected QEPR identity"
     );
     let empty_dashboard: Dashboard =
@@ -9736,16 +9765,24 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             }),
         "loaded DAY001 is observed while its default-closed paper/parity gate prevents orders"
     );
+    let (signed_authorization, trusted_authority_keys) = test_signed_qepr_paper_authorization(
+        &candidate_identity,
+        current_time_ms().saturating_sub(1),
+        qepr_state.now_ms().saturating_add(60_000),
+    );
+    // SAFETY: the test owns the serialized process-environment guard and the
+    // integration environment restore guard resets this test-only trust root.
+    unsafe {
+        std::env::set_var(
+            QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV,
+            serde_json::to_string(&trusted_authority_keys).unwrap(),
+        );
+    }
     let (gate_status, gate_receipt) = configured_candidate_http_post(
         qepr_router,
         "/internal/strategy/configured-candidates/paper-parity-gate",
         serde_json::json!({
-            "candidateConfigurationIdentity": candidate_identity.clone(),
-            "approvedBy": "qepr-paper-test-reviewer",
-            "paperEvidenceId": "deterministic-paper-harness-fixture",
-            "paperEvidenceHash": qepr_hash,
-            "parityEvidenceId": "day001-source-fixture-contract",
-            "parityEvidenceHash": qepr_hash
+            "signedAuthorization": signed_authorization
         }),
     )
     .await;
@@ -10027,11 +10064,11 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     assert_eq!(
         recovered_snapshot["identity"]["configurationVersion"],
-        candidate_identity["configurationVersion"]
+        candidate_identity.configuration_version
     );
     assert_eq!(
         recovered_snapshot["identity"]["contentHash"],
-        candidate_identity["contentHash"]
+        candidate_identity.content_hash
     );
     assert_eq!(
         recovered_snapshot["configuration"]["exits"]["orderedRules"][0]["component"],
@@ -10209,11 +10246,75 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .expect("reconciled DAY001 entry and exit fills are listed");
     assert!(qepr_fills.len() >= 2);
     assert!(qepr_fills.iter().all(|fill| {
+        fill["pm_fill_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("pm-fill:v1:"))
+            && fill["paper_exchange_execution_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+    }));
+    assert!(qepr_fills.iter().all(|fill| {
         fill["pm_fee_amount"]
             .as_f64()
             .is_some_and(|fee| fee.is_finite() && fee < 0.0)
             && fill["pm_fee_amount"] == fill["paper_exchange_fee_amount"]
     }));
+    let qepr_paper_ledger = qepr_state
+        .paper_exchange_get("/internal/orders/match/ledger?after_cursor=0&limit=500")
+        .await
+        .expect("actual Paper Exchange RSocket service returns its durable match ledger");
+    assert_eq!(qepr_paper_ledger["reconciliation_eligible"], false);
+    assert_eq!(qepr_paper_ledger["page_complete"], true);
+    let qepr_paper_rows = qepr_paper_ledger["rows"]
+        .as_array()
+        .expect("Paper Exchange ledger rows are present");
+    let paper_execution_ids = qepr_fills
+        .iter()
+        .filter_map(|fill| fill["paper_exchange_execution_id"].as_str())
+        .collect::<BTreeSet<_>>();
+    assert!(
+        paper_execution_ids
+            .iter()
+            .all(|execution_id| qepr_paper_rows
+                .iter()
+                .any(|row| row["source_execution_id"] == *execution_id)),
+        "Position Management fills must join the actual Paper Exchange ledger by execution ID"
+    );
+    let paper_exchange_order_ids = qepr_fills
+        .iter()
+        .map(|fill| {
+            let execution_id = fill["paper_exchange_execution_id"]
+                .as_str()
+                .expect("reconciled fill names its Paper Exchange execution");
+            qepr_paper_rows
+                .iter()
+                .find(|row| row["source_execution_id"] == execution_id)
+                .and_then(|row| row["order_id"].as_str())
+                .expect("durable Paper Exchange ledger row carries the order ID")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(paper_exchange_order_ids.len(), 2);
+    eprintln!(
+        "QEPR_REAL_PAPER_LIFECYCLE_EVIDENCE {}",
+        serde_json::json!({
+            "candidate_id": candidate_identity.candidate_id,
+            "configuration_version": candidate_identity.configuration_version,
+            "configuration_hash": candidate_identity.content_hash,
+            "trade_id": qepr_trade_id,
+            "entry_autotrader_decision_id": qepr_entry_order.decision_id,
+            "entry_autotrader_order_timestamp": qepr_entry_order.timestamp,
+            "entry_position_management_order_id": qepr_entry_order.execution_order_id,
+            "exit_autotrader_decision_id": qepr_exit_order.decision_id,
+            "exit_autotrader_order_timestamp": qepr_exit_order.timestamp,
+            "paper_exchange_order_ids": paper_exchange_order_ids,
+            "position_management_fills": qepr_fills,
+            "paper_exchange_ledger_rows": qepr_paper_rows,
+            "paper_exchange_ledger_epoch": qepr_paper_ledger["source_epoch"],
+            "paper_exchange_ledger_max_cursor": qepr_paper_ledger["max_cursor"],
+            "reconciliation_status": qepr_reconciliation.body["status"]
+        })
+    );
     let entry_notional = qepr_fills
         .iter()
         .filter(|fill| fill["role"] == "entry")
