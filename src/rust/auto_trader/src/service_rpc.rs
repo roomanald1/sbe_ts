@@ -236,7 +236,7 @@ fn bounded_route_response_body(body: &Value) -> String {
 }
 
 fn configured_candidate_feed_symbol(symbol: &str) -> anyhow::Result<(String, String)> {
-    let canonical = strategy::canonical_autotrader_symbol(symbol)
+    let canonical = strategy::canonical_qepr_candle_symbol(symbol)
         .ok_or_else(|| anyhow::anyhow!("candidate candle symbol is not allowed: {symbol}"))?;
     Ok((symbol.to_owned(), canonical.replace('-', "")))
 }
@@ -959,6 +959,14 @@ mod tests {
             ("BTC-USDT".to_owned(), "BTCUSDT".to_owned())
         );
         assert!(configured_candidate_feed_symbol("BTC-USDC").is_err());
+        assert_eq!(
+            configured_candidate_feed_symbol("DOTUSDT").unwrap(),
+            ("DOTUSDT".to_owned(), "DOTUSDT".to_owned())
+        );
+        assert_eq!(
+            configured_candidate_feed_symbol("BCHUSDT").unwrap(),
+            ("BCHUSDT".to_owned(), "BCHUSDT".to_owned())
+        );
     }
 
     fn candle_envelope(candles: Vec<FeedCandle>, fetched_at_ms: u64) -> FeedCandleEnvelope {

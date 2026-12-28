@@ -294,7 +294,7 @@ fn valid_identity_component(value: &str) -> bool {
 }
 
 fn candidate_feed_symbol(symbol: &str) -> Result<String> {
-    strategy::canonical_autotrader_symbol(symbol)
+    strategy::canonical_qepr_candle_symbol(symbol)
         .map(|canonical| canonical.replace('-', ""))
         .with_context(|| format!("candidate candle request contains a disallowed symbol: {symbol}"))
 }
@@ -307,6 +307,8 @@ mod configured_candidate_candle_tests {
     fn accepts_frozen_exchange_symbol_spelling_and_maps_to_feed_symbol() {
         assert_eq!(candidate_feed_symbol("BTCUSDT").unwrap(), "BTCUSDT");
         assert_eq!(candidate_feed_symbol("BTC-USDT").unwrap(), "BTCUSDT");
+        assert_eq!(candidate_feed_symbol("DOTUSDT").unwrap(), "DOTUSDT");
+        assert_eq!(candidate_feed_symbol("BCH-USDT").unwrap(), "BCHUSDT");
         assert!(candidate_feed_symbol("BTC-USDC").is_err());
     }
 }

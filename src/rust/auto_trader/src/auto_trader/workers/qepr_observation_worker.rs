@@ -265,7 +265,7 @@ async fn evaluate_qepr_observation_candidates(
             .iter()
             .chain(registration.configuration.market.reference_markets.iter())
         {
-            if strategy::canonical_autotrader_symbol(symbol).is_some() {
+            if strategy::canonical_qepr_candle_symbol(symbol).is_some() {
                 symbols_by_timeframe
                     .entry(registration.configuration.market.signal_timeframe.clone())
                     .or_default()
@@ -288,7 +288,7 @@ async fn evaluate_qepr_observation_candidates(
                 .iter()
                 .chain(registration.configuration.market.reference_markets.iter())
             {
-                if strategy::canonical_autotrader_symbol(symbol).is_some() {
+                if strategy::canonical_qepr_candle_symbol(symbol).is_some() {
                     symbols_by_timeframe
                         .entry(timeframe.clone())
                         .or_default()
@@ -654,7 +654,7 @@ mod qepr_observation_registry_tests {
                     .market
                     .symbols
                     .iter()
-                    .filter(|symbol| strategy::canonical_autotrader_symbol(symbol).is_none())
+                    .filter(|symbol| strategy::canonical_qepr_candle_symbol(symbol).is_none())
                     .map(move |symbol| {
                         (
                             registration
@@ -666,16 +666,7 @@ mod qepr_observation_registry_tests {
                     })
             })
             .collect::<BTreeSet<_>>();
-        assert_eq!(
-            unsupported_symbols,
-            BTreeSet::from([
-                ("DAY010".to_owned(), "BCHUSDT".to_owned()),
-                ("DAY010".to_owned(), "DOTUSDT".to_owned()),
-                ("DAY010".to_owned(), "ETCUSDT".to_owned()),
-                ("DAY010".to_owned(), "FILUSDT".to_owned()),
-                ("DAY010".to_owned(), "XLMUSDT".to_owned()),
-            ])
-        );
+        assert!(unsupported_symbols.is_empty());
         for blocked in [
             "DE005",
             "DE008",

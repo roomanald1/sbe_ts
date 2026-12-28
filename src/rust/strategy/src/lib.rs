@@ -158,6 +158,36 @@ pub fn canonical_autotrader_symbol(symbol: &str) -> Option<&'static str> {
             *canonical == symbol || canonical.replace('-', "").as_str() == symbol
         })
 }
+
+/// Resolve an exact frozen QEPR candle-universe symbol without expanding the
+/// generic AutoTrader/Scout execution allowlist. This is only a market-data
+/// identity mapping; paper admission still requires the independent QEPR
+/// authorization and strict selector.
+pub const QEPR_CANDIDATE_CANDLE_SYMBOLS: &[&str] = &[
+    "BTC-USDT",
+    "ETH-USDT",
+    "BNB-USDT",
+    "XRP-USDT",
+    "ADA-USDT",
+    "SOL-USDT",
+    "DOGE-USDT",
+    "LTC-USDT",
+    "TRX-USDT",
+    "LINK-USDT",
+    "BCH-USDT",
+    "XLM-USDT",
+    "ETC-USDT",
+    "FIL-USDT",
+    "AVAX-USDT",
+    "DOT-USDT",
+];
+
+pub fn canonical_qepr_candle_symbol(symbol: &str) -> Option<&'static str> {
+    QEPR_CANDIDATE_CANDLE_SYMBOLS
+        .iter()
+        .copied()
+        .find(|canonical| *canonical == symbol || canonical.replace('-', "").as_str() == symbol)
+}
 /// Canonical symbol universe accepted by AutoTrader, Learning, and Scout workers.
 pub const AUTOTRADER_ALLOWED_SYMBOLS: &[&str] = &[
     "BTC-USDT",
@@ -192,6 +222,23 @@ mod autotrader_symbol_allowlist_tests {
         assert!(!crate::is_autotrader_symbol_allowed("XMSTR-USDT"));
         assert_eq!(crate::canonical_autotrader_symbol("XMSTRUSDT"), None);
         assert!(!crate::is_autotrader_symbol_allowed("BTC-USDC"));
+    }
+
+    #[test]
+    fn qepr_candle_universe_does_not_expand_legacy_execution_allowlist() {
+        for symbol in crate::QEPR_CANDIDATE_CANDLE_SYMBOLS {
+            assert_eq!(crate::canonical_qepr_candle_symbol(symbol), Some(*symbol));
+            assert_eq!(
+                crate::canonical_qepr_candle_symbol(&symbol.replace('-', "")),
+                Some(*symbol)
+            );
+        }
+        for symbol in ["BCH-USDT", "XLM-USDT", "ETC-USDT", "FIL-USDT", "DOT-USDT"] {
+            assert_eq!(crate::canonical_autotrader_symbol(symbol), None);
+            assert_eq!(crate::canonical_qepr_candle_symbol(symbol), Some(symbol));
+        }
+        assert_eq!(crate::canonical_qepr_candle_symbol("BTC-USDC"), None);
+        assert_eq!(crate::autotrader_allowed_symbols().len(), 11);
     }
 }
 
