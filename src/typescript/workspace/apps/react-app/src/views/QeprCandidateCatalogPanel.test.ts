@@ -6,6 +6,7 @@ import { createServer, type ViteDevServer } from 'vite';
 
 let viteServer: ViteDevServer;
 let qeprCandidateFamily: (id: string) => string;
+let qeprExecutionStatus: (candidate: unknown) => string;
 let qeprJsonOrUnavailable: (value: unknown, label: string) => string;
 let qeprResearchCandidate: (id: string) =>
   | {
@@ -27,6 +28,8 @@ before(async () => {
   );
   qeprCandidateFamily =
     module.qeprCandidateFamily as typeof qeprCandidateFamily;
+  qeprExecutionStatus =
+    module.qeprExecutionStatus as typeof qeprExecutionStatus;
   qeprJsonOrUnavailable =
     module.qeprJsonOrUnavailable as typeof qeprJsonOrUnavailable;
   qeprResearchCandidate =
@@ -38,15 +41,15 @@ after(async () => {
 });
 
 describe('QEPR candidate inspector formatting', () => {
-  it('makes observation-only execution scope and exact-rule inspection discoverable', () => {
+  it('shows executable status from runtime identity while distinguishing observation-only candidates', () => {
     const source = readFileSync(
       new URL('./QeprCandidateCatalogPanel.tsx', import.meta.url),
       'utf8',
     );
-    assert.match(source, /QEPR candidates are observation-only/);
-    assert.match(source, /cannot submit orders/);
-    assert.match(source, /simulate an exit lifecycle/);
-    assert.match(source, /Paper-authorised:/);
+    assert.match(source, /exact-hash registration and/);
+    assert.match(source, /QEPR executable strategy status/);
+    assert.match(source, /approvalExpiresAtMs/);
+    assert.match(source, /entryPermitted/);
     assert.match(
       source,
       /Inspect \$\{candidate\.candidateId\} rules and parameters/,
@@ -58,6 +61,65 @@ describe('QEPR candidate inspector formatting', () => {
     assert.match(source, /url\.searchParams\.set\('source', 'qepr'\)/);
     assert.match(source, /Exact entry rules &amp; parameters/);
     assert.match(source, /Exact exit, stop, target and holding rules/);
+  });
+
+  it('fails closed across unapproved, paused, observation-only and paper-enabled states', () => {
+    const base = { observationRegistered: true };
+    assert.equal(
+      qeprExecutionStatus({ ...base, execution: { stateAvailable: false } }),
+      'Unknown',
+    );
+    assert.equal(qeprExecutionStatus(base), 'Observation-only');
+    assert.equal(
+      qeprExecutionStatus({
+        ...base,
+        execution: { registered: true, approvalStatus: 'unapproved' },
+      }),
+      'Blocked',
+    );
+    assert.equal(
+      qeprExecutionStatus({
+        ...base,
+        execution: { registered: true, approvalStatus: 'disabled' },
+      }),
+      'Blocked',
+    );
+    assert.equal(
+      qeprExecutionStatus({
+        ...base,
+        execution: {
+          registered: true,
+          approvalStatus: 'paper_enabled',
+          entriesPaused: true,
+        },
+      }),
+      'Paused',
+    );
+    assert.equal(
+      qeprExecutionStatus({
+        ...base,
+        execution: {
+          registered: true,
+          approvalStatus: 'paper_enabled',
+          entriesPaused: false,
+          entryPermitted: true,
+        },
+      }),
+      'Paper-enabled',
+    );
+    assert.equal(
+      qeprExecutionStatus({
+        ...base,
+        execution: {
+          registered: true,
+          approvalStatus: 'paper_enabled',
+          entriesPaused: false,
+          entryPermitted: true,
+          currentPositionCount: 1,
+        },
+      }),
+      'In open position',
+    );
   });
 
   it('maps all frozen candidate identity families without changing their IDs', () => {

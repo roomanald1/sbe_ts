@@ -129,6 +129,27 @@
   border-radius: 0.35rem;
 }
 
+.qepr-catalog__execution-table-wrap {
+  margin-top: 0.65rem;
+}
+
+.qepr-catalog__control-note {
+  margin: 0.5rem 0 0;
+  color: var(--muted-ink, var(--ink));
+  font-size: 0.7rem;
+}
+
+.qepr-catalog__execution-table-wrap table {
+  min-width: 64rem;
+}
+
+.qepr-catalog__hash {
+  max-width: 18rem;
+  overflow-wrap: anywhere;
+  font-family: var(--mono, monospace);
+  font-size: 0.66rem;
+}
+
 .qepr-catalog table {
   width: 100%;
   min-width: 44rem;

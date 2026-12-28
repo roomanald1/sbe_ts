@@ -47,6 +47,41 @@ type QeprCandidate = {
   paperOrderEvidenceStatus: string;
   blockedStage: string;
   blockedReason: string;
+  execution?: {
+    registered?: boolean;
+    loaded?: boolean;
+    configurationHash?: string | null;
+    exactHashMatchesFrozen?: boolean;
+    approvalStatus?:
+      | 'unapproved'
+      | 'paper_enabled'
+      | 'expired_or_invalid'
+      | 'disabled';
+    approvalEnabled?: boolean;
+    approvalExpiresAtMs?: number | null;
+    strictExecutionEligible?: boolean;
+    stateAvailable?: boolean;
+    executionDestination?: string | null;
+    entriesPaused?: boolean | null;
+    autoTraderEnabled?: boolean | null;
+    entryPermitted?: boolean | null;
+    legacyEntriesEnabled?: boolean | null;
+    exploratoryExecutionEnabled?: boolean | null;
+    lastEvaluationAtMs?: number | null;
+    lastDecision?: {
+      entryConditionsMet?: boolean;
+      regimeConditionsMet?: boolean;
+      eligible?: boolean;
+      symbol?: string;
+      timeframe?: string;
+      sourceCandleIdentity?: string;
+    } | null;
+    currentPositionCount?: number | null;
+    openOrderCount?: number | null;
+    orderRealizedPnl?: number | null;
+    positionRealizedPnl?: number | null;
+    attributedActivityStatus?: string;
+  };
 };
 
 type QeprCatalog = {
@@ -225,6 +260,44 @@ const runtimeStatus = (candidate: QeprCandidate) => {
   return 'Observation registered · awaiting evaluation';
 };
 
+export const qeprExecutionStatus = (candidate: QeprCandidate) => {
+  const execution = candidate.execution;
+  if (
+    execution?.stateAvailable === false ||
+    (!execution && candidate.observationRegistered === null)
+  )
+    return 'Unknown';
+  if ((execution?.currentPositionCount ?? 0) > 0) return 'In open position';
+  if (!execution?.registered) {
+    return candidate.observationRegistered === true
+      ? 'Observation-only'
+      : 'Blocked';
+  }
+  if (execution.approvalStatus !== 'paper_enabled') return 'Blocked';
+  if (
+    execution.entriesPaused !== false ||
+    execution.autoTraderEnabled === false
+  )
+    return 'Paused';
+  return execution.entryPermitted === true ? 'Paper-enabled' : 'Blocked';
+};
+
+const configMarket = (candidate: QeprCandidate) => {
+  const market = record(candidate.configuration?.market);
+  const symbols = Array.isArray(market?.symbols)
+    ? market.symbols.filter(
+        (symbol): symbol is string => typeof symbol === 'string',
+      )
+    : [];
+  return `${symbols.join(', ') || 'Symbol unavailable'} · ${typeof market?.signalTimeframe === 'string' ? market.signalTimeframe : 'timeframe unavailable'}`;
+};
+
+const decisionSummary = (candidate: QeprCandidate) => {
+  const decision = candidate.execution?.lastDecision;
+  if (!decision) return 'No persisted candidate decision';
+  return `entry ${decision.entryConditionsMet === true ? 'pass' : decision.entryConditionsMet === false ? 'fail' : 'unknown'} · regime ${decision.regimeConditionsMet === true ? 'pass' : decision.regimeConditionsMet === false ? 'fail' : 'unknown'} · ${decision.eligible === true ? 'eligible' : decision.eligible === false ? 'not eligible' : 'unknown'}`;
+};
+
 const readiness = (candidate: QeprCandidate) => {
   if (candidate.observationRegistered === null) return 'Evidence unavailable';
   if (!candidate.executableConfigurationAvailable)
@@ -334,10 +407,11 @@ export function QeprCandidateCatalogPanel() {
     (candidate) => (candidate.observationEvaluationCount ?? 0) > 0,
   ).length;
   const paperAuthorizedCount = knownCandidates.filter(
-    (candidate) =>
-      candidate.paperGateStatus === 'available' &&
-      registrationFor(candidate)?.paperAuthorized === true,
+    (candidate) => candidate.execution?.approvalStatus === 'paper_enabled',
   ).length;
+  const controls = knownCandidates.find(
+    (candidate) => candidate.execution,
+  )?.execution;
 
   useEffect(() => {
     if (!selectedCandidateId) return;
@@ -370,15 +444,116 @@ export function QeprCandidateCatalogPanel() {
       </header>
 
       <p className="qepr-catalog__execution-note" role="note">
-        QEPR candidates are observation-only: completed-candle entry and regime
-        rules are evaluated and recorded, but they cannot submit orders or
-        simulate an exit lifecycle. Paper-authorised:{' '}
-        {catalog ? formatCount(paperAuthorizedCount) : 'Unknown'}. Live strategy
-        orders are a separate population and do not demonstrate QEPR execution.
-        Expand the candidate list and choose <strong>Inspect rules</strong> to
-        review exact configured entry, regime and exit rules, parameters and
-        research evidence.
+        Executable status is read from AutoTrader's exact-hash registration and
+        approval state; observation activity alone never means live.
+        Paper-enabled: {catalog ? formatCount(paperAuthorizedCount) : 'Unknown'}
+        . Live strategy orders are not attributed to QEPR. Expand the candidate
+        list and choose <strong>Inspect rules</strong> to review exact
+        configured entry, regime and exit rules, parameters and research
+        evidence.
       </p>
+      <p
+        className="qepr-catalog__control-note"
+        aria-label="QEPR execution controls"
+      >
+        Destination: {controls?.executionDestination ?? 'Unknown'} · AutoTrader:{' '}
+        {controls?.autoTraderEnabled == null
+          ? 'Unknown'
+          : controls.autoTraderEnabled
+            ? 'Enabled'
+            : 'Disabled'}{' '}
+        · Global entry pause:{' '}
+        {controls?.entriesPaused == null
+          ? 'Unknown'
+          : controls.entriesPaused
+            ? 'On'
+            : 'Off'}{' '}
+        · Legacy new entries:{' '}
+        {controls?.legacyEntriesEnabled == null
+          ? 'Unknown'
+          : controls.legacyEntriesEnabled
+            ? 'Enabled'
+            : 'Disabled'}{' '}
+        · Exploratory execution:{' '}
+        {controls?.exploratoryExecutionEnabled == null
+          ? 'Unknown'
+          : controls.exploratoryExecutionEnabled
+            ? 'Enabled'
+            : 'Disabled'}
+      </p>
+
+      <div className="qepr-catalog__table-wrap qepr-catalog__execution-table-wrap">
+        <table aria-label="QEPR executable strategy status">
+          <thead>
+            <tr>
+              <th>QEPR candidate</th>
+              <th>Symbol · timeframe</th>
+              <th>Registered config hash</th>
+              <th>Execution status</th>
+              <th>Entry permitted</th>
+              <th>Last evaluation · decision</th>
+              <th>Attributed activity</th>
+            </tr>
+          </thead>
+          <tbody>
+            {knownCandidates.map((candidate) => {
+              const execution = candidate.execution;
+              const status = qeprExecutionStatus(candidate);
+              const evaluatedAt =
+                execution?.lastEvaluationAtMs ??
+                candidate.observationLastEvaluationAtMs;
+              return (
+                <tr key={`execution-${candidate.candidateId}`}>
+                  <th scope="row">{candidate.candidateId}</th>
+                  <td>{configMarket(candidate)}</td>
+                  <td className="qepr-catalog__hash">
+                    {execution?.registered && execution.configurationHash
+                      ? execution.configurationHash
+                      : 'Not executable-registered'}
+                  </td>
+                  <td>
+                    <strong>{status}</strong>
+                    <br />
+                    {execution?.approvalStatus === 'paper_enabled' &&
+                    execution.approvalExpiresAtMs
+                      ? `approval expires ${new Date(execution.approvalExpiresAtMs).toLocaleString()}`
+                      : (execution?.approvalStatus ??
+                        'execution state unavailable')}
+                  </td>
+                  <td>
+                    {execution?.entryPermitted === null ||
+                    execution?.entryPermitted === undefined
+                      ? 'Unknown'
+                      : execution.entryPermitted
+                        ? 'Yes'
+                        : 'No'}
+                  </td>
+                  <td>
+                    {evaluatedAt
+                      ? new Date(evaluatedAt).toLocaleString()
+                      : 'None recorded'}
+                    <br />
+                    {decisionSummary(candidate)}
+                  </td>
+                  <td>
+                    {execution?.currentPositionCount == null
+                      ? 'Positions unknown'
+                      : `${execution.currentPositionCount} position(s)`}
+                    <br />
+                    {execution?.openOrderCount == null
+                      ? 'Orders unknown'
+                      : `${execution.openOrderCount} open order(s)`}
+                    <br />
+                    {execution?.orderRealizedPnl == null
+                      ? 'Realized P&L unknown'
+                      : `Order P&L ${execution.orderRealizedPnl.toFixed(2)} · position P&L ${execution.positionRealizedPnl?.toFixed(2) ?? 'unknown'}`}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
 
       <div className="qepr-catalog__summary" aria-label="QEPR portfolio counts">
         <div>
@@ -592,9 +767,10 @@ export function QeprCandidateCatalogPanel() {
               </header>
               <dl>
                 <div>
-                  <dt>Observation-only runtime</dt>
+                  <dt>QEPR execution runtime</dt>
                   <dd>
-                    {runtimeStatus(selectedCandidate)} · count:{' '}
+                    {qeprExecutionStatus(selectedCandidate)} · observation
+                    count:{' '}
                     {formatCount(selectedCandidate.observationEvaluationCount)}{' '}
                     · retained records:{' '}
                     {formatCount(selectedCandidate.observationRecordsRetained)}
@@ -609,6 +785,18 @@ export function QeprCandidateCatalogPanel() {
                       : 'None recorded'}
                     <br />
                     Blocker: {blockerLabel(selectedCandidate)}
+                    <br />
+                    Approval:{' '}
+                    {selectedCandidate.execution?.approvalStatus ?? 'unknown'} ·
+                    expires:{' '}
+                    {selectedCandidate.execution?.approvalExpiresAtMs
+                      ? new Date(
+                          selectedCandidate.execution.approvalExpiresAtMs,
+                        ).toISOString()
+                      : 'unavailable'}
+                    <br />
+                    {selectedCandidate.execution?.attributedActivityStatus ??
+                      'Candidate-linked orders, positions and realized P&L unavailable'}
                     {selectedCandidate.observationRegistrationHashMatchesResearchFixture ===
                       false && (
                       <p>

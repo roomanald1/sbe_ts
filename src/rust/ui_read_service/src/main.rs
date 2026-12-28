@@ -1025,6 +1025,13 @@ fn read_normalized_settings_field(
                 | "approved_candidate_loaded_at_ms"
                 | "candidate_paper_parity_gates"
                 | "configured_candidate_observations"
+                | "entries_paused"
+                | "enabled"
+                | "signal_strategies_enabled"
+                | "exploratory_execution_authorized"
+                | "orders"
+                | "positions"
+                | "strategy_positions"
                 | "qepr_observation_registry"
                 | "qepr_observation_records"
                 | "qepr_observation_evaluation_counts"
@@ -1065,6 +1072,39 @@ fn read_normalized_settings_field(
 
 fn empty_object() -> Value {
     Value::Object(serde_json::Map::new())
+}
+
+fn json_field<'a>(value: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    value.get(camel).or_else(|| value.get(snake))
+}
+
+fn candidate_identity_matches(value: &Value, candidate_id: &str, version: u64, hash: &str) -> bool {
+    let id = json_field(value, "candidateId", "candidate_id").and_then(Value::as_str);
+    let candidate_version =
+        json_field(value, "configurationVersion", "configuration_version").and_then(Value::as_u64);
+    let candidate_hash = json_field(value, "contentHash", "content_hash").and_then(Value::as_str);
+    id == Some(candidate_id) && candidate_version == Some(version) && candidate_hash == Some(hash)
+}
+
+fn identity_from_order(value: &Value) -> Option<&Value> {
+    let revalidation = json_field(value, "revalidationSnapshot", "revalidation_snapshot")?;
+    let submission = json_field(revalidation, "submissionRequest", "submission_request")?;
+    let body = submission.get("body")?;
+    let lifecycle = body.get("lifecycle")?;
+    json_field(
+        lifecycle,
+        "candidateConfigurationIdentity",
+        "candidate_configuration_identity",
+    )
+}
+
+fn identity_from_position(value: &Value) -> Option<&Value> {
+    let snapshot = json_field(
+        value,
+        "candidateConfigurationSnapshot",
+        "candidate_configuration_snapshot",
+    )?;
+    json_field(snapshot, "identity", "identity")
 }
 
 fn qepr_parity_evidence(candidate_id: &str) -> (&'static str, &'static str) {
@@ -1119,12 +1159,76 @@ fn catalog_runtime_field(
     }
 }
 
+fn catalog_runtime_value_field(
+    connection: &rusqlite::Connection,
+    field: &str,
+) -> anyhow::Result<(Option<Value>, bool)> {
+    let value = read_normalized_settings_field(connection, field)?;
+    let available = value.is_some();
+    Ok((value, available))
+}
+
+fn qepr_entry_permitted(
+    strictly_eligible: bool,
+    autotrader_enabled: Option<bool>,
+    entries_paused: Option<bool>,
+    legacy_entries_enabled: Option<bool>,
+    exploratory_execution_enabled: Option<bool>,
+    paper_exchange_only: bool,
+) -> Option<bool> {
+    Some(
+        strictly_eligible
+            && autotrader_enabled?
+            && !entries_paused?
+            && !legacy_entries_enabled?
+            && !exploratory_execution_enabled?
+            && paper_exchange_only,
+    )
+}
+
+#[cfg(test)]
+mod qepr_execution_status_tests {
+    use super::qepr_entry_permitted;
+
+    #[test]
+    fn qepr_entry_permission_is_paper_only_and_fails_closed_on_unknown_controls() {
+        assert_eq!(
+            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(false), true),
+            Some(true)
+        );
+        assert_eq!(
+            qepr_entry_permitted(true, Some(true), Some(true), Some(false), Some(false), true),
+            Some(false)
+        );
+        assert_eq!(
+            qepr_entry_permitted(true, Some(true), Some(false), Some(true), Some(false), true),
+            Some(false)
+        );
+        assert_eq!(
+            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(true), true),
+            Some(false)
+        );
+        assert_eq!(
+            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(false), false),
+            Some(false)
+        );
+        assert_eq!(
+            qepr_entry_permitted(true, None, Some(false), Some(false), Some(false), true),
+            None
+        );
+    }
+}
+
 fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
     anyhow::ensure!(
         path.exists(),
         "persisted AutoTrader settings are unavailable"
     );
     let connection = open_read_only(path)?;
+    let execution_destination = std::env::var("PAPER_EXCHANGE_RSOCKET_URL").ok();
+    let paper_exchange_only = execution_destination
+        .as_deref()
+        .is_some_and(|destination| destination == "ws://paper-exchange:10006");
     let (registrations, registrations_available) =
         catalog_runtime_field(&connection, "approved_candidate_configurations")?;
     let (loaded_at, _) = catalog_runtime_field(&connection, "approved_candidate_loaded_at_ms")?;
@@ -1132,6 +1236,18 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
     let (observations, observations_available) =
         catalog_runtime_field(&connection, "configured_candidate_observations")?;
+    let (entries_paused_value, entries_paused_available) =
+        catalog_runtime_value_field(&connection, "entries_paused")?;
+    let (autotrader_enabled_value, autotrader_enabled_available) =
+        catalog_runtime_value_field(&connection, "enabled")?;
+    let (legacy_entries_value, legacy_entries_available) =
+        catalog_runtime_value_field(&connection, "signal_strategies_enabled")?;
+    let (exploratory_value, exploratory_available) =
+        catalog_runtime_value_field(&connection, "exploratory_execution_authorized")?;
+    let (orders_value, orders_available) = catalog_runtime_value_field(&connection, "orders")?;
+    let (positions_value, positions_available) = catalog_runtime_field(&connection, "positions")?;
+    let (strategy_positions_value, strategy_positions_available) =
+        catalog_runtime_field(&connection, "strategy_positions")?;
     let (qepr_observation_registry, qepr_registry_available) =
         catalog_runtime_field(&connection, "qepr_observation_registry")?;
     let (qepr_observation_records, qepr_records_available) =
@@ -1145,6 +1261,20 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
     let loaded_values = loaded_at.as_object().cloned().unwrap_or_default();
     let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
     let observation_values = observations.as_object().cloned().unwrap_or_default();
+    let entries_paused = entries_paused_value.as_ref().and_then(Value::as_bool);
+    let autotrader_enabled = autotrader_enabled_value.as_ref().and_then(Value::as_bool);
+    let legacy_entries_enabled = legacy_entries_value.as_ref().and_then(Value::as_bool);
+    let exploratory_execution_enabled = exploratory_value.as_ref().and_then(Value::as_bool);
+    let order_values = orders_value
+        .as_ref()
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let position_values = positions_value.as_object().cloned().unwrap_or_default();
+    let strategy_position_values = strategy_positions_value
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let qepr_registry_values = qepr_observation_registry
         .as_object()
         .cloned()
@@ -1219,6 +1349,194 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         let qepr_registration_key = qepr_registration.map(|(key, _)| key.as_str());
         let qepr_registered_hash = qepr_registration
             .and_then(|(_, value)| value["candidateConfigurationIdentity"]["contentHash"].as_str());
+        let executable_registration = runtime_registrations.iter().find(|registration| {
+            registration["loaded"] == true
+                && registration["contentHash"] == source_hash
+                && registration["configurationVersion"].as_u64().is_some()
+        });
+        let executable_key = executable_registration.and_then(|registration| {
+            registration_values.iter().find_map(|(key, value)| {
+                (value["configuration"]["candidateId"] == candidate_id
+                    && value["configuration"]["configurationVersion"]
+                        == registration["configurationVersion"]
+                    && value["contentHash"] == source_hash)
+                    .then_some(key)
+            })
+        });
+        let executable_gate = executable_key.and_then(|key| gate_values.get(key));
+        let executable_version = executable_registration
+            .and_then(|registration| registration["configurationVersion"].as_u64())
+            .unwrap_or_default();
+        let candidate_orders = order_values
+            .iter()
+            .filter(|order| {
+                identity_from_order(order).is_some_and(|identity| {
+                    candidate_identity_matches(
+                        identity,
+                        candidate_id,
+                        executable_version,
+                        source_hash.as_str(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let candidate_positions = position_values
+            .iter()
+            .filter(|(_, position)| {
+                identity_from_position(position).is_some_and(|identity| {
+                    candidate_identity_matches(
+                        identity,
+                        candidate_id,
+                        executable_version,
+                        source_hash.as_str(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let candidate_strategy_key = format!(
+            "qepr_candidate::qepr:{candidate_id}:v{executable_version}:{}",
+            source_hash
+        );
+        let mut candidate_strategy_positions = Vec::new();
+        for (symbol, keyed_positions) in &strategy_position_values {
+            if let Some(position) = keyed_positions
+                .as_object()
+                .and_then(|values| values.get(&candidate_strategy_key))
+            {
+                candidate_strategy_positions.push((symbol, position));
+            }
+        }
+        let attributed_positions = if candidate_strategy_positions.is_empty() {
+            candidate_positions.as_slice()
+        } else {
+            &[]
+        };
+        let current_position_count = attributed_positions
+            .iter()
+            .filter(|(_, position)| position["quantity"].as_f64().unwrap_or_default() > 0.0)
+            .count()
+            + candidate_strategy_positions
+                .iter()
+                .filter(|(_, position)| position["quantity"].as_f64().unwrap_or_default() > 0.0)
+                .count();
+        let open_order_count = candidate_orders
+            .iter()
+            .filter(|order| {
+                let status = order["status"].as_str().unwrap_or_default();
+                let remaining = order["quantity"].as_f64().unwrap_or_default()
+                    - order["filled_quantity"].as_f64().unwrap_or_default();
+                remaining > 0.0
+                    && !matches!(
+                        status.to_ascii_lowercase().as_str(),
+                        "closed"
+                            | "filled"
+                            | "rejected"
+                            | "failed"
+                            | "cancelled"
+                            | "canceled"
+                            | "expired"
+                    )
+            })
+            .count();
+        let candidate_order_realized_pnl = candidate_orders
+            .iter()
+            .map(|order| order["realized_pnl"].as_f64().unwrap_or_default())
+            .sum::<f64>();
+        let candidate_position_realized_pnl = attributed_positions
+            .iter()
+            .map(|(_, position)| position["realized_pnl"].as_f64().unwrap_or_default())
+            .chain(
+                candidate_strategy_positions
+                    .iter()
+                    .map(|(_, position)| position["realized_pnl"].as_f64().unwrap_or_default()),
+            )
+            .sum::<f64>();
+        let now_ms = unix_now_ms().max(0) as u64;
+        let approval = executable_gate
+            .and_then(|gate| gate.get("approval"))
+            .filter(|value| value.is_object());
+        let approval_expires_at_ms = approval.and_then(|value| value["expiresAtMs"].as_u64());
+        let approval_identity_matches = approval.is_some_and(|value| {
+            value["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+                && value["candidateConfigurationIdentity"]["configurationVersion"]
+                    == executable_registration.unwrap()["configurationVersion"]
+                && value["candidateConfigurationIdentity"]["contentHash"] == source_hash
+                && value["frozenPortfolioId"] == "qepr-final-portfolio-selection-v1"
+        });
+        let frozen_identity_matches = qepr_registration.is_some_and(|(_, registration)| {
+            registration["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+                && registration["candidateConfigurationIdentity"]["configurationVersion"]
+                    == executable_registration
+                        .map(|runtime| runtime["configurationVersion"].clone())
+                        .unwrap_or(Value::Null)
+                && registration["candidateConfigurationIdentity"]["contentHash"] == source_hash
+        });
+        let gate_matches_approval = executable_gate.is_some_and(|gate| {
+            gate["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+                && gate["candidateConfigurationIdentity"]["configurationVersion"]
+                    == executable_registration
+                        .map(|runtime| runtime["configurationVersion"].clone())
+                        .unwrap_or(Value::Null)
+                && gate["candidateConfigurationIdentity"]["contentHash"] == source_hash
+                && approval.is_some_and(|value| {
+                    gate["approvedBy"] == value["approverId"]
+                        && gate["paperEvidenceId"] == value["paperExecutionEvidence"]["evidenceId"]
+                        && gate["paperEvidenceHash"]
+                            == value["paperExecutionEvidence"]["contentHash"]
+                        && gate["parityEvidenceId"]
+                            == value["researchRuntimeParityEvidence"]["evidenceId"]
+                        && gate["parityEvidenceHash"]
+                            == value["researchRuntimeParityEvidence"]["contentHash"]
+                })
+        });
+        let approval_valid = approval_identity_matches
+            && gate_matches_approval
+            && approval.is_some_and(|value| {
+                let issued = value["issuedAtMs"].as_u64().unwrap_or_default();
+                let expires = value["expiresAtMs"].as_u64().unwrap_or_default();
+                value["schemaVersion"] == 1
+                    && issued > 0
+                    && issued <= now_ms
+                    && expires > now_ms
+                    && expires.saturating_sub(issued) <= 30 * 24 * 60 * 60 * 1_000
+                    && value["sourceEventCount"].as_u64().unwrap_or_default() > 0
+                    && value["paperExecutionStatus"] == "approved_paper_only"
+                    && value["approverId"].as_str().is_some_and(|approver| {
+                        !approver.trim().is_empty() && approver.len() <= 256
+                    })
+                    && [
+                        "sourceCausalEvidence",
+                        "researchRuntimeParityEvidence",
+                        "executableEntryEvidence",
+                        "executableExitEvidence",
+                        "paperExecutionEvidence",
+                    ]
+                    .iter()
+                    .all(|field| {
+                        value[*field]["verificationStatus"] == "verified"
+                            && value[*field]["evidenceId"]
+                                .as_str()
+                                .is_some_and(|id| !id.trim().is_empty() && id.len() <= 256)
+                            && value[*field]["contentHash"].as_str().is_some_and(|hash| {
+                                let digest = hash.strip_prefix("sha256:").unwrap_or_default();
+                                digest.len() == 64
+                                    && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            })
+                    })
+            });
+        let approval_enabled = executable_gate.is_some_and(|gate| gate["enabled"] == true);
+        let strict_execution_eligible = executable_registration.is_some()
+            && frozen_identity_matches
+            && approval_valid
+            && approval_enabled;
+        let entry_permitted = qepr_entry_permitted(
+            strict_execution_eligible,
+            autotrader_enabled,
+            entries_paused,
+            legacy_entries_enabled,
+            exploratory_execution_enabled,
+            paper_exchange_only,
+        );
         let qepr_observation_records_for_candidate = qepr_record_values
             .values()
             .filter(|value| value["candidateConfigurationIdentity"]["candidateId"] == candidate_id)
@@ -1227,6 +1545,9 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             .iter()
             .filter_map(|value| value["evaluatedAtMs"].as_u64())
             .max();
+        let latest_observation = qepr_observation_records_for_candidate
+            .iter()
+            .max_by_key(|value| value["evaluatedAtMs"].as_u64().unwrap_or_default());
         let qepr_evaluation_count = qepr_registration_key
             .and_then(|key| qepr_count_values.get(key))
             .and_then(Value::as_u64);
@@ -1272,6 +1593,40 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         let observation_ready = runtime_registrations
             .iter()
             .any(|registration| registration["observationReady"] == true);
+        let last_decision = latest_observation.map(|value| {
+            serde_json::json!({
+                "entryConditionsMet": value["entryConditionsMet"],
+                "regimeConditionsMet": value["regimeConditionsMet"],
+                "eligible": value["eligible"],
+                "symbol": value["symbol"],
+                "timeframe": value["timeframe"],
+                "sourceCandleIdentity": value["sourceCandleIdentity"]
+            })
+        });
+        let execution_state = serde_json::json!({
+            "registered": executable_registration.is_some(),
+            "loaded": executable_registration.is_some(),
+            "configurationHash": executable_registration.and_then(|registration| registration["contentHash"].as_str()),
+            "exactHashMatchesFrozen": executable_registration.is_some(),
+            "approvalStatus": if approval.is_none() { "unapproved" } else if !approval_valid { "expired_or_invalid" } else if approval_enabled { "paper_enabled" } else { "disabled" },
+            "approvalEnabled": approval_enabled,
+            "approvalExpiresAtMs": approval_expires_at_ms,
+            "strictExecutionEligible": strict_execution_eligible,
+            "stateAvailable": entries_paused_available && autotrader_enabled_available && legacy_entries_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some(),
+            "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
+            "entriesPaused": entries_paused,
+            "autoTraderEnabled": autotrader_enabled,
+            "entryPermitted": if entries_paused_available && autotrader_enabled_available && legacy_entries_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some() { entry_permitted.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
+            "legacyEntriesEnabled": legacy_entries_enabled,
+            "exploratoryExecutionEnabled": exploratory_execution_enabled,
+            "currentPositionCount": if positions_available || strategy_positions_available { Value::from(current_position_count) } else { Value::Null },
+            "openOrderCount": if orders_available { Value::from(open_order_count) } else { Value::Null },
+            "orderRealizedPnl": if orders_available { Value::from(candidate_order_realized_pnl) } else { Value::Null },
+            "positionRealizedPnl": if positions_available || strategy_positions_available { Value::from(candidate_position_realized_pnl) } else { Value::Null },
+            "attributedActivityStatus": if orders_available && (positions_available || strategy_positions_available) { "exact candidate identity joins available" } else { "candidate-linked activity source unavailable" },
+            "lastEvaluationAtMs": latest_observation.and_then(|value| value["evaluatedAtMs"].as_u64()),
+            "lastDecision": last_decision,
+        });
         candidates.push(serde_json::json!({
             "candidateId": candidate_id,
             "sourceKind": "configuration_fixture",
@@ -1306,6 +1661,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "evaluationCountSemantics": "retained latest observation records; not cumulative evaluations",
             "paperOrdersAttempted": paper_orders_attempted,
             "paperOrderEvidenceStatus": "candidate-specific order attempts are not joined by the current catalog source",
+            "execution": execution_state,
             "blockedStage": qepr_blocked_stage,
             "blockedReason": qepr_blocked_reason
         }));
@@ -3267,6 +3623,13 @@ mod tests {
             "approved_candidate_loaded_at_ms",
             "candidate_paper_parity_gates",
             "configured_candidate_observations",
+            "qepr_observation_registry",
+            "qepr_observation_records",
+            "qepr_observation_evaluation_counts",
+            "qepr_observation_blockers",
+            "orders",
+            "positions",
+            "strategy_positions",
         ] {
             connection
                 .execute_batch(&format!(
@@ -3278,6 +3641,18 @@ mod tests {
                     &format!("INSERT INTO setting_{field}(id,value) VALUES(1,'{{}}')"),
                     [],
                 )
+                .unwrap();
+        }
+        for (field, value) in [
+            ("entries_paused", "false"),
+            ("enabled", "true"),
+            ("signal_strategies_enabled", "false"),
+            ("exploratory_execution_authorized", "false"),
+        ] {
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE setting_{field}(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL); INSERT INTO setting_{field}(id,value) VALUES(1,'{value}');"
+                ))
                 .unwrap();
         }
         drop(connection);
@@ -3302,8 +3677,12 @@ mod tests {
         assert_eq!(day001["registrations"], serde_json::json!([]));
         assert_eq!(day001["evaluating"], false);
         assert_eq!(catalog["observationReadyCandidateCount"], 0);
-        assert_eq!(day001["blockedStage"], "observation_registry_evidence");
-        assert_eq!(day001["observationRegistered"], Value::Null);
+        assert_eq!(day001["blockedStage"], "observation_registration");
+        assert_eq!(day001["observationRegistered"], false);
+        assert_eq!(day001["execution"]["entryPermitted"], Value::Null);
+        assert_eq!(day001["execution"]["entriesPaused"], false);
+        assert_eq!(day001["execution"]["legacyEntriesEnabled"], false);
+        assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
         let native = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "QEPR00270")

@@ -115,7 +115,7 @@ services:
   ui-read-service:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: ui_read_service, BIN: ui_read_service, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { cpus: "${UI_READ_CPU_LIMIT:-0.50}", memory: "${UI_READ_MEMORY_LIMIT:-768M}" } } }
-    environment: { UI_READ_LISTEN_ADDR: 0.0.0.0:3011, AUTO_TRADER_STATE_FILE: /data/auto_trader_state.json, PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, PAPER_EXCHANGE_EXECUTION_LEDGER_FILE: /paper/paper_exchange_matches.sqlite, PAPER_EXCHANGE_ACCOUNT_EPOCH_FILE: /paper/paper_account_epoch.json, LEARNING_STATE_FILE: /learning/learning_state.sqlite, SCOUT_READ_ROOT: /scout/workers }
+    environment: { UI_READ_LISTEN_ADDR: 0.0.0.0:3011, AUTO_TRADER_STATE_FILE: /data/auto_trader_state.json, PAPER_ACCOUNT_EPOCH_FILE: /data/paper_account_epoch.json, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, PAPER_EXCHANGE_EXECUTION_LEDGER_FILE: /paper/paper_exchange_matches.sqlite, PAPER_EXCHANGE_ACCOUNT_EPOCH_FILE: /paper/paper_account_epoch.json, LEARNING_STATE_FILE: /learning/learning_state.sqlite, SCOUT_READ_ROOT: /scout/workers }
     # SQLite WAL read-only connections still need to create/use the WAL index
     # sidecar when PM has checkpointed and no -shm file exists. The service
     # opens every DB with SQLITE_OPEN_READ_ONLY + query_only; this rw mount is
