@@ -3,7 +3,7 @@
 //! operational tooling.
 
 use anyhow::Context;
-use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
+use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +68,16 @@ pub struct ConfiguredCandleSeries {
     pub source_epoch: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfiguredCandidateInstrumentFilter {
+    pub symbol: String,
+    pub instrument_type: String,
+    pub status: String,
+    pub tick_size: String,
+    pub lot_size: String,
+    pub minimum_size: String,
+}
+
 const INSIGHTS_ROUTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const INSIGHTS_ROUTE_DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 // Insights can wait up to 30 seconds for FeedHandlers; reserve bounded
@@ -76,9 +86,7 @@ const QEPR_CANDLE_ROUTE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn insights_route_response_timeout(path: &str) -> Duration {
     match path.split('?').next().unwrap_or(path) {
-        "/internal/strategy/configured-candidate-candles" => {
-            QEPR_CANDLE_ROUTE_RESPONSE_TIMEOUT
-        }
+        "/internal/strategy/configured-candidate-candles" => QEPR_CANDLE_ROUTE_RESPONSE_TIMEOUT,
         _ => INSIGHTS_ROUTE_DEFAULT_RESPONSE_TIMEOUT,
     }
 }
@@ -161,6 +169,94 @@ pub async fn configured_candidate_candle_series(
     )
 }
 
+/// Fetches the exact exchange-published instrument filters from FeedHandlers'
+/// catalog route. Strict QEPR sizing uses this source before creating a durable
+/// reservation; unavailable or non-live filters are not guessed locally.
+pub async fn configured_candidate_instrument_filter(
+    symbol: &str,
+    instrument_type: &str,
+) -> anyhow::Result<ConfiguredCandidateInstrumentFilter> {
+    anyhow::ensure!(
+        symbol.contains('-') && !symbol.trim().is_empty(),
+        "candidate instrument symbol is not canonical"
+    );
+    anyhow::ensure!(
+        matches!(
+            instrument_type,
+            "SPOT" | "MARGIN" | "SWAP" | "FUTURES" | "OPTION"
+        ),
+        "unsupported candidate instrument type"
+    );
+    let endpoint = std::env::var("FEED_HANDLERS_RSOCKET_URL")
+        .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
+    let client = tokio::time::timeout(Duration::from_secs(2), pooled_client(&endpoint))
+        .await
+        .context("FeedHandlers instrument catalog connection timed out")??;
+    let response = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.request_response(
+            Payload::builder()
+                .set_data(format!("instruments:list:{instrument_type}").into_bytes())
+                .build(),
+        ),
+    )
+    .await;
+    let payload = match response {
+        Ok(Ok(Some(payload))) => payload,
+        Ok(Ok(None)) => {
+            invalidate_client(&endpoint, &client);
+            anyhow::bail!("FeedHandlers instrument catalog returned an empty response");
+        }
+        Ok(Err(error)) => {
+            invalidate_client(&endpoint, &client);
+            return Err(error).context("FeedHandlers instrument catalog request failed");
+        }
+        Err(_) => {
+            invalidate_client(&endpoint, &client);
+            anyhow::bail!("FeedHandlers instrument catalog timed out");
+        }
+    };
+    let bytes = payload
+        .data()
+        .context("FeedHandlers instrument catalog response had no data")?;
+    let body: Value = serde_json::from_slice(bytes.as_ref())
+        .context("FeedHandlers instrument catalog response was invalid JSON")?;
+    let instruments = body["instruments"]
+        .as_array()
+        .context("FeedHandlers instrument catalog omitted instrument rows")?;
+    let instrument = instruments
+        .iter()
+        .find(|item| {
+            item["symbol"].as_str() == Some(symbol)
+                && item["instType"].as_str() == Some(instrument_type)
+        })
+        .with_context(|| {
+            format!("FeedHandlers has no {instrument_type} instrument filter for {symbol}")
+        })?;
+    let filter = ConfiguredCandidateInstrumentFilter {
+        symbol: symbol.to_owned(),
+        instrument_type: instrument["instType"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        status: instrument["state"].as_str().unwrap_or_default().to_owned(),
+        tick_size: instrument["tickSz"].as_str().unwrap_or_default().to_owned(),
+        lot_size: instrument["lotSz"].as_str().unwrap_or_default().to_owned(),
+        minimum_size: instrument["minSz"].as_str().unwrap_or_default().to_owned(),
+    };
+    anyhow::ensure!(
+        filter.status == "live",
+        "candidate instrument {symbol} is not live in FeedHandlers filters"
+    );
+    anyhow::ensure!(
+        !filter.tick_size.is_empty()
+            && !filter.lot_size.is_empty()
+            && !filter.minimum_size.is_empty(),
+        "candidate instrument {symbol} has incomplete FeedHandlers filters"
+    );
+    Ok(filter)
+}
+
 /// Retrieves the same bounded, identity-bearing completed-candle contract via
 /// Insights. QEPR observation uses this read-only route instead of calling
 /// FeedHandlers directly; order and position paths keep their existing client.
@@ -216,8 +312,9 @@ pub async fn insights_configured_candidate_candle_series(
         response.status,
         bounded_route_response_body(&response.body)
     );
-    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)
-        .context("Insights configured-candidate candle response did not match the candle contract")?;
+    let envelope: FeedCandleEnvelope = serde_json::from_value(response.body).context(
+        "Insights configured-candidate candle response did not match the candle contract",
+    )?;
     validate_configured_candle_envelope(
         envelope,
         &canonical_to_feed,
@@ -1000,33 +1097,39 @@ mod tests {
     #[test]
     fn configured_candle_validation_rejects_stale_incomplete_and_gapped_series() {
         let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(vec![candle(0, "old")], 900_100),
-            &canonical,
-            "15m",
-            900_000,
-            400_000,
-        )
-        .is_err());
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(vec![candle(0, "incomplete")], 899_999),
-            &canonical,
-            "15m",
-            900_000,
-            900_100,
-        )
-        .is_err());
-        assert!(validate_configured_candle_envelope(
-            candle_envelope(
-                vec![candle(0, "first"), candle(1_800_000, "gap")],
-                2_000_000
-            ),
-            &canonical,
-            "15m",
-            900_000,
-            2_000_000,
-        )
-        .is_err());
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(vec![candle(0, "old")], 900_100),
+                &canonical,
+                "15m",
+                900_000,
+                400_000,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(vec![candle(0, "incomplete")], 899_999),
+                &canonical,
+                "15m",
+                900_000,
+                900_100,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_configured_candle_envelope(
+                candle_envelope(
+                    vec![candle(0, "first"), candle(1_800_000, "gap")],
+                    2_000_000
+                ),
+                &canonical,
+                "15m",
+                900_000,
+                2_000_000,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1069,10 +1172,10 @@ mod tests {
         aligned
             .candles
             .insert("ETHUSDT".to_owned(), vec![candle(900_000, "eth-1")]);
-        assert!(validate_configured_candle_envelope(
-            aligned, &canonical, "15m", 900_000, 1_800_100,
-        )
-        .is_err());
+        assert!(
+            validate_configured_candle_envelope(aligned, &canonical, "15m", 900_000, 1_800_100,)
+                .is_err()
+        );
     }
 
     #[test]

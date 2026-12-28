@@ -313,12 +313,11 @@ struct CandidatePaperParityGateReceipt {
     #[serde(default)]
     enabled_at_ms: u64,
     #[serde(default)]
-    signed_authorization: Option<SignedQeprPaperAuthorization>,
+    approval: Option<QeprPaperApproval>,
 }
 
 const QEPR_FROZEN_PORTFOLIO_ID: &str = "qepr-final-portfolio-selection-v1";
-const QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV: &str = "QEPR_AUTHORIZATION_PUBLIC_KEYS_JSON";
-const QEPR_AUTHORIZATION_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+const QEPR_PAPER_APPROVAL_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -330,7 +329,7 @@ struct QeprEvidenceAttestation {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct QeprPaperAuthorizationPayload {
+struct QeprPaperApproval {
     schema_version: u32,
     frozen_portfolio_id: String,
     candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
@@ -341,17 +340,9 @@ struct QeprPaperAuthorizationPayload {
     executable_exit_evidence: QeprEvidenceAttestation,
     paper_execution_evidence: QeprEvidenceAttestation,
     paper_execution_status: String,
-    signer_id: String,
+    approver_id: String,
     issued_at_ms: u64,
     expires_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct SignedQeprPaperAuthorization {
-    key_id: String,
-    payload: QeprPaperAuthorizationPayload,
-    signature_hex: String,
 }
 
 fn valid_qepr_evidence_attestation(evidence: &QeprEvidenceAttestation) -> bool {
@@ -361,86 +352,32 @@ fn valid_qepr_evidence_attestation(evidence: &QeprEvidenceAttestation) -> bool {
         && valid_evidence_hash(&evidence.content_hash)
 }
 
-fn decode_fixed_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    if value.len() != N.saturating_mul(2) {
-        return None;
-    }
-    let mut bytes = [0u8; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let digit = |byte: u8| match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        };
-        bytes[index] = digit(pair[0])?
-            .checked_mul(16)?
-            .checked_add(digit(pair[1])?)?;
-    }
-    Some(bytes)
-}
-
-fn trusted_qepr_authority_keys_from_env() -> Option<BTreeMap<String, String>> {
-    let raw = std::env::var(QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV).ok()?;
-    if raw.is_empty() || raw.len() > 8 * 1024 {
-        return None;
-    }
-    let keys = serde_json::from_str::<BTreeMap<String, String>>(&raw).ok()?;
-    if keys.is_empty()
-        || keys.len() > 16
-        || keys.iter().any(|(key_id, key)| {
-            key_id.trim().is_empty() || key_id.len() > 128 || decode_fixed_hex::<32>(key).is_none()
-        })
-    {
-        return None;
-    }
-    Some(keys)
-}
-
-fn verify_qepr_paper_authorization(
-    authorization: &SignedQeprPaperAuthorization,
+fn validate_qepr_paper_approval(
+    approval: &QeprPaperApproval,
     identity: &strategy::CandidateConfigurationIdentity,
     now_ms: u64,
-    trusted_keys: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let payload = &authorization.payload;
-    if authorization.key_id.trim().is_empty() || authorization.key_id.len() > 128 {
-        return Err("QEPR authorization key id is invalid".into());
-    }
-    if payload.schema_version != 1
-        || payload.frozen_portfolio_id != QEPR_FROZEN_PORTFOLIO_ID
-        || payload.candidate_configuration_identity != *identity
-        || payload.signer_id.trim().is_empty()
-        || payload.signer_id.len() > 256
-        || payload.issued_at_ms == 0
-        || payload.issued_at_ms > now_ms
-        || payload.expires_at_ms <= now_ms
-        || payload.expires_at_ms.saturating_sub(payload.issued_at_ms)
-            > QEPR_AUTHORIZATION_MAX_TTL_MS
-        || payload.source_event_count == 0
-        || payload.paper_execution_status != "approved_paper_only"
-        || !valid_qepr_evidence_attestation(&payload.source_causal_evidence)
-        || !valid_qepr_evidence_attestation(&payload.research_runtime_parity_evidence)
-        || !valid_qepr_evidence_attestation(&payload.executable_entry_evidence)
-        || !valid_qepr_evidence_attestation(&payload.executable_exit_evidence)
-        || !valid_qepr_evidence_attestation(&payload.paper_execution_evidence)
+    if approval.schema_version != 1
+        || approval.frozen_portfolio_id != QEPR_FROZEN_PORTFOLIO_ID
+        || approval.candidate_configuration_identity != *identity
+        || approval.approver_id.trim().is_empty()
+        || approval.approver_id.len() > 256
+        || approval.issued_at_ms == 0
+        || approval.issued_at_ms > now_ms
+        || approval.expires_at_ms <= now_ms
+        || approval.expires_at_ms.saturating_sub(approval.issued_at_ms)
+            > QEPR_PAPER_APPROVAL_MAX_TTL_MS
+        || approval.source_event_count == 0
+        || approval.paper_execution_status != "approved_paper_only"
+        || !valid_qepr_evidence_attestation(&approval.source_causal_evidence)
+        || !valid_qepr_evidence_attestation(&approval.research_runtime_parity_evidence)
+        || !valid_qepr_evidence_attestation(&approval.executable_entry_evidence)
+        || !valid_qepr_evidence_attestation(&approval.executable_exit_evidence)
+        || !valid_qepr_evidence_attestation(&approval.paper_execution_evidence)
     {
-        return Err("QEPR authorization payload is incomplete, stale, or mismatched".into());
+        return Err("QEPR paper approval is incomplete, stale, or mismatched".into());
     }
-    let public_key = trusted_keys
-        .get(&authorization.key_id)
-        .and_then(|key| decode_fixed_hex::<32>(key))
-        .ok_or_else(|| "QEPR authorization signer is not trusted".to_owned())?;
-    let signature_bytes = decode_fixed_hex::<64>(&authorization.signature_hex)
-        .ok_or_else(|| "QEPR authorization signature encoding is invalid".to_owned())?;
-    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
-        .map_err(|_| "QEPR authorization trust key is invalid".to_owned())?;
-    let signature = ed25519_dalek::Signature::from_bytes(&signature_bytes);
-    let message = serde_json::to_vec(payload)
-        .map_err(|_| "QEPR authorization payload cannot be serialized".to_owned())?;
-    verifying_key
-        .verify_strict(&message, &signature)
-        .map_err(|_| "QEPR authorization signature is invalid".to_owned())
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -556,16 +493,13 @@ fn candidate_paper_parity_gate_enabled(
     settings: &Settings,
     identity: &strategy::CandidateConfigurationIdentity,
 ) -> bool {
-    trusted_qepr_authority_keys_from_env().is_some_and(|keys| {
-        candidate_paper_parity_gate_enabled_with_keys(settings, identity, current_time_ms(), &keys)
-    })
+    candidate_paper_parity_gate_enabled_at(settings, identity, current_time_ms())
 }
 
-fn candidate_paper_parity_gate_enabled_with_keys(
+fn candidate_paper_parity_gate_enabled_at(
     settings: &Settings,
     identity: &strategy::CandidateConfigurationIdentity,
     now_ms: u64,
-    trusted_keys: &BTreeMap<String, String>,
 ) -> bool {
     let key = candidate_configuration_registry_key(identity);
     let Some(receipt) = settings.candidate_paper_parity_gates.get(&key) else {
@@ -575,26 +509,19 @@ fn candidate_paper_parity_gate_enabled_with_keys(
         && receipt.enabled
         && receipt.enabled_at_ms > 0
         && receipt
-            .signed_authorization
+            .approval
             .as_ref()
-            .is_some_and(|authorization| {
-                verify_qepr_paper_authorization(authorization, identity, now_ms, trusted_keys)
-                    .is_ok()
-                    && receipt.approved_by == authorization.payload.signer_id
+            .is_some_and(|approval| {
+                validate_qepr_paper_approval(approval, identity, now_ms).is_ok()
+                    && receipt.approved_by == approval.approver_id
                     && receipt.paper_evidence_id
-                        == authorization.payload.paper_execution_evidence.evidence_id
+                        == approval.paper_execution_evidence.evidence_id
                     && receipt.paper_evidence_hash
-                        == authorization.payload.paper_execution_evidence.content_hash
+                        == approval.paper_execution_evidence.content_hash
                     && receipt.parity_evidence_id
-                        == authorization
-                            .payload
-                            .research_runtime_parity_evidence
-                            .evidence_id
+                        == approval.research_runtime_parity_evidence.evidence_id
                     && receipt.parity_evidence_hash
-                        == authorization
-                            .payload
-                            .research_runtime_parity_evidence
-                            .content_hash
+                        == approval.research_runtime_parity_evidence.content_hash
             })
         && settings
             .approved_candidate_configurations
@@ -606,20 +533,17 @@ fn candidate_paper_parity_gate_enabled_with_keys(
 }
 
 #[cfg(test)]
-fn test_signed_qepr_paper_authorization(
+fn test_qepr_paper_approval(
     identity: &strategy::CandidateConfigurationIdentity,
     issued_at_ms: u64,
     expires_at_ms: u64,
-) -> (SignedQeprPaperAuthorization, BTreeMap<String, String>) {
-    use ed25519_dalek::{Signer, SigningKey};
-
-    let signing_key = SigningKey::from_bytes(&[0x42; 32]);
+) -> QeprPaperApproval {
     let evidence = |name: &str, byte: char| QeprEvidenceAttestation {
         evidence_id: format!("test:{name}"),
         content_hash: format!("sha256:{}", byte.to_string().repeat(64)),
         verification_status: "verified".into(),
     };
-    let payload = QeprPaperAuthorizationPayload {
+    let approval = QeprPaperApproval {
         schema_version: 1,
         frozen_portfolio_id: QEPR_FROZEN_PORTFOLIO_ID.into(),
         candidate_configuration_identity: identity.clone(),
@@ -630,27 +554,11 @@ fn test_signed_qepr_paper_authorization(
         executable_exit_evidence: evidence("exit", '4'),
         paper_execution_evidence: evidence("paper", '5'),
         paper_execution_status: "approved_paper_only".into(),
-        signer_id: "qepr-test-authority".into(),
+        approver_id: "qepr-test-authority".into(),
         issued_at_ms,
         expires_at_ms,
     };
-    let signature = signing_key.sign(&serde_json::to_vec(&payload).unwrap());
-    let encode_hex = |bytes: &[u8]| {
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    };
-    let authorization = SignedQeprPaperAuthorization {
-        key_id: "qepr-test-key-v1".into(),
-        payload,
-        signature_hex: encode_hex(&signature.to_bytes()),
-    };
-    let trusted_keys = BTreeMap::from([(
-        authorization.key_id.clone(),
-        encode_hex(signing_key.verifying_key().as_bytes()),
-    )]);
-    (authorization, trusted_keys)
+    approval
 }
 
 /// Execution eligibility for QEPR is additionally bound to the exact

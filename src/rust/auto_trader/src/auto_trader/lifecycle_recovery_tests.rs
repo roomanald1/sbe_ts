@@ -32,13 +32,16 @@ struct LifecycleResponder {
     market_mark_evidence: Arc<StdMutex<BTreeMap<String, (u64, serde_json::Value)>>>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct DeterministicBookFeed {
     clock: Arc<AtomicU64>,
     initial_timestamp_ms: u64,
     paused: Arc<std::sync::atomic::AtomicBool>,
     crossed: Arc<std::sync::atomic::AtomicBool>,
     exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
+    configured_candles:
+        Arc<StdMutex<BTreeMap<strategy::MarketSeriesKey, Vec<strategy::ConfiguredCandle>>>>,
+    configured_book_symbols: Arc<StdMutex<std::collections::BTreeSet<String>>>,
 }
 
 // Emit comfortably faster than the mandatory one-second observation cadence
@@ -222,6 +225,38 @@ impl RSocket for DeterministicBookFeed {
         let bytes = payload
             .data()
             .ok_or_else(|| anyhow::anyhow!("FeedHandlers request data missing"))?;
+        if bytes.as_ref() == b"instruments:list:SPOT" {
+            let catalog = serde_json::json!({
+                "symbols":["BTC-USDT", "BNB-USDT"],
+                "instruments":[
+                    {
+                        "symbol":"BTC-USDT",
+                        "instType":"SPOT",
+                        "state":"live",
+                        "tickSz":"0.01",
+                        "lotSz":"0.00001",
+                        "minSz":"0.00001",
+                        "baseCcy":"BTC",
+                        "quoteCcy":"USDT"
+                    },
+                    {
+                        "symbol":"BNB-USDT",
+                        "instType":"SPOT",
+                        "state":"live",
+                        "tickSz":"0.01",
+                        "lotSz":"0.001",
+                        "minSz":"0.001",
+                        "baseCcy":"BNB",
+                        "quoteCcy":"USDT"
+                    }
+                ]
+            });
+            return Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&catalog)?)
+                    .build(),
+            ));
+        }
         let request: strategy::ScoutCoordinatorRequest = serde_json::from_slice(bytes.as_ref())?;
         let strategy::ScoutCoordinatorRequest::WorkerRoute(command) = request else {
             anyhow::bail!("deterministic FeedHandlers only supports WorkerRoute requests")
@@ -236,14 +271,88 @@ impl RSocket for DeterministicBookFeed {
         let interval = command.payload["interval"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("candle interval missing"))?;
-        anyhow::ensure!(
-            interval == "1d",
-            "candidate fixture supports only daily candles"
-        );
         let start_time_ms = command.payload["start_time_ms"]
             .as_u64()
             .unwrap_or_default();
         let end_time_ms = command.payload["end_time_ms"].as_u64().unwrap_or_default();
+        let requested_symbols = command.payload["symbols"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("configured candle symbols missing"))?;
+        let configured = self
+            .configured_candles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let configured_symbols = requested_symbols
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        let configured_fixtures_available = !configured_symbols.is_empty()
+            && configured_symbols.iter().all(|symbol| {
+                configured.contains_key(&strategy::MarketSeriesKey {
+                    symbol: (*symbol).to_owned(),
+                    timeframe: interval.to_owned(),
+                })
+            });
+        if configured_fixtures_available {
+            let mut candles_by_symbol = serde_json::Map::new();
+            for symbol in configured_symbols {
+                let fixture = &configured[&strategy::MarketSeriesKey {
+                    symbol: symbol.to_owned(),
+                    timeframe: interval.to_owned(),
+                }];
+                let rows = fixture
+                    .iter()
+                    .filter(|candle| {
+                        candle.open_time_ms >= start_time_ms
+                            && candle.open_time_ms <= end_time_ms
+                    })
+                    .map(|candle| {
+                        serde_json::json!({
+                            "source_record_id":format!("qepr-candidate-test:{symbol}:{interval}:{}", candle.open_time_ms),
+                            "revision_of":null,
+                            "open_time_ms":candle.open_time_ms,
+                            "open":candle.open,
+                            "high":candle.high,
+                            "low":candle.low,
+                            "close":candle.close,
+                            "base_volume":candle.volume,
+                            "quote_volume":candle.volume * candle.close,
+                            "close_time_ms":candle.close_time_ms.saturating_sub(1),
+                            "trade_count":1,
+                            "taker_buy_base_volume":candle.volume * 0.5,
+                            "taker_buy_quote_volume":candle.volume * candle.close * 0.5
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                candles_by_symbol.insert(symbol.to_owned(), serde_json::Value::Array(rows));
+            }
+            drop(configured);
+            let envelope = serde_json::json!({
+                "schema_version":1,
+                "source":"binance_spot_rest",
+                "interval":interval,
+                "fetched_at_ms":self.clock.load(Ordering::Acquire),
+                "source_epoch":"qepr-configured-candle-fixture-v1",
+                "candles":candles_by_symbol
+            });
+            let response = strategy::ScoutCoordinatorResponse::WorkerRoute(
+                strategy::ScoutCoordinatorRouteResult {
+                    request_id: command.request_id,
+                    status: 200,
+                    body: envelope,
+                },
+            );
+            return Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ));
+        }
+        drop(configured);
+        anyhow::ensure!(
+            interval == "1d",
+            "candidate fixture supports only daily candles"
+        );
         const DAY_MS: u64 = 86_400_000;
         let anchor_ms = self
             .initial_timestamp_ms
@@ -361,13 +470,18 @@ impl RSocket for DeterministicBookFeed {
                 .chain(futures_util::stream::pending()),
             );
         }
-        let Some(symbol) = route
-            .strip_prefix("book:")
-            .filter(|symbol| matches!(*symbol, "BTC-USDT" | "USDT-USD"))
-            .map(str::to_owned)
-        else {
+        let Some(symbol) = route.strip_prefix("book:").map(str::to_owned) else {
             return Box::pin(futures_util::stream::pending());
         };
+        if !matches!(symbol.as_str(), "BTC-USDT" | "USDT-USD")
+            && !self
+                .configured_book_symbols
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&symbol)
+        {
+            return Box::pin(futures_util::stream::pending());
+        }
         let clock = Arc::clone(&self.clock);
         let initial_timestamp_ms = self.initial_timestamp_ms;
         let paused = Arc::clone(&self.paused);
@@ -406,6 +520,7 @@ impl RSocket for DeterministicBookFeed {
                     paused,
                     crossed,
                     exit_quote,
+                    ..Self::default()
                 };
                 let payload = Payload::builder()
                     .set_data(current_book.book_message(&symbol, sequence % 10))
@@ -876,6 +991,775 @@ fn unique_path(label: &str) -> PathBuf {
     ))
 }
 
+fn qepr_fixture_timeframe_ms(timeframe: &str) -> u64 {
+    let (amount, multiplier) = if let Some(value) = timeframe.strip_suffix('h') {
+        (value.parse::<u64>().unwrap(), 3_600_000)
+    } else if let Some(value) = timeframe.strip_suffix('d') {
+        (value.parse::<u64>().unwrap(), 86_400_000)
+    } else if let Some(value) = timeframe.strip_suffix('m') {
+        (value.parse::<u64>().unwrap(), 60_000)
+    } else {
+        panic!("unsupported frozen QEPR timeframe {timeframe}")
+    };
+    amount * multiplier
+}
+
+fn qepr_fixture_noise(scenario: u64, symbol: &str, index: usize) -> f64 {
+    let symbol_seed = symbol.bytes().fold(0_u64, |seed, byte| {
+        seed.wrapping_mul(131).wrapping_add(byte as u64)
+    });
+    let mut value = scenario
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(symbol_seed)
+        .wrapping_add((index as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^= value >> 31;
+    ((value >> 11) as f64 / ((1_u64 << 53) as f64) - 0.5) * 0.008
+}
+
+fn qepr_collect_higher_timeframes(
+    expression: &strategy::ConditionExpression,
+    timeframes: &mut std::collections::BTreeSet<String>,
+) {
+    use strategy::{ComponentParameter, ConditionExpression, StrategyComponent};
+    match expression {
+        ConditionExpression::All(conditions) | ConditionExpression::Any(conditions) => {
+            for condition in conditions {
+                qepr_collect_higher_timeframes(condition, timeframes);
+            }
+        }
+        ConditionExpression::Not(condition) | ConditionExpression::RisingEdge(condition) => {
+            qepr_collect_higher_timeframes(condition, timeframes);
+        }
+        ConditionExpression::Component(component)
+            if component.component == StrategyComponent::HigherTimeframeTrend =>
+        {
+            if let Some(ComponentParameter::Text(timeframe)) = component.parameters.get("timeframe")
+            {
+                timeframes.insert(timeframe.clone());
+            }
+        }
+        ConditionExpression::Component(_) => {}
+    }
+}
+
+fn qepr_collect_condition_history(expression: &strategy::ConditionExpression, maximum: &mut usize) {
+    use strategy::{ComponentParameter, ConditionExpression};
+    match expression {
+        ConditionExpression::All(conditions) | ConditionExpression::Any(conditions) => {
+            for condition in conditions {
+                qepr_collect_condition_history(condition, maximum);
+            }
+        }
+        ConditionExpression::Not(condition) | ConditionExpression::RisingEdge(condition) => {
+            qepr_collect_condition_history(condition, maximum);
+        }
+        ConditionExpression::Component(component) => {
+            for value in component.parameters.values() {
+                if let ComponentParameter::Integer(bars) = value {
+                    *maximum = (*maximum).max((*bars).max(0) as usize);
+                }
+            }
+        }
+    }
+}
+
+fn qepr_component_parameter_integer(
+    expression: &strategy::ConditionExpression,
+    component_name: strategy::StrategyComponent,
+    parameter_name: &str,
+) -> Option<usize> {
+    use strategy::ConditionExpression;
+    match expression {
+        ConditionExpression::All(conditions) | ConditionExpression::Any(conditions) => {
+            conditions.iter().find_map(|condition| {
+                qepr_component_parameter_integer(condition, component_name, parameter_name)
+            })
+        }
+        ConditionExpression::Not(condition) | ConditionExpression::RisingEdge(condition) => {
+            qepr_component_parameter_integer(condition, component_name, parameter_name)
+        }
+        ConditionExpression::Component(component) if component.component == component_name => {
+            match component.parameters.get(parameter_name) {
+                Some(strategy::ComponentParameter::Integer(value)) => {
+                    Some((*value).max(0) as usize)
+                }
+                _ => None,
+            }
+        }
+        ConditionExpression::Component(_) => None,
+    }
+}
+
+fn qepr_mt002_numeric_entry_diagnostic(
+    configuration: &strategy::StrategyConfiguration,
+    market_data: &strategy::CandidateMarketData,
+    symbol: &str,
+) -> String {
+    let key = strategy::MarketSeriesKey {
+        symbol: symbol.to_owned(),
+        timeframe: configuration.market.signal_timeframe.clone(),
+    };
+    let Some(candles) = market_data.series.get(&key) else {
+        return "MT002 numeric diagnostic series missing".into();
+    };
+    let Some(index) = candles.len().checked_sub(1) else {
+        return "MT002 numeric diagnostic series empty".into();
+    };
+    let Some(period) = qepr_component_parameter_integer(
+        &configuration.entry,
+        strategy::StrategyComponent::RangeReversal,
+        "lookback",
+    ) else {
+        return "MT002 range-reversal lookback missing".into();
+    };
+    let Some(volatility_period) = qepr_component_parameter_integer(
+        configuration.regime.as_ref().unwrap(),
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "lookback",
+    ) else {
+        return "MT002 volatility lookback missing".into();
+    };
+    let Some(baseline_period) = qepr_component_parameter_integer(
+        configuration.regime.as_ref().unwrap(),
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "baseline_lookback",
+    ) else {
+        return "MT002 volatility baseline missing".into();
+    };
+    let start = index.saturating_sub(period);
+    let previous = &candles[start..index];
+    let upper = previous
+        .iter()
+        .map(|candle| candle.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let lower = previous
+        .iter()
+        .map(|candle| candle.low)
+        .fold(f64::INFINITY, f64::min);
+    let range_position = (candles[index].close - lower) / (upper - lower);
+    let rolling_volatility = |end: usize| {
+        let first = end + 1 - volatility_period;
+        (first..=end)
+            .map(|bar| (candles[bar].close / candles[bar - 1].close - 1.0).abs())
+            .sum::<f64>()
+            / volatility_period as f64
+    };
+    let recent = rolling_volatility(index);
+    let baseline_start = index + 1 - baseline_period;
+    let baseline = (baseline_start..=index)
+        .map(rolling_volatility)
+        .sum::<f64>()
+        / baseline_period as f64;
+    format!(
+        "MT002 numeric range_position={range_position:.6} (bearish requires >0.85), return_volatility_recent={recent:.8}, baseline={baseline:.8}, ratio={:.6} (band 0.75..=1.25), candle_open={:.8}, candle_close={:.8}",
+        recent / baseline.max(1e-15),
+        candles[index].open,
+        candles[index].close
+    )
+}
+
+fn qepr_mt006_numeric_entry_diagnostic(
+    configuration: &strategy::StrategyConfiguration,
+    market_data: &strategy::CandidateMarketData,
+    symbol: &str,
+) -> String {
+    let key = strategy::MarketSeriesKey {
+        symbol: symbol.to_owned(),
+        timeframe: configuration.market.signal_timeframe.clone(),
+    };
+    let Some(candles) = market_data.series.get(&key) else {
+        return "MT006 numeric diagnostic series missing".into();
+    };
+    let index = candles.len() - 1;
+    let period = qepr_component_parameter_integer(
+        &configuration.entry,
+        strategy::StrategyComponent::DonchianBreakout,
+        "lookback",
+    )
+    .unwrap();
+    let volatility_period = qepr_component_parameter_integer(
+        configuration.regime.as_ref().unwrap(),
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "lookback",
+    )
+    .unwrap();
+    let baseline_period = qepr_component_parameter_integer(
+        configuration.regime.as_ref().unwrap(),
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "baseline_lookback",
+    )
+    .unwrap();
+    let upper = candles[index - period..index]
+        .iter()
+        .map(|candle| candle.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let rolling_volatility = |end: usize| {
+        let first = end + 1 - volatility_period;
+        (first..=end)
+            .map(|bar| (candles[bar].close / candles[bar - 1].close - 1.0).abs())
+            .sum::<f64>()
+            / volatility_period as f64
+    };
+    let recent = rolling_volatility(index);
+    let baseline_start = index + 1 - baseline_period;
+    let baseline = (baseline_start..=index)
+        .map(rolling_volatility)
+        .sum::<f64>()
+        / baseline_period as f64;
+    let sma_period = qepr_component_parameter_integer(
+        &configuration.entry,
+        strategy::StrategyComponent::Sma,
+        "lookback",
+    )
+    .unwrap();
+    let sma = candles[index + 1 - sma_period..=index]
+        .iter()
+        .map(|candle| candle.close)
+        .sum::<f64>()
+        / sma_period as f64;
+    format!(
+        "MT006 numeric close={:.8}, previous_donchian_high={upper:.8}, breakout_margin={:.8}, sma={sma:.8}, return_volatility_recent={recent:.8}, baseline={baseline:.8}, ratio={:.6} (band 0.75..=1.25)",
+        candles[index].close,
+        candles[index].close - upper,
+        recent / baseline.max(1e-15)
+    )
+}
+
+fn qepr_mt007_numeric_entry_diagnostic(
+    configuration: &strategy::StrategyConfiguration,
+    market_data: &strategy::CandidateMarketData,
+    symbol: &str,
+) -> String {
+    let key = strategy::MarketSeriesKey {
+        symbol: symbol.to_owned(),
+        timeframe: configuration.market.signal_timeframe.clone(),
+    };
+    let Some(candles) = market_data.series.get(&key) else {
+        return "MT007 numeric diagnostic series missing".into();
+    };
+    let index = candles.len() - 1;
+    let vwap_period = qepr_component_parameter_integer(
+        &configuration.entry,
+        strategy::StrategyComponent::VwapDeviation,
+        "lookback",
+    )
+    .unwrap();
+    let baseline_regime = configuration.regime.as_ref().unwrap();
+    let volatility_period = qepr_component_parameter_integer(
+        baseline_regime,
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "lookback",
+    )
+    .unwrap();
+    let baseline_period = qepr_component_parameter_integer(
+        baseline_regime,
+        strategy::StrategyComponent::ReturnVolatilityBand,
+        "baseline_lookback",
+    )
+    .unwrap();
+    let window = &candles[index + 1 - vwap_period..=index];
+    let volume = window.iter().map(|candle| candle.volume).sum::<f64>();
+    let vwap = window
+        .iter()
+        .map(|candle| (candle.high + candle.low + candle.close) / 3.0 * candle.volume)
+        .sum::<f64>()
+        / volume;
+    let deviation_bps = (candles[index].close / vwap - 1.0) * 10_000.0;
+    let rolling_volatility = |end: usize| {
+        let first = end + 1 - volatility_period;
+        (first..=end)
+            .map(|bar| (candles[bar].close / candles[bar - 1].close - 1.0).abs())
+            .sum::<f64>()
+            / volatility_period as f64
+    };
+    let recent = rolling_volatility(index);
+    let baseline_start = index + 1 - baseline_period;
+    let baseline = (baseline_start..=index)
+        .map(rolling_volatility)
+        .sum::<f64>()
+        / baseline_period as f64;
+    format!(
+        "MT007 numeric close={:.8}, vwap={vwap:.8}, deviation_bps={deviation_bps:.3} (price_below requires <-50), return_volatility_recent={recent:.8}, baseline={baseline:.8}, ratio={:.6} (band 0.75..=1.25), candle_open={:.8}",
+        candles[index].close,
+        recent / baseline.max(1e-15),
+        candles[index].open
+    )
+}
+
+/// Build deterministic completed OHLCV data without reimplementing any
+/// candidate predicate. Scenarios deliberately span flat, trending, reversing,
+/// impulse and volatility-changing markets; only Strategy's configured
+/// evaluator can accept a generated case as an executable entry fixture.
+fn qepr_evaluator_market_data(
+    configuration: &strategy::StrategyConfiguration,
+    scenario: u64,
+) -> strategy::CandidateMarketData {
+    let timeframe_ms = qepr_fixture_timeframe_ms(&configuration.market.signal_timeframe);
+    let mut configured_history = configuration.market.minimum_warmup_bars as usize;
+    qepr_collect_condition_history(&configuration.entry, &mut configured_history);
+    if let Some(regime) = &configuration.regime {
+        qepr_collect_condition_history(regime, &mut configured_history);
+    }
+    if let Some(invalidation) = &configuration.exits.signal_invalidation_condition {
+        qepr_collect_condition_history(invalidation, &mut configured_history);
+    }
+    let bar_count = configured_history + 48;
+    let first_symbol = configuration.market.symbols.first().unwrap();
+    let mut symbols = configuration
+        .market
+        .symbols
+        .iter()
+        .chain(configuration.market.reference_markets.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    symbols.sort();
+    symbols.dedup();
+    let mut market_data = strategy::CandidateMarketData::default();
+    for symbol in symbols {
+        let is_primary = symbol == *first_symbol;
+        let mut close = 100.0;
+        let mut candles = Vec::with_capacity(bar_count);
+        for index in 0..bar_count {
+            let remaining = bar_count.saturating_sub(index);
+            let scenario_kind = scenario % 18;
+            let directional_drift = match scenario_kind {
+                0 | 4 | 8 => 0.0008,
+                1 | 5 | 9 => -0.0008,
+                _ => 0.0,
+            };
+            let mut change = qepr_fixture_noise(scenario / 13, &symbol, index)
+                + if is_primary {
+                    directional_drift
+                } else if matches!(scenario_kind, 0 | 2 | 4 | 6 | 8 | 10) {
+                    0.0003
+                } else {
+                    -0.0003
+                };
+            if remaining <= 6 {
+                let sign = if matches!(scenario_kind, 1 | 3 | 5 | 7 | 9 | 11) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                change += if is_primary && scenario_kind == 12 {
+                    match remaining {
+                        2 => -0.040,
+                        1 => 0.002,
+                        _ => 0.0,
+                    }
+                } else {
+                    match (scenario_kind % 6, remaining) {
+                        (0, 1) => sign * 0.055,
+                        (1, 1) => sign * 0.075,
+                        (2, 2) => -sign * 0.035,
+                        (2, 1) => sign * 0.060,
+                        (3, 3) => -sign * 0.030,
+                        (3, 2) => -sign * 0.020,
+                        (3, 1) => sign * 0.065,
+                        (4, 1) => sign * 0.030,
+                        (5, 1) => -sign * 0.030,
+                        _ => 0.0,
+                    }
+                };
+            }
+            if is_primary && scenario_kind == 13 && remaining <= 21 {
+                change = if remaining == 1 { -0.001 } else { 0.00001 };
+            }
+            if is_primary && scenario_kind == 14 && remaining <= 21 {
+                change = if remaining == 1 {
+                    0.0348
+                } else if index % 2 == 0 {
+                    0.02
+                } else {
+                    -0.02
+                };
+            }
+            if is_primary && scenario_kind == 15 {
+                change = 0.001;
+            }
+            if is_primary && scenario_kind == 16 {
+                change = if remaining == 1 { 0.006 } else { 0.001 };
+            }
+            if is_primary && scenario_kind == 17 {
+                change = if remaining == 1 {
+                    -0.015
+                } else if remaining <= 20 {
+                    0.0003
+                } else {
+                    0.001
+                };
+            }
+            let open = if is_primary && scenario_kind == 14 && remaining == 1 {
+                close * 1.04
+            } else if is_primary && scenario_kind == 15 && remaining == 1 {
+                close * 1.001
+            } else if is_primary && scenario_kind == 17 && remaining == 1 {
+                close * 0.98
+            } else {
+                close
+            };
+            let next_close = if is_primary && scenario_kind == 14 && remaining == 1 {
+                open * 0.995
+            } else if is_primary && scenario_kind == 15 && remaining == 1 {
+                open * 0.9995
+            } else if is_primary && scenario_kind == 17 && remaining == 1 {
+                close * 0.985
+            } else {
+                (open * (1.0 + change)).max(0.01)
+            };
+            let absorption_fixture = is_primary && scenario_kind == 13 && remaining == 1;
+            let wick = if is_primary && scenario_kind == 14 && remaining == 1 {
+                open.abs() * 0.001
+            } else if is_primary && scenario_kind == 17 && remaining == 1 {
+                open.abs() * 0.002
+            } else if absorption_fixture {
+                open.abs() * 0.01
+            } else if index + 1 == bar_count && scenario % 18 >= 8 {
+                open.abs() * 0.08
+            } else {
+                open.abs() * 0.002
+            };
+            let open_time_ms = (index as u64).saturating_mul(timeframe_ms);
+            candles.push(strategy::ConfiguredCandle {
+                open_time_ms,
+                close_time_ms: open_time_ms.saturating_add(timeframe_ms),
+                open,
+                high: open.max(next_close)
+                    + if is_primary && scenario_kind == 12 && remaining == 2 {
+                        open * 0.50
+                    } else {
+                        wick
+                    },
+                low: (open.min(next_close)
+                    - if is_primary && scenario_kind == 12 && remaining == 2 {
+                        open * 0.002
+                    } else {
+                        wick
+                    })
+                .max(0.001),
+                close: next_close,
+                volume: if absorption_fixture {
+                    100.0
+                } else if is_primary && scenario_kind == 13 {
+                    1.0
+                } else {
+                    1.0 + (scenario % 7) as f64
+                },
+            });
+            close = next_close;
+        }
+        market_data.insert(
+            symbol.clone(),
+            configuration.market.signal_timeframe.clone(),
+            candles.clone(),
+        );
+        let mut higher_timeframes = std::collections::BTreeSet::new();
+        qepr_collect_higher_timeframes(&configuration.entry, &mut higher_timeframes);
+        if let Some(regime) = &configuration.regime {
+            qepr_collect_higher_timeframes(regime, &mut higher_timeframes);
+        }
+        if let Some(invalidation) = &configuration.exits.signal_invalidation_condition {
+            qepr_collect_higher_timeframes(invalidation, &mut higher_timeframes);
+        }
+        for higher_timeframe in higher_timeframes {
+            let higher_timeframe_ms = qepr_fixture_timeframe_ms(&higher_timeframe);
+            let primary_close_time_ms = candles.last().unwrap().close_time_ms;
+            let higher_bar_count = (primary_close_time_ms / higher_timeframe_ms)
+                .max(configuration.market.minimum_warmup_bars as u64 + 1)
+                as usize;
+            let mut higher_candles = Vec::with_capacity(higher_bar_count);
+            let mut higher_close: f64 = 160.0;
+            for higher_index in 0..higher_bar_count {
+                let open_time_ms = (higher_index as u64).saturating_mul(higher_timeframe_ms);
+                let open = higher_close;
+                // The exact higher-timeframe evaluator decides whether this
+                // completed series satisfies its configured trend predicate.
+                let drift = if configuration.market.direction == strategy::TradeDirection::Short {
+                    -0.004
+                } else {
+                    0.004
+                };
+                let next_close = (open * (1.0 + drift)).max(0.001);
+                higher_candles.push(strategy::ConfiguredCandle {
+                    open_time_ms,
+                    close_time_ms: open_time_ms.saturating_add(higher_timeframe_ms),
+                    open,
+                    high: open.max(next_close) * 1.001,
+                    low: (open.min(next_close) * 0.999).max(0.001),
+                    close: next_close,
+                    volume: 1.0,
+                });
+                higher_close = next_close;
+            }
+            market_data.insert(symbol.clone(), higher_timeframe, higher_candles);
+        }
+    }
+    market_data
+}
+
+fn qepr_evaluator_append_candle(
+    market_data: &mut strategy::CandidateMarketData,
+    configuration: &strategy::StrategyConfiguration,
+    primary_symbol: &str,
+    adverse_factor: f64,
+) {
+    let timeframe_ms = qepr_fixture_timeframe_ms(&configuration.market.signal_timeframe);
+    for (key, candles) in &mut market_data.series {
+        if key.timeframe != configuration.market.signal_timeframe {
+            continue;
+        }
+        let previous = candles.last().unwrap();
+        let open = previous.close;
+        let adverse = key.symbol == primary_symbol;
+        let close = if adverse {
+            match configuration.market.direction {
+                strategy::TradeDirection::Long => (open * adverse_factor).max(0.001),
+                strategy::TradeDirection::Short => open / adverse_factor.max(0.001),
+            }
+        } else {
+            open
+        };
+        let open_time_ms = previous.close_time_ms;
+        candles.push(strategy::ConfiguredCandle {
+            open_time_ms,
+            close_time_ms: open_time_ms.saturating_add(timeframe_ms),
+            open,
+            high: open.max(close) * if adverse { 1.002 } else { 1.001 },
+            low: (open.min(close) * if adverse { 0.998 } else { 0.999 }).max(0.001),
+            close,
+            volume: 1.0,
+        });
+    }
+}
+
+#[test]
+fn frozen_qepr_portfolio_has_candidate_derived_entry_and_ordered_exit_evidence() {
+    let mut frozen = Settings::default();
+    let registered = seed_qepr_observation_registry(&mut frozen, 1)
+        .expect("exact frozen QEPR configurations register for evaluator fixtures");
+    assert_eq!(registered, 20);
+    let expected_candidates = [
+        "DAY001", "DAY004", "DAY005", "DAY009", "DAY010", "DE001", "DE011", "DE017", "MR001",
+        "MR003", "MR004", "MR010", "MR011", "MR012", "MR021", "MR026", "MT001", "MT002", "MT006",
+        "MT007",
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>();
+    let actual_candidates = frozen
+        .qepr_observation_registry
+        .values()
+        .map(|registration| {
+            registration
+                .candidate_configuration_identity
+                .candidate_id
+                .as_str()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(actual_candidates, expected_candidates);
+
+    for registration in frozen.qepr_observation_registry.values() {
+        let configuration = &registration.configuration;
+        let content_hash = configuration
+            .content_hash()
+            .expect("frozen candidate configuration has a canonical hash");
+        assert_eq!(
+            content_hash, registration.candidate_configuration_identity.content_hash,
+            "{} remains bound to its exact frozen config bytes",
+            configuration.candidate_id
+        );
+
+        let mut accepted_entry = None;
+        let mut last_evaluation_diagnostic = String::from("no candidate symbol was evaluated");
+        let mut targeted_scenario_diagnostic =
+            String::from("no profile-specific scenario evaluated");
+        let mut best_candidate_diagnostic = (0_usize, String::new());
+        'scenarios: for scenario in 0..192_u64 {
+            let market_data = qepr_evaluator_market_data(configuration, scenario);
+            let evaluation_time_ms = market_data
+                .series
+                .values()
+                .next()
+                .and_then(|candles| candles.last())
+                .unwrap()
+                .close_time_ms;
+            for symbol in &configuration.market.symbols {
+                let evaluation = match strategy::evaluate_candidate_entry(
+                    configuration,
+                    symbol,
+                    &market_data,
+                    evaluation_time_ms,
+                ) {
+                    Ok(evaluation) => evaluation,
+                    Err(error) => {
+                        last_evaluation_diagnostic = format!(
+                            "scenario={scenario} symbol={symbol} evaluator_error={error:?}"
+                        );
+                        continue;
+                    }
+                };
+                if evaluation.eligible {
+                    accepted_entry = Some((market_data, evaluation));
+                    break 'scenarios;
+                }
+                let numeric_diagnostic = match configuration.candidate_id.as_str() {
+                    "MT002" if scenario % 18 == 15 => {
+                        qepr_mt002_numeric_entry_diagnostic(configuration, &market_data, symbol)
+                    }
+                    "MT006" if scenario % 18 == 16 => {
+                        qepr_mt006_numeric_entry_diagnostic(configuration, &market_data, symbol)
+                    }
+                    "MT007" if scenario % 18 == 17 => {
+                        qepr_mt007_numeric_entry_diagnostic(configuration, &market_data, symbol)
+                    }
+                    _ => String::new(),
+                };
+                let diagnostic = format!(
+                    "scenario={scenario} symbol={symbol} entry={} regime={} predicate_evidence={:?} {numeric_diagnostic}",
+                    evaluation.entry_conditions_met,
+                    evaluation.regime_conditions_met,
+                    evaluation.predicate_evidence
+                );
+                let is_targeted_scenario = matches!(
+                    (configuration.candidate_id.as_str(), scenario % 18),
+                    ("MT002", 15) | ("MT006", 16) | ("MT007", 17) | ("MR026", 14)
+                );
+                if is_targeted_scenario && targeted_scenario_diagnostic.starts_with("no profile") {
+                    targeted_scenario_diagnostic.clone_from(&diagnostic);
+                }
+                let true_predicates = evaluation
+                    .predicate_evidence
+                    .iter()
+                    .filter(|evidence| evidence.observed_value == Some(true))
+                    .count();
+                if true_predicates > best_candidate_diagnostic.0 {
+                    best_candidate_diagnostic = (true_predicates, diagnostic.clone());
+                }
+                last_evaluation_diagnostic = diagnostic;
+            }
+        }
+        let (entry_market_data, entry_evaluation) = accepted_entry.unwrap_or_else(|| {
+            panic!(
+                "{} exact configured entry/regime semantics have no deterministic fixture in the bounded scenario set; targeted_scenario={targeted_scenario_diagnostic}; best_candidate={:?}; last_evaluation={last_evaluation_diagnostic}",
+                configuration.candidate_id,
+                best_candidate_diagnostic,
+            )
+        });
+        assert!(entry_evaluation.entry_conditions_met);
+        assert!(entry_evaluation.regime_conditions_met);
+        assert!(entry_evaluation.eligible);
+        assert_eq!(
+            entry_evaluation.identity, registration.candidate_configuration_identity,
+            "entry evidence retains the exact candidate/version/hash"
+        );
+        assert_eq!(
+            entry_evaluation.timeframe,
+            configuration.market.signal_timeframe
+        );
+        assert!(
+            configuration
+                .market
+                .symbols
+                .contains(&entry_evaluation.symbol)
+        );
+
+        let first_rule = configuration
+            .exits
+            .ordered_rules
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} has no ordered configured exit",
+                    configuration.candidate_id
+                )
+            });
+        let first_rule_json = serde_json::to_value(first_rule).unwrap();
+        let held_bars = first_rule_json["parameters"]["bars"]["value"]
+            .as_u64()
+            .unwrap_or(0) as u32;
+        let (exit_market_data, exit_held_bars, entry_atr) = match first_rule.component {
+            strategy::ExitComponent::FixedHoldingPeriod
+            | strategy::ExitComponent::MaximumHoldingPeriod => {
+                assert!(
+                    held_bars > 0,
+                    "{} holding-period exit has exact bars",
+                    configuration.candidate_id
+                );
+                (entry_market_data.clone(), held_bars, None)
+            }
+            strategy::ExitComponent::SignalInvalidation
+            | strategy::ExitComponent::AtrStopLoss
+            | strategy::ExitComponent::AtrTrailingStop
+            | strategy::ExitComponent::AtrCloseTrailingStop
+            | strategy::ExitComponent::AtrBracketStopTarget => {
+                let mut exit_market_data = entry_market_data.clone();
+                qepr_evaluator_append_candle(
+                    &mut exit_market_data,
+                    configuration,
+                    &entry_evaluation.symbol,
+                    0.01,
+                );
+                (exit_market_data, 1, Some(1.0))
+            }
+            other => panic!(
+                "{} first ordered exit {other:?} has no deterministic lifecycle fixture",
+                configuration.candidate_id
+            ),
+        };
+        let entry_candles = entry_market_data
+            .series
+            .get(&strategy::MarketSeriesKey {
+                symbol: entry_evaluation.symbol.clone(),
+                timeframe: configuration.market.signal_timeframe.clone(),
+            })
+            .unwrap();
+        let exit_time_ms = exit_market_data
+            .series
+            .get(&strategy::MarketSeriesKey {
+                symbol: entry_evaluation.symbol.clone(),
+                timeframe: configuration.market.signal_timeframe.clone(),
+            })
+            .unwrap()
+            .last()
+            .unwrap()
+            .close_time_ms;
+        let exit_position = strategy::CandidatePositionSnapshot {
+            identity: entry_evaluation.identity.clone(),
+            symbol: entry_evaluation.symbol.clone(),
+            direction: configuration.market.direction,
+            entry_price: entry_candles.last().unwrap().close,
+            entry_time_ms: entry_candles.last().unwrap().close_time_ms,
+            entry_atr,
+            held_bars: exit_held_bars,
+        };
+        let exit = strategy::evaluate_candidate_exit(
+            configuration,
+            &exit_market_data,
+            &exit_position,
+            exit_time_ms,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{} exact configured exit evaluator failed: {error:?}",
+                configuration.candidate_id
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{} exact configured ordered exit did not trigger on its deterministic fixture",
+                configuration.candidate_id
+            )
+        });
+        assert_eq!(exit.identity, entry_evaluation.identity);
+        assert_eq!(exit.component, first_rule.component);
+        assert_eq!(exit.rule_index, 0);
+        assert!(exit.trigger_price.is_finite() && exit.trigger_price > 0.0);
+    }
+}
+
 fn versioned_lifecycle_dashboard(fixture_index: usize, source_key: &str) -> Dashboard {
     let mut dashboard = benchmark_precomputed_ingress_dashboard(fixture_index, "BTC-USDT");
     let signal = dashboard
@@ -1212,6 +2096,7 @@ async fn start_deterministic_book_feed(
         paused,
         crossed,
         exit_quote,
+        ..DeterministicBookFeed::default()
     };
     let server = tokio::spawn(async move {
         RSocketFactory::receive()
@@ -2356,6 +3241,552 @@ impl LifecycleArtifactCleanup {
     fn add(&mut self, path: PathBuf) {
         self.0.push(path);
     }
+}
+
+/// Add a second exact frozen-candidate lifecycle on the already-running real
+/// Paper Exchange boundary. DAY005 is intentionally a supported spot long;
+/// this exercises symbol/timeframe generalization without inventing short
+/// semantics or substituting a test responder for the matching/ledger path.
+async fn run_day005_real_candidate_lifecycle(
+    frozen_registry: &Settings,
+    configured_candles: Arc<
+        StdMutex<BTreeMap<strategy::MarketSeriesKey, Vec<strategy::ConfiguredCandle>>>,
+    >,
+    paper_clock: Arc<AtomicU64>,
+    crossed_book: Arc<std::sync::atomic::AtomicBool>,
+    exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
+    paper_market: Arc<paper_exchange::market_data::MarketData>,
+    artifact_cleanup: &mut LifecycleArtifactCleanup,
+) {
+    const DAY_MS: u64 = 86_400_000;
+    let registration = frozen_registry
+        .qepr_observation_registry
+        .values()
+        .find(|item| item.candidate_configuration_identity.candidate_id == "DAY005")
+        .expect("frozen registry contains the exact DAY005 configuration");
+    let configuration = registration.configuration.clone();
+    let identity = registration.candidate_configuration_identity.clone();
+    assert_eq!(configuration.candidate_id, "DAY005");
+    assert_eq!(configuration.market.symbols, ["BNBUSDT"]);
+    assert_eq!(configuration.market.signal_timeframe, "1d");
+    assert_eq!(
+        configuration.market.direction,
+        strategy::TradeDirection::Long
+    );
+    assert_eq!(
+        configuration.content_hash().unwrap(),
+        identity.content_hash,
+        "DAY005 lifecycle remains bound to the exact frozen configuration hash"
+    );
+
+    // Find an actually admitted fixture and a one-bar SMA invalidation whose
+    // price displacement stays inside the existing protective-stop envelope.
+    let stop_loss_percent = Settings::default().stop_loss_percent;
+    let mut accepted = None;
+    for scenario in 0..192_u64 {
+        let market_data = qepr_evaluator_market_data(&configuration, scenario);
+        let evaluation_time_ms = market_data
+            .series
+            .values()
+            .next()
+            .and_then(|candles| candles.last())
+            .unwrap()
+            .close_time_ms;
+        let entry = strategy::evaluate_candidate_entry(
+            &configuration,
+            "BNBUSDT",
+            &market_data,
+            evaluation_time_ms,
+        )
+        .expect("DAY005 exact evaluator accepts its deterministic candle schema");
+        if !entry.eligible {
+            continue;
+        }
+        let key = strategy::MarketSeriesKey {
+            symbol: "BNBUSDT".into(),
+            timeframe: "1d".into(),
+        };
+        let candles = &market_data.series[&key];
+        let lookback = qepr_component_parameter_integer(
+            &configuration.entry,
+            strategy::StrategyComponent::Sma,
+            "lookback",
+        )
+        .expect("DAY005 frozen SMA rule has its configured lookback");
+        let sma = candles[candles.len() - lookback..]
+            .iter()
+            .map(|candle| candle.close)
+            .sum::<f64>()
+            / lookback as f64;
+        let invalidated_close = sma * 0.999;
+        let protective_displacement_percent =
+            (candles.last().unwrap().close / invalidated_close - 1.0) * 100.0;
+        if protective_displacement_percent <= 0.0
+            || protective_displacement_percent >= stop_loss_percent * 0.75
+        {
+            continue;
+        }
+        let mut exit_market_data = market_data.clone();
+        let last = exit_market_data
+            .series
+            .get_mut(&key)
+            .unwrap()
+            .last_mut()
+            .unwrap();
+        let exit_open_time_ms = last.close_time_ms;
+        let exit_open = last.close;
+        last.close_time_ms = last.close_time_ms.saturating_add(DAY_MS);
+        last.open_time_ms = exit_open_time_ms;
+        last.open = exit_open;
+        last.close = invalidated_close;
+        last.high = exit_open.max(invalidated_close) * 1.001;
+        last.low = (exit_open.min(invalidated_close) * 0.999).max(0.001);
+        let exit_decision = strategy::evaluate_candidate_exit(
+            &configuration,
+            &exit_market_data,
+            &strategy::CandidatePositionSnapshot {
+                identity: identity.clone(),
+                symbol: "BNBUSDT".into(),
+                direction: strategy::TradeDirection::Long,
+                entry_price: candles.last().unwrap().close,
+                entry_time_ms: candles.last().unwrap().close_time_ms,
+                entry_atr: None,
+                held_bars: 1,
+            },
+            exit_market_data.series[&key].last().unwrap().close_time_ms,
+        )
+        .expect("DAY005 exact configured exit evaluator accepts the fixture");
+        if exit_decision.as_ref().is_some_and(|decision| {
+            decision.component == strategy::ExitComponent::SignalInvalidation
+                && decision.rule_index == 0
+        }) {
+            accepted = Some((scenario, market_data, entry, exit_market_data));
+            break;
+        }
+    }
+    let (scenario, mut market_data, entry_evaluation, exit_market_data) = accepted
+        .expect("DAY005 has an exact eligible entry and non-stop signal-invalidation fixture");
+    assert!(entry_evaluation.eligible);
+    assert_eq!(entry_evaluation.identity, identity);
+    assert_eq!(entry_evaluation.timeframe, "1d");
+    assert_eq!(entry_evaluation.symbol, "BNBUSDT");
+    let key = strategy::MarketSeriesKey {
+        symbol: "BNBUSDT".into(),
+        timeframe: "1d".into(),
+    };
+
+    // Rebase only the timestamp axis to the real test clock. Candle values
+    // remain the exact deterministic profile accepted by Strategy above.
+    let entry_boundary_ms = (paper_clock.load(Ordering::Acquire) / DAY_MS + 1) * DAY_MS;
+    let last_entry_open_ms = entry_boundary_ms.saturating_sub(DAY_MS);
+    let generated_last_open = market_data.series[&key].last().unwrap().open_time_ms;
+    let shift_ms = last_entry_open_ms.saturating_sub(generated_last_open);
+    for candles in market_data.series.values_mut() {
+        for candle in candles {
+            candle.open_time_ms = candle.open_time_ms.saturating_add(shift_ms);
+            candle.close_time_ms = candle.close_time_ms.saturating_add(shift_ms);
+        }
+    }
+    let mut exit_candle = exit_market_data.series[&key].last().unwrap().clone();
+    exit_candle.open_time_ms = exit_candle.open_time_ms.saturating_add(shift_ms);
+    exit_candle.close_time_ms = exit_candle.close_time_ms.saturating_add(shift_ms);
+    configured_candles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key.clone(), market_data.series[&key].clone());
+
+    let pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("DAY005 PM listener binds");
+    let pm_address = pm_listener.local_addr().unwrap();
+    let pm_endpoint = format!("ws://{pm_address}");
+    drop(pm_listener);
+    let pm_db_path = unique_path("qepr-day005-pm-ledger").with_extension("sqlite");
+    let state_path = unique_path("qepr-day005-autotrader");
+    let carry_path = unique_path("qepr-day005-carry");
+    artifact_cleanup.add(pm_db_path.clone());
+    artifact_cleanup.add(state_path.clone());
+    artifact_cleanup.add(carry_path.clone());
+
+    let execution_context = position_management::positions::VerifiedCandidateExecutionContext {
+        approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+        filters: feed_handlers::okx::connectivity::OkxInstrumentFilters {
+            symbol: "BNB-USDT".into(),
+            instrument_type: "SPOT".into(),
+            status: "live".into(),
+            tick_size: "0.01".into(),
+            lot_size: "0.001".into(),
+            minimum_size: "0.001".into(),
+            minimum_notional: None,
+            contract_type: None,
+            contract_value: None,
+            base_currency: Some("BNB".into()),
+            quote_currency: Some("USDT".into()),
+        },
+        instrument_source_id: "feed_handlers:okx-public-instruments:v1".into(),
+        instrument_observed_at_ms: 0,
+        instrument_valid_until_ms: u64::MAX,
+        account_source_id: "test:explicit-account-capability:v1".into(),
+        account_observed_at_ms: 0,
+        account_valid_until_ms: u64::MAX,
+        account_mode: Some(position_management::positions::OkxAccountMode::Cash),
+        position_mode: None,
+        position_effect: position_management::positions::CandidatePositionEffect::OpenLong,
+        side: position_management::positions::TradeSide::Buy,
+        can_open_long: true,
+        can_open_short: false,
+        can_close_long: true,
+        can_close_short: false,
+    };
+    let bnb_filter_diagnostic = serde_json::json!({
+        "symbol": execution_context.filters.symbol,
+        "instrument_type": execution_context.filters.instrument_type,
+        "tick_size": execution_context.filters.tick_size,
+        "lot_size": execution_context.filters.lot_size,
+        "minimum_size": execution_context.filters.minimum_size,
+        "minimum_notional": execution_context.filters.minimum_notional,
+    });
+    let (pm_server, barrier_worker, market_mark_poller) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_and_candidate_execution_context(
+            pm_db_path.clone(),
+            pm_address.to_string(),
+            Arc::clone(&paper_clock),
+            "BNB-USDT",
+            execution_context,
+        )
+        .await
+        .expect("DAY005 runs against the actual Position Management service with BNB spot-long context");
+    let _pm_abort = AbortOnDrop(pm_server.abort_handle());
+    let _barrier_abort = AbortOnDrop(barrier_worker.abort_handle());
+    let _market_mark_abort = AbortOnDrop(market_mark_poller.abort_handle());
+    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pm_endpoint) };
+
+    let mut candidate = strategy::ConfiguredCandidate::new(configuration.clone())
+        .expect("DAY005 frozen configuration validates and hashes");
+    candidate.validation_state = strategy::ConfigurationValidationState::SchemaValid;
+    candidate.promotion_state = strategy::PromotionState::Approved;
+    candidate.approval = Some(strategy::ConfigurationApproval {
+        approver_id: "qepr-test-reviewer".into(),
+        approved_content_hash: identity.content_hash.clone(),
+        approved_at_ms: entry_boundary_ms,
+    });
+    let mut state = strategy_cleanup_integration_tests::test_state(Settings::default());
+    state.settings_path = state_path;
+    state.dated_carry_path = carry_path;
+    let state_clock = Arc::clone(&paper_clock);
+    state.benchmark_clock = Some(Arc::new(move || state_clock.load(Ordering::Acquire)));
+    state.set_position_management_endpoint_for_test(pm_endpoint.clone());
+    {
+        let mut settings = state.settings.lock().await;
+        settings.enabled = true;
+        settings.entries_paused = false;
+        settings.learning_enabled = false;
+        settings.learning_observation_only = true;
+        settings.exploratory_execution_authorized = false;
+        settings.promotion_approval_mode = "manual".into();
+        settings.qepr_observation_registry = frozen_registry.qepr_observation_registry.clone();
+    }
+    let router = configured_candidate_router_for_test(state.clone());
+    let (load_status, load_receipt) = configured_candidate_http_post(
+        router.clone(),
+        "/internal/strategy/configured-candidates",
+        serde_json::to_value(&candidate).unwrap(),
+    )
+    .await;
+    assert_eq!(load_status, 200, "DAY005 exact config load: {load_receipt}");
+    let loaded_identity: strategy::CandidateConfigurationIdentity =
+        serde_json::from_value(load_receipt["candidateConfigurationIdentity"].clone()).unwrap();
+    assert_eq!(loaded_identity, identity);
+    assert_eq!(load_receipt["loaded"]["contentHash"], identity.content_hash);
+    let approval = test_qepr_paper_approval(
+        &identity,
+        current_time_ms().saturating_sub(1),
+        entry_boundary_ms.saturating_add(60_000),
+    );
+    let (gate_status, gate_receipt) = configured_candidate_http_post(
+        router,
+        "/internal/strategy/configured-candidates/paper-parity-gate",
+        serde_json::json!({"approval": approval}),
+    )
+    .await;
+    assert_eq!(
+        gate_status, 200,
+        "DAY005 exact hash gate opens: {gate_receipt}"
+    );
+    assert_eq!(gate_receipt["enabled"], true);
+
+    paper_clock.store(entry_boundary_ms, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let empty_dashboard: Dashboard =
+        serde_json::from_value(serde_json::json!({"best": [], "markets": {}})).unwrap();
+    let cycle = run_cycle_inner(&state, empty_dashboard).await;
+    assert!(
+        cycle.is_ok(),
+        "DAY005 exact entry cycle succeeds at its real boundary: {:?}",
+        cycle.err()
+    );
+    let resting_order = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(order) = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| order.symbol == "BNB-USDT" && order.purpose == "signal")
+                .cloned()
+            {
+                break order;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DAY005 strict AutoTrader admission records its exact BNB order");
+    assert_eq!(resting_order.strategy.as_deref(), Some("qepr_candidate"));
+    assert_eq!(
+        resting_order
+            .revalidation_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.submission_request.as_ref())
+            .and_then(|request| {
+                serde_json::from_value::<strategy::CandidateConfigurationIdentity>(
+                    request.body["lifecycle"]["candidate_configuration_identity"].clone(),
+                )
+                .ok()
+            })
+            .as_ref(),
+        Some(&identity),
+        "DAY005 reservation/order persists exact candidate identity"
+    );
+    let limit = resting_order
+        .submitted_limit_price
+        .expect("DAY005 order is a real resting post-only limit before matching");
+    let crossing_bid = limit - 0.02;
+    let crossing_ask = limit - 0.01;
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((crossing_bid, crossing_ask));
+    crossed_book.store(true, Ordering::Release);
+    paper_clock.fetch_add(4_000, Ordering::AcqRel);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if paper_market.book("BNB-USDT").is_some_and(|book| {
+                book.bids
+                    .first()
+                    .is_some_and(|level| (level.price - crossing_bid).abs() < 1e-9)
+                    && book
+                        .asks
+                        .first()
+                        .is_some_and(|level| (level.price - crossing_ask).abs() < 1e-9)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("FeedHandlers publishes the BNB crossing book for genuine PEx matching");
+    let entry_result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let _ = reconcile_maker_fills(&pm_endpoint, &state).await;
+            if let Some(order) = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| order.symbol == "BNB-USDT" && order.purpose == "signal")
+                .cloned()
+                .filter(|order| order.status == "filled")
+            {
+                break order;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let entry_order = match entry_result {
+        Ok(order) => order,
+        Err(timeout_error) => {
+            let persisted_order = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| order.symbol == "BNB-USDT" && order.purpose == "signal")
+                .cloned();
+            let persisted_request = persisted_order
+                .as_ref()
+                .and_then(|order| order.revalidation_snapshot.as_ref())
+                .and_then(|snapshot| snapshot.submission_request.as_ref());
+            panic!(
+                "DAY005 maker entry durably fills through real PEx and PM: timeout={timeout_error:?}; order={}; quantity={}; persisted_request={}; verified_BNB_filters={bnb_filter_diagnostic}",
+                serde_json::to_value(&persisted_order).unwrap_or(serde_json::Value::Null),
+                persisted_order
+                    .as_ref()
+                    .map(|order| order.quantity)
+                    .unwrap_or_default(),
+                serde_json::to_value(persisted_request).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    };
+    assert_eq!(entry_order.status, "filled");
+    assert_eq!(entry_order.symbol, "BNB-USDT");
+    let open_position = state
+        .settings
+        .lock()
+        .await
+        .strategy_positions
+        .get("BNB-USDT")
+        .and_then(|lots| lots.values().find(|position| position.quantity > 0.0))
+        .cloned()
+        .expect("real DAY005 PM fill creates its AutoTrader BNB position");
+    assert_eq!(
+        open_position
+            .candidate_configuration_snapshot
+            .as_ref()
+            .unwrap()["identity"]["candidateId"],
+        "DAY005"
+    );
+    assert_eq!(
+        open_position
+            .candidate_configuration_snapshot
+            .as_ref()
+            .unwrap()["identity"]["contentHash"],
+        identity.content_hash
+    );
+
+    let exit_key = strategy::MarketSeriesKey {
+        symbol: "BNBUSDT".into(),
+        timeframe: "1d".into(),
+    };
+    configured_candles
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(&exit_key)
+        .expect("DAY005 exact entry candles remain in FeedHandlers fixture")
+        .push(exit_candle);
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((100.70, 100.72));
+    paper_clock.store(
+        entry_boundary_ms
+            .saturating_add(2 * DAY_MS)
+            .saturating_add(4_000),
+        Ordering::Release,
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = run_cycle_inner(
+        &state,
+        serde_json::from_value(serde_json::json!({"best": [], "markets": {}})).unwrap(),
+    )
+    .await;
+    let exit_order = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let _ = run_position_maintenance(&state).await;
+            let _ = reconcile_maker_fills(&pm_endpoint, &state).await;
+            if let Some(order) = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| {
+                    order.symbol == "BNB-USDT"
+                        && order.side == "sell"
+                        && order.purpose == "research-regime-exit"
+                        && order.status == "filled"
+                })
+                .cloned()
+            {
+                break order;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DAY005 frozen signal-invalidation exit fills through real PM and PEx");
+    assert_eq!(exit_order.status, "filled");
+    assert!(exit_order.timestamp > entry_order.timestamp);
+    let closed = state.settings.lock().await.clone();
+    assert!(
+        closed
+            .strategy_positions
+            .get("BNB-USDT")
+            .is_none_or(|lots| lots
+                .values()
+                .all(|position| position.quantity.abs() <= 1e-12)),
+        "DAY005 configured exit closes its real position"
+    );
+    let trades =
+        crate::service_rpc::position_request_at(&pm_endpoint, "GET", "/positions/trades", None)
+            .await
+            .expect("DAY005 real PM exposes its persisted ledger");
+    assert_eq!(trades.status, 200);
+    let bnb_trades = trades.body["trades"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|trade| trade["symbol"] == "BNB-USDT")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bnb_trades.len(),
+        2,
+        "one real entry and one configured exit ledger row"
+    );
+    assert!(
+        bnb_trades.iter().all(|trade| trade["quantity"]
+            .as_f64()
+            .is_some_and(|quantity| quantity > 0.0)),
+        "DAY005 PM ledger quantities are durable and positive"
+    );
+    let trade_id = open_position
+        .trade_id
+        .as_deref()
+        .expect("DAY005 position retains its canonical lifecycle trade ID");
+    let reconciliation = crate::service_rpc::position_request_at(
+        &pm_endpoint,
+        "GET",
+        &format!("/positions/closed-trade-reconciliation?trade_id={trade_id}"),
+        None,
+    )
+    .await
+    .expect("DAY005 real PM reconciles its closed PEx lifecycle");
+    assert_eq!(reconciliation.status, 200);
+    assert_eq!(reconciliation.body["status"], "reconciled");
+    let reconciled_fills = reconciliation.body["receipt"]["fills"]
+        .as_array()
+        .expect("DAY005 reconciliation receipt carries actual entry and exit fills");
+    assert!(reconciled_fills.len() >= 2);
+    assert!(reconciled_fills.iter().all(|fill| {
+        fill["pm_fill_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("pm-fill:v1:"))
+            && fill["paper_exchange_execution_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+    }));
+    let paper_ledger = state
+        .paper_exchange_get("/internal/orders/match/ledger?after_cursor=0&limit=500")
+        .await
+        .expect("actual Paper Exchange RSocket service returns its durable DAY005 match ledger");
+    assert_eq!(paper_ledger["page_complete"], true);
+    let paper_rows = paper_ledger["rows"]
+        .as_array()
+        .expect("DAY005 Paper Exchange ledger rows are available");
+    assert!(reconciled_fills.iter().all(|fill| {
+        let execution_id = fill["paper_exchange_execution_id"].as_str().unwrap();
+        paper_rows
+            .iter()
+            .any(|row| row["source_execution_id"] == execution_id)
+    }));
+    assert!(scenario < 192);
 }
 
 impl Drop for LifecycleArtifactCleanup {
@@ -6307,7 +7738,6 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             "PAPER_EXCHANGE_FEE_SCHEDULE_VERSION",
             "PAPER_OKX_SPOT_MAKER_FEE_RATE",
             "PAPER_OKX_SPOT_TAKER_FEE_RATE",
-            QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV,
         ]
         .into_iter()
         .map(|name| (name, std::env::var_os(name)))
@@ -6345,12 +7775,17 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let feed_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let crossed_book = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exit_quote = Arc::new(StdMutex::new(None));
+    let configured_candles = Arc::new(StdMutex::new(BTreeMap::new()));
+    let configured_book_symbols =
+        Arc::new(StdMutex::new(["BNB-USDT".to_owned()].into_iter().collect()));
     let feed = DeterministicBookFeed {
         clock: Arc::clone(&paper_clock),
         initial_timestamp_ms: initial_paper_timestamp_ms,
         paused: Arc::clone(&feed_paused),
         crossed: Arc::clone(&crossed_book),
         exit_quote: Arc::clone(&exit_quote),
+        configured_candles: Arc::clone(&configured_candles),
+        configured_book_symbols: Arc::clone(&configured_book_symbols),
     };
     let _feed_server = tokio::spawn(async move {
         RSocketFactory::receive()
@@ -6366,6 +7801,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     paper_market
         .ensure_book_subscription("BTC-USDT")
+        .await
+        .unwrap();
+    paper_market
+        .ensure_book_subscription("BNB-USDT")
         .await
         .unwrap();
     paper_market
@@ -6388,7 +7827,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                             .is_some_and(|value| !value.is_empty())
                 })
             };
-            if sourced("BTC-USDT") && sourced("USDT-USD") {
+            if sourced("BTC-USDT") && sourced("BNB-USDT") && sourced("USDT-USD") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -9765,24 +11204,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             }),
         "loaded DAY001 is observed while its default-closed paper/parity gate prevents orders"
     );
-    let (signed_authorization, trusted_authority_keys) = test_signed_qepr_paper_authorization(
+    let approval = test_qepr_paper_approval(
         &candidate_identity,
         current_time_ms().saturating_sub(1),
         qepr_state.now_ms().saturating_add(60_000),
     );
-    // SAFETY: the test owns the serialized process-environment guard and the
-    // integration environment restore guard resets this test-only trust root.
-    unsafe {
-        std::env::set_var(
-            QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV,
-            serde_json::to_string(&trusted_authority_keys).unwrap(),
-        );
-    }
     let (gate_status, gate_receipt) = configured_candidate_http_post(
         qepr_router,
         "/internal/strategy/configured-candidates/paper-parity-gate",
         serde_json::json!({
-            "signedAuthorization": signed_authorization
+            "approval": approval
         }),
     )
     .await;
@@ -10349,6 +11780,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         (auto_trader_realized_delta - realized_net_usd).abs() <= 0.01,
         "AutoTrader realized P&L must equal matched PM cashflow less both settled fees: auto_delta={auto_trader_realized_delta}, pm_net={realized_net_usd}, net_percent={realized_net_percent}"
     );
+    run_day005_real_candidate_lifecycle(
+        &frozen_registry,
+        Arc::clone(&configured_candles),
+        Arc::clone(&paper_clock),
+        Arc::clone(&crossed_book),
+        Arc::clone(&exit_quote),
+        Arc::clone(&paper_market),
+        &mut artifact_cleanup,
+    )
+    .await;
     if let Some(server) = pm_server.take() {
         server.abort();
         let _ = server.await;
@@ -10473,6 +11914,7 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
         paused: Arc::clone(&feed_paused),
         crossed: Arc::clone(&crossed_book),
         exit_quote: Arc::clone(&exit_quote),
+        ..DeterministicBookFeed::default()
     };
     let _feed_server = tokio::spawn(async move {
         RSocketFactory::receive()

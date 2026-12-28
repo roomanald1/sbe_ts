@@ -19,6 +19,119 @@ struct SelectedSignalOrderRequest<'a> {
     market_http_fetch_ms: f64,
 }
 
+fn positive_decimal_parts(value: &str) -> Option<(i128, u32)> {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') || value.starts_with('+') {
+        return None;
+    }
+    let mut pieces = value.split('.');
+    let whole = pieces.next()?;
+    let fraction = pieces.next().unwrap_or("");
+    if pieces.next().is_some()
+        || whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || fraction.len() > 12
+    {
+        return None;
+    }
+    let scale = fraction.len() as u32;
+    let factor = 10_i128.checked_pow(scale)?;
+    let whole_value = whole.parse::<i128>().ok()?.checked_mul(factor)?;
+    let fraction_value = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<i128>().ok()?
+    };
+    let coefficient = whole_value.checked_add(fraction_value)?;
+    (coefficient > 0).then_some((coefficient, scale))
+}
+
+/// Floors a raw base-asset quantity onto an exact published lot step and
+/// returns the resulting quote notional. The cap comparison is repeated after
+/// f64 conversion so a representation edge cannot reserve above the budget.
+fn floor_candidate_quantity_to_lot(
+    raw_quantity: f64,
+    lot_size: &str,
+    minimum_size: &str,
+    unit_price_in_usd: f64,
+    maximum_notional_usd: f64,
+) -> Option<(f64, f64)> {
+    if !raw_quantity.is_finite()
+        || raw_quantity <= 0.0
+        || !unit_price_in_usd.is_finite()
+        || unit_price_in_usd <= 0.0
+        || !maximum_notional_usd.is_finite()
+        || maximum_notional_usd <= 0.0
+    {
+        return None;
+    }
+    let (lot_coefficient, lot_scale) = positive_decimal_parts(lot_size)?;
+    let (minimum_coefficient, minimum_scale) = positive_decimal_parts(minimum_size)?;
+    let scale = lot_scale.max(minimum_scale);
+    let factor = 10_i128.checked_pow(scale)?;
+    let lot = lot_coefficient.checked_mul(10_i128.checked_pow(scale - lot_scale)?)?;
+    let minimum = minimum_coefficient.checked_mul(10_i128.checked_pow(scale - minimum_scale)?)?;
+    let raw_scaled = (raw_quantity * factor as f64).floor();
+    if !raw_scaled.is_finite() || raw_scaled <= 0.0 || raw_scaled > i128::MAX as f64 {
+        return None;
+    }
+    let mut quantity_scaled = (raw_scaled as i128 / lot).checked_mul(lot)?;
+    if quantity_scaled < minimum {
+        return None;
+    }
+    let mut quantity = quantity_scaled as f64 / factor as f64;
+    let mut notional = quantity * unit_price_in_usd;
+    while notional > maximum_notional_usd && quantity_scaled >= lot {
+        quantity_scaled -= lot;
+        quantity = quantity_scaled as f64 / factor as f64;
+        notional = quantity * unit_price_in_usd;
+    }
+    if quantity_scaled < minimum || !notional.is_finite() || notional <= 0.0 {
+        return None;
+    }
+    Some((quantity, notional))
+}
+
+#[cfg(test)]
+mod candidate_lot_alignment_tests {
+    use super::{floor_candidate_quantity_to_lot, positive_decimal_parts};
+
+    #[test]
+    fn quantity_is_floored_to_exact_lot_boundaries() {
+        let (quantity, notional) =
+            floor_candidate_quantity_to_lot(1.234_999, "0.001", "0.001", 100.0, 200.0).unwrap();
+        assert_eq!(quantity, 1.234);
+        assert_eq!(notional, 123.4);
+        assert!(positive_decimal_parts("0.001").is_some());
+
+        let (exact_boundary_quantity, _) =
+            floor_candidate_quantity_to_lot(1.234, "0.001", "0.001", 100.0, 200.0).unwrap();
+        assert_eq!(exact_boundary_quantity, 1.234);
+    }
+
+    #[test]
+    fn invalid_or_non_positive_filters_fail_closed() {
+        assert!(positive_decimal_parts("0").is_none());
+        assert!(positive_decimal_parts("-0.001").is_none());
+        assert!(positive_decimal_parts("not-a-step").is_none());
+        assert!(floor_candidate_quantity_to_lot(1.0, "0", "0.001", 100.0, 100.0).is_none());
+        assert!(
+            floor_candidate_quantity_to_lot(1.0, "0.001", "bad-minimum", 100.0, 100.0).is_none()
+        );
+        assert!(floor_candidate_quantity_to_lot(0.000_9, "0.001", "0.001", 100.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn floored_quantity_never_exceeds_the_risk_notional_cap() {
+        let (quantity, notional) =
+            floor_candidate_quantity_to_lot(1.0, "0.001", "0.001", 100.0, 99.9).unwrap();
+        assert_eq!(quantity, 0.999);
+        assert!(notional <= 99.9);
+        assert_eq!(notional, quantity * 100.0);
+    }
+}
+
 fn portfolio_reduction_quantity(settings: &Settings, symbol: &str, strategy: &str) -> f64 {
     settings
         .strategy_positions
@@ -1833,6 +1946,43 @@ async fn submit_selected_signal_attempt(
     } else {
         None
     };
+    let candidate_instrument_filter = if candidate_identity.is_some()
+        && request.signal.strategy.as_deref() == Some("qepr_candidate")
+    {
+        let Some(configuration) = candidate_configuration.as_ref() else {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "QEPR candidate configuration is unavailable for verified instrument sizing",
+            ));
+        };
+        if configuration.market.direction != strategy::TradeDirection::Long {
+            return Ok(skipped_for_signal(
+                request.signal,
+                "QEPR short execution requires a verified non-spot instrument and account context",
+            ));
+        }
+        match crate::service_rpc::configured_candidate_instrument_filter(
+            &request.signal.symbol,
+            "SPOT",
+        )
+        .await
+        {
+            Ok(filter) => Some(filter),
+            Err(error) => {
+                crate::service_log!(
+                    "WARN",
+                    "QEPR strict entry skipped: verified {} SPOT instrument filters unavailable: {error:#}",
+                    request.signal.symbol
+                );
+                return Ok(skipped_for_signal(
+                    request.signal,
+                    "Verified exchange instrument filters are unavailable",
+                ));
+            }
+        }
+    } else {
+        None
+    };
     if is_stablecoin_pair(&request.signal.symbol) {
         return Ok(skipped_for_signal(
             request.signal,
@@ -2486,7 +2636,40 @@ async fn submit_selected_signal_attempt(
                 },
             ));
         }
-        let quantity = notional / (mid * quote_rate);
+        let raw_quantity = notional / (mid * quote_rate);
+        let quantity = if let Some(filter) = candidate_instrument_filter.as_ref() {
+            if positive_decimal_parts(&filter.tick_size).is_none() {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Verified exchange instrument tick size is invalid",
+                ));
+            }
+            let Some((quantity, aligned_notional)) = floor_candidate_quantity_to_lot(
+                raw_quantity,
+                &filter.lot_size,
+                &filter.minimum_size,
+                mid * quote_rate,
+                notional,
+            ) else {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Verified exchange lot step leaves no safe candidate order quantity",
+                ));
+            };
+            // The durable reservation, risk snapshot and Paper Exchange request
+            // all use the floored quantity's exact mid/FX notional. It can only
+            // reduce the already-approved notional ceiling.
+            notional = aligned_notional;
+            if notional < minimum_book_order {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Verified exchange lot step leaves candidate order below minimum notional",
+                ));
+            }
+            quantity
+        } else {
+            raw_quantity
+        };
         let supplied_profile_id = signal
             .strategy_decision
             .as_ref()
@@ -2995,7 +3178,7 @@ async fn submit_selected_signal_attempt(
 #[cfg(test)]
 mod paper_account_epoch_signal_tests {
     use super::{
-        candidate_configuration_identity_for_signal, signal_predates_paper_account_epoch, Signal,
+        Signal, candidate_configuration_identity_for_signal, signal_predates_paper_account_epoch,
     };
 
     #[test]
@@ -3269,11 +3452,13 @@ mod selected_signal_order_fee_tests {
             .expect("disabled Scout assignment is a durable no-order receipt");
         assert_eq!(receipt.disposition, "no_order");
         assert_eq!(receipt.reserved_notional_usd, 0.0);
-        assert!(receipt
-            .reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("disabled"));
+        assert!(
+            receipt
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disabled")
+        );
         let persisted = read_settings_database(&path).unwrap().unwrap();
         assert_eq!(persisted.scout_execution_assignments.len(), 1);
         assert!(
@@ -3385,23 +3570,27 @@ mod selected_signal_order_fee_tests {
         );
         assert!(order_body.get("fill_id").is_none());
         let mut crossing_body = serde_json::json!({"order_type":"ioc"});
-        assert!(apply_scout_passive_retest_request(
-            &mut crossing_body,
-            &assignment,
-            100.0,
-            1_500,
-            1_100,
-            &decision_mark,
-        )
-        .is_err());
-        assert!(scout_passive_retest_request_metadata(
-            &assignment,
-            100.0,
-            assignment.expires_at_ms + 1,
-            1_100,
-            &decision_mark,
-        )
-        .is_err());
+        assert!(
+            apply_scout_passive_retest_request(
+                &mut crossing_body,
+                &assignment,
+                100.0,
+                1_500,
+                1_100,
+                &decision_mark,
+            )
+            .is_err()
+        );
+        assert!(
+            scout_passive_retest_request_metadata(
+                &assignment,
+                100.0,
+                assignment.expires_at_ms + 1,
+                1_100,
+                &decision_mark,
+            )
+            .is_err()
+        );
 
         let mut invalid_source = assignment;
         invalid_source.attribution.context.as_mut().unwrap().level = None;
@@ -3595,9 +3784,11 @@ mod selected_signal_order_fee_tests {
             "scout-arm-no-order:v1:restart-abstention-request"
         );
         assert!(!recovered.execution_feedback_outbox[0].filled);
-        assert!(recovered.execution_feedback_outbox[0]
-            .execution_order_id
-            .is_none());
+        assert!(
+            recovered.execution_feedback_outbox[0]
+                .execution_order_id
+                .is_none()
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3659,10 +3850,12 @@ mod selected_signal_order_fee_tests {
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
         assert!(!evidence.is_source_lineage_complete());
-        assert!(evidence
-            .blockers
-            .iter()
-            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(
+            evidence
+                .blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
+        );
         assert!(!recovered.execution_feedback_outbox[0].filled);
         assert!(matches!(
             recovered.scout_execution_assignments["unsupported-retest-request"]
@@ -3805,8 +3998,10 @@ mod selected_signal_order_fee_tests {
             assignment.attribution
         );
         assert!(assignment.attribution.has_verified_parameters());
-        assert!(Strategy::from_name(&assignment.strategy)
-            .is_some_and(|strategy| strategy.is_live_insight()));
+        assert!(
+            Strategy::from_name(&assignment.strategy)
+                .is_some_and(|strategy| strategy.is_live_insight())
+        );
         assert!(strategy::core::feedback::valid_source_insight_event_id(
             &assignment.source_insight_event_id
         ));
@@ -3952,10 +4147,12 @@ mod selected_signal_order_fee_tests {
             evidence.disposition,
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
-        assert!(evidence
-            .blockers
-            .iter()
-            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(
+            evidence
+                .blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
+        );
         assert!(!evidence.certification_eligible);
         assert!(matches!(
             receipt.action,
@@ -4086,8 +4283,8 @@ mod selected_signal_order_fee_tests {
         assert_eq!(expired.audit["baseline_preserved"], true);
 
         let mut mismatched_policy = signal;
-        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]
-            ["policy_hash"] = serde_json::json!(format!("sha256:{}", "d".repeat(64)));
+        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]["policy_hash"] =
+            serde_json::json!(format!("sha256:{}", "d".repeat(64)));
         let mismatched = resolve_rev_sfp_entry_policy(
             &settings,
             &mismatched_policy,
@@ -4201,35 +4398,41 @@ mod selected_signal_order_fee_tests {
         );
 
         let stale_decision = serde_json::json!({"live_worker_event_id":"invalid\nevent"});
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&stale_decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&stale_decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
 
         signal.candle_reversals[0].detected_at_ms = Some(1_799_999_999_999);
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
 
         signal.candle_reversals[0].detected_at_ms = Some(1_800_000_000_020);
         signal.candle_reversals[0].market_stream_status = "stale".into();
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
     }
 
     #[test]
@@ -4450,10 +4653,12 @@ mod selected_signal_order_fee_tests {
             "live_worker_event_id": "event-2"
         });
         assert!(source_episode_id_for_decision(Some(&malformed)).is_err());
-        assert!(source_episode_id_for_decision(Some(&serde_json::json!({
-            "live_worker_event_identity_version": 65_536
-        })))
-        .is_err());
+        assert!(
+            source_episode_id_for_decision(Some(&serde_json::json!({
+                "live_worker_event_identity_version": 65_536
+            })))
+            .is_err()
+        );
         assert_eq!(source_episode_id_for_decision(None).unwrap(), None);
     }
 

@@ -1083,34 +1083,99 @@ async fn evaluate_configured_candidate_position_exit(
     }) {
         return None;
     }
-    let series = match crate::service_rpc::configured_candidate_candle_series(
-        &[symbol.to_owned()],
-        &configuration.market.signal_timeframe,
-        1_000,
-        evaluation_time_ms,
-    )
-    .await
-    {
-        Ok(series) => series,
-        Err(error) => {
-            crate::service_log!(
-                "WARN",
-                "Skipping configured candidate exit for {symbol}: completed candle source unavailable ({error})"
-            );
-            return None;
-        }
+    let uses_signal_invalidation = configuration
+        .exits
+        .ordered_rules
+        .iter()
+        .any(|rule| rule.component == strategy::ExitComponent::SignalInvalidation);
+    let mut market_data = strategy::CandidateMarketData::default();
+    let mut required_symbols = BTreeMap::<String, BTreeSet<String>>::new();
+    let primary_symbol = [symbol.to_owned()];
+    let candidate_symbols = configuration
+        .market
+        .symbols
+        .iter()
+        .chain(configuration.market.reference_markets.iter());
+    let symbols = if uses_signal_invalidation {
+        candidate_symbols.map(String::as_str).collect::<BTreeSet<_>>()
+    } else {
+        primary_symbol.iter().map(String::as_str).collect()
     };
-    let Some(series) = series.into_iter().find(|series| series.symbol == symbol) else {
+    for configured_symbol in symbols {
+        let canonical = match configuration.source {
+            strategy::CandidateSource::QeprFrozen => {
+                strategy::canonical_qepr_candle_symbol(configured_symbol)
+            }
+            _ => strategy::canonical_autotrader_symbol(configured_symbol),
+        };
+        if let Some(canonical) = canonical {
+            required_symbols
+                .entry(canonical.to_owned())
+                .or_default()
+                .insert(configured_symbol.to_owned());
+        }
+    }
+    let mut required_timeframes = BTreeSet::from([configuration.market.signal_timeframe.clone()]);
+    if uses_signal_invalidation {
+        let invalidation = configuration
+            .exits
+            .signal_invalidation_condition
+            .as_ref()
+            .unwrap_or(&configuration.entry);
+        configured_exit_condition_timeframes(invalidation, &mut required_timeframes);
+    }
+    let mut held_bars = None;
+    for timeframe in required_timeframes {
+        let symbols = required_symbols.keys().cloned().collect::<Vec<_>>();
+        let series = match crate::service_rpc::configured_candidate_candle_series(
+            &symbols,
+            &timeframe,
+            1_000,
+            evaluation_time_ms,
+        )
+        .await
+        {
+            Ok(series) => series,
+            Err(error) => {
+                crate::service_log!(
+                    "WARN",
+                    "Skipping configured candidate exit for {symbol}: completed candle source unavailable timeframe={timeframe} ({error})"
+                );
+                return None;
+            }
+        };
+        for item in series {
+            let Some(aliases) = required_symbols.get(&item.symbol) else {
+                crate::service_log!(
+                    "WARN",
+                    "Configured candidate exit response skipped unexpected symbol={} timeframe={}",
+                    item.symbol,
+                    item.timeframe
+                );
+                continue;
+            };
+            if item.symbol == symbol && item.timeframe == configuration.market.signal_timeframe {
+                held_bars = Some(
+                    item.candles
+                        .iter()
+                        .filter(|candle| candle.open_time_ms >= position.entry_timestamp_ms)
+                        .count()
+                        .min(u32::MAX as usize) as u32,
+                );
+            }
+            market_data.insert(
+                item.symbol.clone(),
+                item.timeframe.clone(),
+                item.candles.clone(),
+            );
+            for alias in aliases {
+                market_data.insert(alias.clone(), item.timeframe.clone(), item.candles.clone());
+            }
+        }
+    }
+    let Some(held_bars) = held_bars else {
         return None;
     };
-    let held_bars = series
-        .candles
-        .iter()
-        .filter(|candle| candle.open_time_ms >= position.entry_timestamp_ms)
-        .count()
-        .min(u32::MAX as usize) as u32;
-    let mut market_data = strategy::CandidateMarketData::default();
-    market_data.insert(symbol, series.timeframe, series.candles);
     let snapshot = strategy::CandidatePositionSnapshot {
         identity,
         symbol: symbol.to_owned(),
@@ -1137,6 +1202,33 @@ async fn evaluate_configured_candidate_position_exit(
                 "Configured candidate exit evaluation failed closed for {symbol}: {error:?}"
             );
             None
+        }
+    }
+}
+
+fn configured_exit_condition_timeframes(
+    expression: &strategy::ConditionExpression,
+    timeframes: &mut BTreeSet<String>,
+) {
+    match expression {
+        strategy::ConditionExpression::All(conditions)
+        | strategy::ConditionExpression::Any(conditions) => {
+            for condition in conditions {
+                configured_exit_condition_timeframes(condition, timeframes);
+            }
+        }
+        strategy::ConditionExpression::Not(condition)
+        | strategy::ConditionExpression::RisingEdge(condition) => {
+            configured_exit_condition_timeframes(condition, timeframes);
+        }
+        strategy::ConditionExpression::Component(component) => {
+            if component.component == strategy::StrategyComponent::HigherTimeframeTrend {
+                if let Some(strategy::ComponentParameter::Text(timeframe)) =
+                    component.parameters.get("timeframe")
+                {
+                    timeframes.insert(timeframe.clone());
+                }
+            }
         }
     }
 }
