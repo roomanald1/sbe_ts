@@ -774,22 +774,56 @@ export function CandlestickChartWidget({
     const bottom = height - PLOT.bottom - 9;
     const gap = 20;
     const entries = (activeAnalysis?.drawings ?? [])
-      .filter(
-        (drawing) =>
-          state.drawingsVisible &&
-          drawing.visible &&
-          drawing.type === 'horizontal-line' &&
+      .filter((drawing) => state.drawingsVisible && drawing.visible && scales)
+      .flatMap((drawing) => {
+        const prices: Array<{ key: string; price: number }> = [];
+        const anchorPrices = (indices: number[]) =>
+          indices.forEach((index) => {
+            const anchor = drawing.anchors[index];
+            if (anchor)
+              prices.push({ key: `anchor-${index}`, price: anchor.price });
+          });
+        if (drawing.type === 'horizontal-line') anchorPrices([0]);
+        else if (drawing.type === 'trend-line' || drawing.type === 'ray')
+          anchorPrices([0, 1]);
+        else if (
+          drawing.type === 'long-risk-reward' ||
+          drawing.type === 'short-risk-reward'
+        )
+          anchorPrices([0, 1, 2]);
+        else if (
+          (drawing.type === 'fibonacci-retracement' ||
+            drawing.type === 'fibonacci-extension') &&
           drawing.anchors[0] &&
-          scales,
-      )
-      .map((drawing) => ({
-        id: drawing.id,
-        actualY: scales!.y(drawing.anchors[0].price),
-        labelY: Math.max(
-          top,
-          Math.min(bottom, scales!.y(drawing.anchors[0].price)),
-        ),
-      }))
+          drawing.anchors[1]
+        ) {
+          const ratios =
+            drawing.type === 'fibonacci-retracement'
+              ? [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1]
+              : [0, 0.618, 1, 1.272, 1.618, 2, 2.618];
+          const low = drawing.anchors[0].price;
+          const high = drawing.anchors[1].price;
+          const delta = high - low;
+          const direction =
+            drawing.anchors[1].timeMs >= drawing.anchors[0].timeMs ? 1 : -1;
+          ratios.forEach((ratio, index) =>
+            prices.push({
+              key: `fib-${index}`,
+              price:
+                drawing.type === 'fibonacci-retracement'
+                  ? high - delta * ratio
+                  : high + delta * (ratio - 1) * direction,
+            }),
+          );
+        }
+        return prices.map(({ key, price }) => ({
+          id: drawing.id,
+          key,
+          price,
+          actualY: scales!.y(price),
+          labelY: Math.max(top, Math.min(bottom, scales!.y(price))),
+        }));
+      })
       .sort((left, right) => left.labelY - right.labelY);
     for (let index = 1; index < entries.length; index += 1)
       entries[index].labelY = Math.max(
@@ -805,7 +839,7 @@ export function CandlestickChartWidget({
           entries[index + 1].labelY - gap,
         );
     }
-    return new Map(entries.map((entry) => [entry.id, entry]));
+    return new Map(entries.map((entry) => [`${entry.id}:${entry.key}`, entry]));
   })();
 
   const eventPoint = (
@@ -1873,47 +1907,44 @@ export function CandlestickChartWidget({
                             {label.text}
                           </text>
                         ))}
-                        {drawing.type === 'horizontal-line' && (
-                          <g pointerEvents="none">
-                            {priceLabelPositions.get(drawing.id) && (
-                              <line
-                                x1={width - PLOT.right - 82}
-                                x2={width - PLOT.right - 78}
-                                y1={scales.y(drawing.anchors[0].price)}
-                                y2={priceLabelPositions.get(drawing.id)!.labelY}
-                                stroke={drawing.style.color}
-                                strokeWidth="1"
-                              />
-                            )}
-                            <rect
-                              x={width - PLOT.right - 78}
-                              y={
-                                (priceLabelPositions.get(drawing.id)?.labelY ??
-                                  scales.y(drawing.anchors[0].price)) - 9
-                              }
-                              width="76"
-                              height="18"
-                              rx="3"
-                              fill={drawing.style.color}
-                            />
-                            <text
-                              x={width - PLOT.right - 5}
-                              y={
-                                (priceLabelPositions.get(drawing.id)?.labelY ??
-                                  scales.y(drawing.anchors[0].price)) + 4
-                              }
-                              textAnchor="end"
-                              fill="var(--paper)"
-                              fontSize="10"
-                            >
-                              {formatForSymbol(
-                                drawing.anchors[0].price,
-                                state.instrument,
-                                'price',
+                        {[...priceLabelPositions.entries()]
+                          .filter(([key]) => key.startsWith(`${drawing.id}:`))
+                          .map(([key, position]) => (
+                            <g key={key} pointerEvents="none">
+                              {Math.abs(position.actualY - position.labelY) >
+                                1 && (
+                                <line
+                                  x1={width - PLOT.right - 82}
+                                  x2={width - PLOT.right - 78}
+                                  y1={position.actualY}
+                                  y2={position.labelY}
+                                  stroke={drawing.style.color}
+                                  strokeWidth="1"
+                                />
                               )}
-                            </text>
-                          </g>
-                        )}
+                              <rect
+                                x={width - PLOT.right - 78}
+                                y={position.labelY - 9}
+                                width="76"
+                                height="18"
+                                rx="3"
+                                fill={drawing.style.color}
+                              />
+                              <text
+                                x={width - PLOT.right - 5}
+                                y={position.labelY + 4}
+                                textAnchor="end"
+                                fill="var(--paper)"
+                                fontSize="10"
+                              >
+                                {formatForSymbol(
+                                  position.price,
+                                  state.instrument,
+                                  'price',
+                                )}
+                              </text>
+                            </g>
+                          ))}
                         {selected &&
                           drawing.anchors.map((_, index) => {
                             const point = drawingPoint(drawing, index, scales);
