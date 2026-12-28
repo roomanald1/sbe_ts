@@ -1,5 +1,11 @@
 FROM node:22-alpine
 WORKDIR /app
+ARG SOURCE_REVISION=unknown
+ARG SOURCE_DIRTY=unknown
+ARG SOURCE_BUILT_AT=unknown
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" \
+    org.opencontainers.image.source-dirty="${SOURCE_DIRTY}" \
+    org.opencontainers.image.created="${SOURCE_BUILT_AT}"
 ARG VITE_RSOCKET_URL=ws://localhost:5174/__rsocket/feed
 ARG VITE_INSIGHTS_RSOCKET_URL=ws://localhost:5174/__rsocket/insights-rpc
 ARG VITE_INSIGHTS_BROWSER_RSOCKET_URL=ws://localhost:5174/__rsocket/insights-browser

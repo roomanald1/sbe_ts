@@ -264,7 +264,7 @@ services:
     <<: *strategy-scout-base
     environment: { <<: *strategy-scout-env, STRATEGY_WORKER_STRATEGY: dated-futures-carry, SCOUT_WORKER_STATE_PATH: /data/workers/dated-futures-carry.sqlite }
   web:
-    build: { context: .., dockerfile: system/Dockerfile.web }
+    build: { context: .., dockerfile: system/Dockerfile.web, args: { SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${WEB_MEMORY_LIMIT:-1G}" } } }
     working_dir: /app/apps/react-app
     command: ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
