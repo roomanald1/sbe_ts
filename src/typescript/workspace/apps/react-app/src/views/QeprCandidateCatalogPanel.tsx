@@ -547,6 +547,11 @@ export function QeprCandidateCatalogPanel() {
                     {execution?.orderRealizedPnl == null
                       ? 'Realized P&L unknown'
                       : `Order P&L ${execution.orderRealizedPnl.toFixed(2)} · position P&L ${execution.positionRealizedPnl?.toFixed(2) ?? 'unknown'}`}
+                    <br />
+                    <small>
+                      {execution?.attributedActivityStatus ??
+                        'Candidate activity attribution unavailable'}
+                    </small>
                   </td>
                 </tr>
               );

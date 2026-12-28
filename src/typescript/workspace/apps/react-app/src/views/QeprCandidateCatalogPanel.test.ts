@@ -50,6 +50,7 @@ describe('QEPR candidate inspector formatting', () => {
     assert.match(source, /QEPR executable strategy status/);
     assert.match(source, /approvalExpiresAtMs/);
     assert.match(source, /entryPermitted/);
+    assert.match(source, /attributedActivityStatus/);
     assert.match(
       source,
       /Inspect \$\{candidate\.candidateId\} rules and parameters/,
