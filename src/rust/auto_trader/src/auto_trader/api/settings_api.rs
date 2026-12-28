@@ -310,6 +310,113 @@ async fn enable_candidate_paper_parity_gate(
     Ok(Json(receipt))
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CandidatePaperParityGateStateRequest {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    enabled: bool,
+}
+
+async fn set_candidate_paper_parity_gate_state(
+    State(state): State<AutoTraderState>,
+    Json(request): Json<CandidatePaperParityGateStateRequest>,
+) -> Result<Json<CandidatePaperParityGateReceipt>, (StatusCode, String)> {
+    let key = candidate_configuration_registry_key(&request.candidate_configuration_identity);
+    let receipt;
+    {
+        let mut settings = state.settings.lock().await;
+        let candidate = settings
+            .approved_candidate_configurations
+            .get(&key)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "candidate identity is not registered".into()))?;
+        if loaded_candidate_identity(candidate).as_ref()
+            != Ok(&request.candidate_configuration_identity)
+        {
+            return Err((StatusCode::CONFLICT, "candidate identity/hash is not the exact loaded configuration".into()));
+        }
+        let existing = settings
+            .candidate_paper_parity_gates
+            .get_mut(&key)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "candidate has no paper approval receipt".into()))?;
+        if existing.candidate_configuration_identity.as_ref()
+            != Some(&request.candidate_configuration_identity)
+            || existing.approval.as_ref().is_none_or(|approval| {
+                validate_qepr_paper_approval(approval, &request.candidate_configuration_identity, state.now_ms()).is_err()
+            })
+        {
+            return Err((StatusCode::CONFLICT, "candidate paper approval is invalid or expired".into()));
+        }
+        existing.enabled = request.enabled;
+        if request.enabled {
+            existing.enabled_at_ms = state.now_ms().max(1);
+        }
+        receipt = existing.clone();
+        request_settings_persist(&state)?;
+    }
+    persist_settings_snapshot_durable(&state).await?;
+    Ok(Json(receipt))
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfiguredCandidateRuntimeState {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    loaded: bool,
+    candidate_enabled: bool,
+    paper_approved: bool,
+    paper_approval_enabled: bool,
+    strict_execution_eligible: bool,
+}
+
+async fn get_configured_candidate_runtime_state(
+    State(state): State<AutoTraderState>,
+) -> Json<Vec<ConfiguredCandidateRuntimeState>> {
+    let settings = state.settings.lock().await;
+    let now_ms = state.now_ms();
+    let mut rows = settings
+        .approved_candidate_configurations
+        .values()
+        .filter_map(|candidate| {
+            let identity = loaded_candidate_identity(candidate).ok()?;
+            let gate = settings.candidate_paper_parity_gates
+                .get(&candidate_configuration_registry_key(&identity));
+            let approved = gate.and_then(|receipt| receipt.approval.as_ref())
+                .is_some_and(|approval| validate_qepr_paper_approval(approval, &identity, now_ms).is_ok());
+            let gate_enabled = gate.is_some_and(|receipt| receipt.enabled);
+            let strict_eligible = candidate_paper_parity_gate_enabled_at(&settings, &identity, now_ms)
+                && frozen_qepr_candidate_is_registered(&settings, &identity);
+            Some(ConfiguredCandidateRuntimeState {
+                candidate_configuration_identity: identity,
+                loaded: true,
+                candidate_enabled: candidate.enabled,
+                paper_approved: approved,
+                paper_approval_enabled: gate_enabled,
+                strict_execution_eligible: approved && gate_enabled && strict_eligible,
+            })
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.candidate_configuration_identity.candidate_id.cmp(&b.candidate_configuration_identity.candidate_id));
+    Json(rows)
+}
+
+async fn get_configured_candidate_registrations(
+    State(state): State<AutoTraderState>,
+) -> Json<Vec<strategy::ConfiguredCandidate>> {
+    let settings = state.settings.lock().await;
+    let mut rows = settings.approved_candidate_configurations.values().cloned().collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.configuration.candidate_id.cmp(&b.configuration.candidate_id));
+    Json(rows)
+}
+
+async fn get_configured_candidate_paper_approvals(
+    State(state): State<AutoTraderState>,
+) -> Json<Vec<CandidatePaperParityGateReceipt>> {
+    let settings = state.settings.lock().await;
+    let mut rows = settings.candidate_paper_parity_gates.values().cloned().collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.candidate_configuration_identity.as_ref().map(|i| &i.candidate_id).cmp(&b.candidate_configuration_identity.as_ref().map(|i| &i.candidate_id)));
+    Json(rows)
+}
+
 async fn get_configured_candidate_observations(
     State(state): State<AutoTraderState>,
 ) -> Json<Vec<ConfiguredCandidateObservation>> {

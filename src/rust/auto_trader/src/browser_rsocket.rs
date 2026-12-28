@@ -379,6 +379,32 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/internal/monitoring-metrics")
             | (&Method::GET, "/internal/learning-feedback-queues")
             | (&Method::GET, "/internal/strategy/open-position-counts")
+            | (&Method::GET, "/internal/strategy/configured-candidates")
+            | (&Method::POST, "/internal/strategy/configured-candidates")
+            | (
+                &Method::GET,
+                "/internal/strategy/configured-candidates/state"
+            )
+            | (
+                &Method::GET,
+                "/internal/strategy/configured-candidates/paper-approvals"
+            )
+            | (
+                &Method::POST,
+                "/internal/strategy/configured-candidates/paper-parity-gate"
+            )
+            | (
+                &Method::PUT,
+                "/internal/strategy/configured-candidates/paper-parity-gate"
+            )
+            | (
+                &Method::POST,
+                "/internal/strategy/configured-candidates/rollback"
+            )
+            | (
+                &Method::GET,
+                "/internal/strategy/configured-candidates/observations"
+            )
     )
 }
 
@@ -658,6 +684,42 @@ mod tests {
             "/positions/auto-trader/missed-opportunity-bands"
         ));
         assert!(!is_allowed_route(&Method::GET, "/health"));
+    }
+
+    #[test]
+    fn qepr_candidate_management_routes_are_explicitly_allowlisted() {
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/internal/strategy/configured-candidates"
+        ));
+        assert!(is_allowed_route(
+            &Method::POST,
+            "/internal/strategy/configured-candidates"
+        ));
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/internal/strategy/configured-candidates/state"
+        ));
+        assert!(is_allowed_route(
+            &Method::GET,
+            "/internal/strategy/configured-candidates/paper-approvals"
+        ));
+        assert!(is_allowed_route(
+            &Method::POST,
+            "/internal/strategy/configured-candidates/paper-parity-gate"
+        ));
+        assert!(is_allowed_route(
+            &Method::PUT,
+            "/internal/strategy/configured-candidates/paper-parity-gate"
+        ));
+        assert!(!is_allowed_route(
+            &Method::DELETE,
+            "/internal/strategy/configured-candidates/paper-parity-gate"
+        ));
+        assert!(!is_allowed_route(
+            &Method::GET,
+            "/internal/strategy/configured-candidates/unknown"
+        ));
     }
 
     #[tokio::test]

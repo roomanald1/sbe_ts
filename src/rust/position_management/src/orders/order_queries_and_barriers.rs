@@ -346,6 +346,48 @@ fn same_trigger_adjustment_request(
 
 const DEFAULT_ORDERS_HISTORY_LIMIT: usize = 50;
 const MAX_ORDERS_HISTORY_LIMIT: usize = 200;
+const MAX_FULL_ACCOUNT_OPEN_ORDERS: usize = 1_000;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FullAccountOpenOrders {
+    scope: &'static str,
+    complete: bool,
+    active_order_count: usize,
+    resting_orders: Vec<RestingOrder>,
+    active_barrier_orders: Vec<BarrierOrder>,
+    omitted_order_count: usize,
+}
+
+async fn get_full_account_open_orders(
+    State(store): State<Arc<PositionStore>>,
+) -> Json<FullAccountOpenOrders> {
+    let ledger = store.ledger.lock().await;
+    Json(full_account_open_orders(&ledger.orders, &ledger.barrier_orders))
+}
+
+fn full_account_open_orders(orders: &[RestingOrder], barrier_orders: &[BarrierOrder]) -> FullAccountOpenOrders {
+    let mut resting_orders = active_resting_orders(orders);
+    let mut barriers = active_barrier_orders(barrier_orders);
+    let active_order_count = resting_orders.len().saturating_add(barriers.len());
+    let complete = active_order_count <= MAX_FULL_ACCOUNT_OPEN_ORDERS;
+    if !complete {
+        let mut remaining = MAX_FULL_ACCOUNT_OPEN_ORDERS;
+        resting_orders.truncate(remaining);
+        remaining = remaining.saturating_sub(resting_orders.len());
+        barriers.truncate(remaining);
+    }
+    FullAccountOpenOrders {
+        scope: "current_position_management_account_open_orders",
+        complete,
+        active_order_count,
+        omitted_order_count: active_order_count.saturating_sub(
+            resting_orders.len().saturating_add(barriers.len()),
+        ),
+        resting_orders,
+        active_barrier_orders: barriers,
+    }
+}
 
 #[derive(Deserialize)]
 struct OrdersHistoryQuery {
@@ -697,6 +739,23 @@ mod orders_history_tests {
         assert!(empty.items.is_empty());
         assert!(!empty.has_more);
         assert!(empty.next_cursor.is_none());
+    }
+
+    #[test]
+    fn full_account_open_order_snapshot_is_bounded_and_marks_truncation() {
+        let resting_orders = (0..MAX_FULL_ACCOUNT_OPEN_ORDERS + 1)
+            .map(|index| resting(&format!("open-{index}"), index as u64, 1.0))
+            .collect::<Vec<_>>();
+        let snapshot = full_account_open_orders(&resting_orders, &[]);
+        assert!(!snapshot.complete);
+        assert_eq!(snapshot.active_order_count, MAX_FULL_ACCOUNT_OPEN_ORDERS + 1);
+        assert_eq!(snapshot.resting_orders.len(), MAX_FULL_ACCOUNT_OPEN_ORDERS);
+        assert_eq!(snapshot.omitted_order_count, 1);
+
+        let complete = full_account_open_orders(&[resting("one", 1, 1.0)], &[]);
+        assert!(complete.complete);
+        assert_eq!(complete.resting_orders[0].id, "one");
+        assert_eq!(complete.omitted_order_count, 0);
     }
 
     #[test]

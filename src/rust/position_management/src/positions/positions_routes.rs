@@ -193,6 +193,7 @@ fn position_router_with_candidate_execution_context(
                 .layer(middleware::from_fn(order_handler_timing)),
         )
         .route("/positions/orders/history", get(get_orders_history))
+        .route("/positions/orders/open", get(get_full_account_open_orders))
         .route("/positions/barriers", get(get_barrier_orders))
         .route(
             "/positions/barriers/profit-target",

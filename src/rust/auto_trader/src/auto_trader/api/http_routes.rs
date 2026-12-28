@@ -3526,7 +3526,16 @@ fn register_configured_candidate_routes(
     router
         .route(
             "/internal/strategy/configured-candidates",
-            axum::routing::post(publish_approved_candidate_configuration),
+            get(get_configured_candidate_registrations)
+                .post(publish_approved_candidate_configuration),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/state",
+            get(get_configured_candidate_runtime_state),
+        )
+        .route(
+            "/internal/strategy/configured-candidates/paper-approvals",
+            get(get_configured_candidate_paper_approvals),
         )
         .route(
             "/internal/strategy/configured-candidates/rollback",
@@ -3534,7 +3543,8 @@ fn register_configured_candidate_routes(
         )
         .route(
             "/internal/strategy/configured-candidates/paper-parity-gate",
-            axum::routing::post(enable_candidate_paper_parity_gate),
+            axum::routing::post(enable_candidate_paper_parity_gate)
+                .put(set_candidate_paper_parity_gate_state),
         )
         .route(
             "/internal/strategy/configured-candidates/observations",
