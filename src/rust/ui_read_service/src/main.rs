@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use axum::{
     Json, Router,
     body::Body,
@@ -783,12 +785,12 @@ async fn funnel(
         .expect("static funnel response headers are valid"))
 }
 
-async fn qepr_candidate_catalog(
+async fn strategy_catalogue(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = state.database_path.clone();
     let result = run_read_blocking(&state, "autotrader.qepr_catalog", move || {
-        load_qepr_candidate_catalog(&path)
+        load_strategy_catalogue(&path)
     })
     .await?;
     Ok(Json(result))
@@ -902,116 +904,6 @@ fn load_qepr_observation_page(
 
 const SETTINGS_FIELD_MAX_BYTES: i64 = 4 * 1024 * 1024;
 
-const QEPR_FIXTURE_CONFIGURATIONS: [(&str, &str); 23] = [
-    (
-        "DAY001",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"),
-    ),
-    (
-        "DAY004",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day004.json"),
-    ),
-    (
-        "DAY005",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day005.json"),
-    ),
-    (
-        "DAY009",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day009.json"),
-    ),
-    (
-        "DAY010",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/day010.json"),
-    ),
-    (
-        "DE001",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de001.json"),
-    ),
-    (
-        "DE005",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de005.json"),
-    ),
-    (
-        "DE008",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de008.json"),
-    ),
-    (
-        "DE010",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de010.json"),
-    ),
-    (
-        "DE011",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de011.json"),
-    ),
-    (
-        "DE017",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/de017.json"),
-    ),
-    (
-        "MR001",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr001.json"),
-    ),
-    (
-        "MR003",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr003.json"),
-    ),
-    (
-        "MR004",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr004.json"),
-    ),
-    (
-        "MR010",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr010.json"),
-    ),
-    (
-        "MR011",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr011.json"),
-    ),
-    (
-        "MR012",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr012.json"),
-    ),
-    (
-        "MR021",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr021.json"),
-    ),
-    (
-        "MR026",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mr026.json"),
-    ),
-    (
-        "MT001",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt001.json"),
-    ),
-    (
-        "MT002",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt002.json"),
-    ),
-    (
-        "MT006",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt006.json"),
-    ),
-    (
-        "MT007",
-        include_str!("../../strategy/tests/fixtures/qepr_v1/configurations/mt007.json"),
-    ),
-];
-
-const QEPR_NATIVE_METADATA: [(&str, &str); 3] = [
-    (
-        "QEPR00270",
-        "LTCUSDT long 15m; CLASS-RISING-WEDGE:v1; BTC bull; 192-base-bar fixed-time research horizon. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
-    ),
-    (
-        "QEPR00459",
-        "SOLUSDT short 60m; CONT-FAKEY:v1; BTC bear; 288-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
-    ),
-    (
-        "QEPR00743",
-        "XRPUSDT short 240m; REV-SFP:v1; BTC bull; 96-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing.",
-    ),
-];
-
 fn read_normalized_settings_field(
     connection: &rusqlite::Connection,
     field: &str,
@@ -1029,6 +921,7 @@ fn read_normalized_settings_field(
                 | "enabled"
                 | "signal_strategies_enabled"
                 | "exploratory_execution_authorized"
+                | "active_portfolio_revision"
                 | "orders"
                 | "positions"
                 | "strategy_positions"
@@ -1209,7 +1102,6 @@ fn qepr_entry_permitted(
     strictly_eligible: bool,
     autotrader_enabled: Option<bool>,
     entries_paused: Option<bool>,
-    legacy_entries_enabled: Option<bool>,
     exploratory_execution_enabled: Option<bool>,
     paper_exchange_only: bool,
 ) -> Option<bool> {
@@ -1217,9 +1109,24 @@ fn qepr_entry_permitted(
         strictly_eligible
             && autotrader_enabled?
             && !entries_paused?
-            && !legacy_entries_enabled?
             && !exploratory_execution_enabled?
             && paper_exchange_only,
+    )
+}
+
+fn portfolio_entry_permitted(
+    selected: bool,
+    autotrader_enabled: Option<bool>,
+    entries_paused: Option<bool>,
+    exploratory_execution_enabled: Option<bool>,
+    paper_exchange_only: bool,
+) -> Option<bool> {
+    qepr_entry_permitted(
+        selected,
+        autotrader_enabled,
+        entries_paused,
+        exploratory_execution_enabled,
+        paper_exchange_only,
     )
 }
 
@@ -1230,27 +1137,23 @@ mod qepr_execution_status_tests {
     #[test]
     fn qepr_entry_permission_is_paper_only_and_fails_closed_on_unknown_controls() {
         assert_eq!(
-            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(false), true),
+            qepr_entry_permitted(true, Some(true), Some(false), Some(false), true),
             Some(true)
         );
         assert_eq!(
-            qepr_entry_permitted(true, Some(true), Some(true), Some(false), Some(false), true),
+            qepr_entry_permitted(true, Some(true), Some(true), Some(false), true),
             Some(false)
         );
         assert_eq!(
-            qepr_entry_permitted(true, Some(true), Some(false), Some(true), Some(false), true),
+            qepr_entry_permitted(true, Some(true), Some(false), Some(true), true),
             Some(false)
         );
         assert_eq!(
-            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(true), true),
+            qepr_entry_permitted(true, Some(true), Some(false), Some(false), false),
             Some(false)
         );
         assert_eq!(
-            qepr_entry_permitted(true, Some(true), Some(false), Some(false), Some(false), false),
-            Some(false)
-        );
-        assert_eq!(
-            qepr_entry_permitted(true, None, Some(false), Some(false), Some(false), true),
+            qepr_entry_permitted(true, None, Some(false), Some(false), true),
             None
         );
     }
@@ -1277,7 +1180,7 @@ mod qepr_execution_status_tests {
     }
 }
 
-fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
+fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     anyhow::ensure!(
         path.exists(),
         "persisted AutoTrader settings are unavailable"
@@ -1298,8 +1201,8 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_value_field(&connection, "entries_paused")?;
     let (autotrader_enabled_value, autotrader_enabled_available) =
         catalog_runtime_value_field(&connection, "enabled")?;
-    let (legacy_entries_value, legacy_entries_available) =
-        catalog_runtime_value_field(&connection, "signal_strategies_enabled")?;
+    let (active_portfolio_value, active_portfolio_available) =
+        catalog_runtime_value_field(&connection, "active_portfolio_revision")?;
     let (exploratory_value, exploratory_available) =
         catalog_runtime_value_field(&connection, "exploratory_execution_authorized")?;
     // Order history can be much larger than the compact execution registry.
@@ -1328,7 +1231,13 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
     let observation_values = observations.as_object().cloned().unwrap_or_default();
     let entries_paused = entries_paused_value.as_ref().and_then(Value::as_bool);
     let autotrader_enabled = autotrader_enabled_value.as_ref().and_then(Value::as_bool);
-    let legacy_entries_enabled = legacy_entries_value.as_ref().and_then(Value::as_bool);
+    let active_portfolio = active_portfolio_value.as_ref().filter(|value| value.is_object());
+    let portfolio_revision_id = active_portfolio
+        .and_then(|revision| revision["revisionId"].as_str());
+    let portfolio_entries = active_portfolio
+        .and_then(|revision| revision["entries"].as_object())
+        .cloned()
+        .unwrap_or_default();
     let exploratory_execution_enabled = exploratory_value.as_ref().and_then(Value::as_bool);
     let order_values = orders_value
         .as_ref()
@@ -1358,14 +1267,20 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         .unwrap_or_default();
     let mut candidates = Vec::with_capacity(26);
 
-    for (candidate_id, raw_configuration) in QEPR_FIXTURE_CONFIGURATIONS {
+    let canonical_catalogue = strategy::canonical_strategy_catalogue()?;
+    let qepr_records = canonical_catalogue
+        .iter()
+        .filter(|record| record.provenance == "qepr_frozen")
+        .collect::<Vec<_>>();
+    for catalogue_record in qepr_records.iter().copied().filter(|record| record.configuration_hash.is_some()) {
+        let candidate_id = catalogue_record.strategy_id.as_str();
         let configuration: strategy::core::StrategyConfiguration =
-            serde_json::from_str(raw_configuration)?;
+            serde_json::from_value(catalogue_record.definition.clone())?;
+        let source_hash = catalogue_record.configuration_hash.as_deref().ok_or_else(|| anyhow::anyhow!("canonical QEPR configuration hash missing"))?;
         anyhow::ensure!(
             configuration.candidate_id == candidate_id,
-            "QEPR fixture identity mismatch"
+            "canonical QEPR identity mismatch"
         );
-        let source_hash = configuration.content_hash()?;
         let runtime_registrations = registration_values
             .iter()
             .filter(|(_, value)| value["configuration"]["candidateId"] == candidate_id)
@@ -1379,7 +1294,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
                     == runtime_hash;
                 let observation_ready = loaded_at_ms.is_some()
                     && runtime_hash.is_some()
-                    && runtime_hash == Some(source_hash.as_str())
+                    && runtime_hash == Some(source_hash)
                     && approval_matches
                     && value["enabled"].as_bool() == Some(false)
                     && value["automaticPromotion"].as_bool() == Some(false)
@@ -1390,7 +1305,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
                 serde_json::json!({
                     "configurationVersion": value["configuration"]["configurationVersion"],
                     "contentHash": runtime_hash,
-                    "hashMatchesResearchFixture": runtime_hash == Some(source_hash.as_str()),
+                    "hashMatchesResearchFixture": runtime_hash == Some(source_hash),
                     "registered": true,
                     "loaded": loaded_at_ms.is_some(),
                     "loadedAtMs": loaded_at_ms,
@@ -1429,6 +1344,14 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             })
         });
         let executable_gate = executable_key.and_then(|key| gate_values.get(key));
+        let portfolio_entry = portfolio_entries.get(candidate_id);
+        let portfolio_enabled_for_exact_hash = portfolio_entry.is_some_and(|entry| {
+            let expected_implementation_version = configuration.configuration_version.to_string();
+            entry["status"] == "enabled"
+                && entry["configurationHash"].as_str() == Some(source_hash)
+                && entry["implementationVersion"].as_str()
+                    == Some(expected_implementation_version.as_str())
+        });
         let executable_version = executable_registration
             .and_then(|registration| registration["configurationVersion"].as_u64())
             .unwrap_or_default();
@@ -1440,7 +1363,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
                         identity,
                         candidate_id,
                         executable_version,
-                        source_hash.as_str(),
+                        source_hash,
                     )
                 })
             })
@@ -1453,7 +1376,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
                         identity,
                         candidate_id,
                         executable_version,
-                        source_hash.as_str(),
+                        source_hash,
                     )
                 })
             })
@@ -1590,7 +1513,8 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
                     })
             });
         let approval_enabled = executable_gate.is_some_and(|gate| gate["enabled"] == true);
-        let strict_execution_eligible = executable_registration.is_some()
+        let strict_execution_eligible = portfolio_enabled_for_exact_hash
+            && executable_registration.is_some()
             && frozen_identity_matches
             && approval_valid
             && approval_enabled;
@@ -1598,7 +1522,6 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             strict_execution_eligible,
             autotrader_enabled,
             entries_paused,
-            legacy_entries_enabled,
             exploratory_execution_enabled,
             paper_exchange_only,
         );
@@ -1669,20 +1592,22 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             })
         });
         let execution_state = serde_json::json!({
+            "portfolioRevisionId": portfolio_revision_id,
+            "portfolioStatus": portfolio_entry.and_then(|entry| entry["status"].as_str()),
+            "portfolioConfigurationHash": portfolio_entry.and_then(|entry| entry["configurationHash"].as_str()),
             "registered": executable_registration.is_some(),
             "loaded": executable_registration.is_some(),
             "configurationHash": executable_registration.and_then(|registration| registration["contentHash"].as_str()),
-            "exactHashMatchesFrozen": executable_registration.is_some(),
+                    "exactHashMatchesFrozen": executable_registration.is_some(),
             "approvalStatus": if approval.is_none() { "unapproved" } else if !approval_valid { "expired_or_invalid" } else if approval_enabled { "paper_enabled" } else { "disabled" },
             "approvalEnabled": approval_enabled,
             "approvalExpiresAtMs": approval_expires_at_ms,
             "strictExecutionEligible": strict_execution_eligible,
-            "stateAvailable": entries_paused_available && autotrader_enabled_available && legacy_entries_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some(),
+            "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some(),
             "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
             "entriesPaused": entries_paused,
             "autoTraderEnabled": autotrader_enabled,
-            "entryPermitted": if entries_paused_available && autotrader_enabled_available && legacy_entries_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some() { entry_permitted.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
-            "legacyEntriesEnabled": legacy_entries_enabled,
+            "entryPermitted": if active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some() { entry_permitted.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
             "exploratoryExecutionEnabled": exploratory_execution_enabled,
             "currentPositionCount": if positions_available || strategy_positions_available { Value::from(current_position_count) } else { Value::Null },
             "openOrderCount": if orders_available { Value::from(open_order_count) } else { Value::Null },
@@ -1696,6 +1621,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "candidateId": candidate_id,
             "sourceKind": "configuration_fixture",
             "selectedInResearch": true,
+            "inActivePortfolio": portfolio_entry.is_some(),
             "executableConfigurationAvailable": true,
             "configurationHash": source_hash,
             "configuration": serde_json::to_value(configuration)?,
@@ -1705,7 +1631,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "registrations": runtime_registrations,
             "registered": !runtime_registrations.is_empty(),
             "observationRegistered": if qepr_registry_available { Value::from(qepr_registration.is_some()) } else { Value::Null },
-            "observationRegistrationHashMatchesResearchFixture": if qepr_registry_available { Value::from(qepr_registered_hash == Some(source_hash.as_str())) } else { Value::Null },
+            "observationRegistrationHashMatchesResearchFixture": if qepr_registry_available { Value::from(qepr_registered_hash == Some(source_hash)) } else { Value::Null },
             "observationRegistrationAtMs": qepr_registration.and_then(|(_, value)| value["registeredAtMs"].as_u64()),
             "observationEvaluationCount": if qepr_counts_available && qepr_registration.is_some() { qepr_evaluation_count.map(Value::from).unwrap_or_else(|| Value::from(0)) } else { Value::Null },
             "observationEvaluationCountStatus": if !qepr_counts_available { "observation evaluation count source unavailable" } else if qepr_registration.is_none() { "not registered in the observation-only registry" } else { "cumulative unique completed-candle evaluations" },
@@ -1731,11 +1657,16 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "blockedReason": qepr_blocked_reason
         }));
     }
-    for (candidate_id, research_descriptor) in QEPR_NATIVE_METADATA {
+    for catalogue_record in qepr_records.iter().copied().filter(|record| record.configuration_hash.is_none()) {
+        let candidate_id = catalogue_record.strategy_id.as_str();
+        let research_descriptor = catalogue_record.definition["descriptor"]
+            .as_str()
+            .unwrap_or("Authoritative executable semantics unavailable.");
         candidates.push(serde_json::json!({
             "candidateId": candidate_id,
             "sourceKind": "native_metadata_only",
             "selectedInResearch": true,
+            "inActivePortfolio": portfolio_entries.contains_key(candidate_id),
             "executableConfigurationAvailable": false,
             "configurationHash": null,
             "researchDescriptor": research_descriptor,
@@ -1756,12 +1687,115 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "paperOrderEvidenceStatus": "not applicable: no executable configuration",
             "lastEvaluationAtMs": null,
             "blockedStage": "executable_configuration",
-            "blockedReason": "authoritative native detector and causal exit semantics are incomplete; no executable configuration is fabricated"
+            "blockedReason": "authoritative native detector and causal exit semantics are incomplete; no executable configuration is fabricated",
+            "inActivePortfolio": portfolio_entries.contains_key(candidate_id),
+            "execution": {
+                "portfolioRevisionId": portfolio_revision_id,
+                "portfolioStatus": portfolio_entries.get(candidate_id).and_then(|entry| entry["status"].as_str()),
+                "portfolioConfigurationHash": null,
+                "registered": false,
+                "loaded": false,
+                "configurationHash": null,
+                "exactHashMatchesFrozen": false,
+                "approvalStatus": "not_applicable",
+                "approvalEnabled": false,
+                "strictExecutionEligible": false,
+                "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some(),
+                "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
+                "entriesPaused": entries_paused,
+                "autoTraderEnabled": autotrader_enabled,
+                "entryPermitted": false,
+                "exploratoryExecutionEnabled": exploratory_execution_enabled,
+                "currentPositionCount": Value::Null,
+                "openOrderCount": Value::Null,
+                "orderRealizedPnl": Value::Null,
+                "positionRealizedPnl": Value::Null,
+                "attributedActivityStatus": "not applicable: blocked candidate has no executable identity"
+            }
+        }));
+    }
+    let legacy_strategy_count = canonical_catalogue
+        .iter()
+        .filter(|record| record.provenance == "historical")
+        .count();
+    for record in canonical_catalogue
+        .iter()
+        .filter(|record| record.provenance == "historical")
+    {
+        let strategy_id = record.strategy_id.as_str();
+        let portfolio_entry = portfolio_entries.get(strategy_id);
+        let selected = portfolio_entry.is_some_and(|entry| entry["status"] == "enabled");
+        let entry_permitted = portfolio_entry_permitted(
+            selected,
+            autotrader_enabled,
+            entries_paused,
+            exploratory_execution_enabled,
+            paper_exchange_only,
+        );
+        candidates.push(serde_json::json!({
+            "candidateId": strategy_id,
+            "sourceKind": "historical",
+            "selectedInResearch": false,
+            "executableConfigurationAvailable": true,
+            "configurationHash": record.configuration_hash,
+            "configurationVersion": record.configuration_version,
+            "configuration": record.definition,
+            "symbol": record.symbol,
+            "timeframe": record.timeframe,
+            "parityValidated": null,
+            "parityStatus": "not_applicable",
+            "parityEvidence": "Historical strategy definition is maintained by its evaluator implementation.",
+            "registrations": [],
+            "registered": true,
+            "registrationStatus": "available",
+            "paperGateStatus": "available",
+            "observationStatus": "not_applicable",
+            "observationRegistered": null,
+            "observationEvaluationCount": null,
+            "observationEvaluationCountStatus": "not applicable to historical strategy",
+            "observationRecordsRetained": null,
+            "observationLastEvaluationAtMs": null,
+            "observationRuntimeStatus": "not_applicable",
+            "evaluating": null,
+            "observationRecordCount": null,
+            "evaluationCount": null,
+            "evaluationCountStatus": "historical evaluation count is not supplied by the canonical catalogue projection",
+            "lastEvaluationAtMs": null,
+            "observationLastBlocker": null,
+            "paperOrdersAttempted": null,
+            "paperOrderEvidenceStatus": "historical order activity is available only from attributable durable ledger records",
+            "blockedStage": if active_portfolio_available { Value::Null } else { Value::from("runtime_state") },
+            "blockedReason": if active_portfolio_available { Value::Null } else { Value::from("active portfolio revision unavailable") },
+            "execution": {
+                "portfolioRevisionId": portfolio_revision_id,
+                "portfolioStatus": portfolio_entry.and_then(|entry| entry["status"].as_str()),
+                "portfolioConfigurationHash": portfolio_entry.and_then(|entry| entry["configurationHash"].as_str()),
+                "registered": true,
+                "loaded": true,
+                "configurationHash": record.configuration_hash,
+                "exactHashMatchesFrozen": true,
+                "approvalStatus": "not_applicable",
+                "approvalEnabled": false,
+                "strictExecutionEligible": selected,
+                "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some(),
+                "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
+                "entriesPaused": entries_paused,
+                "autoTraderEnabled": autotrader_enabled,
+                "entryPermitted": if active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some() { entry_permitted.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
+                "exploratoryExecutionEnabled": exploratory_execution_enabled,
+                "currentPositionCount": Value::Null,
+                "openOrderCount": Value::Null,
+                "orderRealizedPnl": Value::Null,
+                "positionRealizedPnl": Value::Null,
+                "attributedActivityStatus": "historical strategy ledger attribution is not joined into this catalogue projection"
+            }
         }));
     }
     Ok(serde_json::json!({
         "schemaVersion": 1,
-        "catalogVersion": "qepr-frozen-26-v1",
+        "catalogVersion": "canonical-strategy-catalogue-v1",
+        "strategyCount": candidates.len(),
+        "historicalStrategyCount": legacy_strategy_count,
         "selectedCandidateCount": 26,
         "fixtureBackedCandidateCount": 23,
         "nativeMetadataOnlyCandidateCount": 3,
@@ -2293,7 +2327,7 @@ fn app(state: AppState) -> Router {
             ("/api/ui/v1/autotrader/audit", &["get"]),
             ("/api/ui/v1/autotrader/decisions", &["get"]),
             ("/api/ui/v1/autotrader/funnel", &["get"]),
-            ("/api/ui/v1/autotrader/qepr-catalog", &["get"]),
+            ("/api/ui/v1/strategy-catalogue", &["get"]),
             ("/api/ui/v1/autotrader/qepr-observations", &["get"]),
             ("/api/ui/v1/autotrader/learning-summary", &["get"]),
             ("/api/ui/v1/learning/evidence-gains", &["get"]),
@@ -2314,8 +2348,8 @@ fn app(state: AppState) -> Router {
             .route("/api/ui/v1/autotrader/decisions", get(decision_explorer))
             .route("/api/ui/v1/autotrader/funnel", get(funnel))
             .route(
-                "/api/ui/v1/autotrader/qepr-catalog",
-                get(qepr_candidate_catalog),
+                "/api/ui/v1/strategy-catalogue",
+                get(strategy_catalogue),
             )
             .route(
                 "/api/ui/v1/autotrader/qepr-observations",
@@ -3722,12 +3756,19 @@ mod tests {
         }
         drop(connection);
 
-        let catalog = load_qepr_candidate_catalog(&path).unwrap();
+        let catalog = load_strategy_catalogue(&path).unwrap();
+        assert_eq!(catalog["strategyCount"], 44);
+        assert_eq!(catalog["historicalStrategyCount"], 18);
         assert_eq!(catalog["selectedCandidateCount"], 26);
         assert_eq!(catalog["fixtureBackedCandidateCount"], 23);
         assert_eq!(catalog["nativeMetadataOnlyCandidateCount"], 3);
         let candidates = catalog["candidates"].as_array().unwrap();
-        assert_eq!(candidates.len(), 26);
+        assert_eq!(candidates.len(), 44);
+        let identities = candidates
+            .iter()
+            .filter_map(|candidate| candidate["candidateId"].as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(identities.len(), 44, "canonical projection has duplicate identities");
         let day001 = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "DAY001")
@@ -3739,6 +3780,7 @@ mod tests {
             "sha256:9f67656ac8fa14763df7be06d69faaffb9da00418febf6e2380f88a9ebd7d2cc"
         );
         assert_eq!(day001["registrationStatus"], "available");
+        assert_eq!(day001["inActivePortfolio"], false);
         assert_eq!(day001["registrations"], serde_json::json!([]));
         assert_eq!(day001["evaluating"], false);
         assert_eq!(catalog["observationReadyCandidateCount"], 0);
@@ -3746,7 +3788,7 @@ mod tests {
         assert_eq!(day001["observationRegistered"], false);
         assert_eq!(day001["execution"]["entryPermitted"], Value::Null);
         assert_eq!(day001["execution"]["entriesPaused"], false);
-        assert_eq!(day001["execution"]["legacyEntriesEnabled"], false);
+        assert_eq!(day001["execution"]["portfolioRevisionId"], Value::Null);
         assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
         let native = candidates
             .iter()
@@ -3759,6 +3801,8 @@ mod tests {
                 .unwrap()
                 .contains("detector")
         );
+        assert_eq!(native["inActivePortfolio"], false);
+        assert_eq!(native["execution"]["portfolioStatus"], Value::Null);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3766,7 +3810,7 @@ mod tests {
     fn qepr_catalog_marks_missing_runtime_settings_unknown_instead_of_zero() {
         let path = test_db("qepr-catalog-unknown");
         fixture(&path);
-        let catalog = load_qepr_candidate_catalog(&path).unwrap();
+        let catalog = load_strategy_catalogue(&path).unwrap();
         let day001 = catalog["candidates"]
             .as_array()
             .unwrap()

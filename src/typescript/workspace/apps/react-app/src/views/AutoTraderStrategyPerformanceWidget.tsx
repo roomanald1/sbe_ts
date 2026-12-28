@@ -26,8 +26,6 @@ import {
   AutoTraderStrategyPerformanceModel,
   STRATEGY_PERFORMANCE_COLUMN_GROUPS,
   projectAuditPerformanceByStrategy,
-  projectClosedLedgerPerformanceByStrategy,
-  projectStrategyPerformanceOutcomeWindow,
   projectStrategyCoverageHeatmap,
   projectStrategyOutcomeCoverage,
   projectStrategyOutcomeHistory,
@@ -205,12 +203,6 @@ const usd = new Intl.NumberFormat(undefined, {
 });
 const signedUsd = (value: number) =>
   `${value > 0 ? '+' : ''}${usd.format(value)}`;
-const outcomeTone = (value: number | null) =>
-  value === null || value === 0
-    ? 'neutral'
-    : value > 0
-      ? 'positive'
-      : 'negative';
 const signed = {
   'pnl-positive': (p: { value: unknown }) =>
     typeof p.value === 'number' && p.value > 0,
@@ -279,26 +271,6 @@ type StrategyWinRateRow = {
   entryRiskContext?: string;
   entryWhyNoEntry?: string;
 };
-const allStrategies: Strategy[] = [
-  'live-momentum',
-  'live-trade-flow',
-  'live-order-book',
-  'live-vwap-dislocation',
-  'live-absorption-pressure',
-  'live-range-mean-reversion',
-  'donchian-55-btc200',
-  'donchian-20-sma200',
-  'donchian-20-btc200',
-  'donchian-10-btc200',
-  'donchian-20-btc200-hold3',
-  'risk-adjusted-trend-portfolio',
-  'trend-sleeves-btc200',
-  'trend-50-200',
-  'relative-strength-90-sma200',
-  'risk-adjusted-monthly-momentum',
-  'rsi2-oversold-rebound',
-  'dated-futures-carry',
-];
 const strategyCellTints = {
   status: 'rgba(148, 157, 170, 0.06)',
   learning: 'rgba(74, 127, 151, 0.075)',
@@ -420,31 +392,8 @@ export function AutoTraderStrategyPerformanceWidget({
     [closedRows],
   );
   const auditPerformanceByStrategy = useMemo(
-    () => projectAuditPerformanceByStrategy(closedRows, allStrategies),
+    () => projectAuditPerformanceByStrategy(closedRows),
     [closedRows],
-  );
-  const closedLedgerWindow = useMemo(
-    () =>
-      projectStrategyPerformanceOutcomeWindow(
-        state.closedLedgerRows,
-        viewState.performanceTimeRange,
-        viewState.performanceWindowEndMs,
-        viewState.performanceCustomRange,
-      ).rows,
-    [
-      state.closedLedgerRows,
-      viewState.performanceCustomRange,
-      viewState.performanceTimeRange,
-      viewState.performanceWindowEndMs,
-    ],
-  );
-  const closedLedgerPerformanceByStrategy = useMemo(
-    () =>
-      projectClosedLedgerPerformanceByStrategy(
-        closedLedgerWindow,
-        allStrategies,
-      ),
-    [allStrategies, closedLedgerWindow],
   );
   const selectedStrategy = viewState.selectedStrategy;
   const selectedStrategyRows = useMemo(
@@ -552,7 +501,6 @@ export function AutoTraderStrategyPerformanceWidget({
     }
     const strategyNames = [
       ...new Set([
-        ...allStrategies,
         ...grouped.keys(),
         ...Object.keys(state.todayStrategyRealizedUsd ?? {}),
         ...Object.keys(state.strategyLearning),
@@ -777,56 +725,6 @@ export function AutoTraderStrategyPerformanceWidget({
       heading?.focus({ preventScroll: true });
     });
   }, [hasSelectedStrategyPage]);
-  const [catalogueQuery, setCatalogueQuery] = useState('');
-  const [catalogueStatus, setCatalogueStatus] = useState<
-    'all' | 'enabled' | 'disabled' | 'unavailable'
-  >('all');
-  const [catalogueMarket, setCatalogueMarket] = useState('all');
-  const catalogueMarkets = useMemo(
-    () =>
-      [
-        ...new Set(closedLedgerWindow.map((row) => row.symbol).filter(Boolean)),
-      ].sort(),
-    [closedLedgerWindow],
-  );
-  const catalogueStatusByStrategy = useMemo(
-    () => new Map(strategyWinRates.map((row) => [row.strategy, row])),
-    [strategyWinRates],
-  );
-  const catalogueRows = useMemo(() => {
-    const query = catalogueQuery.trim().toLocaleLowerCase();
-    return closedLedgerPerformanceByStrategy.filter(({ strategy }) => {
-      const label = strategyLabel(strategy as Strategy).toLocaleLowerCase();
-      const row = catalogueStatusByStrategy.get(strategy);
-      if (
-        query &&
-        !label.includes(query) &&
-        !strategy.toLocaleLowerCase().includes(query)
-      )
-        return false;
-      if (catalogueStatus === 'enabled' && row?.enabled !== true) return false;
-      if (catalogueStatus === 'disabled' && row?.enabled !== false)
-        return false;
-      if (catalogueStatus === 'unavailable' && row?.enabled !== undefined)
-        return false;
-      if (
-        catalogueMarket !== 'all' &&
-        !closedLedgerWindow.some(
-          (outcome) =>
-            outcome.strategy === strategy && outcome.symbol === catalogueMarket,
-        )
-      )
-        return false;
-      return true;
-    });
-  }, [
-    closedLedgerPerformanceByStrategy,
-    closedLedgerWindow,
-    catalogueMarket,
-    catalogueQuery,
-    catalogueStatus,
-    catalogueStatusByStrategy,
-  ]);
   const entryReturnProfiles =
     settings.decisionParameters?.strategy_profiles ?? [];
   const entryReturnProfilesByStrategy = useMemo(() => {
@@ -1789,184 +1687,14 @@ export function AutoTraderStrategyPerformanceWidget({
             </p>
           </>
         ) : (
-          <>
-            <h2
-              className="v36-strategy-catalogue__heading"
-              ref={catalogueHeadingRef}
-              tabIndex={-1}
-            >
-              Strategy catalogue
-            </h2>
-            <div
-              className="v36-strategy-catalogue__filters"
-              aria-label="Strategy catalogue filters"
-            >
-              <label>
-                Search strategies
-                <input
-                  type="search"
-                  aria-label="Search strategies"
-                  placeholder="Name or strategy ID"
-                  value={catalogueQuery}
-                  onChange={(event) => setCatalogueQuery(event.target.value)}
-                />
-              </label>
-              <label>
-                Status
-                <select
-                  aria-label="Strategy catalogue status"
-                  value={catalogueStatus}
-                  onChange={(event) =>
-                    setCatalogueStatus(
-                      event.target.value as typeof catalogueStatus,
-                    )
-                  }
-                >
-                  <option value="all">All statuses</option>
-                  <option value="enabled">Enabled</option>
-                  <option value="disabled">Disabled</option>
-                  <option value="unavailable">Unavailable</option>
-                </select>
-              </label>
-              <label>
-                Market
-                <select
-                  aria-label="Strategy catalogue market"
-                  value={catalogueMarket}
-                  onChange={(event) => setCatalogueMarket(event.target.value)}
-                >
-                  <option value="all">All markets</option>
-                  {catalogueMarkets.map((symbol) => (
-                    <option value={symbol} key={symbol}>
-                      {symbol}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span
-                className="v36-strategy-catalogue__result-count"
-                role="status"
-              >
-                {catalogueRows.length} strategies
-              </span>
-            </div>
-            <CompactTable label="Strategy catalogue and closed ledger performance">
-              <thead>
-                <tr>
-                  <th scope="col">Strategy</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Closed ledger rows</th>
-                  <th scope="col">Closed net P&amp;L</th>
-                </tr>
-              </thead>
-              <tbody>
-                {catalogueRows.map(({ strategy, closedRows, netPnlUsd }) => (
-                  <tr key={strategy}>
-                    <th scope="row">
-                      <span className="v36-strategy-catalogue__strategy-name">
-                        {strategyLabel(strategy as Strategy)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          const catalogueScroller =
-                            catalogueHeadingRef.current?.closest(
-                              '.v35-strategy-performance',
-                            ) as HTMLElement | null;
-                          catalogueScrollTopRef.current =
-                            catalogueScroller?.scrollTop ?? window.scrollY;
-                          setSelectedStrategySection('overview');
-                          model.openStrategyDetail(strategy);
-                          event.currentTarget.blur();
-                        }}
-                        aria-label={`View ${strategyLabel(strategy as Strategy)} strategy details`}
-                        className="v36-strategy-catalogue__detail-button"
-                      >
-                        Open detail →
-                      </button>
-                    </th>
-                    <td>
-                      <span
-                        className="v36-strategy-catalogue__status"
-                        data-enabled={
-                          catalogueStatusByStrategy.get(strategy)?.enabled ??
-                          'unknown'
-                        }
-                      >
-                        {catalogueStatusByStrategy.get(strategy)?.enabled ===
-                        true
-                          ? 'Enabled'
-                          : catalogueStatusByStrategy.get(strategy)?.enabled ===
-                              false
-                            ? 'Disabled'
-                            : 'Unavailable'}
-                      </span>
-                      <span className="v36-strategy-catalogue__run-state">
-                        {catalogueStatusByStrategy.get(strategy)?.runStatus ??
-                          'Status unavailable'}
-                      </span>
-                      <StrategyBlockerExplanation
-                        runStatus={
-                          catalogueStatusByStrategy.get(strategy)?.runStatus ??
-                          'Status unavailable'
-                        }
-                        runSymbol={
-                          catalogueStatusByStrategy.get(strategy)?.runSymbol
-                        }
-                        runReason={
-                          catalogueStatusByStrategy.get(strategy)?.runReason ??
-                          ''
-                        }
-                        runReasonAt={
-                          catalogueStatusByStrategy.get(strategy)?.runReasonAt
-                        }
-                      />
-                    </td>
-                    <td>{closedRows.toLocaleString()}</td>
-                    <td data-tone={outcomeTone(netPnlUsd)}>
-                      {netPnlUsd === null
-                        ? 'Unavailable'
-                        : signedUsd(netPnlUsd)}
-                    </td>
-                  </tr>
-                ))}
-                {catalogueRows.length === 0 && (
-                  <tr>
-                    <td colSpan={4}>
-                      {state.loading
-                        ? 'Loading strategy catalogue…'
-                        : catalogueMarket !== 'all'
-                          ? `No returned closed outcome rows for ${catalogueMarket} in this period.`
-                          : 'No strategies match these filters.'}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </CompactTable>
-            <details className="v36-strategy-catalogue__coverage">
-              <summary>Period coverage and metric limitations</summary>
-              <p role="status">
-                Counts include returned closed audit rows with close timestamps
-                in the selected range ending{' '}
-                {new Date(viewState.performanceWindowEndMs).toLocaleString()}.{' '}
-                Custom dates are inclusive UTC days; future timestamps are
-                excluded as of that sample time.{' '}
-                {viewState.performanceRowsMissingCloseTimestamp.toLocaleString()}{' '}
-                returned closed row(s) without a usable close timestamp{' '}
-                {viewState.performanceTimeRange === 'all'
-                  ? 'are included in All returned rows.'
-                  : 'are omitted from the bounded range.'}{' '}
-                Outcome snapshot completeness is not provided.
-              </p>
-              <p>
-                Audit net P&amp;L is descriptive finite audit evidence, not an
-                independent fill-and-fee reconciliation. Validated win rate,
-                profit factor, effective sample size, drawdown and strategy
-                ranking remain unavailable without complete authoritative
-                denominators.
-              </p>
-            </details>
-          </>
+          <div className="v36-strategy-catalogue__coverage">
+            <h2>Strategy performance history</h2>
+            <p>
+              Strategy identity and execution state are shown in the canonical
+              catalogue above. This panel is reserved for historical
+              closed-ledger evidence.
+            </p>
+          </div>
         ))}
       {viewState.view === 'heatmap' &&
         (viewState.sourceView === 'scouts' ? (

@@ -1820,7 +1820,7 @@ function DecisionFunnelPanelContent({
   }, [selectedDecisionEvent]);
   useEffect(() => {
     let active = true;
-    void uiReadRpc('/autotrader/qepr-catalog')
+    void uiReadRpc('/strategy-catalogue')
       .then((response) => (response.ok ? response.json() : null))
       .then(
         (

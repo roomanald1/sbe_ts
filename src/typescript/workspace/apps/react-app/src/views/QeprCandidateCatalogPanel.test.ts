@@ -47,7 +47,10 @@ describe('QEPR candidate inspector formatting', () => {
       'utf8',
     );
     assert.match(source, /exact-hash registration and/);
-    assert.match(source, /QEPR executable strategy status/);
+    assert.match(
+      source,
+      /Executable status is read from AutoTrader's exact-hash registration/,
+    );
     assert.match(source, /approvalExpiresAtMs/);
     assert.match(source, /entryPermitted/);
     assert.match(source, /attributedActivityStatus/);

@@ -5,7 +5,11 @@ import '../styles/qepr_candidate_catalog.css';
 
 type QeprCandidate = {
   candidateId: string;
-  sourceKind: 'configuration_fixture' | 'native_metadata_only';
+  // Native and historical catalogue rows can expose market identity without
+  // an executable configuration payload; configured QEPR rows prefer config.
+  symbol?: string;
+  timeframe?: string;
+  sourceKind: 'historical' | 'configuration_fixture' | 'native_metadata_only';
   selectedInResearch: boolean;
   executableConfigurationAvailable: boolean;
   parityValidated: boolean;
@@ -87,7 +91,8 @@ type QeprCandidate = {
 type QeprCatalog = {
   schemaVersion: number;
   catalogVersion: string;
-  selectedCandidateCount: number;
+  strategyCount?: number;
+  selectedCandidateCount: number | null;
   fixtureBackedCandidateCount: number;
   nativeMetadataOnlyCandidateCount: number;
   parityValidatedCandidateCount: number | null;
@@ -106,6 +111,10 @@ export const qeprCandidateFamily = (id: string) => {
   if (id.startsWith('MT')) return 'Multitimeframe';
   return 'Native QEPR';
 };
+const strategyFamily = (candidate: QeprCandidate) =>
+  candidate.sourceKind === 'historical'
+    ? 'Historical strategy'
+    : qeprCandidateFamily(candidate.candidateId);
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -150,87 +159,17 @@ export const qeprJsonOrUnavailable = (value: unknown, label: string) =>
     ? `${label} unavailable in the executable candidate configuration.`
     : JSON.stringify(value, null, 2);
 
-// Identity-only frozen research inventory; never use this fallback for parity,
-// registration, evaluation, authorization, or order counts.
-const QEPR_SELECTED_IDS = [
-  'DAY001',
-  'DAY004',
-  'DAY005',
-  'DAY009',
-  'DAY010',
-  'DE001',
-  'DE005',
-  'DE008',
-  'DE010',
-  'DE011',
-  'DE017',
-  'MR001',
-  'MR003',
-  'MR004',
-  'MR010',
-  'MR011',
-  'MR012',
-  'MR021',
-  'MR026',
-  'MT001',
-  'MT002',
-  'MT006',
-  'MT007',
-  'QEPR00270',
-  'QEPR00459',
-  'QEPR00743',
-] as const;
-const QEPR_NATIVE_IDS = new Set<string>([
-  'QEPR00270',
-  'QEPR00459',
-  'QEPR00743',
-]);
-
 const unavailableCatalog = (): QeprCatalog => ({
   schemaVersion: 1,
-  catalogVersion: 'qepr-frozen-26-v1',
-  selectedCandidateCount: 26,
-  fixtureBackedCandidateCount: 23,
-  nativeMetadataOnlyCandidateCount: 3,
+  catalogVersion: 'unavailable',
+  selectedCandidateCount: null,
+  fixtureBackedCandidateCount: 0,
+  nativeMetadataOnlyCandidateCount: 0,
   parityValidatedCandidateCount: null,
   observationReadyCandidateCount: null,
   sourceStatus: 'unavailable',
-  candidates: QEPR_SELECTED_IDS.map((candidateId) => ({
-    candidateId,
-    sourceKind: QEPR_NATIVE_IDS.has(candidateId)
-      ? 'native_metadata_only'
-      : 'configuration_fixture',
-    selectedInResearch: true,
-    executableConfigurationAvailable: !QEPR_NATIVE_IDS.has(candidateId),
-    parityValidated: false,
-    parityStatus: 'unknown',
-    parityEvidence: 'Read Service unavailable; parity evidence was not loaded.',
-    configurationHash: null,
-    registrations: [],
-    registrationStatus: 'unknown',
-    paperGateStatus: 'unknown',
-    observationStatus: 'unknown',
-    observationRegistered: null,
-    observationRegistrationHashMatchesResearchFixture: null,
-    observationRegistrationAtMs: null,
-    observationEvaluationCount: null,
-    observationEvaluationCountStatus:
-      'Read Service unavailable; observation evidence is unknown.',
-    observationRecordsRetained: null,
-    observationLastEvaluationAtMs: null,
-    observationLastBlocker: null,
-    observationRuntimeStatus: 'unknown',
-    evaluating: null,
-    observationRecordCount: null,
-    evaluationCount: null,
-    evaluationCountStatus: 'Read Service unavailable; count is unknown.',
-    lastEvaluationAtMs: null,
-    paperOrdersAttempted: null,
-    paperOrderEvidenceStatus:
-      'Read Service unavailable; paper-order evidence is unknown.',
-    blockedStage: 'catalog_read',
-    blockedReason: 'Read Service unavailable; runtime evidence is unknown.',
-  })),
+  // No fallback identity list: unavailable backend means no catalogue rows.
+  candidates: [],
 });
 
 const formatCount = (value: number | null | undefined) =>
@@ -262,6 +201,12 @@ const runtimeStatus = (candidate: QeprCandidate) => {
 
 export const qeprExecutionStatus = (candidate: QeprCandidate) => {
   const execution = candidate.execution;
+  if (candidate.sourceKind === 'historical') {
+    if (execution?.stateAvailable === false) return 'Unknown';
+    if (execution?.entriesPaused !== false) return 'Paused';
+    return execution?.entryPermitted === true ? 'Enabled' : 'Disabled';
+  }
+  if (candidate.sourceKind === 'native_metadata_only') return 'Blocked';
   if (
     execution?.stateAvailable === false ||
     (!execution && candidate.observationRegistered === null)
@@ -289,7 +234,7 @@ const configMarket = (candidate: QeprCandidate) => {
         (symbol): symbol is string => typeof symbol === 'string',
       )
     : [];
-  return `${symbols.join(', ') || 'Symbol unavailable'} · ${typeof market?.signalTimeframe === 'string' ? market.signalTimeframe : 'timeframe unavailable'}`;
+  return `${symbols.join(', ') || candidate.symbol || 'Symbol unavailable'} · ${typeof market?.signalTimeframe === 'string' ? market.signalTimeframe : (candidate.timeframe ?? 'timeframe unavailable')}`;
 };
 
 const decisionSummary = (candidate: QeprCandidate) => {
@@ -299,6 +244,8 @@ const decisionSummary = (candidate: QeprCandidate) => {
 };
 
 const readiness = (candidate: QeprCandidate) => {
+  if (candidate.sourceKind === 'historical')
+    return qeprExecutionStatus(candidate);
   if (candidate.observationRegistered === null) return 'Evidence unavailable';
   if (!candidate.executableConfigurationAvailable)
     return 'Native semantics missing';
@@ -310,6 +257,10 @@ const readiness = (candidate: QeprCandidate) => {
 };
 
 const blockerLabel = (candidate: QeprCandidate) => {
+  if (candidate.sourceKind === 'historical')
+    return candidate.execution?.entryPermitted === true
+      ? 'Historical strategy selected in runtime controls'
+      : 'Historical strategy is disabled for new entries';
   if (candidate.observationRegistered === null)
     return 'Read Service unavailable; runtime and parity evidence unknown';
   if (!candidate.executableConfigurationAvailable)
@@ -341,7 +292,7 @@ export function QeprCandidateCatalogPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void uiReadRpc('/autotrader/qepr-catalog', undefined, controller.signal)
+    void uiReadRpc('/strategy-catalogue', undefined, controller.signal)
       .then(async (response) => {
         if (!response.ok)
           throw new Error(`Read Service returned ${response.status}`);
@@ -366,7 +317,11 @@ export function QeprCandidateCatalogPanel() {
     const rows = (displayCatalog?.candidates ?? []).filter((candidate) => {
       if (query && !candidate.candidateId.toLowerCase().includes(query))
         return false;
-      if (filter === 'blocked') return readiness(candidate) !== 'Evaluating';
+      if (filter === 'blocked')
+        return (
+          candidate.sourceKind === 'native_metadata_only' ||
+          readiness(candidate) !== 'Evaluating'
+        );
       if (filter === 'registered')
         return candidate.observationRegistered === true;
       if (filter === 'evaluating')
@@ -422,21 +377,18 @@ export function QeprCandidateCatalogPanel() {
   }, [selectedCandidateId]);
 
   return (
-    <section
-      className="qepr-catalog"
-      aria-label="QEPR selected portfolio readiness"
-    >
+    <section className="qepr-catalog" aria-label="Canonical strategy catalogue">
       <header className="qepr-catalog__heading">
         <div>
-          <h2>QEPR selected portfolio</h2>
+          <h2>Strategies and portfolio</h2>
           <p>
-            Research candidates are separate from runtime activity and
-            paper/live execution.
+            One canonical catalogue; portfolio membership and execution state
+            are runtime controls, separate from strategy definitions.
           </p>
         </div>
         <span role="status">
           {catalog
-            ? `${catalog.selectedCandidateCount} selected · ${formatCount(registeredCount)} observation-registered · ${formatCount(evaluatingCount)} evaluating`
+            ? `${catalog.strategyCount ?? catalog.candidates.length} strategies · ${catalog.selectedCandidateCount ?? 'Unknown'} QEPR selected · ${formatCount(registeredCount)} observation-registered · ${formatCount(evaluatingCount)} evaluating`
             : error
               ? `Catalog unavailable · ${error}`
               : 'Loading QEPR readiness…'}
@@ -446,11 +398,12 @@ export function QeprCandidateCatalogPanel() {
       <p className="qepr-catalog__execution-note" role="note">
         Executable status is read from AutoTrader's exact-hash registration and
         approval state; observation activity alone never means live.
-        Paper-enabled: {catalog ? formatCount(paperAuthorizedCount) : 'Unknown'}
-        . Live strategy orders are not attributed to QEPR. Expand the candidate
-        list and choose <strong>Inspect rules</strong> to review exact
-        configured entry, regime and exit rules, parameters and research
-        evidence.
+        Paper-enabled QEPR:{' '}
+        {catalog ? formatCount(paperAuthorizedCount) : 'Unknown'}. Historical
+        strategies remain in the same catalogue and are disabled independently.
+        Expand the catalogue list and choose <strong>Inspect rules</strong> to
+        review exact configured entry, regime and exit rules, parameters and
+        research evidence.
       </p>
       <p
         className="qepr-catalog__control-note"
@@ -483,10 +436,10 @@ export function QeprCandidateCatalogPanel() {
       </p>
 
       <div className="qepr-catalog__table-wrap qepr-catalog__execution-table-wrap">
-        <table aria-label="QEPR executable strategy status">
+        <table aria-label="Canonical strategy catalogue and execution status">
           <thead>
             <tr>
-              <th>QEPR candidate</th>
+              <th>Strategy · provenance</th>
               <th>Symbol · timeframe</th>
               <th>Registered config hash</th>
               <th>Execution status</th>
@@ -504,7 +457,11 @@ export function QeprCandidateCatalogPanel() {
                 candidate.observationLastEvaluationAtMs;
               return (
                 <tr key={`execution-${candidate.candidateId}`}>
-                  <th scope="row">{candidate.candidateId}</th>
+                  <th scope="row">
+                    {candidate.candidateId}
+                    <br />
+                    <small>{strategyFamily(candidate)}</small>
+                  </th>
                   <td>{configMarket(candidate)}</td>
                   <td className="qepr-catalog__hash">
                     {execution?.registered && execution.configurationHash
@@ -621,8 +578,8 @@ export function QeprCandidateCatalogPanel() {
       {displayCatalog && (
         <details className="qepr-catalog__candidates">
           <summary>
-            Browse candidates &amp; inspect rules{' '}
-            <span>{displayCatalog.candidates.length} selected</span>
+            Browse strategies &amp; inspect definitions{' '}
+            <span>{displayCatalog.candidates.length} catalogue entries</span>
           </summary>
           <div className="qepr-catalog__tools">
             <label>
@@ -643,7 +600,9 @@ export function QeprCandidateCatalogPanel() {
                 }
               >
                 <option value="all">All candidates</option>
-                <option value="blocked">Not evaluating / blocked</option>
+                <option value="blocked">
+                  Disabled / blocked / not evaluating
+                </option>
                 <option value="registered">Registered</option>
                 <option value="evaluating">Evaluating</option>
               </select>
@@ -667,7 +626,7 @@ export function QeprCandidateCatalogPanel() {
             <table>
               <thead>
                 <tr>
-                  <th>Candidate · rules</th>
+                  <th>Strategy · definition</th>
                   <th>Family · identity</th>
                   <th>Research mean / frequency</th>
                   <th>Readiness</th>
@@ -708,9 +667,7 @@ export function QeprCandidateCatalogPanel() {
                       </a>
                     </th>
                     <td>
-                      <strong>
-                        {qeprCandidateFamily(candidate.candidateId)}
-                      </strong>
+                      <strong>{strategyFamily(candidate)}</strong>
                       <br />
                       {researchIdentity(candidate)}
                     </td>
