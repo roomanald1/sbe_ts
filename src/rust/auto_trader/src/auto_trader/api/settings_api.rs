@@ -253,58 +253,69 @@ struct CandidateConfigurationLoad {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CandidatePaperParityGateRequest {
-    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
-    approved_by: String,
-    paper_evidence_id: String,
-    paper_evidence_hash: String,
-    parity_evidence_id: String,
-    parity_evidence_hash: String,
+    signed_authorization: SignedQeprPaperAuthorization,
 }
 
 async fn enable_candidate_paper_parity_gate(
     State(state): State<AutoTraderState>,
     Json(request): Json<CandidatePaperParityGateRequest>,
 ) -> Result<Json<CandidatePaperParityGateReceipt>, (StatusCode, String)> {
-    let identity = request.candidate_configuration_identity;
-    if request.approved_by.trim().is_empty()
-        || request.paper_evidence_id.trim().is_empty()
-        || request.parity_evidence_id.trim().is_empty()
-        || !valid_evidence_hash(&request.paper_evidence_hash)
-        || !valid_evidence_hash(&request.parity_evidence_hash)
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "paper/parity gate requires an approver, evidence IDs and sha256 evidence hashes"
-                .into(),
-        ));
-    }
+    let authorization = request.signed_authorization;
+    let identity = authorization
+        .payload
+        .candidate_configuration_identity
+        .clone();
+    let trusted_keys = trusted_qepr_authority_keys_from_env().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("{QEPR_AUTHORIZATION_PUBLIC_KEYS_ENV} trust anchor is not configured"),
+        )
+    })?;
+    verify_qepr_paper_authorization(&authorization, &identity, state.now_ms(), &trusted_keys)
+        .map_err(|error| (StatusCode::FORBIDDEN, error))?;
     let key = candidate_configuration_registry_key(&identity);
     let receipt;
     {
         let mut settings = state.settings.lock().await;
-        if resolve_loaded_candidate_configuration(&settings, &identity).is_none() {
+        if resolve_loaded_candidate_configuration(&settings, &identity).is_none()
+            || !frozen_qepr_candidate_is_registered(&settings, &identity)
+        {
             return Err((
                 StatusCode::CONFLICT,
-                "paper/parity gate identity is not an exact loaded candidate".into(),
+                "paper/parity gate identity is not an exact loaded candidate in the frozen QEPR portfolio".into(),
             ));
         }
         let requested = CandidatePaperParityGateReceipt {
-            candidate_configuration_identity: identity.clone(),
+            candidate_configuration_identity: Some(identity.clone()),
             enabled: true,
-            approved_by: request.approved_by,
-            paper_evidence_id: request.paper_evidence_id,
-            paper_evidence_hash: request.paper_evidence_hash,
-            parity_evidence_id: request.parity_evidence_id,
-            parity_evidence_hash: request.parity_evidence_hash,
+            approved_by: authorization.payload.signer_id.clone(),
+            paper_evidence_id: authorization
+                .payload
+                .paper_execution_evidence
+                .evidence_id
+                .clone(),
+            paper_evidence_hash: authorization
+                .payload
+                .paper_execution_evidence
+                .content_hash
+                .clone(),
+            parity_evidence_id: authorization
+                .payload
+                .research_runtime_parity_evidence
+                .evidence_id
+                .clone(),
+            parity_evidence_hash: authorization
+                .payload
+                .research_runtime_parity_evidence
+                .content_hash
+                .clone(),
             enabled_at_ms: state.now_ms().max(1),
+            signed_authorization: Some(authorization),
         };
         if let Some(existing) = settings.candidate_paper_parity_gates.get(&key) {
-            let same_evidence = existing.candidate_configuration_identity == identity
-                && existing.approved_by == requested.approved_by
-                && existing.paper_evidence_id == requested.paper_evidence_id
-                && existing.paper_evidence_hash == requested.paper_evidence_hash
-                && existing.parity_evidence_id == requested.parity_evidence_id
-                && existing.parity_evidence_hash == requested.parity_evidence_hash;
+            let same_evidence = existing.candidate_configuration_identity.as_ref()
+                == Some(&identity)
+                && existing.signed_authorization == requested.signed_authorization;
             if same_evidence && existing.enabled {
                 return Ok(Json(existing.clone()));
             }
@@ -1101,23 +1112,80 @@ mod configured_candidate_registry_tests {
         settings
             .approved_candidate_configurations
             .insert(key.clone(), candidate);
-        assert!(!candidate_paper_parity_gate_enabled(&settings, &identity));
+        let now_ms = 10_000_u64;
+        let (authorization, trusted_keys) = test_signed_qepr_paper_authorization(
+            &identity,
+            now_ms.saturating_sub(1),
+            now_ms.saturating_add(60_000),
+        );
+        assert!(!candidate_paper_parity_gate_enabled_with_keys(
+            &settings,
+            &identity,
+            now_ms,
+            &trusted_keys
+        ));
         settings.candidate_paper_parity_gates.insert(
             key,
             CandidatePaperParityGateReceipt {
-                candidate_configuration_identity: identity.clone(),
+                candidate_configuration_identity: Some(identity.clone()),
                 enabled: true,
-                approved_by: "test-approver".into(),
-                paper_evidence_id: "paper-run-42".into(),
-                paper_evidence_hash: format!("sha256:{}", "a".repeat(64)),
-                parity_evidence_id: "parity-run-42".into(),
-                parity_evidence_hash: format!("sha256:{}", "b".repeat(64)),
-                enabled_at_ms: 500,
+                approved_by: authorization.payload.signer_id.clone(),
+                paper_evidence_id: authorization
+                    .payload
+                    .paper_execution_evidence
+                    .evidence_id
+                    .clone(),
+                paper_evidence_hash: authorization
+                    .payload
+                    .paper_execution_evidence
+                    .content_hash
+                    .clone(),
+                parity_evidence_id: authorization
+                    .payload
+                    .research_runtime_parity_evidence
+                    .evidence_id
+                    .clone(),
+                parity_evidence_hash: authorization
+                    .payload
+                    .research_runtime_parity_evidence
+                    .content_hash
+                    .clone(),
+                enabled_at_ms: now_ms,
+                signed_authorization: Some(authorization.clone()),
             },
         );
-        assert!(candidate_paper_parity_gate_enabled(&settings, &identity));
-        let mut stale = identity;
+        assert!(candidate_paper_parity_gate_enabled_with_keys(
+            &settings,
+            &identity,
+            now_ms,
+            &trusted_keys
+        ));
+        let wrong_signer = BTreeMap::from([("attacker".to_owned(), "00".repeat(32))]);
+        assert!(!candidate_paper_parity_gate_enabled_with_keys(
+            &settings,
+            &identity,
+            now_ms,
+            &wrong_signer
+        ));
+        assert!(!candidate_paper_parity_gate_enabled_with_keys(
+            &settings,
+            &identity,
+            now_ms + QEPR_AUTHORIZATION_MAX_TTL_MS,
+            &trusted_keys
+        ));
+        let mut stale = identity.clone();
         stale.content_hash = format!("sha256:{}", "c".repeat(64));
-        assert!(!candidate_paper_parity_gate_enabled(&settings, &stale));
+        assert!(!candidate_paper_parity_gate_enabled_with_keys(
+            &settings,
+            &stale,
+            now_ms,
+            &trusted_keys
+        ));
+
+        let mut tampered = authorization;
+        tampered.payload.source_event_count = 0;
+        assert!(
+            verify_qepr_paper_authorization(&tampered, &identity, now_ms, &trusted_keys).is_err()
+        );
     }
 }
