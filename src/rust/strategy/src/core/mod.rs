@@ -9,6 +9,12 @@ pub mod dated_carry;
 pub mod execution;
 pub mod feedback;
 pub mod profiles;
+pub mod portfolio;
+
+pub use portfolio::{
+    PortfolioEntry, PortfolioEntryStatus, PortfolioExecutionMode, PortfolioProposalStatus,
+    PortfolioRevision, PortfolioRevisionProposal, PortfolioValidationError,
+};
 
 pub use configuration::{
     CandidateConfigurationIdentity, CandidateRiskSettings, CandidateSource, ComponentConfiguration,

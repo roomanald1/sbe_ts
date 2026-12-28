@@ -1913,7 +1913,8 @@ async fn submit_selected_signal_attempt(
     let candidate_configuration = if let Some(identity) = candidate_identity.as_ref() {
         let settings = request.state.settings.lock().await;
         if request.signal.strategy.as_deref() == Some("qepr_candidate")
-            && !frozen_qepr_candidate_is_registered(&settings, identity)
+            && (!frozen_qepr_candidate_is_registered(&settings, identity)
+                || !qepr_identity_enabled_in_active_portfolio(&settings, identity))
         {
             return Ok(skipped_for_signal(
                 request.signal,
@@ -2421,7 +2422,8 @@ async fn submit_selected_signal_attempt(
         let mut settings = state.settings.lock().await;
         if let Some(identity) = candidate_identity.as_ref() {
             if (request.signal.strategy.as_deref() == Some("qepr_candidate")
-                && !frozen_qepr_candidate_is_registered(&settings, identity))
+                && (!frozen_qepr_candidate_is_registered(&settings, identity)
+                    || !qepr_identity_enabled_in_active_portfolio(&settings, identity)))
                 || (resolve_loaded_candidate_configuration(&settings, identity).is_none()
                     && resolve_approved_candidate_configuration(&settings, identity).is_none())
                 || !candidate_paper_parity_gate_enabled(&settings, identity)

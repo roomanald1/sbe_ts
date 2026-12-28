@@ -1,3 +1,30 @@
+fn strategies_represented_in_portfolio_or_exposure(settings: &Settings) -> Vec<Strategy> {
+    let mut identities = settings
+        .active_portfolio_revision
+        .iter()
+        .flat_map(|revision| revision.entries.keys().cloned())
+        .collect::<std::collections::BTreeSet<_>>();
+    for strategies in settings.strategy_positions.values() {
+        identities.extend(strategies.keys().cloned());
+    }
+    identities.extend(
+        settings
+            .positions
+            .values()
+            .filter_map(|position| position.strategy.clone()),
+    );
+    identities.extend(
+        settings
+            .orders
+            .iter()
+            .filter_map(|order| order.strategy.clone()),
+    );
+    identities
+        .into_iter()
+        .filter_map(|identity| Strategy::from_name(&identity))
+        .collect()
+}
+
 fn diagnostic_strategy_blocker(diagnostic: &StrategyDiagnostic) -> Option<StrategyBlocker> {
     let (symbol, reason) =
         if diagnostic.btc_gate_required && diagnostic.btc_gate_passed == Some(false) {
@@ -182,13 +209,10 @@ fn capital_allocation_status(
     } else {
         BTreeMap::new()
     };
-    let mut rows = Vec::with_capacity(candidates.len() + settings.strategies.len());
+    let portfolio_strategies = strategies_represented_in_portfolio_or_exposure(settings);
+    let mut rows = Vec::with_capacity(candidates.len() + portfolio_strategies.len());
     for ((strategy, symbol, horizon), candidate) in &candidates {
-        if !settings
-            .strategies
-            .iter()
-            .any(|configured| configured.as_str() == strategy)
-        {
+        if !strategy_enabled_in_active_portfolio(settings, strategy) {
             continue;
         }
         let used = candidate_used_notional(settings, strategy, symbol);
@@ -210,7 +234,7 @@ fn capital_allocation_status(
             reason: candidate.reason.clone(),
         });
     }
-    for strategy in &settings.strategies {
+    for strategy in &portfolio_strategies {
         let name = strategy.as_str();
         let horizon = if strategy.is_live_insight() {
             "intraday"
@@ -494,7 +518,13 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
         }
     }
     if state.enabled.load(Ordering::Relaxed) {
-        for strategy in &settings.strategies {
+        for strategy in settings
+            .active_portfolio_revision
+            .iter()
+            .flat_map(|revision| revision.entries.values())
+            .filter(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
+            .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
+        {
             let strategy_name = strategy.as_str();
             latest_strategy_blockers
                 .entry(strategy_name.to_owned())
@@ -646,7 +676,12 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                 .map(|decisions| {
                     decisions
                         .values()
-                        .filter(|report| settings.strategies.contains(&report.strategy))
+                        .filter(|report| {
+                            strategy_enabled_in_active_portfolio(
+                                settings,
+                                report.strategy.as_str(),
+                            )
+                        })
                         .map(|report| {
                             (
                                 (
@@ -718,7 +753,7 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                 }
             }
             for kind in Strategy::live_strategies() {
-                let enabled = settings.strategies.contains(&kind);
+                let enabled = strategy_enabled_in_active_portfolio(settings, kind.as_str());
                 for symbol in strategy::autotrader_allowed_symbols() {
                     let configured_profiles = settings
                         .active_live_strategy_profiles

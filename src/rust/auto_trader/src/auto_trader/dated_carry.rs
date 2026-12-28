@@ -257,7 +257,7 @@ async fn get_dated_carry(State(state): State<AutoTraderState>) -> Json<DatedCarr
     let mut book = state.dated_carry.lock().await.clone();
     let settings = state.settings.lock().await;
     book.enabled = state.enabled.load(Ordering::Relaxed)
-        && settings.strategies.contains(&Strategy::DatedCarry);
+        && strategy_enabled_in_active_portfolio(&settings, Strategy::DatedCarry.as_str());
     Json(book)
 }
 
@@ -296,7 +296,7 @@ async fn update_dated_carry(
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let settings = state.settings.lock().await;
     response.enabled = state.enabled.load(Ordering::Relaxed)
-        && settings.strategies.contains(&Strategy::DatedCarry);
+        && strategy_enabled_in_active_portfolio(&settings, Strategy::DatedCarry.as_str());
     Ok(Json(response))
 }
 
@@ -520,7 +520,10 @@ async fn receive_dated_carry_signal(
                 let settings = state.settings.lock().await;
                 state.enabled.load(Ordering::Relaxed)
                     && !state.entries_paused.load(Ordering::Acquire)
-                    && settings.strategies.contains(&Strategy::DatedCarry)
+                    && strategy_enabled_in_active_portfolio(
+                        &settings,
+                        Strategy::DatedCarry.as_str(),
+                    )
             };
             if selected
                 && entry_decision == StrategyDecision::Enter
@@ -541,7 +544,10 @@ async fn receive_dated_carry_signal(
                     let mut settings = state.settings.lock().await;
                     if !state.enabled.load(Ordering::Relaxed)
                         || state.entries_paused.load(Ordering::Acquire)
-                        || !settings.strategies.contains(&Strategy::DatedCarry)
+                        || !strategy_enabled_in_active_portfolio(
+                            &settings,
+                            Strategy::DatedCarry.as_str(),
+                        )
                     {
                         return Err((
                             StatusCode::CONFLICT,

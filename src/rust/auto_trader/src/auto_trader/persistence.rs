@@ -2446,6 +2446,77 @@ mod sqlite_state_tests {
     }
 
     #[tokio::test]
+    async fn staged_portfolio_activation_is_published_only_after_durable_commit() {
+        let blocker = temporary_database_path();
+        std::fs::write(&blocker, b"parent path is a file").unwrap();
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = blocker.join("auto_trader_state.json");
+        {
+            let mut settings = state.settings.lock().await;
+            initialize_active_portfolio_revision(&mut settings, 100).unwrap();
+        }
+        let before = state
+            .settings
+            .lock()
+            .await
+            .active_portfolio_revision
+            .clone()
+            .unwrap();
+
+        let failed = update_settings_durable(&state, |staged| {
+            activate_validated_portfolio_revision(
+                staged,
+                before.clone(),
+                200,
+                "manual_activation",
+            )
+        })
+        .await;
+        assert!(failed.is_err(), "a rejected durable write must fail activation");
+        assert_eq!(
+            state
+                .settings
+                .lock()
+                .await
+                .active_portfolio_revision
+                .as_ref(),
+            Some(&before),
+            "failed persistence must not publish a partially activated revision"
+        );
+
+        let path = temporary_database_path();
+        state.settings_path = path.clone();
+        update_settings_durable(&state, |staged| {
+            activate_validated_portfolio_revision(
+                staged,
+                before.clone(),
+                300,
+                "manual_activation",
+            )
+        })
+        .await
+        .unwrap();
+        let active = state
+            .settings
+            .lock()
+            .await
+            .active_portfolio_revision
+            .clone()
+            .unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(restored.active_portfolio_revision.as_ref(), Some(&active));
+        assert_eq!(active.revision, before.revision + 1);
+        assert!(active.created_at_ms == 300);
+        assert!(active.provenance == "manual_activation");
+        assert!(active.revision_id != before.revision_id);
+
+        let _ = std::fs::remove_file(blocker);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
     async fn prepared_older_snapshot_cannot_overwrite_a_newer_durable_revision() {
         let path = temporary_database_path();
         let mut state = benchmark_snapshot_state(Settings::default());
@@ -3037,6 +3108,44 @@ async fn persist_settings_snapshot_durable(
     drop(write_guard);
 
     commit_prepared_durable_snapshot(state, target_revision, snapshot).await
+}
+
+/// Apply a Settings mutation to a staged copy, commit the complete normalized
+/// snapshot, and only then publish it to readers. Portfolio activation and
+/// rollback use this to make the active revision switch atomic across the
+/// durable database and the in-memory execution state.
+async fn update_settings_durable<T>(
+    state: &AutoTraderState,
+    update: impl FnOnce(&mut Settings) -> Result<T, String>,
+) -> Result<T, (StatusCode, String)> {
+    // Follow the snapshot writer's lock order (writer lock before Settings) so
+    // the coalescing writer cannot deadlock with an activation transaction.
+    let write_lock = Arc::clone(&state.settings_persist_write_lock);
+    let _write_guard = write_lock.lock_owned().await;
+    let mut settings_guard = Arc::clone(&state.settings).lock_owned().await;
+    let mut staged = settings_guard.clone();
+    let result = update(&mut staged)
+        .map_err(|error| (StatusCode::CONFLICT, error))?;
+    let target_revision = state
+        .settings_persist_revision
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let path = state.settings_path.clone();
+    let (staged, write_result) = tokio::task::spawn_blocking(move || {
+        persist_normalized_durable_settings_snapshot(&path, &staged)
+            .map(|metrics| (staged, metrics))
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+    record_durable_snapshot_metrics(&state.settings_persist_timings_ms, write_result);
+    *settings_guard = staged;
+    state
+        .settings_persist_durable_revision
+        .store(target_revision, Ordering::Release);
+    drop(settings_guard);
+    state.settings_persist_notify.notify_one();
+    let _ = state.state_updates.send(());
+    Ok(result)
 }
 
 /// Commit a previously copied snapshot only while its revision is still newer

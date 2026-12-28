@@ -522,10 +522,32 @@ fn build_live_strategy_profile_set(
     trader_enabled: bool,
     strategy: Strategy,
 ) -> strategy::LiveStrategyProfileSet {
-    let mut profiles = if let Some(configured) = settings
+    let mut profiles = if let Some(revision) = settings.active_portfolio_revision.as_ref() {
+        // Persisted operator/legacy profile lists are not configuration
+        // authorities once a portfolio revision exists. Publish only values
+        // resolved from that revision; open-position profiles are appended
+        // below from their immutable entry-time snapshots.
+        let active_entry = revision.entries.get(strategy.as_str());
+        if active_entry.is_some_and(|entry| {
+            entry.status == strategy::PortfolioEntryStatus::Enabled
+        }) {
+            let symbols = active_entry
+                .filter(|entry| !entry.symbols.is_empty())
+                .map(|entry| entry.symbols.iter().cloned().collect())
+                .unwrap_or_else(|| strategy_profile_symbols(settings));
+            strategy_parameter_profiles_for(settings, symbols, vec![strategy])
+                .into_iter()
+                .map(|profile| live_profile_from_api(settings, profile, strategy))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    } else if let Some(configured) = settings
         .active_live_strategy_profiles
         .get(strategy.as_str())
     {
+        // Compatibility for pre-migration/test snapshots only. Production
+        // startup initializes the durable portfolio before profile publish.
         configured.clone()
     } else {
         strategy_parameter_profiles_for(
@@ -642,8 +664,9 @@ fn build_live_strategy_profile_set(
     });
     let structure_policies =
         structure_policies_for_live_profiles(settings, &profiles, strategy, current_time_ms());
-    let enabled =
-        trader_enabled && (settings.strategies.contains(&strategy) || !open_positions.is_empty());
+    let enabled = trader_enabled
+        && (strategy_enabled_in_active_portfolio(settings, strategy.as_str())
+            || !open_positions.is_empty());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
     enabled.hash(&mut hasher);
@@ -1463,6 +1486,57 @@ mod decision_profile_tests {
             last_sample_timestamp_ms: 10,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn active_portfolio_parameters_override_persisted_live_profile_variants() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 111).unwrap();
+        let strategy_kind = Strategy::LiveMomentum;
+        let entry = settings
+            .active_portfolio_revision
+            .as_mut()
+            .unwrap()
+            .entries
+            .get_mut(strategy_kind.as_str())
+            .unwrap();
+        entry.status = strategy::PortfolioEntryStatus::Enabled;
+        entry.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        entry.execution_destination = Some("paper_exchange".into());
+
+        let independently_configured = strategy_kind
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.max))
+            .collect::<BTreeMap<_, _>>();
+        settings.active_live_strategy_profiles.insert(
+            strategy_kind.as_str().into(),
+            vec![strategy::LiveStrategyProfile {
+                profile_id: strategy::profile_id(
+                    "BTC-USDT",
+                    strategy_kind.as_str(),
+                    &independently_configured,
+                ),
+                profile_symbol: "BTC-USDT".into(),
+                version: 999,
+                parameters: independently_configured,
+                walk_forward_evidence: None,
+                market_regime: None,
+                market_state_key: None,
+                walk_forward_evidence_by_regime: BTreeMap::new(),
+            }],
+        );
+
+        let profile_set = build_live_strategy_profile_set(&settings, true, strategy_kind);
+        let profile = profile_set
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_symbol == "BTC-USDT")
+            .expect("active portfolio publishes its canonical evaluator profile");
+        for spec in strategy_kind.parameter_specs() {
+            assert_eq!(profile.parameters[spec.key.as_str()], spec.default);
+        }
+        assert_ne!(profile.version, 999, "stored profile cannot override portfolio revision");
     }
 
     fn exact_context_certificate(

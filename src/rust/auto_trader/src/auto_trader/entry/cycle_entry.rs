@@ -195,7 +195,8 @@ async fn evaluate_loaded_configured_candidates(
             .iter()
             .map(|(identity, configuration)| {
                 let frozen_selected = configuration.source != strategy::CandidateSource::QeprFrozen
-                    || frozen_qepr_candidate_is_registered(&settings, identity);
+                    || (frozen_qepr_candidate_is_registered(&settings, identity)
+                        && qepr_identity_enabled_in_active_portfolio(&settings, identity));
                 (
                     candidate_configuration_registry_key(identity),
                     frozen_selected && candidate_paper_parity_gate_enabled(&settings, identity),
@@ -2098,34 +2099,27 @@ async fn run_cycle_inner(
     }
     let (live_strategies, strategies_enabled, strategy_settings) = {
         let settings = state.settings.lock().await;
-        let legacy_composite = settings
-            .strategies
-            .iter()
-            .any(|strategy| strategy.is_legacy_composite());
-        let selected = settings
-            .strategies
+        let enabled_strategies = settings
+            .active_portfolio_revision
+            .as_ref()
+            .into_iter()
+            .flat_map(|revision| revision.entries.values())
+            .filter(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
+            .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
+            .collect::<Vec<_>>();
+        let enabled_live = enabled_strategies
             .iter()
             .copied()
             .filter(|strategy| strategy.is_live_insight() && !strategy.is_legacy_composite())
             .collect::<Vec<_>>();
-        let enabled_live =
-            if legacy_composite || (settings.signal_strategies_enabled && selected.is_empty()) {
-                settings
-                    .strategies
-                    .iter()
-                    .find(|strategy| strategy.is_legacy_composite())
-                    .map(|strategy| strategy.expanded_strategies().to_vec())
-                    .unwrap_or_default()
-            } else {
-                selected
-            };
+        let mut strategy_settings = settings.clone();
+        strategy_settings.strategies.clone_from(&enabled_strategies);
         (
             enabled_live,
-            settings
-                .strategies
+            enabled_strategies
                 .iter()
                 .any(|strategy| !strategy.is_live_insight() && !strategy.is_dated_carry()),
-            settings.clone(),
+            strategy_settings,
         )
     };
     let (risk_appetite, counterfactual_stop_loss_percent, counterfactual_take_profit_percent) = {
@@ -2179,6 +2173,12 @@ async fn run_cycle_inner(
     for signal in &mut live_source_signals {
         inject_learned_parameters(&strategy_settings, signal);
     }
+    live_source_signals.retain(|signal| {
+        !signal
+            .strategy_decision
+            .as_ref()
+            .is_some_and(|decision| decision.get("portfolio_configuration_error").is_some())
+    });
     for signal in &mut dashboard.best {
         if daily_signal_candidate(signal) {
             inject_learned_parameters(&strategy_settings, signal);
@@ -2234,7 +2234,31 @@ async fn run_cycle_inner(
             let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
                 continue;
             };
-            if !strategy_settings.strategies.contains(&strategy) {
+            if !strategy_enabled_in_active_portfolio(&strategy_settings, strategy.as_str()) {
+                continue;
+            }
+            if signal
+                .strategy_decision
+                .as_ref()
+                .is_some_and(|decision| decision.get("portfolio_configuration_error").is_some())
+            {
+                update_latest_strategy_blocker(
+                    state,
+                    strategy.as_str(),
+                    now.saturating_mul(1_000),
+                    Some(StrategyBlocker {
+                        strategy: strategy.as_str().to_owned(),
+                        symbol: signal.symbol.clone(),
+                        reason: signal
+                            .strategy_decision
+                            .as_ref()
+                            .and_then(|decision| decision.get("portfolio_configuration_error"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("strategy configuration does not match active portfolio")
+                            .to_owned(),
+                        timestamp_ms: now.saturating_mul(1_000),
+                    }),
+                );
                 continue;
             }
             let is_scout_probe = signal

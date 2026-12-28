@@ -5,6 +5,89 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
     let Some(strategy) = Strategy::from_name(strategy_name) else {
         return;
     };
+    if settings.active_portfolio_revision.is_none() {
+        mark_portfolio_configuration_error(signal, "active_portfolio_revision_unavailable");
+        return;
+    }
+    // In production an initialized active revision is the sole authority for
+    // new-entry parameters. Do not let worker defaults, Learning snapshots,
+    // probes or compatibility overrides silently replace that exact config.
+    if let Some(revision) = settings.active_portfolio_revision.as_ref() {
+        let Some(entry) = revision.entries.get(strategy_name) else {
+            mark_portfolio_configuration_error(
+                signal,
+                "strategy_missing_from_active_portfolio",
+            );
+            return;
+        };
+        if entry.status != strategy::PortfolioEntryStatus::Enabled
+            || entry.execution_mode != strategy::PortfolioExecutionMode::Paper
+            || entry.execution_destination.as_deref() != Some("paper_exchange")
+        {
+            mark_portfolio_configuration_error(signal, "strategy_not_enabled_in_active_portfolio");
+            return;
+        }
+        if !entry.symbols.is_empty()
+            && !entry.symbols.iter().any(|symbol| symbol == &signal.symbol)
+        {
+            mark_portfolio_configuration_error(signal, "signal_symbol_outside_active_portfolio");
+            return;
+        }
+        let Some((revision_id, revision_number, configuration_hash, parameters)) =
+            active_portfolio_parameter_values(settings, strategy_name)
+        else {
+            mark_portfolio_configuration_error(signal, "active_portfolio_parameters_invalid");
+            return;
+        };
+        let decision = signal.strategy_decision.as_ref();
+        let evaluated_parameters = decision
+            .and_then(|decision| decision.get("autotrader_validated_entry_parameters"))
+            .or_else(|| decision.and_then(|decision| decision.get("strategy_parameters")))
+            .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value.clone()).ok());
+        if evaluated_parameters.as_ref() != Some(&parameters) {
+            mark_portfolio_configuration_error(
+                signal,
+                if evaluated_parameters.is_some() {
+                    "evaluator_parameters_do_not_match_active_revision"
+                } else {
+                    "evaluator_parameters_missing_active_revision_binding"
+                },
+            );
+            return;
+        }
+        let timeframe_mismatch = entry.timeframe.as_ref().is_some_and(|expected| {
+            decision
+                .and_then(|decision| decision.get("timeframe"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|actual| actual != expected)
+        });
+        if timeframe_mismatch {
+            mark_portfolio_configuration_error(signal, "signal_timeframe_outside_active_portfolio");
+            return;
+        }
+        let profile_symbol = signal.symbol.clone();
+        let profile_id = strategy::profile_id(&profile_symbol, strategy_name, &parameters);
+        let decision = signal
+            .strategy_decision
+            .get_or_insert_with(|| serde_json::json!({}));
+        let Some(decision) = decision.as_object_mut() else {
+            mark_portfolio_configuration_error(signal, "strategy_decision_not_object");
+            return;
+        };
+        decision.remove("portfolio_configuration_error");
+        decision.remove("scout_parameter_key");
+        decision.remove("scout_parameter_value");
+        decision.insert("strategy_parameters".into(), serde_json::json!(parameters));
+        decision.insert("learning_profile_id".into(), serde_json::json!(profile_id));
+        decision.insert("learning_profile_symbol".into(), serde_json::json!(profile_symbol));
+        decision
+            .entry("learning_profile_version")
+            .or_insert_with(|| serde_json::json!(entry.implementation_version.parse::<u64>().unwrap_or_default()));
+        decision.insert("portfolio_revision_id".into(), serde_json::json!(revision_id));
+        decision.insert("portfolio_revision".into(), serde_json::json!(revision_number));
+        decision.insert("portfolio_configuration_hash".into(), serde_json::json!(configuration_hash));
+        return;
+    }
     let profile_symbol = signal
         .strategy_decision
         .as_ref()
@@ -182,6 +265,18 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
         decision.remove("exit_policy_profile_version");
         decision.remove("effective_exit_protection_parameters");
         decision.remove("exit_protection_policy_as_of_ms");
+    }
+}
+
+fn mark_portfolio_configuration_error(signal: &mut Signal, reason: &str) {
+    let decision = signal
+        .strategy_decision
+        .get_or_insert_with(|| serde_json::json!({}));
+    if let Some(decision) = decision.as_object_mut() {
+        decision.insert(
+            "portfolio_configuration_error".into(),
+            serde_json::Value::String(reason.to_owned()),
+        );
     }
 }
 
@@ -590,6 +685,10 @@ fn learned_strategy_parameter_profile_with_variants(
     profile_variants: &[&strategy::ScoutParameterVariant],
 ) -> StrategyParameterProfile {
     let settings = settings.entry_settings();
+    let active_configuration = active_portfolio_parameter_values_from_revision(
+        settings.active_portfolio_revision,
+        strategy.as_str(),
+    );
     let specs = strategy.parameter_specs();
     let learned = settings
         .learned_profiles
@@ -598,39 +697,46 @@ fn learned_strategy_parameter_profile_with_variants(
         .iter()
         .map(|spec| {
             let key = strategy_parameter_key(symbol, strategy, spec.key.as_str());
-            let configured = settings
-                .strategy_parameter_overrides
-                .get(&key)
-                .copied()
-                .or_else(|| {
-                    legacy_strategy_parameter_name(spec.key.as_str()).and_then(|legacy| {
-                        settings
-                            .strategy_parameter_overrides
-                            .get(&strategy_parameter_key(symbol, strategy, legacy))
-                            .copied()
-                    })
-                })
-                .filter(|value| strategy_parameter_value_is_valid(*value, spec));
-            let policy_value = active_exit_protection_policy(
-                &settings,
-                symbol,
-                strategy.as_str(),
-                learned.map(|profile| profile.profile_id.as_str()),
-                learned.map(|profile| profile.version),
-            )
-            .and_then(|policy| {
-                exit_protection_policy_parameters(policy)
-                    .get(spec.key.as_str())
+            let configured = if let Some((_, _, _, parameters)) = &active_configuration {
+                parameters.get(spec.key.as_str()).copied()
+            } else {
+                settings
+                    .strategy_parameter_overrides
+                    .get(&key)
                     .copied()
-            });
-            let learned_value = policy_value
+                    .or_else(|| {
+                        legacy_strategy_parameter_name(spec.key.as_str()).and_then(|legacy| {
+                            settings
+                                .strategy_parameter_overrides
+                                .get(&strategy_parameter_key(symbol, strategy, legacy))
+                                .copied()
+                        })
+                    })
+            }
+            .filter(|value| strategy_parameter_value_is_valid(*value, spec));
+            let learned_value = if active_configuration.is_some() {
+                spec.default
+            } else {
+                active_exit_protection_policy(
+                    &settings,
+                    symbol,
+                    strategy.as_str(),
+                    learned.map(|profile| profile.profile_id.as_str()),
+                    learned.map(|profile| profile.version),
+                )
+                .and_then(|policy| {
+                    exit_protection_policy_parameters(policy)
+                        .get(spec.key.as_str())
+                        .copied()
+                })
                 .filter(|value| strategy_parameter_value_is_valid(*value, spec))
                 .or_else(|| {
                     learned
                         .and_then(|profile| profile.parameters.get(spec.key.as_str()).copied())
                         .filter(|value| strategy_parameter_value_is_valid(*value, spec))
                 })
-                .unwrap_or(spec.default);
+                .unwrap_or(spec.default)
+            };
             let value = configured.unwrap_or(learned_value);
             StrategyParameterValue {
                 key: spec.key.as_str().to_owned(),
@@ -673,14 +779,20 @@ fn learned_strategy_parameter_profile_with_variants(
     StrategyParameterProfile {
         symbol: symbol.to_owned(),
         strategy: strategy.as_str().to_owned(),
-        profile_id: learned.map(|profile| profile.profile_id.clone()),
-        profile_version: learned.map(|profile| profile.version),
-        learning_samples: learned.map_or(0, |profile| profile.learning_samples),
-        positive_rate: learned.and_then(|profile| {
+        profile_id: active_configuration
+            .as_ref()
+            .map(|(_, _, _, parameters)| strategy::profile_id(symbol, strategy.as_str(), parameters))
+            .or_else(|| learned.map(|profile| profile.profile_id.clone())),
+        profile_version: active_configuration
+            .as_ref()
+            .map(|(_, revision, _, _)| *revision)
+            .or_else(|| learned.map(|profile| profile.version)),
+        learning_samples: if active_configuration.is_some() { 0 } else { learned.map_or(0, |profile| profile.learning_samples) },
+        positive_rate: if active_configuration.is_some() { None } else { learned.and_then(|profile| {
             (profile.learning_samples > 0)
                 .then_some(profile.positive_samples as f64 / profile.learning_samples as f64)
-        }),
-        realized_pnl: learned.map_or(0.0, |profile| profile.realized_pnl),
+        }) },
+        realized_pnl: if active_configuration.is_some() { 0.0 } else { learned.map_or(0.0, |profile| profile.realized_pnl) },
         walk_forward_evidence: None,
         walk_forward_evidence_by_regime: Default::default(),
         parameters,
@@ -837,23 +949,8 @@ mod strategy_parameter_bounds_tests {
     use super::*;
 
     #[test]
-    fn hot_path_overlays_the_latest_learning_profile_on_signal_parameters() {
-        let mut settings = Settings::default();
-        let parameters = BTreeMap::from([("minimum_momentum".to_owned(), 0.003)]);
-        let profile_id = strategy::profile_id("BTC-USDT", "live-momentum", &parameters);
-        settings.learned_profiles.insert(
-            "BTC-USDT:live-momentum".into(),
-            strategy::StrategyProfile {
-                profile_id: profile_id.clone(),
-                version: 5,
-                symbol: "BTC-USDT".into(),
-                strategy: "live-momentum".into(),
-                parameters,
-                learning_samples: 8,
-                positive_samples: 6,
-                realized_pnl: 4.0,
-            },
-        );
+    fn new_entry_parameter_injection_fails_closed_without_active_portfolio() {
+        let settings = Settings::default();
         let mut signal = Signal {
             range_location: None,
             symbol: "BTC-USDT".into(),
@@ -878,24 +975,140 @@ mod strategy_parameter_bounds_tests {
         };
         inject_learned_parameters(&settings, &mut signal);
         assert_eq!(
-            signal_strategy_parameters(&signal)["minimum_momentum"],
-            0.003
+            signal.strategy_decision.as_ref().unwrap()["portfolio_configuration_error"],
+            "active_portfolio_revision_unavailable"
         );
-        assert_eq!(
-            signal.strategy_decision.as_ref().unwrap()["learning_profile_id"],
-            strategy::profile_id(
-                "BTC-USDT",
-                "live-momentum",
-                &signal_strategy_parameters(&signal)
-            )
+    }
+
+    #[test]
+    fn active_portfolio_parameters_override_learning_and_bind_new_entry_identity() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 100).unwrap();
+        let strategy = Strategy::LiveMomentum;
+        let entry = settings
+            .active_portfolio_revision
+            .as_mut()
+            .unwrap()
+            .entries
+            .get_mut(strategy.as_str())
+            .unwrap();
+        entry.status = strategy::PortfolioEntryStatus::Enabled;
+        entry.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        entry.execution_destination = Some("paper_exchange".into());
+        let parameters = entry.parameters["parameters"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_f64().unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        let config_hash = entry.configuration_hash.clone().unwrap();
+        settings.strategy_parameter_overrides.insert(
+            strategy_parameter_key("BTC-USDT", strategy, "minimum_momentum"),
+            strategy
+                .parameter_specs()
+                .into_iter()
+                .find(|spec| spec.key == StrategyParameterKey::MinimumMomentum)
+                .map(|spec| if spec.default < spec.max { spec.default + spec.step } else { spec.default - spec.step })
+                .unwrap(),
         );
-        settings
-            .strategy_parameter_overrides
-            .insert("BTC-USDT:live-momentum:minimum_momentum".into(), 0.004);
+        let learned = parameters
+            .iter()
+            .map(|(key, value)| (key.clone(), if key == "minimum_momentum" { value + 0.001 } else { *value }))
+            .collect::<BTreeMap<_, _>>();
+        settings.learned_profiles.insert(
+            "BTC-USDT:live-momentum".into(),
+            strategy::StrategyProfile {
+                profile_id: strategy::profile_id("BTC-USDT", strategy.as_str(), &learned),
+                version: 99,
+                symbol: "BTC-USDT".into(),
+                strategy: strategy.as_str().into(),
+                parameters: learned,
+                learning_samples: 10,
+                positive_samples: 8,
+                realized_pnl: 100.0,
+            },
+        );
+        let profile = learned_strategy_parameter_profile(&settings, "BTC-USDT", strategy);
+        let effective = profile
+            .parameters
+            .iter()
+            .map(|parameter| (parameter.key.clone(), parameter.value))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(effective, parameters);
+        assert_eq!(profile.profile_version, Some(1));
+
+        let mut signal = Signal {
+            range_location: None,
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            timestamp: 500,
+            stale: false,
+            score: 1.0,
+            ranging_probability: None,
+            components: SignalComponents::default(),
+            strategy_candidate: true,
+            strategy: Some(strategy.as_str().into()),
+            strategy_decision: Some(serde_json::json!({ "strategy_parameters": parameters.clone() })),
+            market_regime: None,
+            market_state: None,
+            news_attribution: None,
+            entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
+        };
+        inject_learned_parameters(&settings, &mut signal);
+        assert_eq!(signal_strategy_parameters(&signal), effective);
+        let decision = signal.strategy_decision.as_ref().unwrap();
+        assert_eq!(decision["portfolio_configuration_hash"], config_hash);
+        assert_eq!(decision["portfolio_revision_id"], "portfolio-migration-100");
+        assert!(decision.get("portfolio_configuration_error").is_none());
+    }
+
+    #[test]
+    fn active_portfolio_rejects_evaluator_parameter_drift() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 100).unwrap();
+        let entry = settings
+            .active_portfolio_revision
+            .as_mut()
+            .unwrap()
+            .entries
+            .get_mut(Strategy::LiveMomentum.as_str())
+            .unwrap();
+        entry.status = strategy::PortfolioEntryStatus::Enabled;
+        entry.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        entry.execution_destination = Some("paper_exchange".into());
+        let mut drifted = entry.parameters["parameters"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let drifted_value = drifted["minimum_momentum"].as_f64().unwrap() + 0.001;
+        drifted.insert("minimum_momentum".into(), serde_json::json!(drifted_value));
+        let mut signal = Signal {
+            range_location: None,
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            timestamp: 500,
+            stale: false,
+            score: 1.0,
+            ranging_probability: None,
+            components: SignalComponents::default(),
+            strategy_candidate: true,
+            strategy: Some("live-momentum".into()),
+            strategy_decision: Some(serde_json::json!({ "strategy_parameters": drifted })),
+            market_regime: None,
+            market_state: None,
+            news_attribution: None,
+            entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
+        };
         inject_learned_parameters(&settings, &mut signal);
         assert_eq!(
-            signal_strategy_parameters(&signal)["minimum_momentum"],
-            0.004
+            signal.strategy_decision.as_ref().unwrap()["portfolio_configuration_error"],
+            "evaluator_parameters_do_not_match_active_revision"
         );
     }
 

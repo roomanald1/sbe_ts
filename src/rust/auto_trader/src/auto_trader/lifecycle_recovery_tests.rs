@@ -3476,6 +3476,31 @@ async fn run_day005_real_candidate_lifecycle(
     let state_clock = Arc::clone(&paper_clock);
     state.benchmark_clock = Some(Arc::new(move || state_clock.load(Ordering::Acquire)));
     state.set_position_management_endpoint_for_test(pm_endpoint.clone());
+    let mut source_fx_ready = false;
+    for _ in 0..100 {
+        if let Ok(rates) = state.position_management_get("/positions/usd-rates").await {
+            let source_id = rates["source_record_id_by_currency"]["USDT"]
+                .as_str()
+                .unwrap_or_default();
+            let source_time = rates["updated_at_by_currency"]["USDT"]
+                .as_u64()
+                .unwrap_or_default();
+            if rates["source_system"] == "OKX"
+                && rates["synthetic"] == false
+                && source_id.starts_with("USDT-USD:")
+                && source_time > 0
+                && source_time <= paper_clock.load(Ordering::Acquire)
+            {
+                source_fx_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        source_fx_ready,
+        "real DAY005 Position Management must ingest a non-synthetic FeedHandlers USDT-USD mark before entry"
+    );
     {
         let mut settings = state.settings.lock().await;
         settings.enabled = true;
@@ -3514,6 +3539,25 @@ async fn run_day005_real_candidate_lifecycle(
         "DAY005 exact hash gate opens: {gate_receipt}"
     );
     assert_eq!(gate_receipt["enabled"], true);
+    {
+        let mut settings = state.settings.lock().await;
+        assert!(initialize_active_portfolio_revision(&mut settings, entry_boundary_ms).unwrap());
+        let active = settings.active_portfolio_revision.as_ref().unwrap();
+        let day005 = &active.entries["DAY005"];
+        assert_eq!(day005.status, strategy::PortfolioEntryStatus::Enabled);
+        assert_eq!(
+            day005.configuration_hash.as_deref(),
+            Some(identity.content_hash.as_str())
+        );
+        assert_eq!(day005.execution_destination.as_deref(), Some("paper_exchange"));
+        assert!(active
+            .entries
+            .values()
+            .filter(|entry| strategy::Strategy::from_name(&entry.strategy_id).is_some())
+            .all(|entry| entry.status == strategy::PortfolioEntryStatus::Disabled));
+        assert!(!settings.learning_enabled);
+        assert!(!settings.exploratory_execution_authorized);
+    }
 
     // DAY001 uses this shared deterministic feed first and leaves it on its
     // exit-crossing quote. Reset the BNB source to a passive book before
@@ -3884,6 +3928,158 @@ async fn run_day005_real_candidate_lifecycle(
             .any(|row| row["source_execution_id"] == execution_id)
     }));
     assert!(scenario < 192);
+}
+
+#[test]
+fn qepr_day005_paper_lifecycle_runs_with_learning_service_stopped() {
+    std::thread::Builder::new()
+        .name("qepr-learning-stopped-lifecycle".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Learning-stopped lifecycle runtime builds")
+                .block_on(qepr_day005_paper_lifecycle_runs_with_learning_service_stopped_inner())
+        })
+        .expect("Learning-stopped lifecycle test thread spawns")
+        .join()
+        .expect("Learning-stopped lifecycle test thread completes");
+}
+
+async fn qepr_day005_paper_lifecycle_runs_with_learning_service_stopped_inner() {
+    let _environment = super::service_endpoint_environment_lock();
+    crate::service_rpc::clear_rpc_client_pool_for_tests();
+    let paper_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let paper_address = paper_listener.local_addr().unwrap();
+    let paper_endpoint = format!("ws://{paper_address}");
+    let feed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_address = feed_listener.local_addr().unwrap();
+    let feed_endpoint = format!("ws://{feed_address}");
+    drop((paper_listener, feed_listener));
+
+    let paper_ledger_path = unique_path("qepr-learning-stopped-paper-ledger").with_extension("sqlite");
+    let mut artifact_cleanup = LifecycleArtifactCleanup(Vec::new());
+    artifact_cleanup.add(paper_ledger_path.clone());
+    let _restore_runtime_config = IntegrationEnvironmentRestore(
+        [
+            "FEED_HANDLERS_RSOCKET_URL",
+            "PAPER_EXCHANGE_EXECUTION_LEDGER_FILE",
+            "PAPER_EXCHANGE_PORTFOLIO_ID",
+            "PAPER_ACCOUNT_INITIAL_CASH",
+            "PAPER_EXCHANGE_FEE_SCHEDULE_ID",
+            "PAPER_EXCHANGE_FEE_SCHEDULE_VERSION",
+            "PAPER_OKX_SPOT_MAKER_FEE_RATE",
+            "PAPER_OKX_SPOT_TAKER_FEE_RATE",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect(),
+    );
+    let _restore_endpoints = EndpointEnvironmentRestore {
+        position: std::env::var_os("POSITION_MANAGEMENT_RSOCKET_URL"),
+        learning: std::env::var_os("LEARNING_RSOCKET_URL"),
+        paper_exchange: std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL"),
+    };
+    unsafe {
+        std::env::set_var("FEED_HANDLERS_RSOCKET_URL", &feed_endpoint);
+        std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", &paper_endpoint);
+        std::env::remove_var("LEARNING_RSOCKET_URL");
+        std::env::set_var("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE", &paper_ledger_path);
+        std::env::set_var("PAPER_EXCHANGE_PORTFOLIO_ID", "qepr-learning-stopped");
+        std::env::set_var("PAPER_ACCOUNT_INITIAL_CASH", "10000");
+        std::env::set_var("PAPER_EXCHANGE_FEE_SCHEDULE_ID", "fixture-fees");
+        std::env::set_var("PAPER_EXCHANGE_FEE_SCHEDULE_VERSION", "fixture-v1");
+        std::env::set_var("PAPER_OKX_SPOT_MAKER_FEE_RATE", "0.001");
+        std::env::set_var("PAPER_OKX_SPOT_TAKER_FEE_RATE", "0.001");
+    }
+
+    const DAY_MS: u64 = 86_400_000;
+    // DAY005's next 1d candle boundary is the deterministic admission time.
+    // Place the replay clock just before that boundary so the exact-hash test
+    // approval remains within its production-bounded validity window.
+    let initial_timestamp_ms = (current_time_ms() / DAY_MS + 1) * DAY_MS - 10_000;
+    let paper_clock = Arc::new(AtomicU64::new(initial_timestamp_ms));
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let crossed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exit_quote = Arc::new(StdMutex::new(None));
+    let configured_candles = Arc::new(StdMutex::new(BTreeMap::new()));
+    let configured_book_symbols = Arc::new(StdMutex::new(
+        ["BNB-USDT".to_owned()].into_iter().collect(),
+    ));
+    let feed = DeterministicBookFeed {
+        clock: Arc::clone(&paper_clock),
+        initial_timestamp_ms,
+        paused,
+        crossed: Arc::clone(&crossed),
+        exit_quote: Arc::clone(&exit_quote),
+        configured_candles: Arc::clone(&configured_candles),
+        configured_book_symbols,
+    };
+    let feed_server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(feed_address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(feed.clone()))))
+            .serve()
+            .await
+            .expect("deterministic FeedHandlers boundary remains available with Learning stopped");
+    });
+    let _feed_abort = AbortOnDrop(feed_server.abort_handle());
+
+    let paper_market = paper_exchange::market_data::MarketData::new_with_virtual_clock_for_test(
+        Arc::clone(&paper_clock),
+    );
+    paper_market.ensure_book_subscription("BNB-USDT").await.unwrap();
+    paper_market.ensure_book_subscription("USDT-USD").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if paper_market.book("BNB-USDT").is_some_and(|book| {
+                book.source_epoch.is_some() && book.source_cursor.is_some()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Paper Exchange receives a source-identified BNB book without Learning");
+    let market_router = paper_exchange::market_data::router(Arc::clone(&paper_market));
+    let orders_router = paper_exchange::orders_api::router(Arc::clone(&paper_market)).unwrap();
+    let service_router = market_router.merge(orders_router);
+    let service_market = Arc::clone(&paper_market);
+    let paper_server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(paper_address.to_string()))
+            .acceptor(Box::new(move |_, _| {
+                Ok(Box::new(
+                    paper_exchange::rsocket_adapter::PaperExchangeRSocketResponder::new(
+                        service_router.clone(),
+                        Arc::clone(&service_market),
+                    ),
+                ))
+            }))
+            .serve()
+            .await
+            .expect("genuine Paper Exchange service remains available without Learning");
+    });
+    let _paper_abort = AbortOnDrop(paper_server.abort_handle());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let mut frozen_registry = Settings::default();
+    assert!(
+        seed_qepr_observation_registry(&mut frozen_registry, current_time_ms()).unwrap() > 0,
+        "the frozen QEPR portfolio seed is available to the Learning-stopped lifecycle"
+    );
+    run_day005_real_candidate_lifecycle(
+        &frozen_registry,
+        configured_candles,
+        paper_clock,
+        crossed,
+        exit_quote,
+        paper_market,
+        &mut artifact_cleanup,
+    )
+    .await;
 }
 
 impl Drop for LifecycleArtifactCleanup {
@@ -11203,6 +11399,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "restarted Learning profile snapshot still exposes the reconciled trade outcome"
     );
 
+    // Stop the optional Learning endpoint before the strict QEPR lifecycle.
+    // Paper Exchange and Position Management use their independent production
+    // adapters below; no Learning service is reachable for evaluation, entry,
+    // fill, exit, reconciliation, or the durable active portfolio.
+    exchange_and_learning_server.abort();
+    unsafe { std::env::remove_var("LEARNING_RSOCKET_URL") };
+    assert!(std::env::var_os("LEARNING_RSOCKET_URL").is_none());
+
     // Exercise the first configuration-driven QEPR lifecycle against this
     // test's real Paper Exchange and Position Management services. The only
     // synthetic input is a deterministic RSocket test candle source; production
@@ -11331,6 +11535,22 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .enabled,
         "the per-candidate test gate does not mutate the loaded configuration's disabled state"
     );
+    let portfolio_migration_time = qepr_state.now_ms();
+    {
+        let mut settings = qepr_state.settings.lock().await;
+        assert!(initialize_active_portfolio_revision(&mut settings, portfolio_migration_time)
+            .unwrap());
+    }
+    {
+        let settings = qepr_state.settings.lock().await;
+        let active = settings.active_portfolio_revision.as_ref().unwrap();
+        let day001 = &active.entries["DAY001"];
+        assert_eq!(day001.status, strategy::PortfolioEntryStatus::Enabled);
+        assert_eq!(day001.configuration_hash.as_deref(), Some(qepr_hash.as_str()));
+        assert_eq!(day001.execution_destination.as_deref(), Some("paper_exchange"));
+        assert_eq!(settings.learning_enabled, false);
+        assert_eq!(settings.exploratory_execution_authorized, false);
+    }
 
     // Use a clean real PM ledger for DAY001 so unrelated positions/barriers
     // from the surrounding lifecycle fixture cannot affect its paper fills.

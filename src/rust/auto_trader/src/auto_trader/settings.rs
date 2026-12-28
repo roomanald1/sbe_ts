@@ -35,6 +35,19 @@ struct Settings {
         deserialize_with = "deserialize_strategies"
     )]
     strategies: Vec<Strategy>,
+    /// The sole durable source of strategy membership and frozen parameters.
+    /// The historical fields below are retained only as migration inputs and
+    /// compatibility mirrors for readers that have not yet moved to the
+    /// portfolio projection.
+    #[serde(default)]
+    active_portfolio_revision: Option<strategy::PortfolioRevision>,
+    #[serde(default)]
+    portfolio_revision_history: BTreeMap<String, strategy::PortfolioRevision>,
+    #[serde(default)]
+    portfolio_revision_proposals: BTreeMap<String, strategy::PortfolioRevisionProposal>,
+    /// Promotion is intentionally disabled; Learning may only propose.
+    #[serde(default)]
+    learning_portfolio_promotion_enabled: bool,
     #[serde(
         default = "default_signal_strategies_enabled",
         alias = "generic_signals_enabled"
@@ -583,6 +596,303 @@ fn frozen_qepr_candidate_is_registered(
         })
 }
 
+fn active_portfolio_entry<'a>(
+    settings: &'a Settings,
+    strategy_id: &str,
+) -> Option<&'a strategy::PortfolioEntry> {
+    settings
+        .active_portfolio_revision
+        .as_ref()?
+        .entries
+        .get(strategy_id)
+}
+
+pub(super) fn strategy_enabled_in_active_portfolio(
+    settings: &Settings,
+    strategy_id: &str,
+) -> bool {
+    active_portfolio_entry(settings, strategy_id)
+        .is_some_and(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
+}
+
+pub(super) fn qepr_identity_enabled_in_active_portfolio(
+    settings: &Settings,
+    identity: &strategy::CandidateConfigurationIdentity,
+) -> bool {
+    active_portfolio_entry(settings, &identity.candidate_id).is_some_and(|entry| {
+        entry.status == strategy::PortfolioEntryStatus::Enabled
+            && entry.configuration_hash.as_deref() == Some(identity.content_hash.as_str())
+            && entry.implementation_version == identity.configuration_version.to_string()
+    })
+}
+
+fn active_portfolio_parameter_values(
+    settings: &Settings,
+    strategy_id: &str,
+) -> Option<(String, u64, String, BTreeMap<String, f64>)> {
+    active_portfolio_parameter_values_from_revision(
+        settings.active_portfolio_revision.as_ref(),
+        strategy_id,
+    )
+}
+
+fn active_portfolio_parameter_values_from_revision(
+    revision: Option<&strategy::PortfolioRevision>,
+    strategy_id: &str,
+) -> Option<(String, u64, String, BTreeMap<String, f64>)> {
+    let revision = revision?;
+    let entry = revision.entries.get(strategy_id)?;
+    if entry.status != strategy::PortfolioEntryStatus::Enabled
+        || entry.execution_mode != strategy::PortfolioExecutionMode::Paper
+        || entry.execution_destination.as_deref() != Some("paper_exchange")
+    {
+        return None;
+    }
+    let configuration_hash = entry.configuration_hash.as_ref()?.clone();
+    let parameters = entry.parameters.get("parameters")?.as_object()?;
+    let parameters = parameters
+        .iter()
+        .map(|(key, value)| Some((key.clone(), value.as_f64()?)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    Some((
+        revision.revision_id.clone(),
+        revision.revision,
+        configuration_hash,
+        parameters,
+    ))
+}
+
+fn validate_portfolio_runtime_readiness(
+    settings: &Settings,
+    revision: &strategy::PortfolioRevision,
+    now_ms: u64,
+) -> Result<(), String> {
+    let catalogue = strategy::canonical_strategy_catalogue()
+        .map_err(|error| format!("canonical strategy catalogue failed: {error}"))?;
+    revision
+        .validate_against_catalogue(&catalogue)
+        .map_err(|error| format!("portfolio schema/readiness validation failed: {error:?}"))?;
+    for entry in revision.entries.values() {
+        if entry.status != strategy::PortfolioEntryStatus::Enabled {
+            continue;
+        }
+        let definition = catalogue
+            .iter()
+            .find(|definition| definition.strategy_id == entry.strategy_id)
+            .ok_or_else(|| format!("{} is not in the canonical catalogue", entry.strategy_id))?;
+        if definition.provenance == "historical" {
+            return Err(format!(
+                "historical strategy {} is disabled for new entries",
+                entry.strategy_id
+            ));
+        }
+        let configuration_version = entry
+            .implementation_version
+            .parse::<u64>()
+            .map_err(|_| format!("{} has an invalid implementation version", entry.strategy_id))?;
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: entry.strategy_id.clone(),
+            configuration_version,
+            content_hash: entry
+                .configuration_hash
+                .clone()
+                .ok_or_else(|| format!("{} has no configuration hash", entry.strategy_id))?,
+        };
+        let registration_key = candidate_configuration_registry_key(&identity);
+        let registered = settings
+            .approved_candidate_configurations
+            .get(&registration_key)
+            .is_some_and(|candidate| loaded_candidate_identity(candidate).as_ref() == Ok(&identity));
+        if !registered {
+            return Err(format!(
+                "{} exact executable configuration is not registered",
+                entry.strategy_id
+            ));
+        }
+        if !candidate_paper_parity_gate_enabled_at(settings, &identity, now_ms) {
+            return Err(format!(
+                "{} exact-hash paper approval is absent, expired or revoked",
+                entry.strategy_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn activate_validated_portfolio_revision(
+    settings: &mut Settings,
+    mut proposed: strategy::PortfolioRevision,
+    now_ms: u64,
+    provenance: &str,
+) -> Result<String, String> {
+    let current_revision = settings
+        .active_portfolio_revision
+        .as_ref()
+        .map(|revision| revision.revision)
+        .unwrap_or_default();
+    let next_revision = current_revision.saturating_add(1);
+    proposed.revision = next_revision;
+    proposed.revision_id = next_portfolio_revision_id(next_revision, now_ms);
+    proposed.created_at_ms = now_ms.max(1);
+    proposed.provenance = provenance.to_owned();
+    validate_portfolio_runtime_readiness(settings, &proposed, now_ms)?;
+
+    if let Some(previous) = settings.active_portfolio_revision.take() {
+        settings
+            .portfolio_revision_history
+            .entry(previous.revision_id.clone())
+            .or_insert(previous);
+    }
+    let revision_id = proposed.revision_id.clone();
+    settings
+        .portfolio_revision_history
+        .insert(revision_id.clone(), proposed.clone());
+    settings.active_portfolio_revision = Some(proposed);
+    synchronize_legacy_selection_mirror(settings);
+    settings.advance_entry_decision_revision();
+    Ok(revision_id)
+}
+
+fn next_portfolio_revision_id(revision: u64, now_ms: u64) -> String {
+    format!("portfolio-r{revision}-{}", now_ms.max(1))
+}
+
+fn synchronize_legacy_selection_mirror(settings: &mut Settings) {
+    settings.strategies = settings
+        .active_portfolio_revision
+        .as_ref()
+        .into_iter()
+        .flat_map(|revision| revision.entries.values())
+        .filter(|entry| {
+            entry.status == strategy::PortfolioEntryStatus::Enabled
+                && Strategy::from_name(&entry.strategy_id)
+                    .is_some_and(|strategy| strategy.is_live_insight() || strategy.is_dated_carry() || strategy.is_legacy_composite())
+        })
+        .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
+        .collect();
+}
+
+/// One-time, idempotent conversion from the previously persisted selectors to
+/// the durable active portfolio. Existing exact registrations and approvals
+/// are preserved; observation-only candidates remain disabled and candidates
+/// without an executable registration are blocked.
+pub(super) fn initialize_active_portfolio_revision(
+    settings: &mut Settings,
+    now_ms: u64,
+) -> Result<bool, String> {
+    if let Some(active) = &settings.active_portfolio_revision {
+        let catalogue = strategy::canonical_strategy_catalogue()
+            .map_err(|error| format!("canonical strategy catalogue failed: {error}"))?;
+        active
+            .validate_against_catalogue(&catalogue)
+            .map_err(|error| format!("active portfolio revision is invalid: {error:?}"))?;
+        synchronize_legacy_selection_mirror(settings);
+        return Ok(false);
+    }
+
+    let catalogue = strategy::canonical_strategy_catalogue()
+        .map_err(|error| format!("canonical strategy catalogue failed: {error}"))?;
+    let mut entries = BTreeMap::new();
+    for definition in &catalogue {
+        let historical = definition.provenance == "historical";
+        let metadata_only = definition.definition["kind"] == "research_metadata_only";
+        let identity = definition
+            .configuration_hash
+            .as_ref()
+            .zip(definition.configuration_version)
+            .map(|(content_hash, configuration_version)| {
+                strategy::CandidateConfigurationIdentity {
+                    candidate_id: definition.strategy_id.clone(),
+                    configuration_version,
+                    content_hash: content_hash.clone(),
+                }
+            });
+
+        let exact_qepr_registration = !historical
+            && identity.as_ref().is_some_and(|identity| {
+                settings
+                    .qepr_observation_registry
+                    .values()
+                    .any(|registration| {
+                        registration.candidate_configuration_identity == *identity
+                            && registration.configuration.candidate_id == identity.candidate_id
+                            && registration
+                                .configuration
+                                .content_hash()
+                                .is_ok_and(|hash| hash == identity.content_hash)
+                    })
+            });
+        let exact_qepr_approval = !historical
+            && identity
+                .as_ref()
+                .is_some_and(|identity| candidate_paper_parity_gate_enabled_at(settings, identity, now_ms));
+
+        let status = if metadata_only {
+            strategy::PortfolioEntryStatus::Blocked
+        } else if historical {
+            // Historical worker-selection fields are migration inputs only;
+            // never turn a legacy strategy back on while creating the first
+            // canonical portfolio revision.
+            strategy::PortfolioEntryStatus::Disabled
+        } else if exact_qepr_registration && exact_qepr_approval {
+            strategy::PortfolioEntryStatus::Enabled
+        } else if exact_qepr_registration {
+            strategy::PortfolioEntryStatus::Disabled
+        } else {
+            strategy::PortfolioEntryStatus::Blocked
+        };
+
+        let parameters = if historical {
+            definition.definition["configuration"].clone()
+        } else if metadata_only {
+            serde_json::Value::Null
+        } else {
+            definition.definition.clone()
+        };
+        let enabled = status == strategy::PortfolioEntryStatus::Enabled;
+        let symbols = definition.symbol.iter().cloned().collect();
+        let entry = strategy::PortfolioEntry {
+            strategy_id: definition.strategy_id.clone(),
+            implementation_version: definition
+                .configuration_version
+                .map(|version| version.to_string())
+                .unwrap_or_else(|| "blocked".to_owned()),
+            status,
+            configuration_hash: definition.configuration_hash.clone(),
+            parameters,
+            symbols,
+            timeframe: definition.timeframe.clone(),
+            market_universe: None,
+            execution_mode: if enabled {
+                strategy::PortfolioExecutionMode::Paper
+            } else {
+                strategy::PortfolioExecutionMode::Disabled
+            },
+            execution_destination: enabled.then(|| "paper_exchange".to_owned()),
+            allocation_pool_id: (enabled && !historical).then(|| "qepr_shared".to_owned()),
+        };
+        entries.insert(definition.strategy_id.clone(), entry);
+    }
+
+    let revision = strategy::PortfolioRevision {
+        schema_version: 1,
+        revision_id: format!("portfolio-migration-{}", now_ms.max(1)),
+        revision: 1,
+        created_at_ms: now_ms.max(1),
+        provenance: "migration_from_persisted_runtime_selection".to_owned(),
+        entries,
+    };
+    revision
+        .validate_against_catalogue(&catalogue)
+        .map_err(|error| format!("migrated portfolio revision is invalid: {error:?}"))?;
+    settings
+        .portfolio_revision_history
+        .insert(revision.revision_id.clone(), revision.clone());
+    settings.active_portfolio_revision = Some(revision);
+    synchronize_legacy_selection_mirror(settings);
+    Ok(true)
+}
+
 fn valid_evidence_hash(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -748,6 +1058,7 @@ impl Settings {
 struct EntryDecisionContext {
     settings_revision: u64,
     strategies: Vec<Strategy>,
+    active_portfolio_revision: Option<strategy::PortfolioRevision>,
     max_order_notional: f64,
     daily_notional_limit: f64,
     daily_strategy_notional_limit: f64,
@@ -800,7 +1111,15 @@ impl EntryDecisionContext {
             .collect();
         Self {
             settings_revision,
-            strategies: settings.strategies.clone(),
+            strategies: settings
+                .active_portfolio_revision
+                .as_ref()
+                .into_iter()
+                .flat_map(|revision| revision.entries.values())
+                .filter(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
+                .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
+                .collect(),
+            active_portfolio_revision: settings.active_portfolio_revision.clone(),
             max_order_notional: settings.max_order_notional,
             daily_notional_limit: settings.daily_notional_limit,
             daily_strategy_notional_limit: settings.daily_strategy_notional_limit,
@@ -855,6 +1174,7 @@ trait EntryDecisionSettings {
 #[derive(Clone, Copy)]
 struct EntryDecisionSettingsRef<'a> {
     strategies: &'a [Strategy],
+    active_portfolio_revision: Option<&'a strategy::PortfolioRevision>,
     max_order_notional: f64,
     daily_notional_limit: f64,
     daily_strategy_notional_limit: f64,
@@ -902,6 +1222,7 @@ impl EntryDecisionSettings for Settings {
     fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
         EntryDecisionSettingsRef {
             strategies: &self.strategies,
+            active_portfolio_revision: self.active_portfolio_revision.as_ref(),
             max_order_notional: self.max_order_notional,
             daily_notional_limit: self.daily_notional_limit,
             daily_strategy_notional_limit: self.daily_strategy_notional_limit,
@@ -953,6 +1274,7 @@ impl EntryDecisionSettings for EntryDecisionContext {
     fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
         EntryDecisionSettingsRef {
             strategies: &self.strategies,
+            active_portfolio_revision: self.active_portfolio_revision.as_ref(),
             max_order_notional: self.max_order_notional,
             daily_notional_limit: self.daily_notional_limit,
             daily_strategy_notional_limit: self.daily_strategy_notional_limit,
@@ -1208,6 +1530,10 @@ impl Default for Settings {
             promotion_approval_mode: default_promotion_approval_mode(),
             learning_control_audit: Vec::new(),
             strategies: default_strategies(),
+            active_portfolio_revision: None,
+            portfolio_revision_history: BTreeMap::new(),
+            portfolio_revision_proposals: BTreeMap::new(),
+            learning_portfolio_promotion_enabled: false,
             signal_strategies_enabled: default_signal_strategies_enabled(),
             max_order_notional: default_order_limit(),
             daily_notional_limit: default_daily_limit(),
@@ -1729,6 +2055,92 @@ mod paper_account_epoch_reset_tests {
 #[cfg(test)]
 mod strategy_settings_migration_tests {
     use super::*;
+
+    #[test]
+    fn first_active_portfolio_migration_covers_catalogue_once_and_fails_closed_for_qepr() {
+        let mut settings = Settings::default();
+        assert!(initialize_active_portfolio_revision(&mut settings, 123).unwrap());
+        let revision = settings.active_portfolio_revision.as_ref().unwrap();
+        assert_eq!(revision.revision, 1);
+        assert_eq!(revision.entries.len(), 44);
+        assert_eq!(settings.portfolio_revision_history.len(), 1);
+        assert!(!settings.learning_portfolio_promotion_enabled);
+        let revision_id = revision.revision_id.clone();
+        for entry in revision.entries.values().filter(|entry| {
+            entry.strategy_id.starts_with("QEPR")
+        }) {
+            assert_ne!(entry.status, strategy::PortfolioEntryStatus::Enabled);
+        }
+        assert!(!initialize_active_portfolio_revision(&mut settings, 456).unwrap());
+        assert_eq!(
+            settings.active_portfolio_revision.as_ref().unwrap().revision_id,
+            revision_id
+        );
+    }
+
+    #[test]
+    fn activation_is_validated_before_mutation_and_keeps_immutable_history() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 123).unwrap();
+        let previous = settings.active_portfolio_revision.as_ref().unwrap().clone();
+        let mut invalid = previous.clone();
+        invalid.entries.remove(Strategy::Donchian20Btc200.as_str());
+        assert!(activate_validated_portfolio_revision(
+            &mut settings,
+            invalid,
+            456,
+            "manual_activation",
+        )
+        .is_err());
+        assert_eq!(settings.active_portfolio_revision.as_ref(), Some(&previous));
+        assert_eq!(settings.portfolio_revision_history.len(), 1);
+
+        let first_id = activate_validated_portfolio_revision(
+            &mut settings,
+            previous.clone(),
+            456,
+            "manual_activation",
+        )
+        .unwrap();
+
+        let active = settings.active_portfolio_revision.as_ref().unwrap();
+        assert_eq!(active.revision, previous.revision + 1);
+        assert_eq!(active.revision_id, first_id);
+        assert_eq!(settings.portfolio_revision_history[&previous.revision_id], previous);
+        assert!(!settings.learning_portfolio_promotion_enabled);
+
+        let target = settings.portfolio_revision_history[&previous.revision_id].clone();
+        let rollback_id = activate_validated_portfolio_revision(
+            &mut settings,
+            target.clone(),
+            789,
+            &format!("manual_rollback:{}", target.revision_id),
+        )
+        .unwrap();
+        let rolled_back = settings.active_portfolio_revision.as_ref().unwrap();
+        assert_eq!(rolled_back.revision, 3);
+        assert_eq!(rolled_back.revision_id, rollback_id);
+        assert_ne!(rolled_back.revision_id, target.revision_id);
+        assert_eq!(rolled_back.entries, target.entries);
+        assert_eq!(settings.portfolio_revision_history[&target.revision_id], target);
+    }
+
+    #[test]
+    fn active_portfolio_runtime_readiness_rejects_historical_reenablement() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 123).unwrap();
+        let mut proposed = settings.active_portfolio_revision.clone().unwrap();
+        let historical = proposed
+            .entries
+            .get_mut(Strategy::Donchian20Btc200.as_str())
+            .unwrap();
+        historical.status = strategy::PortfolioEntryStatus::Enabled;
+        historical.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        historical.execution_destination = Some("paper_exchange".into());
+        assert!(validate_portfolio_runtime_readiness(&settings, &proposed, 456)
+            .unwrap_err()
+            .contains("historical strategy"));
+    }
 
     #[test]
     fn missing_learning_queue_telemetry_fields_migrate_to_defaults() {

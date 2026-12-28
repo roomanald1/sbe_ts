@@ -1686,7 +1686,7 @@ async fn receive_strategy_decision(
             profile.profile_id == report.profile_id && profile.version == report.profile_version
         };
         state.enabled.load(Ordering::Relaxed)
-            && settings.strategies.contains(&report.strategy)
+            && strategy_enabled_in_active_portfolio(&settings, report.strategy.as_str())
             && parameters_match
             && version_match
     };
@@ -1990,7 +1990,7 @@ async fn receive_strategy_worker_diagnostic(
     }
     let (enabled, profile_is_known) = {
         let settings = state.settings.lock().await;
-        let enabled = settings.strategies.contains(&diagnostic.strategy);
+        let enabled = strategy_enabled_in_active_portfolio(&settings, diagnostic.strategy.as_str());
         let profile_is_known = diagnostic.profile_id.as_ref().is_none_or(|profile_id| {
             build_live_strategy_profile_set(
                 &settings,
@@ -2998,6 +2998,29 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             "QEPR observation registry seeding failed closed: {error:#}"
         ),
     }
+    match initialize_active_portfolio_revision(&mut settings, current_time_ms()) {
+        Ok(true) => crate::service_log!(
+            "INFO",
+            "Created durable active portfolio revision {} from existing runtime state",
+            settings
+                .active_portfolio_revision
+                .as_ref()
+                .map(|revision| revision.revision_id.as_str())
+                .unwrap_or("unavailable")
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            // Portfolio state is authoritative for new entries. A failed or
+            // invalid migration therefore closes entries but leaves exits,
+            // protection, risk and durable account state untouched.
+            settings.entries_paused = true;
+            crate::service_log!(
+                "ERROR",
+                "Active portfolio initialization failed; new entries remain paused: {}",
+                error
+            );
+        }
+    }
     migrate_closed_trade_metrics(&mut settings);
     // The previous release defaulted this new cap to three, which can strand existing books above the cap.
     if settings.max_open_positions == 3 {
@@ -3368,20 +3391,17 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
                     let enabled = {
                         let settings = signal_worker_state.settings.lock().await;
                         signal_worker_state.enabled.load(Ordering::Relaxed)
-                            && match kind {
-                                PendingSignalKind::Daily => {
-                                    settings.strategies.iter().any(|strategy| {
-                                        !strategy.is_live_insight() && !strategy.is_dated_carry()
-                                    })
-                                }
-                                PendingSignalKind::Live => {
-                                    settings.signal_strategies_enabled
-                                        || settings
-                                            .strategies
-                                            .iter()
-                                            .any(|strategy| !strategy.is_dated_carry())
-                                }
-                            }
+                            && settings.active_portfolio_revision.as_ref().is_some_and(|revision| {
+                                revision.entries.values().any(|entry| {
+                                    entry.status == strategy::PortfolioEntryStatus::Enabled
+                                        && Strategy::from_name(&entry.strategy_id).is_some_and(|strategy| {
+                                            match kind {
+                                                PendingSignalKind::Daily => !strategy.is_live_insight() && !strategy.is_dated_carry(),
+                                                PendingSignalKind::Live => strategy.is_live_insight(),
+                                            }
+                                        })
+                                })
+                            })
                     };
                     if enabled {
                         let worker = match kind {
@@ -3489,6 +3509,12 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         .route(
             "/positions/auto-trader/settings",
             axum::routing::put(update_settings),
+        )
+        .route(
+            "/positions/auto-trader/portfolio",
+            get(get_portfolio_runtime_state)
+                .put(activate_portfolio_revision)
+                .post(rollback_portfolio_revision),
         )
         .route("/positions/auto-trader/activity", get(get_activity))
         .route("/internal/monitoring-metrics", get(get_monitoring_metrics))

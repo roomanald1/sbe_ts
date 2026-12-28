@@ -64,92 +64,6 @@ const QEPR_REFERENCE_TRADES_SHA256: &str =
     "d44b363e4c1583d88100fbecc992eaaf17b15de4ae5127e9d33d734e3a79fdc6";
 const QEPR_GATE_EVIDENCE_MAX_BYTES: usize = 16_384;
 
-/// Only the 20 fixture-backed candidates whose existing parity evidence is
-/// complete are registered for read-only observation. DE005/DE008/DE010 and
-/// the three native-metadata candidates are intentionally absent.
-const QEPR_OBSERVATION_FIXTURES: [(&str, &str); 20] = [
-    (
-        "DAY001",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"),
-    ),
-    (
-        "DAY004",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day004.json"),
-    ),
-    (
-        "DAY005",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day005.json"),
-    ),
-    (
-        "DAY009",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day009.json"),
-    ),
-    (
-        "DAY010",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/day010.json"),
-    ),
-    (
-        "DE001",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de001.json"),
-    ),
-    (
-        "DE011",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de011.json"),
-    ),
-    (
-        "DE017",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/de017.json"),
-    ),
-    (
-        "MR001",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr001.json"),
-    ),
-    (
-        "MR003",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr003.json"),
-    ),
-    (
-        "MR004",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr004.json"),
-    ),
-    (
-        "MR010",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr010.json"),
-    ),
-    (
-        "MR011",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr011.json"),
-    ),
-    (
-        "MR012",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr012.json"),
-    ),
-    (
-        "MR021",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr021.json"),
-    ),
-    (
-        "MR026",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mr026.json"),
-    ),
-    (
-        "MT001",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt001.json"),
-    ),
-    (
-        "MT002",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt002.json"),
-    ),
-    (
-        "MT006",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt006.json"),
-    ),
-    (
-        "MT007",
-        include_str!("../../../../strategy/tests/fixtures/qepr_v1/configurations/mt007.json"),
-    ),
-];
-
 fn qepr_observation_identity_key(identity: &strategy::CandidateConfigurationIdentity) -> String {
     format!(
         "{}:v{}:{}",
@@ -186,14 +100,19 @@ fn seed_qepr_observation_registry(
     registered_at_ms: u64,
 ) -> anyhow::Result<usize> {
     let mut inserted = 0;
-    for (expected_id, raw) in QEPR_OBSERVATION_FIXTURES {
-        let configuration: strategy::core::StrategyConfiguration = serde_json::from_str(raw)
-            .map_err(|error| {
-                anyhow::anyhow!("invalid embedded QEPR observation fixture {expected_id}: {error}")
-            })?;
+    let catalogue = strategy::canonical_strategy_catalogue()?;
+    for record in catalogue.into_iter().filter(|record| {
+        record.provenance == "qepr_frozen"
+            && record.configuration_hash.is_some()
+            && !matches!(record.strategy_id.as_str(), "DE005" | "DE008" | "DE010")
+    }) {
+        let configuration: strategy::core::StrategyConfiguration =
+            serde_json::from_value(record.definition)?;
         anyhow::ensure!(
-            configuration.candidate_id == expected_id && configuration.configuration_version > 0,
-            "QEPR observation fixture identity mismatch for {expected_id}"
+            configuration.candidate_id == record.strategy_id
+                && configuration.configuration_version > 0,
+            "QEPR observation catalogue identity mismatch for {}",
+            record.strategy_id
         );
         let identity = strategy::CandidateConfigurationIdentity {
             candidate_id: configuration.candidate_id.clone(),
@@ -204,7 +123,7 @@ fn seed_qepr_observation_registry(
         let conflicting_id_exists = settings
             .qepr_observation_registry
             .values()
-            .any(|existing| existing.candidate_configuration_identity.candidate_id == expected_id);
+            .any(|existing| existing.candidate_configuration_identity.candidate_id == record.strategy_id);
         if conflicting_id_exists || settings.qepr_observation_registry.contains_key(&key) {
             continue;
         }

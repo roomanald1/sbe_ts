@@ -831,6 +831,29 @@ async fn update_settings(
         ));
     }
     let mut settings = state.settings.lock().await;
+    let active_historical_selection = settings
+        .active_portfolio_revision
+        .as_ref()
+        .into_iter()
+        .flat_map(|revision| revision.entries.values())
+        .filter(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
+        .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
+        .map(|strategy| strategy.as_str().to_owned())
+        .collect::<BTreeSet<_>>();
+    if request.strategies.as_ref().is_some_and(|strategies| {
+        strategies
+            .iter()
+            .map(|strategy| strategy.as_str().to_owned())
+            .collect::<BTreeSet<_>>()
+            != active_historical_selection
+    }) || request.strategy.is_some_and(|strategy| {
+        active_historical_selection != BTreeSet::from([strategy.as_str().to_owned()])
+    }) {
+        return Err((
+            StatusCode::CONFLICT,
+            "strategy membership is managed by the active portfolio revision; use the validated portfolio activation route".into(),
+        ));
+    }
     reset_daily_budget(&mut settings);
     if request.daily_notional_limit < settings.used_notional_today {
         return Err((
@@ -839,38 +862,8 @@ async fn update_settings(
         ));
     }
     settings.max_order_notional = request.max_order_notional;
-    let strategies_were_provided = request.strategies.is_some();
-    if let Some(strategies) = request.strategies {
-        let mut unique = Vec::new();
-        for strategy in strategies {
-            if !unique.contains(&strategy) {
-                unique.push(strategy);
-            }
-        }
-        settings.strategies = unique;
-    } else if let Some(strategy) = request.strategy {
-        settings.strategies = vec![strategy];
-    }
     if let Some(enabled) = request.signal_strategies_enabled {
         settings.signal_strategies_enabled = enabled;
-        if enabled {
-            for strategy in
-                Strategy::live_strategies().filter(|strategy| !strategy.is_legacy_composite())
-            {
-                if !settings.strategies.contains(&strategy) {
-                    settings.strategies.push(strategy);
-                }
-            }
-        } else {
-            settings
-                .strategies
-                .retain(|strategy| !strategy.is_live_insight());
-        }
-    } else if strategies_were_provided {
-        settings.signal_strategies_enabled = settings
-            .strategies
-            .iter()
-            .any(|strategy| strategy.is_live_insight());
     }
     if let Some(authorized) = request.exploratory_execution_authorized {
         settings.exploratory_execution_authorized = authorized;
@@ -1006,6 +999,111 @@ async fn update_settings(
     }
     let settings = state.settings.lock().await;
     Ok(Json(status(&state, &settings)))
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PortfolioActivationRequest {
+    expected_active_revision_id: String,
+    proposed_revision: strategy::PortfolioRevision,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PortfolioRollbackRequest {
+    expected_active_revision_id: String,
+    target_revision_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortfolioRuntimeStateResponse {
+    active_revision: Option<strategy::PortfolioRevision>,
+    revision_history: BTreeMap<String, strategy::PortfolioRevision>,
+    learning_promotion_enabled: bool,
+}
+
+async fn get_portfolio_runtime_state(
+    State(state): State<AutoTraderState>,
+) -> Json<PortfolioRuntimeStateResponse> {
+    let settings = state.settings.lock().await;
+    Json(PortfolioRuntimeStateResponse {
+        active_revision: settings.active_portfolio_revision.clone(),
+        revision_history: settings.portfolio_revision_history.clone(),
+        learning_promotion_enabled: settings.learning_portfolio_promotion_enabled,
+    })
+}
+
+async fn activate_portfolio_revision(
+    State(state): State<AutoTraderState>,
+    Json(request): Json<PortfolioActivationRequest>,
+) -> Result<Json<PortfolioRuntimeStateResponse>, (StatusCode, String)> {
+    let _cycle_guard = state.cycle_lock.lock().await;
+    let now_ms = state.now_ms();
+    update_settings_durable(&state, move |settings| {
+        let active_id = settings
+            .active_portfolio_revision
+            .as_ref()
+            .map(|revision| revision.revision_id.as_str())
+            .unwrap_or_default();
+        if active_id != request.expected_active_revision_id {
+            return Err("active portfolio revision changed; reload before activation".into());
+        }
+        if settings.learning_portfolio_promotion_enabled {
+            return Err("automatic Learning promotion must remain disabled".into());
+        }
+        activate_validated_portfolio_revision(
+            settings,
+            request.proposed_revision,
+            now_ms,
+            "manual_activation",
+        )
+        .map_err(|error| error)
+    })
+    .await?;
+    let settings = state.settings.lock().await;
+    Ok(Json(PortfolioRuntimeStateResponse {
+        active_revision: settings.active_portfolio_revision.clone(),
+        revision_history: settings.portfolio_revision_history.clone(),
+        learning_promotion_enabled: settings.learning_portfolio_promotion_enabled,
+    }))
+}
+
+async fn rollback_portfolio_revision(
+    State(state): State<AutoTraderState>,
+    Json(request): Json<PortfolioRollbackRequest>,
+) -> Result<Json<PortfolioRuntimeStateResponse>, (StatusCode, String)> {
+    let _cycle_guard = state.cycle_lock.lock().await;
+    let now_ms = state.now_ms();
+    update_settings_durable(&state, move |settings| {
+        let active_id = settings
+            .active_portfolio_revision
+            .as_ref()
+            .map(|revision| revision.revision_id.as_str())
+            .unwrap_or_default();
+        if active_id != request.expected_active_revision_id {
+            return Err("active portfolio revision changed; reload before rollback".into());
+        }
+        let target = settings
+            .portfolio_revision_history
+            .get(&request.target_revision_id)
+            .cloned()
+            .ok_or_else(|| "rollback target revision not found".to_owned())?;
+        activate_validated_portfolio_revision(
+            settings,
+            target,
+            now_ms,
+            &format!("manual_rollback:{}", request.target_revision_id),
+        )
+        .map_err(|error| error)
+    })
+    .await?;
+    let settings = state.settings.lock().await;
+    Ok(Json(PortfolioRuntimeStateResponse {
+        active_revision: settings.active_portfolio_revision.clone(),
+        revision_history: settings.portfolio_revision_history.clone(),
+        learning_promotion_enabled: settings.learning_portfolio_promotion_enabled,
+    }))
 }
 
 fn valid_take_profit_setting(value: f64) -> bool {

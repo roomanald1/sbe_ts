@@ -440,7 +440,11 @@ fn daily_shared_pool_ceiling(settings: &impl EntryDecisionSettings, strategy: &s
     else {
         return 0.0;
     };
-    if !settings.strategies.contains(&kind) {
+    if !settings.active_portfolio_revision.is_some_and(|revision| {
+        revision.entries.get(kind.as_str()).is_some_and(|entry| {
+            entry.status == strategy::PortfolioEntryStatus::Enabled
+        })
+    }) {
         return 0.0;
     }
     settings.daily_notional_limit
@@ -1490,7 +1494,11 @@ fn intraday_shared_pool_ceiling(
     let Some(kind) = Strategy::from_name(strategy).filter(|kind| kind.is_live_insight()) else {
         return 0.0;
     };
-    if !settings.strategies.contains(&kind) {
+    if !settings.active_portfolio_revision.is_some_and(|revision| {
+        revision.entries.get(kind.as_str()).is_some_and(|entry| {
+            entry.status == strategy::PortfolioEntryStatus::Enabled
+        })
+    }) {
         return 0.0;
     }
     settings.daily_notional_limit * intraday_strategy_size_multiplier(&settings, kind, now_ms)

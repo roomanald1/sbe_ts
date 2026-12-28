@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 extern crate self as strategies;
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -783,27 +784,40 @@ fn walk_forward_rejection_reason(strategy: Strategy, input: &StrategySignal<'_>)
 
 impl Strategy {
     pub fn all() -> impl Iterator<Item = Strategy> {
-        STRATEGY_DEFINITIONS
+        STRATEGY_CATALOGUE
             .iter()
-            .map(|definition| definition.strategy)
+            .filter_map(|entry| match entry {
+                StrategyCatalogueSource::Historical(definition) => Some(definition.strategy),
+                StrategyCatalogueSource::Configured { .. }
+                | StrategyCatalogueSource::MetadataOnly { .. } => None,
+            })
     }
     pub fn live_strategies() -> impl Iterator<Item = Strategy> {
         Self::all().filter(|strategy| strategy.is_live_insight())
     }
     fn definition(self) -> &'static StrategyDefinition {
-        STRATEGY_DEFINITIONS
+        STRATEGY_CATALOGUE
             .iter()
-            .find(|definition| definition.strategy == self)
+            .find_map(|entry| match entry {
+                StrategyCatalogueSource::Historical(definition) if definition.strategy == self => {
+                    Some(*definition)
+                }
+                _ => None,
+            })
             .expect("every Strategy variant must have a strategy definition")
     }
     pub fn as_str(self) -> &'static str {
         self.definition().name
     }
     pub fn from_name(name: &str) -> Option<Self> {
-        STRATEGY_DEFINITIONS
+        STRATEGY_CATALOGUE
             .iter()
-            .find(|definition| definition.name == name)
-            .map(|definition| definition.strategy)
+            .find_map(|entry| match entry {
+                StrategyCatalogueSource::Historical(definition) if definition.name == name => {
+                    Some(definition.strategy)
+                }
+                _ => None,
+            })
     }
     pub fn is_dated_carry(self) -> bool {
         matches!(self, Self::DatedCarry)
@@ -834,11 +848,11 @@ impl Strategy {
             .any(|field| field.is_present(signal))
     }
     pub fn any_live_strategy_receives(signal: &Signal) -> bool {
-        STRATEGY_DEFINITIONS.iter().any(|definition| {
-            definition
-                .live_insight_fields
-                .iter()
-                .any(|field| field.is_present(signal))
+        STRATEGY_CATALOGUE.iter().any(|entry| {
+            let StrategyCatalogueSource::Historical(definition) = entry else {
+                return false;
+            };
+            definition.live_insight_fields.iter().any(|field| field.is_present(signal))
         })
     }
     pub fn is_legacy_composite(self) -> bool {
@@ -1123,26 +1137,159 @@ impl Strategy {
     }
 }
 
-static STRATEGY_DEFINITIONS: [&StrategyDefinition; 18] = [
-    &strategy_live_momentum::definition::DEFINITION,
-    &strategy_live_trade_flow::definition::DEFINITION,
-    &strategy_live_order_book::definition::DEFINITION,
-    &strategy_live_vwap_dislocation::definition::DEFINITION,
-    &strategy_live_absorption_pressure::definition::DEFINITION,
-    &strategy_live_range_mean_reversion::definition::DEFINITION,
-    &strategy_donchian_55_btc200::definition::DEFINITION,
-    &strategy_donchian_20_sma200::definition::DEFINITION,
-    &strategy_donchian_20_btc200::definition::DEFINITION,
-    &strategy_donchian_10_btc200::definition::DEFINITION,
-    &strategy_donchian_20_btc200_hold3::definition::DEFINITION,
-    &strategy_risk_adjusted_trend_portfolio::definition::DEFINITION,
-    &strategy_trend_sleeves_btc200::definition::DEFINITION,
-    &strategy_trend_50_200::definition::DEFINITION,
-    &strategy_relative_strength_90_sma200::definition::DEFINITION,
-    &strategy_risk_adjusted_monthly_momentum::definition::DEFINITION,
-    &strategy_rsi2_oversold_rebound::definition::DEFINITION,
-    &strategy_dated_futures_carry::definition::DEFINITION,
+#[derive(Clone, Copy)]
+enum StrategyCatalogueSource {
+    Historical(&'static StrategyDefinition),
+    Configured { candidate_id: &'static str, json: &'static str },
+    MetadataOnly {
+        candidate_id: &'static str,
+        symbol: &'static str,
+        timeframe: &'static str,
+        descriptor: &'static str,
+    },
+}
+
+// This is the sole identity/configuration catalogue. Historical strategy
+// algorithms remain implemented by their modules; QEPR definitions are the
+// frozen source fixtures. Runtime enablement and approval stay in AutoTrader.
+static STRATEGY_CATALOGUE: [StrategyCatalogueSource; 44] = [
+    StrategyCatalogueSource::Historical(&strategy_live_momentum::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_live_trade_flow::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_live_order_book::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_live_vwap_dislocation::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_live_absorption_pressure::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_live_range_mean_reversion::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_donchian_55_btc200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_donchian_20_sma200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_donchian_20_btc200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_donchian_10_btc200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_donchian_20_btc200_hold3::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_risk_adjusted_trend_portfolio::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_trend_sleeves_btc200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_trend_50_200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_relative_strength_90_sma200::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_risk_adjusted_monthly_momentum::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_rsi2_oversold_rebound::definition::DEFINITION),
+    StrategyCatalogueSource::Historical(&strategy_dated_futures_carry::definition::DEFINITION),
+    StrategyCatalogueSource::Configured { candidate_id: "DAY001", json: include_str!("../tests/fixtures/qepr_v1/configurations/day001.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DAY004", json: include_str!("../tests/fixtures/qepr_v1/configurations/day004.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DAY005", json: include_str!("../tests/fixtures/qepr_v1/configurations/day005.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DAY009", json: include_str!("../tests/fixtures/qepr_v1/configurations/day009.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DAY010", json: include_str!("../tests/fixtures/qepr_v1/configurations/day010.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE001", json: include_str!("../tests/fixtures/qepr_v1/configurations/de001.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE005", json: include_str!("../tests/fixtures/qepr_v1/configurations/de005.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE008", json: include_str!("../tests/fixtures/qepr_v1/configurations/de008.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE010", json: include_str!("../tests/fixtures/qepr_v1/configurations/de010.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE011", json: include_str!("../tests/fixtures/qepr_v1/configurations/de011.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "DE017", json: include_str!("../tests/fixtures/qepr_v1/configurations/de017.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR001", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr001.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR003", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr003.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR004", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr004.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR010", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr010.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR011", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr011.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR012", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr012.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR021", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr021.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MR026", json: include_str!("../tests/fixtures/qepr_v1/configurations/mr026.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MT001", json: include_str!("../tests/fixtures/qepr_v1/configurations/mt001.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MT002", json: include_str!("../tests/fixtures/qepr_v1/configurations/mt002.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MT006", json: include_str!("../tests/fixtures/qepr_v1/configurations/mt006.json") },
+    StrategyCatalogueSource::Configured { candidate_id: "MT007", json: include_str!("../tests/fixtures/qepr_v1/configurations/mt007.json") },
+    StrategyCatalogueSource::MetadataOnly { candidate_id: "QEPR00270", symbol: "LTCUSDT", timeframe: "15m", descriptor: "CLASS-RISING-WEDGE:v1; BTC bull; 192-base-bar fixed-time research horizon. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing." },
+    StrategyCatalogueSource::MetadataOnly { candidate_id: "QEPR00459", symbol: "SOLUSDT", timeframe: "60m", descriptor: "CONT-FAKEY:v1; BTC bear; 288-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing." },
+    StrategyCatalogueSource::MetadataOnly { candidate_id: "QEPR00743", symbol: "XRPUSDT", timeframe: "240m", descriptor: "REV-SFP:v1; BTC bull; 96-bar research horizon; pct_rr metadata 3%/3R. Missing authoritative detector version/threshold/confirmation, exact BTC regime formula, and causal executable exit timing." },
 ];
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyCatalogueRecord {
+    pub strategy_id: String,
+    pub configuration_version: Option<u64>,
+    pub configuration_hash: Option<String>,
+    pub provenance: String,
+    pub symbol: Option<String>,
+    pub timeframe: Option<String>,
+    pub definition: serde_json::Value,
+}
+
+/// Read the canonical catalogue in stable identity order. Runtime execution
+/// controls are intentionally not persisted here and must be joined by identity.
+pub fn canonical_strategy_catalogue() -> anyhow::Result<Vec<StrategyCatalogueRecord>> {
+    let mut records = Vec::with_capacity(STRATEGY_CATALOGUE.len());
+    for source in STRATEGY_CATALOGUE {
+        let record = match source {
+            StrategyCatalogueSource::Historical(definition) => {
+                let strategy = definition.strategy;
+                let contract = strategy.contract();
+                let parameter_schemas = strategy.parameter_specs();
+                let parameters = parameter_schemas
+                    .iter()
+                    .map(|spec| (spec.key.as_str().to_owned(), serde_json::json!(spec.default)))
+                    .collect::<serde_json::Map<_, _>>();
+                let canonical_config = serde_json::json!({
+                    "strategyId": strategy.as_str(),
+                    "implementationVersion": 1,
+                    "parameters": parameters,
+                });
+                let bytes = serde_json::to_vec(&canonical_config)?;
+                let configuration_hash = format!("sha256:{:x}", Sha256::digest(bytes));
+                let parameter_schemas = parameter_schemas
+                    .iter()
+                    .map(|spec| serde_json::json!({
+                        "key": spec.key.as_str(),
+                        "default": spec.default,
+                        "minimum": spec.min,
+                        "maximum": spec.max,
+                        "step": spec.step,
+                        "unit": spec.unit,
+                    }))
+                    .collect::<Vec<_>>();
+                StrategyCatalogueRecord {
+                    strategy_id: strategy.as_str().to_owned(),
+                    configuration_version: Some(1),
+                    configuration_hash: Some(configuration_hash),
+                    provenance: "historical".to_owned(),
+                    symbol: None,
+                    timeframe: None,
+                    definition: serde_json::json!({
+                        "kind": "historical",
+                        "implementationVersion": 1,
+                        "name": definition.name,
+                        "entry": contract.entry,
+                        "exit": contract.exit,
+                        "parameters": parameter_schemas,
+                        "configuration": canonical_config,
+                    }),
+                }
+            }
+            StrategyCatalogueSource::Configured { candidate_id, json } => {
+                let configuration: StrategyConfiguration = serde_json::from_str(json)?;
+                anyhow::ensure!(configuration.candidate_id == candidate_id, "catalogue identity mismatch for {candidate_id}");
+                let hash = configuration.content_hash()?;
+                StrategyCatalogueRecord {
+                    strategy_id: candidate_id.to_owned(),
+                    configuration_version: Some(configuration.configuration_version),
+                    configuration_hash: Some(hash),
+                    provenance: "qepr_frozen".to_owned(),
+                    symbol: configuration.market.symbols.first().cloned(),
+                    timeframe: Some(configuration.market.signal_timeframe.clone()),
+                    definition: serde_json::to_value(configuration)?,
+                }
+            }
+            StrategyCatalogueSource::MetadataOnly { candidate_id, symbol, timeframe, descriptor } => StrategyCatalogueRecord {
+                strategy_id: candidate_id.to_owned(),
+                configuration_version: None,
+                configuration_hash: None,
+                provenance: "qepr_frozen".to_owned(),
+                symbol: Some(symbol.to_owned()),
+                timeframe: Some(timeframe.to_owned()),
+                definition: serde_json::json!({ "kind": "research_metadata_only", "descriptor": descriptor, "blocked": true }),
+            },
+        };
+        records.push(record);
+    }
+    records.sort_by(|left, right| left.strategy_id.cmp(&right.strategy_id));
+    Ok(records)
+}
 
 #[cfg(test)]
 mod registered_strategy_contract_tests {
@@ -1150,8 +1297,12 @@ mod registered_strategy_contract_tests {
 
     #[test]
     fn every_registered_strategy_has_a_complete_contract() {
-        assert_eq!(STRATEGY_DEFINITIONS.len(), Strategy::all().count());
-        for definition in STRATEGY_DEFINITIONS {
+        let definitions = STRATEGY_CATALOGUE.iter().filter_map(|entry| match entry {
+            StrategyCatalogueSource::Historical(definition) => Some(*definition),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(definitions.len(), Strategy::all().count());
+        for definition in definitions {
             let contract = (definition.contract)();
             assert!(!definition.name.is_empty(), "strategy name");
             assert!(
@@ -1209,6 +1360,22 @@ mod registered_strategy_contract_tests {
             evaluate(Strategy::Donchian55Btc200, &input).unwrap(),
             StrategyDecision::Enter
         );
+    }
+
+    #[test]
+    fn canonical_catalogue_contains_each_historical_and_frozen_identity_once() {
+        let records = canonical_strategy_catalogue().unwrap();
+        let identities = records
+            .iter()
+            .map(|record| record.strategy_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(records.len(), 44);
+        assert_eq!(identities.len(), records.len(), "duplicate catalogue identity");
+        assert_eq!(records.iter().filter(|record| record.provenance == "historical").count(), 18);
+        assert_eq!(records.iter().filter(|record| record.provenance == "qepr_frozen").count(), 26);
+        assert!(records.iter().filter(|record| record.provenance == "qepr_frozen").all(|record| {
+            record.strategy_id.starts_with("QEPR") || record.configuration_hash.is_some() || record.definition["kind"] == "research_metadata_only"
+        }));
     }
 }
 
