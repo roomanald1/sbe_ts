@@ -79,6 +79,41 @@ describe('CandlestickChartModel', () => {
     reloaded.stop();
   });
 
+  it('restores object-list visibility after widget reload from browser storage', () => {
+    const originalStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          values.set(key, value);
+        },
+      } as unknown as Storage,
+    });
+    try {
+      const model = new CandlestickChartModel({
+        widgetId: 'object-list-browser-storage',
+        config: {},
+      });
+      model.setObjectListVisible(true);
+      const reloaded = new CandlestickChartModel({
+        widgetId: 'object-list-browser-storage',
+        config: {},
+      });
+      assert.equal(reloaded.getSnapshot().objectListVisible, true);
+      model.stop();
+      reloaded.stop();
+    } finally {
+      if (originalStorage)
+        Object.defineProperty(globalThis, 'localStorage', originalStorage);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  });
+
   it('keeps decision-time candle history at or before its authoritative cutoff and retains source metadata', async () => {
     const later = {
       ...candle,

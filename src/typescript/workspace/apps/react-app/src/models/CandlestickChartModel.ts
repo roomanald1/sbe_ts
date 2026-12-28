@@ -137,6 +137,28 @@ export type CandlestickWidgetConfig = {
   depthVisible?: boolean;
   objectListVisible?: boolean;
 };
+
+function readObjectListVisibility(widgetId: string): boolean | undefined {
+  try {
+    const value = globalThis.localStorage?.getItem(
+      `candlestick-object-list-visible:${widgetId}`,
+    );
+    return value === null || value === undefined ? undefined : value === 'true';
+  } catch {
+    return undefined;
+  }
+}
+
+function writeObjectListVisibility(widgetId: string, visible: boolean): void {
+  try {
+    globalThis.localStorage?.setItem(
+      `candlestick-object-list-visible:${widgetId}`,
+      String(visible),
+    );
+  } catch {
+    // Browser storage is optional; config callbacks still receive the change.
+  }
+}
 export type CandleViewport = {
   startTimeMs: number;
   endTimeMs: number;
@@ -499,6 +521,7 @@ function makeViewport(
 
 export class CandlestickChartModel {
   readonly state$: BehaviorSubject<CandlestickChartState>;
+  private readonly widgetId: string;
   private readonly connection?: LiveConnection;
   private readonly load: HistoricalCandleLoader;
   private onConfigChange: (config: CandlestickWidgetConfig) => void;
@@ -524,6 +547,7 @@ export class CandlestickChartModel {
     loadCandles?: HistoricalCandleLoader;
     maxCandleCloseTimeMs?: number;
   }) {
+    this.widgetId = options.widgetId;
     const now = Date.now();
     const config = options.config ?? {};
     const exchange = CANDLE_EXCHANGES.includes(
@@ -585,7 +609,10 @@ export class CandlestickChartModel {
       volatilityVisible: config.volatilityVisible ?? false,
       patternsVisible: config.patternsVisible ?? false,
       depthVisible: config.depthVisible ?? false,
-      objectListVisible: config.objectListVisible ?? false,
+      objectListVisible:
+        config.objectListVisible ??
+        readObjectListVisibility(options.widgetId) ??
+        false,
       structureOccurrences: [],
       undoAvailable: false,
       redoAvailable: false,
@@ -1005,6 +1032,7 @@ export class CandlestickChartModel {
 
   setObjectListVisible(objectListVisible: boolean): void {
     this.updateMarketConfig({ objectListVisible });
+    writeObjectListVisibility(this.widgetId, objectListVisible);
   }
 
   setIndicatorVisible(
