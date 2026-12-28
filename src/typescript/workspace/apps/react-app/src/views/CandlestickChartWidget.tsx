@@ -22,6 +22,11 @@ import {
   type CandlestickWidgetConfig,
 } from '../models/CandlestickChartModel';
 import {
+  AutoTraderOutcomesModel,
+  type AutoTraderOutcome,
+} from '../models/AutoTraderOutcomesModel';
+import { projectPositionStructureOverlay } from '../models/OrdersPositionsWidgetModel';
+import {
   THREE_POINT_DRAWINGS,
   TWO_POINT_DRAWINGS,
   type CandlestickAnalysis,
@@ -75,6 +80,19 @@ type HarmonicPattern = {
   name: string;
   pivots: HarmonicPivot[];
   bullish: boolean;
+};
+
+type SourceHarmonicPattern = {
+  id: string;
+  outcome: AutoTraderOutcome;
+  pivots: Array<{ timeMs: number; price: number }>;
+  geometry: NonNullable<
+    NonNullable<
+      NonNullable<AutoTraderOutcome['structureAttribution']>['context']
+    >['structure_pattern_geometry']
+  >;
+  projection: NonNullable<ReturnType<typeof projectPositionStructureOverlay>>;
+  chartTimeframeMatches: boolean;
 };
 
 type XabcdDefinition = {
@@ -558,6 +576,8 @@ export function CandlestickChartWidget({
     [widgetId],
   );
   const state = useBehaviorSnapshot(model.state$);
+  const outcomesModel = useMemo(() => new AutoTraderOutcomesModel(), []);
+  const outcomesState = useBehaviorSnapshot(outcomesModel.state$);
   const candles = state.candles;
   const historyFetchedAtMs = state.historyFetchedAtMs;
   const inspectionPrices = inspection
@@ -607,6 +627,8 @@ export function CandlestickChartWidget({
   const [hoveredTime, setHoveredTime] = useState<number>();
   const [hoveredPoint, setHoveredPoint] = useState<ChartPoint>();
   const [selectedPattern, setSelectedPattern] = useState<HarmonicPattern>();
+  const [selectedSourcePattern, setSelectedSourcePattern] =
+    useState<SourceHarmonicPattern>();
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number }>();
   const copiedDrawing = useRef<CandlestickDrawing | undefined>(undefined);
   const [marketDepth, setMarketDepth] = useState<BookDepth>();
@@ -618,6 +640,11 @@ export function CandlestickChartWidget({
     model.start();
     return () => model.stop();
   }, [model, widget.collapsed]);
+  useEffect(() => {
+    if (widget.collapsed) return;
+    outcomesModel.start();
+    return () => outcomesModel.stop();
+  }, [outcomesModel, widget.collapsed]);
   useEffect(() => model.setAnalyses(analyses), [model, analyses]);
   useEffect(() => model.ensureAnalysisStore(analyses), [model, analyses]);
   useEffect(() => {
@@ -743,6 +770,9 @@ export function CandlestickChartWidget({
       } else if (event.key === 'Escape') {
         setContextMenu(undefined);
         setSelectedPattern(undefined);
+        setSelectedSourcePattern(undefined);
+        setDraftAnchors([]);
+        model.setActiveTool(undefined);
         model.selectDrawing(undefined);
       } else if (
         (event.key === 'Delete' || event.key === 'Backspace') &&
@@ -764,6 +794,73 @@ export function CandlestickChartWidget({
   const harmonicPatterns = state.patternsVisible
     ? detectHarmonicPatterns(candles)
     : [];
+  const sourceHarmonicPatterns = useMemo(() => {
+    const outcomes = new Map<string, AutoTraderOutcome>();
+    for (const outcome of [
+      ...outcomesState.rows,
+      ...outcomesState.closedLedgerRows,
+    ]) {
+      outcomes.set(outcome.rowId, outcome);
+    }
+    return [...outcomes.values()]
+      .flatMap((outcome): SourceHarmonicPattern[] => {
+        const geometry =
+          outcome.structureAttribution?.context?.structure_pattern_geometry;
+        const projection = projectPositionStructureOverlay(
+          outcome,
+          state.instrument,
+        );
+        if (
+          !projection ||
+          projection.attribution?.detectorId !== 'HARM-ABCD:v1' ||
+          geometry?.detector_id !== 'HARM-ABCD:v1' ||
+          projection.geometryStatus !== 'complete' ||
+          !projection.harmonicEvidence ||
+          !Array.isArray(geometry.pivots) ||
+          geometry.pivots.length !== 4
+        )
+          return [];
+        const pivots = geometry.pivots.flatMap((pivot) =>
+          Array.isArray(pivot) &&
+          pivot.length === 2 &&
+          Number.isFinite(pivot[0]) &&
+          Number.isFinite(pivot[1])
+            ? [{ timeMs: pivot[0], price: pivot[1] }]
+            : [],
+        );
+        if (
+          pivots.length !== 4 ||
+          pivots.some(
+            (pivot) =>
+              pivot.timeMs < 0 ||
+              pivot.price <= 0 ||
+              !Number.isFinite(pivot.price),
+          )
+        )
+          return [];
+        return [
+          {
+            id: `${outcome.rowId}:${outcome.decisionId}`,
+            outcome,
+            geometry,
+            projection,
+            pivots,
+            chartTimeframeMatches: projection.timeframe === state.interval,
+          },
+        ];
+      })
+      .sort(
+        (left, right) =>
+          (left.geometry.confirmed_at_ms ?? 0) -
+          (right.geometry.confirmed_at_ms ?? 0),
+      )
+      .slice(-64);
+  }, [
+    outcomesState.rows,
+    outcomesState.closedLedgerRows,
+    state.instrument,
+    state.interval,
+  ]);
   const xStep =
     scales && candles.length > 1
       ? scales.x(candles[1].open_time_ms) - scales.x(candles[0].open_time_ms)
@@ -1395,6 +1492,7 @@ export function CandlestickChartWidget({
           role="img"
           aria-label={`${state.instrument} ${state.interval} candlestick chart`}
           viewBox={`0 0 ${width} ${height}`}
+          pointerEvents="all"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -1698,12 +1796,14 @@ export function CandlestickChartWidget({
                       aria-label={`Inspect ${pattern.bullish ? 'bullish' : 'bearish'} ${pattern.name} harmonic pattern`}
                       onClick={() => {
                         setSelectedPattern(pattern);
+                        setSelectedSourcePattern(undefined);
                         model.selectDrawing(undefined);
                       }}
                       onKeyDown={(event) => {
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
                           setSelectedPattern(pattern);
+                          setSelectedSourcePattern(undefined);
                           model.selectDrawing(undefined);
                         }
                       }}
@@ -1755,6 +1855,85 @@ export function CandlestickChartWidget({
                     </g>
                   );
                 })}
+              {state.patternsVisible &&
+                sourceHarmonicPatterns
+                  .filter((pattern) => pattern.chartTimeframeMatches)
+                  .filter((pattern) =>
+                    pattern.pivots.some(
+                      (pivot) =>
+                        pivot.timeMs >= viewport.startTimeMs &&
+                        pivot.timeMs <= viewport.endTimeMs,
+                    ),
+                  )
+                  .map((pattern) => {
+                    const points = pattern.pivots;
+                    const path = points
+                      .map(
+                        (pivot, pointIndex) =>
+                          `${pointIndex ? 'L' : 'M'}${scales.x(pivot.timeMs)},${scales.y(pivot.price)}`,
+                      )
+                      .join(' ');
+                    const bullish = pattern.projection.direction === 'bullish';
+                    const color = bullish ? 'var(--green)' : 'var(--coral)';
+                    const selected = selectedSourcePattern?.id === pattern.id;
+                    return (
+                      <g
+                        key={pattern.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`Inspect source-backed ${bullish ? 'bullish' : 'bearish'} HARM-ABCD pattern`}
+                        data-source-pattern="HARM-ABCD:v1"
+                        opacity={
+                          (selectedSourcePattern || selectedPattern) &&
+                          !selected
+                            ? 0.2
+                            : 1
+                        }
+                        onClick={() => {
+                          setSelectedPattern(undefined);
+                          setSelectedSourcePattern(pattern);
+                          model.selectDrawing(undefined);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            setSelectedPattern(undefined);
+                            setSelectedSourcePattern(pattern);
+                            model.selectDrawing(undefined);
+                          }
+                        }}
+                      >
+                        <path
+                          d={path}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth={selected ? 3 : 2}
+                          strokeDasharray="2 3"
+                        />
+                        {points.map((pivot, index) => (
+                          <g key={index}>
+                            <circle
+                              cx={scales.x(pivot.timeMs)}
+                              cy={scales.y(pivot.price)}
+                              r={selected ? 5 : 4}
+                              fill={color}
+                              stroke="var(--paper)"
+                              strokeWidth="1"
+                            />
+                            <text
+                              x={scales.x(pivot.timeMs) + 5}
+                              y={scales.y(pivot.price) - 5}
+                              fill={color}
+                              fontSize="10"
+                            >
+                              {'ABCD'[index]}
+                            </text>
+                          </g>
+                        ))}
+                        <title>{`Source-backed HARM-ABCD:v1 · ${pattern.outcome.symbol} · decision ${pattern.outcome.decisionId}`}</title>
+                      </g>
+                    );
+                  })}
               {inspection &&
                 inspectionMarkers
                   .filter(
@@ -2272,6 +2451,7 @@ export function CandlestickChartWidget({
                 aria-current={drawing.id === state.selectedDrawingId}
                 onClick={() => {
                   setSelectedPattern(undefined);
+                  setSelectedSourcePattern(undefined);
                   model.selectDrawing(drawing.id);
                 }}
               >
@@ -2314,12 +2494,47 @@ export function CandlestickChartWidget({
               aria-current={selectedPattern === pattern}
               onClick={() => {
                 setSelectedPattern(pattern);
+                setSelectedSourcePattern(undefined);
                 model.selectDrawing(undefined);
               }}
             >
               {pattern.bullish ? 'Bullish' : 'Bearish'} {pattern.name}
             </button>
           ))}
+          <strong>Source-backed HARM-ABCD · read only</strong>
+          {sourceHarmonicPatterns.map((pattern) => (
+            <button
+              key={pattern.id}
+              type="button"
+              data-object-source="detector-evidence"
+              aria-current={selectedSourcePattern?.id === pattern.id}
+              onClick={() => {
+                setSelectedPattern(undefined);
+                setSelectedSourcePattern(pattern);
+                model.selectDrawing(undefined);
+              }}
+            >
+              {pattern.projection.direction ?? 'Unknown direction'} ABCD ·{' '}
+              {pattern.chartTimeframeMatches
+                ? ''
+                : `${pattern.projection.timeframe ?? 'Unknown interval'} · `}
+              {new Date(
+                pattern.geometry.confirmed_at_ms ??
+                  pattern.geometry.observed_at_ms ??
+                  pattern.outcome.decisionAt ??
+                  0,
+              ).toISOString()}
+            </button>
+          ))}
+          {!sourceHarmonicPatterns.length && (
+            <span>
+              {outcomesState.loading
+                ? 'Loading decision-linked detector evidence…'
+                : outcomesState.error
+                  ? `Detector evidence unavailable: ${outcomesState.error}`
+                  : 'No validated decision-linked HARM-ABCD evidence for this instrument and interval.'}
+            </span>
+          )}
           <strong>Strategy evidence · read only</strong>
           <span>{state.structureOccurrences.length} structure overlays</span>
         </aside>
@@ -2375,6 +2590,139 @@ export function CandlestickChartWidget({
           <span>
             Status: visual pattern match; no strategy decision or trade
             inferred.
+          </span>
+        </aside>
+      )}
+      {selectedSourcePattern && (
+        <aside
+          className="candlestick-pattern-inspector"
+          aria-label="Source-backed harmonic detector evidence"
+          data-evidence-source="autotrader-decision-provenance"
+        >
+          <button
+            type="button"
+            aria-label="Close pattern inspector"
+            onClick={() => setSelectedSourcePattern(undefined)}
+          >
+            ×
+          </button>
+          <strong>
+            HARM-ABCD:v1 ·{' '}
+            {selectedSourcePattern.projection.direction ??
+              'direction unavailable'}
+          </strong>
+          <span>
+            Source-backed detector geometry · decision-time provenance · read
+            only
+          </span>
+          <span>
+            Detector version:{' '}
+            {selectedSourcePattern.projection.attribution?.detectorVersion ??
+              selectedSourcePattern.geometry.detector_id}
+            {' · '}Catalogue:{' '}
+            {selectedSourcePattern.projection.attribution?.catalogueId ??
+              'not supplied'}
+            {' · '}Timeframe:{' '}
+            {selectedSourcePattern.projection.timeframe ?? 'not supplied'}
+          </span>
+          {!selectedSourcePattern.chartTimeframeMatches && (
+            <span>
+              This evidence is not overlaid because its source timeframe does
+              not match the chart interval.
+            </span>
+          )}
+          <div className="candlestick-pattern-pivots">
+            <span>X: not supplied by the four-pivot HARM-ABCD source</span>
+            {selectedSourcePattern.pivots.map((pivot, index) => (
+              <span key={index}>
+                {'ABCD'[index]}:{' '}
+                {formatForSymbol(pivot.price, state.instrument, 'price')} ·{' '}
+                {new Date(pivot.timeMs).toISOString()}
+                {selectedSourcePattern.geometry.pivot_detection_at_ms?.[
+                  index
+                ] !== undefined &&
+                  ` · detected ${new Date(selectedSourcePattern.geometry.pivot_detection_at_ms[index]).toISOString()}`}
+                {selectedSourcePattern.geometry.pivot_confirmation_at_ms?.[
+                  index
+                ] !== undefined &&
+                  ` · confirmed ${new Date(selectedSourcePattern.geometry.pivot_confirmation_at_ms[index]).toISOString()}`}
+              </span>
+            ))}
+          </div>
+          <strong>Measured Fibonacci ratios</strong>
+          {selectedSourcePattern.projection.harmonicEvidence?.measuredRatios.map(
+            (ratio) => (
+              <span key={ratio.name}>
+                {ratio.name}: {ratio.value.toFixed(4)}
+              </span>
+            ),
+          )}
+          {selectedSourcePattern.projection.harmonicEvidence?.ratioResiduals.map(
+            (ratio) => (
+              <span key={ratio.name}>
+                {ratio.name} residual: {ratio.value.toFixed(4)}
+              </span>
+            ),
+          )}
+          <span>
+            Expected-ratio tolerance bands: not present in persisted evidence.
+          </span>
+          {selectedSourcePattern.projection.harmonicEvidence
+            ?.completionZone && (
+            <span>
+              Completion zone:{' '}
+              {formatForSymbol(
+                selectedSourcePattern.projection.harmonicEvidence.completionZone
+                  .lower,
+                state.instrument,
+                'price',
+              )}{' '}
+              –{' '}
+              {formatForSymbol(
+                selectedSourcePattern.projection.harmonicEvidence.completionZone
+                  .upper,
+                state.instrument,
+                'price',
+              )}
+              {selectedSourcePattern.projection.harmonicEvidence.completionZone
+                .atr !== undefined &&
+                ` · ${selectedSourcePattern.projection.harmonicEvidence.completionZone.atr} ATR`}
+            </span>
+          )}
+          <span>
+            Validation: {selectedSourcePattern.projection.geometryStatus} ·{' '}
+            {selectedSourcePattern.projection.status} · lifecycle at decision:{' '}
+            {selectedSourcePattern.projection.lifecycle}
+            {selectedSourcePattern.projection.subsequentLifecycle &&
+              ` · later ${selectedSourcePattern.projection.subsequentLifecycle.state} at ${new Date(selectedSourcePattern.projection.subsequentLifecycle.atMs).toISOString()}`}
+          </span>
+          {selectedSourcePattern.geometry.invalidation_level != null && (
+            <span>
+              Invalidation:{' '}
+              {formatForSymbol(
+                selectedSourcePattern.geometry.invalidation_level,
+                state.instrument,
+                'price',
+              )}
+              {selectedSourcePattern.geometry.invalidated_at_ms != null &&
+                ` · ${new Date(selectedSourcePattern.geometry.invalidated_at_ms).toISOString()}`}
+            </span>
+          )}
+          {selectedSourcePattern.geometry.target_level != null && (
+            <span>
+              Detector target:{' '}
+              {formatForSymbol(
+                selectedSourcePattern.geometry.target_level,
+                state.instrument,
+                'price',
+              )}
+            </span>
+          )}
+          <span>
+            Associated decision {selectedSourcePattern.outcome.decisionId} ·
+            outcome {selectedSourcePattern.outcome.rowId} ·{' '}
+            {selectedSourcePattern.outcome.status} ·{' '}
+            {selectedSourcePattern.outcome.side}
           </span>
         </aside>
       )}
