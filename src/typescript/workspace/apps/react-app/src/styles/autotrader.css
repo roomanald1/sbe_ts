@@ -4313,35 +4313,35 @@
   container-type: inline-size;
   display: grid;
   min-width: 0;
-  gap: 8px;
+  gap: 14px;
   color: var(--operator-text, var(--ink));
   font:
-    12px/1.35 Arial,
+    14px/1.45 Arial,
     system-ui,
     sans-serif;
 }
 
 .capital-allocation-view .operator-metrics {
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
-  padding-bottom: 7px;
+  gap: 10px;
+  padding-bottom: 12px;
   border-bottom: 1px solid var(--operator-border, var(--line));
 }
 
 .capital-allocation-view .operator-metric {
   min-width: 0;
-  padding: 6px 7px;
+  padding: 12px 14px;
   background: var(--operator-surface-raised, var(--surface-control-inset));
   border-radius: 4px;
 }
 
 .capital-allocation-view .operator-metric__label {
   color: var(--operator-muted, var(--ink));
-  font-size: 10px;
+  font-size: 13px;
 }
 
 .capital-allocation-view .operator-metric__value {
-  font-size: 16px;
+  font-size: clamp(20px, 1.25vw, 26px);
   font-variant-numeric: tabular-nums;
 }
 
@@ -4354,9 +4354,9 @@
   display: flex;
   min-width: 0;
   flex-wrap: wrap;
-  gap: 4px 12px;
+  gap: 6px 16px;
   color: var(--operator-muted, var(--ink));
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .capital-allocation-legend [data-segment='used'] {
@@ -4381,11 +4381,11 @@
 .capital-allocation-pool-context,
 .capital-allocation-toolbar label {
   color: var(--operator-muted, var(--ink));
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .capital-allocation-toolbar select {
-  min-height: 24px;
+  min-height: 36px;
   margin-left: 6px;
   padding: 3px 6px;
   border: 1px solid var(--operator-border, var(--line));
@@ -4400,21 +4400,23 @@
 }
 
 .capital-allocation-view .operator-tabs__item {
-  min-height: 28px;
-  padding: 5px 1px;
-  font-size: 11px;
+  min-height: 36px;
+  padding: 7px 4px;
+  font-size: 13px;
 }
 
 .capital-allocation-view .operator-compact-table {
-  min-width: 740px;
-  font-size: 10px;
+  min-width: 840px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
 
 .capital-allocation-view .operator-compact-table th,
 .capital-allocation-view .operator-compact-table td {
-  padding: 5px 6px;
-  white-space: nowrap;
+  min-height: 40px;
+  padding: 9px 11px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .capital-allocation-view .operator-compact-table th:first-child,
@@ -4425,7 +4427,13 @@
 .capital-allocation-view .operator-compact-table td small {
   display: block;
   color: var(--operator-muted, var(--ink));
-  font-size: 9px;
+  font-size: 11px;
+}
+
+.capital-allocation-main .operator-compact-table :is(th, td):nth-child(n + 2):nth-child(-n + 6),
+.capital-allocation-candidates .operator-compact-table :is(th, td):nth-child(n + 2):nth-child(-n + 5) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .capital-allocation-reason {
@@ -4467,7 +4475,17 @@
 .capital-allocation-lower-grid header strong,
 .capital-allocation-section-heading strong {
   color: var(--operator-text, var(--ink));
-  font-size: 11px;
+  font-size: 14px;
+}
+
+@container capital-allocation (max-width: 760px) {
+  .capital-allocation-view .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .capital-allocation-lower-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .capital-allocation-lower-grid header span,

@@ -1,13 +1,30 @@
 /* Dedicated application shell for the approved single-screen experience.
    The legacy workspace grid keeps its existing toolbar and layout. */
+:root {
+  --dashboard-sidebar-width: 248px;
+  --dashboard-topbar-height: 64px;
+  --dashboard-page-gutter: clamp(16px, 1.7vw, 32px);
+  --dashboard-content-max-width: 2160px;
+  --dashboard-section-gap: 16px;
+  --dashboard-panel-padding: 16px;
+  --dashboard-title-size: clamp(24px, 1.55vw, 32px);
+  --dashboard-section-title-size: 18px;
+  --dashboard-body-size: 14px;
+  --dashboard-label-size: 12px;
+  --dashboard-kpi-size: 24px;
+  --dashboard-grid-gap: 16px;
+  --dashboard-table-row-height: 40px;
+  --dashboard-control-height: 36px;
+}
+
 .terminal:has(.market-dashboard.dashboard-single-view) {
   display: grid;
   width: 100%;
   max-width: none;
   height: 100dvh;
   min-height: 0;
-  grid-template-columns: 235px minmax(0, 1fr);
-  grid-template-rows: 92px minmax(0, 1fr);
+  grid-template-columns: var(--dashboard-sidebar-width) minmax(0, 1fr);
+  grid-template-rows: var(--dashboard-topbar-height) minmax(0, 1fr);
   margin: 0;
   padding: 0;
   overflow: hidden;
@@ -56,7 +73,7 @@
   bottom: 0;
   left: 0;
   display: flex;
-  width: 235px;
+  width: var(--dashboard-sidebar-width);
   min-height: 55px;
   box-sizing: border-box;
   align-items: center;
@@ -94,7 +111,7 @@
   display: grid;
   width: 100%;
   min-height: 0;
-  grid-template-columns: 235px minmax(0, 1fr);
+  grid-template-columns: var(--dashboard-sidebar-width) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: 0;
   overflow: hidden;
@@ -144,28 +161,33 @@
   overflow-x: hidden;
   overflow-y: scroll;
   scrollbar-gutter: stable;
-  padding: 17px 28px 12px;
+  padding: var(--dashboard-page-gutter);
   background: #080f1e;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading {
-  min-height: 42px;
-  align-items: center;
-  margin: 0 0 9px;
+  min-height: 0;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 6px;
+  margin: 0 0 var(--dashboard-section-gap);
   padding: 0;
   border: 0;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading h1 {
   color: #e5ecf8;
-  font: 700 20px/1.15 var(--heading);
+  font: 700 var(--dashboard-title-size) / 1.15 var(--heading);
   letter-spacing: -.02em;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading p {
-  margin-top: 3px;
+  max-width: 72ch;
+  margin: 0;
   color: #aab7cb;
-  font: 400 11px/1.35 var(--heading);
+  font: 400 var(--dashboard-body-size) / 1.45 var(--heading);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-composition {
@@ -181,7 +203,69 @@
   display: grid;
   flex: 1 1 auto;
   grid-template-rows: minmax(0, 1fr);
+  gap: var(--dashboard-grid-gap);
   min-height: 0;
+}
+
+/* The shared widget stylesheet makes operator-backed children flexible. Keep
+   the page heading intrinsic so it cannot consume half the available height. */
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-composition > .dashboard-screen-heading {
+  flex: 0 0 auto;
+}
+
+/* Most routes contain one primary panel. It should use the full content width
+   instead of inheriting the two-panel 8/12-column placement. */
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panels:has(> .dashboard-screen-panel:only-child) {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panels:has(> .dashboard-screen-panel:only-child)
+  > .dashboard-screen-panel {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panel {
+  min-width: 0;
+  min-height: 0;
+  padding: var(--dashboard-panel-padding);
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panel
+  > :is(.feed-section, .operator-panel) {
+  min-width: 0;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-composition
+  :is(.operator-panel, .feed-section) {
+  font-size: var(--dashboard-body-size);
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-composition
+  :is(.operator-panel, .feed-section)
+  :is(th, td) {
+  min-height: var(--dashboard-table-row-height);
+  padding-block: 9px;
+  font-size: var(--dashboard-label-size);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-composition
+  :is(.operator-panel, .feed-section)
+  :is(input, select, textarea, button) {
+  min-height: var(--dashboard-control-height);
+  font-size: var(--dashboard-label-size);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panel[data-panel-index='0'] {
@@ -196,64 +280,27 @@
    Its dense summary panels should begin immediately below the page title. */
 .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='portfolio'])
   .dashboard-single-content {
-  padding-top: 0;
+  padding-top: var(--dashboard-page-gutter);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='portfolio'])
   .dashboard-screen-heading {
-  min-height: 0;
-  margin-bottom: 0;
+  margin-bottom: var(--dashboard-section-gap);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='overview'])
   .dashboard-screen-heading {
-  min-height: 0;
-  flex: 0 0 auto;
-  margin-bottom: 6px;
+  margin-bottom: var(--dashboard-section-gap);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-view-select-wrap {
   display: none;
 }
 
-.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) > .topbar {
-  position: relative;
-}
-
-.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) > .topbar::before {
-  position: absolute;
-  top: 26px;
-  left: 263px;
-  color: #e5ecf8;
-  content: 'AutoTrader · Decision Funnel';
-  font: 700 22px/1.2 var(--heading);
-  letter-spacing: -.02em;
-}
-
-.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) > .topbar::after {
-  position: absolute;
-  top: 59px;
-  right: auto;
-  bottom: auto;
-  left: 263px;
-  display: block;
-  width: auto;
-  height: auto;
-  background: none;
-  color: #aab7cb;
-  content: 'From signal to execution — where recorded decisions pass or stop, with evidence and drill-down.';
-  font: 400 13px/1.2 var(--heading);
-  opacity: 1;
-}
-
-.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) .dashboard-screen-heading {
-  display: none;
-}
-
 @media (max-width: 900px) {
   .terminal:has(.market-dashboard.dashboard-single-view) {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: 48px minmax(0, 1fr);
+    grid-template-rows: 52px minmax(0, 1fr);
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) > .topbar {
@@ -263,15 +310,6 @@
   .terminal:has(.market-dashboard.dashboard-single-view) .brand-lockup {
     width: auto;
     flex: 0 1 auto;
-  }
-
-  .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) > .topbar::before,
-  .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) > .topbar::after {
-    display: none;
-  }
-
-  .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions']) .dashboard-screen-heading {
-    display: flex;
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .topbar-actions {
@@ -332,13 +370,13 @@
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-single-content {
     grid-column: 1;
     grid-row: 2;
-    padding: 10px;
+    padding: 16px;
   }
 }
 
 @media (max-width: 480px) {
   .terminal:has(.market-dashboard.dashboard-single-view) {
-    grid-template-rows: 40px minmax(0, 1fr);
+    grid-template-rows: 44px minmax(0, 1fr);
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) > .topbar {
@@ -364,7 +402,7 @@
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) > .feed-controls {
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-view-toggle {
@@ -372,7 +410,7 @@
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) > .market-dashboard {
-    grid-template-rows: 34px minmax(0, 1fr);
+    grid-template-rows: 36px minmax(0, 1fr);
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-view-select-wrap {
@@ -387,20 +425,35 @@
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-single-content {
-    padding: 7px;
-  }
-
-  .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading {
-    min-height: 34px;
-    margin-bottom: 6px;
+    padding: 10px;
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading h1 {
-    font-size: 16px;
+    font-size: 22px;
   }
 
   .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-heading p {
-    display: none;
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 1150px) {
+  .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panels {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-content: start;
+  }
+
+  .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-screen-panel,
+  .terminal:has(.market-dashboard.dashboard-single-view)
+    .dashboard-screen-panel[data-panel-index='0'],
+  .terminal:has(.market-dashboard.dashboard-single-view)
+    .dashboard-screen-panel[data-panel-index='1'],
+  .terminal:has(.market-dashboard.dashboard-single-view)
+    .dashboard-screen-panel[data-panel-index='2'] {
+    grid-column: 1;
+    grid-row: auto;
+    min-height: 0;
   }
 }
 
