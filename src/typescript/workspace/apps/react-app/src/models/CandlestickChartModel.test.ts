@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
 import {
   CANDLE_RANGE_PRESETS,
+  CANDLE_INTERVAL_MILLISECONDS,
   CANDLE_HISTORY_PAGE_LIMIT,
   CANDLE_SUPPORTED_INSTRUMENTS,
   CandlestickChartModel,
@@ -353,6 +354,33 @@ describe('CandlestickChartModel', () => {
     assert.equal(saved[0].drawings.length, 0);
   });
 
+  it('duplicates the selected manual drawing with anchored geometry and persistence', () => {
+    const saved: ReturnType<typeof createAnalysis>[] = [
+      createAnalysis('binance', 'BTCUSDT', 'Base', 'base'),
+    ];
+    const model = new CandlestickChartModel({
+      widgetId: 'chart-duplicate',
+      analyses: saved,
+      onAnalysesChange: (analyses) =>
+        saved.splice(0, saved.length, ...analyses),
+      loadCandles: async () => response,
+    });
+    const drawing = model.addDrawing('horizontal-line', [
+      { timeMs: 1000, price: 42.5 },
+    ]);
+    assert.ok(drawing);
+    model.duplicateSelectedDrawing();
+    const duplicate = model.getSnapshot().analyses[0].drawings[1];
+    assert.notEqual(duplicate.id, drawing.id);
+    assert.equal(duplicate.anchors[0].price, 42.5);
+    assert.equal(
+      duplicate.anchors[0].timeMs,
+      drawing.anchors[0].timeMs +
+        CANDLE_INTERVAL_MILLISECONDS[model.getSnapshot().interval] * 2,
+    );
+    assert.equal(saved[0].drawings.length, 2);
+  });
+
   it('shares named analyses by market while keeping widget selections separate', () => {
     const analysisOne = createAnalysis(
       'binance',
@@ -484,6 +512,16 @@ describe('CandlestickChartModel', () => {
       assert.equal(drawing?.anchors.length, count);
       assert.equal(drawing?.geometryVersion, 1);
       assert.equal(drawing?.source, 'manual');
+      model.deleteSelectedDrawing();
+      assert.equal(
+        model
+          .getSnapshot()
+          .analyses.find(
+            (analysis) =>
+              analysis.id === model.getSnapshot().selectedAnalysisId,
+          )?.drawings.length,
+        0,
+      );
     }
   });
 

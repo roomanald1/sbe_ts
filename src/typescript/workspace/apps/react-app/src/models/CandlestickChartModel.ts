@@ -1130,6 +1130,38 @@ export class CandlestickChartModel {
     this.patch({ selectedDrawingId: undefined });
   }
 
+  duplicateSelectedDrawing(): void {
+    const current = this.state$.value;
+    const active = current.analyses.find(
+      (item) => item.id === current.selectedAnalysisId,
+    );
+    const selected = active?.drawings.find(
+      (item) => item.id === current.selectedDrawingId,
+    );
+    if (!selected) return;
+    const offset = Math.max(
+      1,
+      CANDLE_INTERVAL_MILLISECONDS[current.interval] * 2,
+    );
+    const duplicate: CandlestickDrawing = {
+      ...selected,
+      id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`,
+      anchors: selected.anchors.map((anchor) => ({
+        timeMs: anchor.timeMs + offset,
+        price: anchor.price,
+      })),
+      locked: false,
+    };
+    this.commitDrawingEdit(
+      current.analyses.map((item) =>
+        item.id === current.selectedAnalysisId
+          ? { ...item, drawings: [...item.drawings, duplicate] }
+          : item,
+      ),
+    );
+    this.patch({ selectedDrawingId: duplicate.id });
+  }
+
   toggleSelectedDrawingLock(): void {
     const id = this.state$.value.selectedDrawingId;
     if (id)

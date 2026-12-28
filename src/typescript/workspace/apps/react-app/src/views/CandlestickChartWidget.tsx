@@ -606,6 +606,10 @@ export function CandlestickChartWidget({
   const [annotationText, setAnnotationText] = useState('Annotation');
   const [hoveredTime, setHoveredTime] = useState<number>();
   const [hoveredPoint, setHoveredPoint] = useState<ChartPoint>();
+  const [selectedPattern, setSelectedPattern] = useState<HarmonicPattern>();
+  const [objectListOpen, setObjectListOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number }>();
+  const copiedDrawing = useRef<CandlestickDrawing | undefined>(undefined);
   const [marketDepth, setMarketDepth] = useState<BookDepth>();
   const [marketDepthError, setMarketDepthError] = useState<string>();
   const sizeRef = useRef<HTMLDivElement>(null);
@@ -712,6 +716,46 @@ export function CandlestickChartWidget({
   const selectedDrawing = activeAnalysis?.drawings.find(
     (item) => item.id === state.selectedDrawingId,
   );
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const editable = !!target?.closest(
+        'input, textarea, select, [contenteditable="true"], [role="textbox"]',
+      );
+      if (editable) return;
+      const mod = event.ctrlKey || event.metaKey;
+      if (mod && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        event.shiftKey ? model.redo() : model.undo();
+      } else if (mod && event.key.toLowerCase() === 'y') {
+        event.preventDefault();
+        model.redo();
+      } else if (mod && event.key.toLowerCase() === 'c' && selectedDrawing) {
+        event.preventDefault();
+        copiedDrawing.current = selectedDrawing;
+      } else if (
+        mod &&
+        event.key.toLowerCase() === 'v' &&
+        copiedDrawing.current &&
+        selectedDrawing
+      ) {
+        event.preventDefault();
+        model.duplicateSelectedDrawing();
+      } else if (event.key === 'Escape') {
+        setContextMenu(undefined);
+        setSelectedPattern(undefined);
+        model.selectDrawing(undefined);
+      } else if (
+        (event.key === 'Delete' || event.key === 'Backspace') &&
+        selectedDrawing
+      ) {
+        event.preventDefault();
+        model.deleteSelectedDrawing();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [model, selectedDrawing]);
   const maxVolume = Math.max(
     1,
     ...candles.map((item) => item.base_volume ?? 0),
@@ -1101,6 +1145,21 @@ export function CandlestickChartWidget({
         </button>
         <button
           type="button"
+          aria-expanded={objectListOpen}
+          onClick={() => setObjectListOpen((open) => !open)}
+        >
+          Objects
+        </button>
+        {selectedDrawing && (
+          <button
+            type="button"
+            onClick={() => model.duplicateSelectedDrawing()}
+          >
+            Duplicate
+          </button>
+        )}
+        <button
+          type="button"
           aria-label="Toggle drawings"
           aria-pressed={state.drawingsVisible}
           onClick={() => model.setDrawingsVisible(!state.drawingsVisible)}
@@ -1195,6 +1254,26 @@ export function CandlestickChartWidget({
                 }
               />
             </label>
+            <label>
+              Line{' '}
+              <select
+                aria-label="Drawing line style"
+                value={selectedDrawing.style.dash ?? 'solid'}
+                onChange={(event) =>
+                  model.updateDrawing(selectedDrawing.id, (drawing) => ({
+                    ...drawing,
+                    style: {
+                      ...drawing.style,
+                      dash: event.target.value as 'solid' | 'dashed' | 'dotted',
+                    },
+                  }))
+                }
+              >
+                <option value="solid">Solid</option>
+                <option value="dashed">Dashed</option>
+                <option value="dotted">Dotted</option>
+              </select>
+            </label>
             <button
               type="button"
               aria-label="Lock drawing"
@@ -1241,6 +1320,7 @@ export function CandlestickChartWidget({
       <div className="candlestick-chart-canvas" ref={sizeRef}>
         <svg
           ref={svgRef}
+          tabIndex={0}
           role="img"
           aria-label={`${state.instrument} ${state.interval} candlestick chart`}
           viewBox={`0 0 ${width} ${height}`}
@@ -1251,7 +1331,10 @@ export function CandlestickChartWidget({
             model.cancelPreview();
             setDrag(undefined);
           }}
-          onPointerLeave={() => setHoveredPoint(undefined)}
+          onPointerLeave={() => {
+            setHoveredPoint(undefined);
+            setHoveredTime(undefined);
+          }}
         >
           <rect
             x="0"
@@ -1539,8 +1622,31 @@ export function CandlestickChartWidget({
                   return (
                     <g
                       key={`${pattern.id}:${index}:${d.timeMs}`}
-                      pointerEvents="none"
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Inspect ${pattern.bullish ? 'bullish' : 'bearish'} ${pattern.name} harmonic pattern`}
+                      onClick={() => {
+                        setSelectedPattern(pattern);
+                        model.selectDrawing(undefined);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          setSelectedPattern(pattern);
+                          model.selectDrawing(undefined);
+                        }
+                      }}
                       data-pattern={pattern.id.toLowerCase()}
+                      opacity={
+                        selectedPattern &&
+                        !(
+                          selectedPattern.id === pattern.id &&
+                          selectedPattern.pivots.at(-1)?.timeMs ===
+                            pattern.pivots.at(-1)?.timeMs
+                        )
+                          ? 0.2
+                          : 1
+                      }
                     >
                       <path
                         d={path}
@@ -1671,7 +1777,18 @@ export function CandlestickChartWidget({
                     const markup = drawingMarkup(drawing, scales, width);
                     const selected = drawing.id === state.selectedDrawingId;
                     return (
-                      <g key={drawing.id} data-drawing-id={drawing.id}>
+                      <g
+                        key={drawing.id}
+                        data-drawing-id={drawing.id}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          model.selectDrawing(drawing.id);
+                          setContextMenu({
+                            x: event.clientX,
+                            y: event.clientY,
+                          });
+                        }}
+                      >
                         {markup.fill && drawing.anchors.length > 1 && (
                           <path
                             d={markup.path}
@@ -1719,6 +1836,31 @@ export function CandlestickChartWidget({
                             {label.text}
                           </text>
                         ))}
+                        {drawing.type === 'horizontal-line' && (
+                          <g pointerEvents="none">
+                            <rect
+                              x={width - PLOT.right - 78}
+                              y={scales.y(drawing.anchors[0].price) - 9}
+                              width="76"
+                              height="18"
+                              rx="3"
+                              fill={drawing.style.color}
+                            />
+                            <text
+                              x={width - PLOT.right - 5}
+                              y={scales.y(drawing.anchors[0].price) + 4}
+                              textAnchor="end"
+                              fill="var(--paper)"
+                              fontSize="10"
+                            >
+                              {formatForSymbol(
+                                drawing.anchors[0].price,
+                                state.instrument,
+                                'price',
+                              )}
+                            </text>
+                          </g>
+                        )}
                         {selected &&
                           drawing.anchors.map((_, index) => {
                             const point = drawingPoint(drawing, index, scales);
@@ -1779,22 +1921,132 @@ export function CandlestickChartWidget({
                 (() => {
                   const candle = nearestCandle(candles, hoveredTime);
                   if (!candle) return null;
+                  const candleIndex = candles.indexOf(candle);
+                  const previous = candles[candleIndex - 1];
+                  const rangePct = candle.open
+                    ? ((candle.high - candle.low) / candle.open) * 100
+                    : 0;
+                  const changePct = previous?.close
+                    ? ((candle.close - previous.close) / previous.close) * 100
+                    : undefined;
+                  const atr = atrValues[candleIndex];
+                  const volatility = volatilityValues[candleIndex];
                   const y = PLOT.top + 14;
                   return (
-                    <text
-                      x={width - PLOT.right - 4}
-                      y={y}
-                      textAnchor="end"
-                      fill="var(--ink)"
-                      stroke="var(--paper)"
-                      strokeWidth="4"
-                      paintOrder="stroke"
-                      fontSize="10"
+                    <g
+                      pointerEvents="none"
+                      data-testid="candle-inspection-tooltip"
                     >
-                      {new Date(candle.open_time_ms).toISOString().slice(0, 16)}
-                      Z · O {candle.open} H {candle.high} L {candle.low} C{' '}
-                      {candle.close} · V {candle.base_volume ?? '—'}
-                    </text>
+                      <line
+                        x1={scales.x(candle.open_time_ms)}
+                        x2={scales.x(candle.open_time_ms)}
+                        y1={PLOT.top}
+                        y2={PLOT.top + scales.plot.height}
+                        stroke="var(--ink)"
+                        strokeDasharray="3 3"
+                        opacity=".65"
+                      />
+                      {hoveredPoint && (
+                        <line
+                          x1={PLOT.left}
+                          x2={width - PLOT.right}
+                          y1={scales.y(hoveredPoint.price)}
+                          y2={scales.y(hoveredPoint.price)}
+                          stroke="var(--ink)"
+                          strokeDasharray="3 3"
+                          opacity=".55"
+                        />
+                      )}
+                      <rect
+                        x={PLOT.left + 5}
+                        y={y}
+                        width="390"
+                        height="54"
+                        rx="4"
+                        fill="var(--surface)"
+                        stroke="var(--border)"
+                        opacity=".96"
+                      />
+                      <text
+                        x={PLOT.left + 12}
+                        y={y + 14}
+                        fill="var(--ink)"
+                        fontSize="10"
+                      >
+                        {new Date(candle.open_time_ms).toISOString()} · O{' '}
+                        {formatForSymbol(
+                          candle.open,
+                          state.instrument,
+                          'price',
+                        )}{' '}
+                        H{' '}
+                        {formatForSymbol(
+                          candle.high,
+                          state.instrument,
+                          'price',
+                        )}{' '}
+                        L{' '}
+                        {formatForSymbol(candle.low, state.instrument, 'price')}{' '}
+                        C{' '}
+                        {formatForSymbol(
+                          candle.close,
+                          state.instrument,
+                          'price',
+                        )}
+                      </text>
+                      <text
+                        x={PLOT.left + 12}
+                        y={y + 29}
+                        fill="var(--ink)"
+                        fontSize="10"
+                      >
+                        Volume {candle.base_volume ?? '—'} · Range{' '}
+                        {rangePct.toFixed(2)}% · Prev close{' '}
+                        {changePct === undefined
+                          ? '—'
+                          : `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`}
+                      </text>
+                      <text
+                        x={PLOT.left + 12}
+                        y={y + 44}
+                        fill="var(--muted)"
+                        fontSize="10"
+                      >
+                        ATR(14) {atr?.toPrecision(4) ?? '—'} · Volatility(20){' '}
+                        {volatility?.toFixed(3) ?? '—'}%
+                      </text>
+                      {hoveredPoint && (
+                        <text
+                          x={width - PLOT.right - 4}
+                          y={scales.y(hoveredPoint.price) - 4}
+                          textAnchor="end"
+                          fill="var(--blue-bright)"
+                          fontSize="10"
+                        >
+                          {formatForSymbol(
+                            hoveredPoint.price,
+                            state.instrument,
+                            'price',
+                          )}
+                        </text>
+                      )}
+                      <text
+                        x={scales.x(candle.open_time_ms)}
+                        y={PLOT.top + scales.plot.height + 14}
+                        textAnchor="middle"
+                        fill="var(--paper)"
+                        stroke="var(--blue-bright)"
+                        strokeWidth="3"
+                        paintOrder="stroke"
+                        fontSize="9"
+                      >
+                        {new Date(candle.open_time_ms)
+                          .toISOString()
+                          .replace('T', ' ')
+                          .slice(0, 16)}
+                        Z
+                      </text>
+                    </g>
                   );
                 })()}
             </>
@@ -1821,6 +2073,226 @@ export function CandlestickChartWidget({
           />
         </svg>
       </div>
+      {selectedDrawing && (
+        <aside
+          className="candlestick-measurements"
+          aria-label="Drawing measurements"
+        >
+          <strong>
+            {selectedDrawing.type.replaceAll('-', ' ')} measurements
+          </strong>
+          {(() => {
+            const start = selectedDrawing.anchors[0];
+            const end = selectedDrawing.anchors.at(-1)!;
+            const difference = end.price - start.price;
+            const percent = start.price ? (difference / start.price) * 100 : 0;
+            const elapsed = Math.abs(end.timeMs - start.timeMs);
+            const candlesBetween =
+              elapsed / CANDLE_INTERVAL_MILLISECONDS[state.interval];
+            const candle = nearestCandle(candles, start.timeMs);
+            const atr = candle ? atrValues[candles.indexOf(candle)] : undefined;
+            if (
+              selectedDrawing.type === 'long-risk-reward' ||
+              selectedDrawing.type === 'short-risk-reward'
+            ) {
+              const entry = start.price;
+              const stop = selectedDrawing.anchors[1].price;
+              const target = selectedDrawing.anchors[2].price;
+              const risk = Math.abs(entry - stop);
+              const reward = Math.abs(target - entry);
+              return (
+                <span>
+                  Entry {formatForSymbol(entry, state.instrument, 'price')} ·
+                  Stop {formatForSymbol(stop, state.instrument, 'price')} (
+                  {entry ? `${((risk / entry) * 100).toFixed(2)}%` : '—'}) ·
+                  Target {formatForSymbol(target, state.instrument, 'price')} (
+                  {entry ? `${((reward / entry) * 100).toFixed(2)}%` : '—'}) ·
+                  R:R {risk ? (reward / risk).toFixed(2) : '—'}
+                </span>
+              );
+            }
+            return (
+              <span>
+                Start {formatForSymbol(start.price, state.instrument, 'price')}{' '}
+                · End {formatForSymbol(end.price, state.instrument, 'price')} ·
+                Δ {formatForSymbol(difference, state.instrument, 'price')} (
+                {percent >= 0 ? '+' : ''}
+                {percent.toFixed(2)}%) · {candlesBetween.toFixed(0)} candles ·{' '}
+                {elapsed >= 86_400_000
+                  ? `${(elapsed / 86_400_000).toFixed(1)} days`
+                  : `${(elapsed / 3_600_000).toFixed(1)} hours`}{' '}
+                · ATR{' '}
+                {atr ? `${(Math.abs(difference) / atr).toFixed(2)}×` : '—'}
+              </span>
+            );
+          })()}
+        </aside>
+      )}
+      {contextMenu && selectedDrawing && (
+        <div
+          className="candlestick-context-menu"
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onMouseLeave={() => setContextMenu(undefined)}
+        >
+          <button
+            role="menuitem"
+            onClick={() => {
+              model.duplicateSelectedDrawing();
+              setContextMenu(undefined);
+            }}
+          >
+            Duplicate
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => {
+              model.toggleSelectedDrawingLock();
+              setContextMenu(undefined);
+            }}
+          >
+            {selectedDrawing.locked ? 'Unlock' : 'Lock'}
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => {
+              model.toggleSelectedDrawingVisibility();
+              setContextMenu(undefined);
+            }}
+          >
+            {selectedDrawing.visible ? 'Hide' : 'Show'}
+          </button>
+          <button
+            role="menuitem"
+            onClick={() => {
+              model.deleteSelectedDrawing();
+              setContextMenu(undefined);
+            }}
+          >
+            Delete
+          </button>
+        </div>
+      )}
+      {objectListOpen && (
+        <aside className="candlestick-object-list" aria-label="Chart objects">
+          <strong>Manual drawings</strong>
+          {!activeAnalysis?.drawings.length && <span>No user drawings</span>}
+          {activeAnalysis?.drawings.map((drawing) => (
+            <div
+              key={drawing.id}
+              className="candlestick-object-row"
+              data-object-source="manual"
+            >
+              <button
+                type="button"
+                aria-current={drawing.id === state.selectedDrawingId}
+                onClick={() => {
+                  setSelectedPattern(undefined);
+                  model.selectDrawing(drawing.id);
+                }}
+              >
+                {drawing.type}
+                {drawing.type === 'text' ? ` · ${drawing.text ?? ''}` : ''}
+              </button>
+              <button
+                type="button"
+                aria-label={`${drawing.visible ? 'Hide' : 'Show'} ${drawing.type}`}
+                onClick={() =>
+                  model.updateDrawing(
+                    drawing.id,
+                    (item) => ({ ...item, visible: !item.visible }),
+                    true,
+                  )
+                }
+              >
+                {drawing.visible ? '◉' : '○'}
+              </button>
+              <button
+                type="button"
+                aria-label={`${drawing.locked ? 'Unlock' : 'Lock'} ${drawing.type}`}
+                onClick={() =>
+                  model.updateDrawing(
+                    drawing.id,
+                    (item) => ({ ...item, locked: !item.locked }),
+                    true,
+                  )
+                }
+              >
+                {drawing.locked ? '🔒' : '◇'}
+              </button>
+            </div>
+          ))}
+          <strong>Automatic harmonic overlays · read only</strong>
+          {harmonicPatterns.map((pattern, index) => (
+            <button
+              key={`${pattern.id}:${index}`}
+              type="button"
+              aria-current={selectedPattern === pattern}
+              onClick={() => {
+                setSelectedPattern(pattern);
+                model.selectDrawing(undefined);
+              }}
+            >
+              {pattern.bullish ? 'Bullish' : 'Bearish'} {pattern.name}
+            </button>
+          ))}
+          <strong>Strategy evidence · read only</strong>
+          <span>{state.structureOccurrences.length} structure overlays</span>
+        </aside>
+      )}
+      {selectedPattern && (
+        <aside
+          className="candlestick-pattern-inspector"
+          aria-label="Harmonic pattern evidence"
+        >
+          <button
+            type="button"
+            aria-label="Close pattern inspector"
+            onClick={() => setSelectedPattern(undefined)}
+          >
+            ×
+          </button>
+          <strong>
+            {selectedPattern.name} ·{' '}
+            {selectedPattern.bullish ? 'Bullish' : 'Bearish'}
+          </strong>
+          <span>
+            Automatic detector evidence · read only · detected on chart history
+          </span>
+          <div className="candlestick-pattern-pivots">
+            {selectedPattern.pivots.map((pivot, index) => (
+              <span key={index}>
+                {'XABCD'[index] ?? `P${index + 1}`}:{' '}
+                {formatForSymbol(pivot.price, state.instrument, 'price')} ·{' '}
+                {new Date(pivot.timeMs).toISOString()}
+              </span>
+            ))}
+          </div>
+          {selectedPattern.pivots.length >= 4 && (
+            <span>
+              Measured legs: AB{' '}
+              {Math.abs(
+                selectedPattern.pivots[1].price -
+                  selectedPattern.pivots[0].price,
+              ).toPrecision(4)}{' '}
+              · BC{' '}
+              {Math.abs(
+                selectedPattern.pivots[2].price -
+                  selectedPattern.pivots[1].price,
+              ).toPrecision(4)}{' '}
+              · CD{' '}
+              {Math.abs(
+                selectedPattern.pivots.at(-1)!.price -
+                  selectedPattern.pivots.at(-2)!.price,
+              ).toPrecision(4)}
+            </span>
+          )}
+          <span>
+            Status: visual pattern match; no strategy decision or trade
+            inferred.
+          </span>
+        </aside>
+      )}
       {state.depthVisible && (
         <section
           className="candlestick-market-depth"
