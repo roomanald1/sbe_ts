@@ -369,6 +369,9 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::PUT, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader/entry-pause")
             | (&Method::PUT, "/positions/auto-trader/settings")
+            | (&Method::GET, "/positions/auto-trader/portfolio")
+            | (&Method::PUT, "/positions/auto-trader/portfolio")
+            | (&Method::POST, "/positions/auto-trader/portfolio")
             | (&Method::GET, "/positions/auto-trader/dated-carry")
             | (&Method::PUT, "/positions/auto-trader/dated-carry")
             | (&Method::POST, "/positions/auto-trader/dated-carry")
@@ -728,6 +731,15 @@ mod tests {
             &Method::GET,
             "/internal/strategy/configured-candidates/unknown"
         ));
+    }
+
+    #[test]
+    fn portfolio_revision_reads_activation_and_rollback_are_allowlisted() {
+        let path = "/positions/auto-trader/portfolio";
+        assert!(is_allowed_route(&Method::GET, path));
+        assert!(is_allowed_route(&Method::PUT, path));
+        assert!(is_allowed_route(&Method::POST, path));
+        assert!(!is_allowed_route(&Method::DELETE, path));
     }
 
     #[tokio::test]
