@@ -3884,6 +3884,67 @@ mod tests {
     }
 
     #[test]
+    fn qepr_activity_projection_matches_enabled_portfolio_hash_without_changing_audit_counts() {
+        let path = test_db("qepr-funnel-activity");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE setting_active_portfolio_revision(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+                 CREATE TABLE setting_qepr_observation_records(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+            )
+            .unwrap();
+        let portfolio = serde_json::json!({
+            "revisionId":"portfolio-test-r7",
+            "entries":{
+                "DAY001":{"status":"enabled","configurationHash":"sha256:day001"},
+                "DAY005":{"status":"enabled","configurationHash":"sha256:day005"},
+                "DAY010":{"status":"disabled","configurationHash":"sha256:day010"}
+            }
+        });
+        let records = serde_json::json!({
+            "day001-btc":{
+                "candidateConfigurationIdentity":{"candidateId":"DAY001","contentHash":"sha256:day001"},
+                "symbol":"BTCUSDT","timeframe":"1d","evaluatedAtMs":200,"signalCloseTimeMs":180,
+                "sourceCandleIdentity":"btc-source-1","entryConditionsMet":false,"regimeConditionsMet":true,
+                "eligible":false,"gateEvidence":[{"gateId":"entry_conditions","outcome":"fail"}]
+            },
+            "day005-wrong-hash":{
+                "candidateConfigurationIdentity":{"candidateId":"DAY005","contentHash":"sha256:old"},
+                "symbol":"BNBUSDT","timeframe":"1d","evaluatedAtMs":300
+            }
+        });
+        connection
+            .execute(
+                "INSERT INTO setting_active_portfolio_revision(id,value) VALUES(1,?1)",
+                [portfolio.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO setting_qepr_observation_records(id,value) VALUES(1,?1)",
+                [records.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let funnel = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
+        assert_eq!(funnel["windows"][0]["metrics"]["evaluatedDecisions"], 1);
+        let activity = &funnel["qeprCompletedCandleActivity"];
+        assert_eq!(activity["activePortfolioRevisionId"], "portfolio-test-r7");
+        assert_eq!(activity["status"], "available");
+        let items = activity["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["candidateId"], "DAY001");
+        assert_eq!(items[0]["configurationHash"], "sha256:day001");
+        assert_eq!(items[0]["sourceCandleIdentity"], "btc-source-1");
+        assert_eq!(items[0]["gateEvidence"][0]["outcome"], "fail");
+        assert_eq!(items[1]["candidateId"], "DAY005");
+        assert_eq!(items[1]["state"], "no_completed_candle_record");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn decision_explorer_filter_scan_is_bounded_and_reports_truncation() {
         let path = test_db("decision-scan-cap");
         fixture(&path);
@@ -4650,6 +4711,7 @@ fn load_auto_trader_funnel_snapshot_timed(
         });
     }
     let connection = open_auto_trader_audit_read_connection(database_path)?;
+    let qepr_completed_candle_activity = load_qepr_completed_candle_activity(&connection, now)?;
     let audit_table_exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_audit_events')",
         [], |row| row.get(0)
@@ -5017,8 +5079,125 @@ fn load_auto_trader_funnel_snapshot_timed(
         }));
     }
     Ok(TimedFunnelSnapshot {
-        value: serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows}),
+        value: serde_json::json!({"schemaVersion":2,"source":"auto_trader.audit","asOfMs":now.max(0),"windows":windows,"qeprCompletedCandleActivity":qepr_completed_candle_activity}),
         sql_execution_us,
         row_materialization_json_decode_us,
     })
+}
+
+/// Return the latest durable completed-candle evidence for enabled QEPR
+/// entries, separately from AutoTrader audit populations. Observation rows
+/// are not decision/order audit events and must never be counted as funnel
+/// stages. This projection is deliberately read-only and bounded to one
+/// latest row per active candidate/symbol/timeframe.
+fn load_qepr_completed_candle_activity(
+    connection: &rusqlite::Connection,
+    now_ms: i64,
+) -> anyhow::Result<serde_json::Value> {
+    let portfolio = read_normalized_settings_field(connection, "active_portfolio_revision")?;
+    let observations = read_normalized_settings_field(connection, "qepr_observation_records")?;
+    let (Some(portfolio), Some(observations)) = (portfolio, observations) else {
+        return Ok(serde_json::json!({
+            "status":"unavailable",
+            "source":"auto_trader.qepr_observation_records",
+            "asOfMs":now_ms.max(0),
+            "items":[],
+            "reason":"active portfolio or persisted QEPR observation source is unavailable",
+            "timeWindowCountsStatus":"unavailable"
+        }));
+    };
+    let revision_id = portfolio["revisionId"].as_str();
+    let Some(entries) = portfolio["entries"].as_object() else {
+        return Ok(serde_json::json!({
+            "status":"incomplete",
+            "source":"auto_trader.qepr_observation_records",
+            "asOfMs":now_ms.max(0),
+            "items":[],
+            "reason":"active portfolio entries are unavailable",
+            "timeWindowCountsStatus":"unavailable"
+        }));
+    };
+    let Some(records) = observations.as_object() else {
+        return Ok(serde_json::json!({
+            "status":"incomplete",
+            "source":"auto_trader.qepr_observation_records",
+            "activePortfolioRevisionId":revision_id,
+            "asOfMs":now_ms.max(0),
+            "items":[],
+            "reason":"persisted QEPR observation records have an invalid shape",
+            "timeWindowCountsStatus":"unavailable"
+        }));
+    };
+
+    let mut items = Vec::new();
+    for (candidate_id, entry) in entries {
+        if entry["status"] != "enabled" {
+            continue;
+        }
+        let Some(configuration_hash) = entry["configurationHash"].as_str() else {
+            continue;
+        };
+        // A record is QEPR evidence only when its persisted identity exactly
+        // matches the enabled portfolio entry; do not join by display name.
+        let mut candidate_records = records
+            .iter()
+            .filter(|(_, record)| {
+                record["candidateConfigurationIdentity"]["candidateId"] == candidate_id.as_str()
+                    && record["candidateConfigurationIdentity"]["contentHash"] == configuration_hash
+            })
+            .collect::<Vec<_>>();
+        candidate_records.sort_by(|(left_key, left), (right_key, right)| {
+            left["evaluatedAtMs"]
+                .as_u64()
+                .cmp(&right["evaluatedAtMs"].as_u64())
+                .then_with(|| left_key.cmp(right_key))
+        });
+        if candidate_records.is_empty() {
+            items.push(serde_json::json!({
+                "candidateId":candidate_id,
+                "configurationHash":configuration_hash,
+                "portfolioRevisionId":revision_id,
+                "state":"no_completed_candle_record",
+                "evaluatedAtMs":null
+            }));
+            continue;
+        }
+        for (key, record) in candidate_records {
+            items.push(serde_json::json!({
+                "candidateId":candidate_id,
+                "configurationHash":configuration_hash,
+                "portfolioRevisionId":revision_id,
+                "state":"persisted_completed_candle_evaluation",
+                "observationId":key,
+                "symbol":record["symbol"],
+                "timeframe":record["timeframe"],
+                "evaluatedAtMs":record["evaluatedAtMs"],
+                "signalCloseTimeMs":record["signalCloseTimeMs"],
+                "sourceCandleIdentity":record["sourceCandleIdentity"],
+                "entryConditionsMet":record["entryConditionsMet"],
+                "regimeConditionsMet":record["regimeConditionsMet"],
+                "eligible":record["eligible"],
+                "gateEvidence":record["gateEvidence"]
+            }));
+        }
+    }
+    items.sort_by(|left, right| {
+        left["candidateId"]
+            .as_str()
+            .cmp(&right["candidateId"].as_str())
+            .then_with(|| left["symbol"].as_str().cmp(&right["symbol"].as_str()))
+            .then_with(|| left["timeframe"].as_str().cmp(&right["timeframe"].as_str()))
+    });
+    Ok(serde_json::json!({
+        "status":"available",
+        "source":"auto_trader.qepr_observation_records",
+        "activePortfolioRevisionId":revision_id,
+        "asOfMs":now_ms.max(0),
+        "workerPollIntervalMs":60_000,
+        "timeWindowCountsStatus":"unavailable_latest_retained_rows_are_not_rolling_counts",
+        "retention":"latest_retained_record_per_candidate_symbol_timeframe",
+        "sourceFetchTimestampRetained":false,
+        "freshnessValidation":"Insights/FeedHandlers freshness and completed-candle validation occurred at evaluation; fetched_at is not persisted in this record",
+        "items":items
+    }))
 }

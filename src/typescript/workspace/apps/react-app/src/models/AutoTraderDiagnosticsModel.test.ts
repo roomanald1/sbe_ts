@@ -1043,6 +1043,63 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
   });
 
+  it('parses QEPR completed-candle evidence separately from funnel populations', () => {
+    const payload = {
+      ...persistedFunnelPayload(),
+      qeprCompletedCandleActivity: {
+        status: 'available',
+        source: 'auto_trader.qepr_observation_records',
+        asOfMs: 1_800_000_000_000,
+        activePortfolioRevisionId: 'portfolio-r7',
+        workerPollIntervalMs: 60_000,
+        timeWindowCountsStatus:
+          'unavailable_latest_retained_rows_are_not_rolling_counts',
+        items: [
+          {
+            candidateId: 'DAY001',
+            configurationHash: 'sha256:day001',
+            portfolioRevisionId: 'portfolio-r7',
+            state: 'persisted_completed_candle_evaluation',
+            symbol: 'BTCUSDT',
+            timeframe: '1d',
+            evaluatedAtMs: 1_799_999_999_000,
+            signalCloseTimeMs: 1_799_900_000_000,
+            sourceCandleIdentity: 'btc-day-7',
+            entryConditionsMet: false,
+            regimeConditionsMet: true,
+            eligible: false,
+            gateEvidence: [{ gateId: 'entry_conditions', outcome: 'fail' }],
+          },
+        ],
+      },
+    };
+    const parsed = parsePersistedAutoTraderFunnelSnapshot(payload);
+    assert.equal(
+      parsed?.qeprCompletedCandleActivity?.items[0]?.candidateId,
+      'DAY001',
+    );
+    assert.equal(
+      parsed?.qeprCompletedCandleActivity?.items[0]?.eligible,
+      false,
+    );
+    assert.equal(parsed?.windows[0]?.metrics.evaluatedDecisions, 5);
+    assert.equal(
+      parsePersistedAutoTraderFunnelSnapshot({
+        ...payload,
+        qeprCompletedCandleActivity: {
+          ...payload.qeprCompletedCandleActivity,
+          items: [
+            {
+              ...payload.qeprCompletedCandleActivity.items[0],
+              evaluatedAtMs: -1,
+            },
+          ],
+        },
+      })?.qeprCompletedCandleActivity,
+      null,
+    );
+  });
+
   it('keeps opportunities, multiple decisions, order outcomes, fills and queue loss as separate metrics', () => {
     const payload = persistedFunnelPayload();
     payload.windows[1]!.metrics = {

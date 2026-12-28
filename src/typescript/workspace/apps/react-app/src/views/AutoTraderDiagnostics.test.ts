@@ -815,6 +815,50 @@ describe('DecisionFunnelPanel', () => {
 
   it('renders separate canonical AutoTrader funnel populations and incomplete-data evidence', () => {
     const state = persistedFunnelState();
+    state.data!.qeprCompletedCandleActivity = {
+      status: 'available',
+      source: 'auto_trader.qepr_observation_records',
+      asOfMs: 1_800_000_000_000,
+      activePortfolioRevisionId: 'portfolio-r7',
+      workerPollIntervalMs: 60_000,
+      timeWindowCountsStatus:
+        'unavailable_latest_retained_rows_are_not_rolling_counts',
+      retention: 'latest_retained_record_per_candidate_symbol_timeframe',
+      sourceFetchTimestampRetained: false,
+      freshnessValidation: 'validated at evaluation; fetched_at not persisted',
+      items: [
+        {
+          candidateId: 'DAY001',
+          configurationHash: 'sha256:day001',
+          portfolioRevisionId: 'portfolio-r7',
+          state: 'persisted_completed_candle_evaluation',
+          symbol: 'BTCUSDT',
+          timeframe: '1d',
+          evaluatedAtMs: 1_799_999_999_000,
+          signalCloseTimeMs: 1_799_900_000_000,
+          sourceCandleIdentity: 'btc-day-7',
+          entryConditionsMet: false,
+          regimeConditionsMet: true,
+          eligible: false,
+          gateEvidence: [
+            {
+              gateId: 'entry_conditions',
+              outcome: 'fail',
+              predicateResults: [
+                {
+                  predicate: 'price_above',
+                  outcome: 'fail',
+                  observedValue: false,
+                  configuredParameters: {
+                    lookback: { type: 'integer', value: 50 },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
     const strategyRejectionAudit = {
       status: 'available' as const,
       fetchedAtMs: 1_800_000_000_000,
@@ -876,6 +920,12 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
     assert.match(markup, /Recorded decision populations/);
+    assert.match(markup, /QEPR completed-candle evaluation evidence/);
+    assert.match(markup, /DAY001/);
+    assert.match(markup, /Evaluated; no qualifying entry/);
+    assert.match(markup, /price_above: fail/);
+    assert.match(markup, /portfolio-r7/);
+    assert.match(markup, /1h\/24h evaluation counts: unavailable/);
     assert.match(markup, /<strong>Unique opportunities<\/strong><b>2<\/b>/);
     assert.match(
       markup,

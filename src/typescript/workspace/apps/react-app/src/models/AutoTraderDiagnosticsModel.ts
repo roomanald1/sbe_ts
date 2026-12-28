@@ -428,7 +428,37 @@ export type PersistedAutoTraderFunnelSnapshot = {
   source: 'auto_trader.audit';
   asOfMs: number;
   windows: PersistedAutoTraderFunnelWindow[];
+  qeprCompletedCandleActivity?: PersistedQeprCompletedCandleActivity | null;
   routineDiagnostics?: RoutineDiagnosticWindow[] | null;
+};
+export type PersistedQeprCompletedCandleActivity = {
+  status: 'available' | 'incomplete' | 'unavailable';
+  source: 'auto_trader.qepr_observation_records';
+  asOfMs: number;
+  activePortfolioRevisionId: string | null;
+  workerPollIntervalMs: number | null;
+  timeWindowCountsStatus: string;
+  retention?: string;
+  sourceFetchTimestampRetained?: boolean;
+  freshnessValidation?: string;
+  reason?: string;
+  items: PersistedQeprCompletedCandleEvidence[];
+};
+export type PersistedQeprCompletedCandleEvidence = {
+  candidateId: string;
+  configurationHash: string;
+  portfolioRevisionId: string | null;
+  state: 'persisted_completed_candle_evaluation' | 'no_completed_candle_record';
+  observationId?: string;
+  symbol?: string;
+  timeframe?: string;
+  evaluatedAtMs: number | null;
+  signalCloseTimeMs?: number;
+  sourceCandleIdentity?: string;
+  entryConditionsMet?: boolean;
+  regimeConditionsMet?: boolean;
+  eligible?: boolean;
+  gateEvidence?: unknown[];
 };
 export type PersistedDecisionAuditLossWatermarkSnapshot = {
   status: 'available' | 'stale';
@@ -737,6 +767,111 @@ export function parsePersistedAutoTraderFunnelSnapshot(
     !Array.isArray(row.windows)
   )
     return null;
+  const parseQeprActivity = (
+    raw: unknown,
+  ): PersistedQeprCompletedCandleActivity | null => {
+    const activity = funnelRecord(raw);
+    if (
+      !activity ||
+      !['available', 'incomplete', 'unavailable'].includes(
+        String(activity.status),
+      ) ||
+      activity.source !== 'auto_trader.qepr_observation_records' ||
+      !funnelSafeNumber(activity.asOfMs) ||
+      !Array.isArray(activity.items) ||
+      typeof activity.timeWindowCountsStatus !== 'string'
+    )
+      return null;
+    const items: PersistedQeprCompletedCandleEvidence[] = [];
+    for (const rawItem of activity.items) {
+      const item = funnelRecord(rawItem);
+      if (
+        !item ||
+        typeof item.candidateId !== 'string' ||
+        item.candidateId.length === 0 ||
+        typeof item.configurationHash !== 'string' ||
+        ![
+          'persisted_completed_candle_evaluation',
+          'no_completed_candle_record',
+        ].includes(String(item.state)) ||
+        !(
+          item.evaluatedAtMs === null || funnelSafeNumber(item.evaluatedAtMs)
+        ) ||
+        (item.state === 'persisted_completed_candle_evaluation' &&
+          (!funnelSafeNumber(item.signalCloseTimeMs) ||
+            typeof item.sourceCandleIdentity !== 'string' ||
+            typeof item.symbol !== 'string' ||
+            typeof item.timeframe !== 'string' ||
+            typeof item.entryConditionsMet !== 'boolean' ||
+            typeof item.regimeConditionsMet !== 'boolean' ||
+            typeof item.eligible !== 'boolean' ||
+            !Array.isArray(item.gateEvidence)))
+      )
+        return null;
+      items.push({
+        candidateId: item.candidateId,
+        configurationHash: item.configurationHash,
+        portfolioRevisionId:
+          typeof item.portfolioRevisionId === 'string'
+            ? item.portfolioRevisionId
+            : null,
+        state: item.state as PersistedQeprCompletedCandleEvidence['state'],
+        observationId:
+          typeof item.observationId === 'string'
+            ? item.observationId
+            : undefined,
+        symbol: typeof item.symbol === 'string' ? item.symbol : undefined,
+        timeframe:
+          typeof item.timeframe === 'string' ? item.timeframe : undefined,
+        evaluatedAtMs: item.evaluatedAtMs as number | null,
+        signalCloseTimeMs: funnelSafeNumber(item.signalCloseTimeMs)
+          ? item.signalCloseTimeMs
+          : undefined,
+        sourceCandleIdentity:
+          typeof item.sourceCandleIdentity === 'string'
+            ? item.sourceCandleIdentity
+            : undefined,
+        entryConditionsMet:
+          typeof item.entryConditionsMet === 'boolean'
+            ? item.entryConditionsMet
+            : undefined,
+        regimeConditionsMet:
+          typeof item.regimeConditionsMet === 'boolean'
+            ? item.regimeConditionsMet
+            : undefined,
+        eligible:
+          typeof item.eligible === 'boolean' ? item.eligible : undefined,
+        gateEvidence: Array.isArray(item.gateEvidence)
+          ? item.gateEvidence
+          : undefined,
+      });
+    }
+    return {
+      status: activity.status as PersistedQeprCompletedCandleActivity['status'],
+      source: 'auto_trader.qepr_observation_records',
+      asOfMs: activity.asOfMs,
+      activePortfolioRevisionId:
+        typeof activity.activePortfolioRevisionId === 'string'
+          ? activity.activePortfolioRevisionId
+          : null,
+      workerPollIntervalMs: funnelSafeNumber(activity.workerPollIntervalMs)
+        ? activity.workerPollIntervalMs
+        : null,
+      timeWindowCountsStatus: activity.timeWindowCountsStatus,
+      retention:
+        typeof activity.retention === 'string' ? activity.retention : undefined,
+      sourceFetchTimestampRetained:
+        typeof activity.sourceFetchTimestampRetained === 'boolean'
+          ? activity.sourceFetchTimestampRetained
+          : undefined,
+      freshnessValidation:
+        typeof activity.freshnessValidation === 'string'
+          ? activity.freshnessValidation
+          : undefined,
+      reason: typeof activity.reason === 'string' ? activity.reason : undefined,
+      items,
+    };
+  };
   const metricNames = [
     'uniqueOpportunities',
     'evaluatedDecisions',
@@ -939,6 +1074,10 @@ export function parsePersistedAutoTraderFunnelSnapshot(
     source: 'auto_trader.audit',
     asOfMs: row.asOfMs,
     windows,
+    qeprCompletedCandleActivity:
+      row.qeprCompletedCandleActivity === undefined
+        ? undefined
+        : parseQeprActivity(row.qeprCompletedCandleActivity),
     routineDiagnostics,
   };
 }

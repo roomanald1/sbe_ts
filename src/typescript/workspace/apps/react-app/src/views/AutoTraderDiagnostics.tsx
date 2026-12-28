@@ -1233,6 +1233,7 @@ function PersistedAutoTraderFunnelContent({
   windowName: DecisionFunnelViewState['timeRange'];
   onRefresh: () => void;
 }) {
+  const qeprActivity = state.data?.qeprCompletedCandleActivity;
   const window =
     windowName === 'latest' || windowName === 'last_cycle'
       ? undefined
@@ -1562,6 +1563,225 @@ function PersistedAutoTraderFunnelContent({
           )}
         </div>
       )}
+      <section
+        className="decision-overview"
+        aria-label="QEPR completed-candle evaluation evidence"
+      >
+        <header className="decision-overview-heading">
+          <div>
+            <h2>QEPR completed-candle evaluation evidence</h2>
+            <p>
+              Latest persisted candidate observations, separate from AutoTrader
+              audit funnel populations.
+            </p>
+          </div>
+          <span className="decision-funnel-coverage-badge" role="status">
+            {qeprActivity?.status === 'available'
+              ? 'Persisted evidence available'
+              : qeprActivity?.status === 'incomplete'
+                ? 'Evidence incomplete'
+                : qeprActivity?.status === 'unavailable'
+                  ? 'Evidence unavailable'
+                  : 'Not supplied by Read Service'}
+          </span>
+        </header>
+        {qeprActivity?.status === 'available' ? (
+          <>
+            <p>
+              Active portfolio revision:{' '}
+              <strong>
+                {qeprActivity.activePortfolioRevisionId ?? 'Unknown'}
+              </strong>
+              {' · '}worker poll interval:{' '}
+              {qeprActivity.workerPollIntervalMs === null
+                ? 'Unknown'
+                : `${qeprActivity.workerPollIntervalMs / 1000}s`}
+              {' · '}1h/24h evaluation counts: unavailable (retained records are
+              latest snapshots, not rolling counts).
+            </p>
+            {qeprActivity.items.length === 0 ? (
+              <p role="status">
+                No enabled portfolio candidate has a retained QEPR observation
+                record.
+              </p>
+            ) : (
+              <div className="decision-overview-visual-grid">
+                {qeprActivity.items.map((item) => {
+                  const evaluatedAt =
+                    item.evaluatedAtMs === null
+                      ? 'No persisted completed-candle evaluation'
+                      : new Date(item.evaluatedAtMs).toISOString();
+                  const gateEvidence = (item.gateEvidence ?? []).flatMap(
+                    (rawGate) => {
+                      if (
+                        typeof rawGate !== 'object' ||
+                        rawGate === null ||
+                        Array.isArray(rawGate)
+                      )
+                        return [];
+                      const gate = rawGate as Record<string, unknown>;
+                      const gateId =
+                        typeof gate.gateId === 'string'
+                          ? gate.gateId
+                          : 'unnamed gate';
+                      const results = Array.isArray(gate.predicateResults)
+                        ? gate.predicateResults
+                        : [];
+                      const summary = results.flatMap((rawResult) => {
+                        if (
+                          typeof rawResult !== 'object' ||
+                          rawResult === null ||
+                          Array.isArray(rawResult)
+                        )
+                          return [];
+                        const result = rawResult as Record<string, unknown>;
+                        const predicate =
+                          typeof result.predicate === 'string'
+                            ? result.predicate
+                            : 'predicate';
+                        const outcome =
+                          typeof result.outcome === 'string'
+                            ? result.outcome
+                            : 'unknown';
+                        const observed =
+                          result.observedValue === undefined
+                            ? 'not recorded'
+                            : String(result.observedValue);
+                        const parameters =
+                          typeof result.configuredParameters === 'object' &&
+                          result.configuredParameters !== null
+                            ? ` · parameters ${JSON.stringify(result.configuredParameters)}`
+                            : '';
+                        return [
+                          `${predicate}: ${outcome} (observed ${observed}${parameters})`,
+                        ];
+                      });
+                      return [
+                        <li key={`${item.candidateId}-${gateId}`}>
+                          <strong>{gateId}</strong>:{' '}
+                          {typeof gate.outcome === 'string'
+                            ? gate.outcome
+                            : gate.observedValue === true
+                              ? 'pass'
+                              : gate.observedValue === false
+                                ? 'fail'
+                                : 'unknown'}
+                          {summary.length > 0 && (
+                            <ul>
+                              {summary.map((line) => (
+                                <li key={line}>{line}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </li>,
+                      ];
+                    },
+                  );
+                  return (
+                    <article
+                      className="decision-visual-funnel-stage"
+                      key={`${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}`}
+                      aria-label={`${item.candidateId} completed-candle evaluation`}
+                    >
+                      <h3>{item.candidateId}</h3>
+                      <dl>
+                        <div>
+                          <dt>State</dt>
+                          <dd>
+                            {item.state === 'no_completed_candle_record'
+                              ? 'No completed-candle record'
+                              : item.eligible
+                                ? 'Qualifying signal'
+                                : 'Evaluated; no qualifying entry'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Portfolio revision</dt>
+                          <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
+                        </div>
+                        <div>
+                          <dt>Configuration hash</dt>
+                          <dd>
+                            <code>{item.configurationHash}</code>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Market</dt>
+                          <dd>
+                            {item.symbol ?? 'Unknown'} ·{' '}
+                            {item.timeframe ?? 'Unknown'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Last persisted evaluation</dt>
+                          <dd>{evaluatedAt}</dd>
+                        </div>
+                        {item.signalCloseTimeMs !== undefined && (
+                          <div>
+                            <dt>Completed signal candle close</dt>
+                            <dd>
+                              {new Date(item.signalCloseTimeMs).toISOString()}
+                            </dd>
+                          </div>
+                        )}
+                        {item.signalCloseTimeMs !== undefined &&
+                          item.timeframe === '1d' && (
+                            <div>
+                              <dt>Next expected daily candle boundary</dt>
+                              <dd>
+                                {new Date(
+                                  item.signalCloseTimeMs + 86_400_000,
+                                ).toISOString()}{' '}
+                                UTC; evaluated only after the source provides a
+                                new validated completed candle
+                              </dd>
+                            </div>
+                          )}
+                        {item.sourceCandleIdentity && (
+                          <div>
+                            <dt>Source candle identity</dt>
+                            <dd>
+                              <code>{item.sourceCandleIdentity}</code>
+                            </dd>
+                          </div>
+                        )}
+                        {item.entryConditionsMet !== undefined && (
+                          <div>
+                            <dt>Entry / regime</dt>
+                            <dd>
+                              {item.entryConditionsMet ? 'pass' : 'fail'} /{' '}
+                              {item.regimeConditionsMet ? 'pass' : 'fail'} ·
+                              eligible: {item.eligible ? 'yes' : 'no'}
+                            </dd>
+                          </div>
+                        )}
+                      </dl>
+                      {gateEvidence.length > 0 && (
+                        <>
+                          <h4>Recorded predicate evidence</h4>
+                          <ul>{gateEvidence}</ul>
+                        </>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+            <p className="decision-overview-footnote">
+              {qeprActivity.retention ?? 'Retention semantics not reported'}.{' '}
+              {qeprActivity.freshnessValidation ??
+                'Market-data freshness validation metadata unavailable.'}{' '}
+              Source fetch time is not retained, so this view cannot prove a
+              fresh worker pass between changed completed-candle identities.
+            </p>
+          </>
+        ) : (
+          <p role="status">
+            {qeprActivity?.reason ??
+              'The Read Service did not provide a QEPR completed-candle evidence projection.'}
+          </p>
+        )}
+      </section>
     </section>
   );
 }
