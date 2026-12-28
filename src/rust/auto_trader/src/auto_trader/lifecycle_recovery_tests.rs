@@ -3515,6 +3515,33 @@ async fn run_day005_real_candidate_lifecycle(
     );
     assert_eq!(gate_receipt["enabled"], true);
 
+    // DAY001 uses this shared deterministic feed first and leaves it on its
+    // exit-crossing quote. Reset the BNB source to a passive book before
+    // DAY005 enters so the genuine Paper Exchange post-only order is not
+    // rejected against the preceding candidate's fixture state.
+    crossed_book.store(false, Ordering::Release);
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((100.0, 100.02));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if paper_market.book("BNB-USDT").is_some_and(|book| {
+                book.bids
+                    .first()
+                    .is_some_and(|level| (level.price - 100.0).abs() < 1e-9)
+                    && book
+                        .asks
+                        .first()
+                        .is_some_and(|level| (level.price - 100.02).abs() < 1e-9)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("DAY005 FeedHandlers book is passive and independent of DAY001 exit state");
+
     paper_clock.store(entry_boundary_ms, Ordering::Release);
     tokio::time::sleep(Duration::from_millis(30)).await;
     let empty_dashboard: Dashboard =
@@ -3563,6 +3590,76 @@ async fn run_day005_real_candidate_lifecycle(
     let limit = resting_order
         .submitted_limit_price
         .expect("DAY005 order is a real resting post-only limit before matching");
+    let client_order_id = resting_order
+        .revalidation_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.submission_request.as_ref())
+        .and_then(|request| request.body["client_order_id"].as_str())
+        .expect("DAY005 reservation retains its durable client order ID")
+        .to_owned();
+    // AutoTrader records the durable reservation before its asynchronous
+    // Position Management submission finishes. Do not move the fixture book
+    // into a crossing state until the genuine PM/Paper Exchange ledger proves
+    // that the exact post-only order was accepted and is resting; otherwise a
+    // delayed first submission is correctly rejected as post-only taking
+    // liquidity and this test would measure scheduling rather than matching.
+    let accepted_order_result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let open_orders = crate::service_rpc::position_request_at(
+                &pm_endpoint,
+                "GET",
+                "/positions/orders/open",
+                None,
+            )
+            .await
+            .expect("DAY005 reads authoritative PM open-order state");
+            assert_eq!(open_orders.status, 200);
+            assert_eq!(open_orders.body["complete"], true);
+            if let Some(order) = open_orders.body["restingOrders"]
+                .as_array()
+                .and_then(|orders| {
+                    orders.iter().find(|order| {
+                        order["client_order_id"] == client_order_id
+                            && order["post_only"] == true
+                            && order["reduce_only"] == false
+                    })
+                })
+            {
+                break order.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let accepted_order = match accepted_order_result {
+        Ok(order) => order,
+        Err(timeout_error) => {
+            let local_order = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .rev()
+                .find(|order| order.symbol == "BNB-USDT" && order.purpose == "signal")
+                .cloned();
+            let open_orders = crate::service_rpc::position_request_at(
+                &pm_endpoint,
+                "GET",
+                "/positions/orders/open",
+                None,
+            )
+            .await
+            .ok();
+            panic!(
+                "DAY005 exact order is accepted and resting in the genuine PM/PEx ledger: timeout={timeout_error:?}; client_order_id={client_order_id}; local_order={}; pm_open_orders={}",
+                serde_json::to_value(local_order).unwrap_or(serde_json::Value::Null),
+                serde_json::to_value(open_orders).unwrap_or(serde_json::Value::Null),
+            );
+        }
+    };
+    assert_eq!(accepted_order["symbol"], "BNB-USDT");
+    assert_eq!(accepted_order["limit_price"], limit);
     let crossing_bid = limit - 0.02;
     let crossing_ask = limit - 0.01;
     *exit_quote
