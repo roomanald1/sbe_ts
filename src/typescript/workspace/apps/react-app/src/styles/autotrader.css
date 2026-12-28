@@ -197,9 +197,7 @@
 .auto-trader-limits .auto-trader-strategy-options label:hover {
   background: var(--surface-inset);
 }
-.auto-trader-limits
-  .auto-trader-strategy-options
-  .auto-trader-promotion-approval {
+.auto-trader-limits .auto-trader-strategy-options .auto-trader-promotion-approval {
   grid-column: 1 / -1;
   grid-template-columns: minmax(0, 1fr) minmax(200px, 320px);
   align-items: center;

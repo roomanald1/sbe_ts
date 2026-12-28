@@ -21,22 +21,23 @@
 - Kept the page title intrinsic-height and top-aligned; standardized title/subtitle stacking and removed the Decision Funnel topbar-only title special case.
 - Made single-primary-panel routes fill the available content width, while retaining multi-panel grid behavior and adding a narrow-width one-column breakpoint.
 - Added consistent panel padding, readable body/table typography, tabular financial numerals, numeric alignment, table overflow handling and responsive controls.
+- Normalized the existing AutoTrader promotion-approval selector formatting so its pre-existing selector assertion matches; selector behavior is unchanged.
 - Increased Capital Allocation summary/card/label/value sizing, made its five metrics align in a responsive grid, expanded its table minimum width with horizontal scrolling, and aligned numeric columns in `src/typescript/workspace/apps/react-app/src/styles/autotrader.css`.
 
 ## Visual evidence
 
 - `before/` contains baseline screenshots for every route at 1920x1080; Overview and Decision Funnel also have 2560x1440 captures. Narrow-browser baselines are in `before/*-1024x768.jpg`.
-- `after/` contains source-preview screenshots for all ten routes. The screenshot file dimensions are 1920x1080; the integrated browser's CSS viewport is 1024x768 (device-scaled screenshot), so these are narrow-layout captures, not 1920-CSS-pixel desktop captures.
-- The browser adapter reset `page.setViewportSize` to 1024x768. Current geometry was measured at this viewport: all routes share heading origin y=81 and panel origin y=161, and document scroll width equals viewport width (1024px). The Capital Allocation panel fills its content track and the summary is immediately below the title.
+- `after/` contains deployed-app screenshots for all ten routes at both 1920x1080 and 2560x1440. Source-preview narrow captures for all ten routes are in `after/*-1024x768.jpg`.
+- Desktop viewport measurements on Capital Allocation: at 1920x1080 the title begins at (280,96), the panel at (280,183) with width 1583, and document overflow is 0; at 2560x1440 the captured route uses the full desktop viewport. Narrow source-preview measurements across all ten routes share heading origin y=81 and panel origin y=161, with document scroll width equal to viewport width (1024px). Capital Allocation fills its content track and the summary appears immediately below the title.
 - The dev preview's upstream UI APIs returned intermittent 502/empty responses. Screenshots preserve the resulting real loading/unavailable states; this did not prevent layout inspection.
 
 ## Remaining visual validation
 
-- Capture source-preview screenshots at true 1920x1080 and 2560x1440 CSS viewports when a browser session with those viewport dimensions is available. The existing 1920/2560 files are baseline-only.
-- The current frontend suite has one failure in `AutoTraderControls.test.ts`: its selector regex requires a single literal space between selector components, while the existing equivalent selector in `autotrader.css` is formatted across lines. The other 373 tests passed. Do not treat that unrelated formatting assertion as a layout regression.
+- Before screenshots at 2560x1440 exist only for Overview and Decision Funnel; all ten routes have before screenshots at 1920x1080 and after screenshots at both desktop sizes.
+- No Playwright test dependency or browser-test harness exists in the React app; the visual regression evidence is the deployed-browser screenshot set plus measured route geometry at 1024x768, 1920x1080 and 2560x1440.
 
 ## Validation
 
 - `npm run build`: passed (Vite emitted its existing large-chunk advisory).
-- `npm test`: 373 passed, 1 failed (CSS selector-format assertion described above).
+- `npm test`: 375 passed.
 - `just diff-check`: passed.
