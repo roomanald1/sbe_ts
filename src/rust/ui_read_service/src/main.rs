@@ -1168,6 +1168,43 @@ fn catalog_runtime_value_field(
     Ok((value, available))
 }
 
+fn catalog_bounded_runtime_value_field(
+    connection: &rusqlite::Connection,
+    field: &str,
+    max_bytes: i64,
+) -> anyhow::Result<(Option<Value>, bool)> {
+    let table = format!("setting_{field}");
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [&table],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok((None, false));
+    }
+    let row: Option<(Option<String>, i64)> = connection
+        .query_row(
+            &format!(
+                "SELECT CASE WHEN length(value)<=?1 THEN value ELSE NULL END, length(value) \
+                 FROM {table} WHERE id=1"
+            ),
+            [max_bytes],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((value, byte_len)) = row else {
+        return Ok((None, false));
+    };
+    if byte_len > max_bytes {
+        return Ok((None, false));
+    }
+    let value = value
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?;
+    let available = value.is_some();
+    Ok((value, available))
+}
+
 fn qepr_entry_permitted(
     strictly_eligible: bool,
     autotrader_enabled: Option<bool>,
@@ -1188,7 +1225,7 @@ fn qepr_entry_permitted(
 
 #[cfg(test)]
 mod qepr_execution_status_tests {
-    use super::qepr_entry_permitted;
+    use super::{catalog_bounded_runtime_value_field, qepr_entry_permitted};
 
     #[test]
     fn qepr_entry_permission_is_paper_only_and_fails_closed_on_unknown_controls() {
@@ -1217,6 +1254,27 @@ mod qepr_execution_status_tests {
             None
         );
     }
+
+    #[test]
+    fn oversized_order_history_is_unavailable_without_failing_catalog_reads() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE setting_orders(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+            )
+            .unwrap();
+        let oversized = format!("{}", "x".repeat(32));
+        connection
+            .execute(
+                "INSERT INTO setting_orders(id,value) VALUES(1,?1)",
+                [oversized],
+            )
+            .unwrap();
+        let (orders, available) =
+            catalog_bounded_runtime_value_field(&connection, "orders", 16).unwrap();
+        assert!(!available);
+        assert!(orders.is_none());
+    }
 }
 
 fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
@@ -1244,7 +1302,14 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_value_field(&connection, "signal_strategies_enabled")?;
     let (exploratory_value, exploratory_available) =
         catalog_runtime_value_field(&connection, "exploratory_execution_authorized")?;
-    let (orders_value, orders_available) = catalog_runtime_value_field(&connection, "orders")?;
+    // Order history can be much larger than the compact execution registry.
+    // Keep this dashboard request bounded and report activity as unknown rather
+    // than failing the entire QEPR catalogue when old ledger history exceeds it.
+    let (orders_value, orders_available) = catalog_bounded_runtime_value_field(
+        &connection,
+        "orders",
+        SETTINGS_FIELD_MAX_BYTES,
+    )?;
     let (positions_value, positions_available) = catalog_runtime_field(&connection, "positions")?;
     let (strategy_positions_value, strategy_positions_available) =
         catalog_runtime_field(&connection, "strategy_positions")?;
@@ -1623,7 +1688,7 @@ fn load_qepr_candidate_catalog(path: &PathBuf) -> anyhow::Result<Value> {
             "openOrderCount": if orders_available { Value::from(open_order_count) } else { Value::Null },
             "orderRealizedPnl": if orders_available { Value::from(candidate_order_realized_pnl) } else { Value::Null },
             "positionRealizedPnl": if positions_available || strategy_positions_available { Value::from(candidate_position_realized_pnl) } else { Value::Null },
-            "attributedActivityStatus": if orders_available && (positions_available || strategy_positions_available) { "exact candidate identity joins available" } else { "candidate-linked activity source unavailable" },
+            "attributedActivityStatus": if orders_available && (positions_available || strategy_positions_available) { "exact candidate identity joins available" } else if !orders_available { "order history exceeds the bounded UI read or is unavailable; order activity is unknown" } else { "candidate-linked position source unavailable" },
             "lastEvaluationAtMs": latest_observation.and_then(|value| value["evaluatedAtMs"].as_u64()),
             "lastDecision": last_decision,
         });
