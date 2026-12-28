@@ -121,7 +121,7 @@ describe('AutoTrader Controls & Safety', () => {
     );
     assert.match(
       autoTraderStyles,
-      /\.auto-trader-limits \.auto-trader-strategy-options \.auto-trader-promotion-approval\s*\{[^}]*grid-column: 1 \/ -1/s,
+      /\.auto-trader-limits\s+\.auto-trader-strategy-options\s+\.auto-trader-promotion-approval\s*\{[^}]*grid-column: 1 \/ -1/s,
     );
   });
 

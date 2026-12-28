@@ -5,6 +5,7 @@ import { decodeBookDepth, type BookDepth } from '../types/symbol_price';
 import { deriveTradeTicketState } from './TradeTicketDerived';
 import { fetchFeeRates } from './fee_rates';
 import { paperExchangeFetch } from '../paper_exchange_api';
+import { invalidateUiReadCache } from '../ui_read_api';
 import {
   currentPositionSnapshot,
   subscribePositionStream,
@@ -345,6 +346,8 @@ export class TradeTicketModel {
           detail || 'Order rejected (HTTP ' + response.status + ')',
         );
       }
+      invalidateUiReadCache('/paper-exchange/fills');
+      invalidateUiReadCache('/autotrader/audit');
       const result = (await response.json()) as {
         filled_quantity?: number;
         remaining_quantity?: number;
@@ -462,9 +465,16 @@ export class TradeTicketModel {
     const id = this.state$.value.vwapRunId;
     if (!id) return;
     try {
-      await paperExchangeFetch('/positions/vwap/' + encodeURIComponent(id), {
-        method: 'DELETE',
-      });
+      const response = await paperExchangeFetch(
+        '/positions/vwap/' + encodeURIComponent(id),
+        {
+          method: 'DELETE',
+        },
+      );
+      if (response.ok) {
+        invalidateUiReadCache('/paper-exchange/fills');
+        invalidateUiReadCache('/autotrader/audit');
+      }
     } finally {
       this.update({
         vwapStatus: 'cancelled',
