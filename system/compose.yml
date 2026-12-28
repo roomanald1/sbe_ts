@@ -109,7 +109,7 @@ services:
       strategy-live-risk-adjusted-monthly-momentum: { condition: service_healthy }
       strategy-live-rsi2-oversold-rebound: { condition: service_healthy }
       strategy-live-dated-futures-carry: { condition: service_healthy }
-    ports: ["11005:3005"]
+    ports: ["11005:3005", "10109:10006"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3005"], interval: 15s, timeout: 3s, retries: 5 }
   ui-read-service:

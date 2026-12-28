@@ -21,7 +21,7 @@ const WebSocketClient =
 
 const services = {
   "learning": 10110,
-  "autotrader": 10009,
+  "autotrader": 10109,
   "insights": 10111,
   "positions": 10105,
   "paper_exchange": 10106
