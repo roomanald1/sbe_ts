@@ -607,7 +607,6 @@ export function CandlestickChartWidget({
   const [hoveredTime, setHoveredTime] = useState<number>();
   const [hoveredPoint, setHoveredPoint] = useState<ChartPoint>();
   const [selectedPattern, setSelectedPattern] = useState<HarmonicPattern>();
-  const [objectListOpen, setObjectListOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number }>();
   const copiedDrawing = useRef<CandlestickDrawing | undefined>(undefined);
   const [marketDepth, setMarketDepth] = useState<BookDepth>();
@@ -770,6 +769,44 @@ export function CandlestickChartWidget({
       ? scales.x(candles[1].open_time_ms) - scales.x(candles[0].open_time_ms)
       : 8;
   const candleWidth = Math.max(1, Math.min(14, xStep * 0.68));
+  const priceLabelPositions = (() => {
+    const top = PLOT.top + 9;
+    const bottom = height - PLOT.bottom - 9;
+    const gap = 20;
+    const entries = (activeAnalysis?.drawings ?? [])
+      .filter(
+        (drawing) =>
+          state.drawingsVisible &&
+          drawing.visible &&
+          drawing.type === 'horizontal-line' &&
+          drawing.anchors[0] &&
+          scales,
+      )
+      .map((drawing) => ({
+        id: drawing.id,
+        actualY: scales!.y(drawing.anchors[0].price),
+        labelY: Math.max(
+          top,
+          Math.min(bottom, scales!.y(drawing.anchors[0].price)),
+        ),
+      }))
+      .sort((left, right) => left.labelY - right.labelY);
+    for (let index = 1; index < entries.length; index += 1)
+      entries[index].labelY = Math.max(
+        entries[index].labelY,
+        entries[index - 1].labelY + gap,
+      );
+    if (entries.length && entries.at(-1)!.labelY > bottom) {
+      const shift = entries.at(-1)!.labelY - bottom;
+      for (const entry of entries) entry.labelY -= shift;
+      for (let index = entries.length - 2; index >= 0; index -= 1)
+        entries[index].labelY = Math.min(
+          entries[index].labelY,
+          entries[index + 1].labelY - gap,
+        );
+    }
+    return new Map(entries.map((entry) => [entry.id, entry]));
+  })();
 
   const eventPoint = (
     event: ReactPointerEvent<SVGSVGElement>,
@@ -1145,8 +1182,8 @@ export function CandlestickChartWidget({
         </button>
         <button
           type="button"
-          aria-expanded={objectListOpen}
-          onClick={() => setObjectListOpen((open) => !open)}
+          aria-expanded={state.objectListVisible}
+          onClick={() => model.setObjectListVisible(!state.objectListVisible)}
         >
           Objects
         </button>
@@ -1838,9 +1875,22 @@ export function CandlestickChartWidget({
                         ))}
                         {drawing.type === 'horizontal-line' && (
                           <g pointerEvents="none">
+                            {priceLabelPositions.get(drawing.id) && (
+                              <line
+                                x1={width - PLOT.right - 82}
+                                x2={width - PLOT.right - 78}
+                                y1={scales.y(drawing.anchors[0].price)}
+                                y2={priceLabelPositions.get(drawing.id)!.labelY}
+                                stroke={drawing.style.color}
+                                strokeWidth="1"
+                              />
+                            )}
                             <rect
                               x={width - PLOT.right - 78}
-                              y={scales.y(drawing.anchors[0].price) - 9}
+                              y={
+                                (priceLabelPositions.get(drawing.id)?.labelY ??
+                                  scales.y(drawing.anchors[0].price)) - 9
+                              }
                               width="76"
                               height="18"
                               rx="3"
@@ -1848,7 +1898,10 @@ export function CandlestickChartWidget({
                             />
                             <text
                               x={width - PLOT.right - 5}
-                              y={scales.y(drawing.anchors[0].price) + 4}
+                              y={
+                                (priceLabelPositions.get(drawing.id)?.labelY ??
+                                  scales.y(drawing.anchors[0].price)) + 4
+                              }
                               textAnchor="end"
                               fill="var(--paper)"
                               fontSize="10"
@@ -2173,7 +2226,7 @@ export function CandlestickChartWidget({
           </button>
         </div>
       )}
-      {objectListOpen && (
+      {state.objectListVisible && (
         <aside className="candlestick-object-list" aria-label="Chart objects">
           <strong>Manual drawings</strong>
           {!activeAnalysis?.drawings.length && <span>No user drawings</span>}
@@ -2222,7 +2275,7 @@ export function CandlestickChartWidget({
               </button>
             </div>
           ))}
-          <strong>Automatic harmonic overlays · read only</strong>
+          <strong>Chart-derived harmonic candidates · read only</strong>
           {harmonicPatterns.map((pattern, index) => (
             <button
               key={`${pattern.id}:${index}`}
@@ -2257,7 +2310,8 @@ export function CandlestickChartWidget({
             {selectedPattern.bullish ? 'Bullish' : 'Bearish'}
           </strong>
           <span>
-            Automatic detector evidence · read only · detected on chart history
+            Local chart-history pattern match · not source detector evidence or
+            a strategy decision
           </span>
           <div className="candlestick-pattern-pivots">
             {selectedPattern.pivots.map((pivot, index) => (

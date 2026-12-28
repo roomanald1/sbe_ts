@@ -52,6 +52,33 @@ function priceMessage(price: number, timestamp: number): Uint8Array {
 }
 
 describe('CandlestickChartModel', () => {
+  it('persists object-list visibility through the widget config', () => {
+    let savedConfig: import('./CandlestickChartModel').CandlestickWidgetConfig =
+      {
+        instrument: 'BTC-USDT',
+        objectListVisible: false,
+      };
+    const model = new CandlestickChartModel({
+      widgetId: 'object-list-persistence',
+      config: savedConfig,
+      onConfigChange: (config) => {
+        savedConfig = { ...config };
+      },
+    });
+
+    model.setObjectListVisible(true);
+    assert.equal(model.getSnapshot().objectListVisible, true);
+    assert.equal(savedConfig.objectListVisible, true);
+
+    const reloaded = new CandlestickChartModel({
+      widgetId: 'object-list-persistence-reloaded',
+      config: savedConfig,
+    });
+    assert.equal(reloaded.getSnapshot().objectListVisible, true);
+    model.stop();
+    reloaded.stop();
+  });
+
   it('keeps decision-time candle history at or before its authoritative cutoff and retains source metadata', async () => {
     const later = {
       ...candle,

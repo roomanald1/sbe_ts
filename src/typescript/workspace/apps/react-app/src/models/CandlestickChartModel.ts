@@ -135,6 +135,7 @@ export type CandlestickWidgetConfig = {
   volatilityVisible?: boolean;
   patternsVisible?: boolean;
   depthVisible?: boolean;
+  objectListVisible?: boolean;
 };
 export type CandleViewport = {
   startTimeMs: number;
@@ -357,6 +358,7 @@ export type CandlestickChartState = {
   volatilityVisible: boolean;
   patternsVisible: boolean;
   depthVisible: boolean;
+  objectListVisible: boolean;
   structureOccurrences: StructureOccurrenceOverlay[];
   undoAvailable: boolean;
   redoAvailable: boolean;
@@ -583,6 +585,7 @@ export class CandlestickChartModel {
       volatilityVisible: config.volatilityVisible ?? false,
       patternsVisible: config.patternsVisible ?? false,
       depthVisible: config.depthVisible ?? false,
+      objectListVisible: config.objectListVisible ?? false,
       structureOccurrences: [],
       undoAvailable: false,
       redoAvailable: false,
@@ -998,6 +1001,10 @@ export class CandlestickChartModel {
   setDrawingsVisible(drawingsVisible: boolean): void {
     this.patch({ drawingsVisible });
     this.updateConfig({ drawingsVisible });
+  }
+
+  setObjectListVisible(objectListVisible: boolean): void {
+    this.updateMarketConfig({ objectListVisible });
   }
 
   setIndicatorVisible(
