@@ -160,12 +160,18 @@ pub async fn configured_candidate_candle_series(
         response.status
     );
     let envelope: FeedCandleEnvelope = serde_json::from_value(response.body)?;
+    // `now_ms` anchors the requested completed-candle window before the
+    // network call. FeedHandlers stamps `fetched_at_ms` when it builds the
+    // response, so compare that timestamp with receive-time rather than the
+    // earlier request anchor (which would reject every ordinary network delay
+    // as a future-dated response).
+    let response_received_at_ms = unix_now_ms();
     validate_configured_candle_envelope(
         envelope,
         &canonical_to_feed,
         timeframe,
         interval_ms,
-        now_ms,
+        response_received_at_ms,
     )
 }
 
@@ -1092,6 +1098,31 @@ mod tests {
         assert_eq!(result[0].candles.len(), 1);
         assert_eq!(result[0].candles[0].close_time_ms, 900_000);
         assert_eq!(result[0].source_record_ids, vec!["record-0"]);
+    }
+
+    #[test]
+    fn configured_candle_validation_accepts_fresh_response_after_request_anchor() {
+        // The request window was anchored at 900_000ms, while the server
+        // stamped its response at 900_100ms. By receive time it is fresh, not
+        // future-dated; a truly future response is still rejected.
+        let envelope = candle_envelope(vec![candle(0, "record-0")], 900_100);
+        let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
+        assert!(validate_configured_candle_envelope(
+            envelope.clone(),
+            &canonical,
+            "15m",
+            900_000,
+            901_200,
+        )
+        .is_ok());
+        assert!(validate_configured_candle_envelope(
+            envelope,
+            &canonical,
+            "15m",
+            900_000,
+            900_000,
+        )
+        .is_err());
     }
 
     #[test]
