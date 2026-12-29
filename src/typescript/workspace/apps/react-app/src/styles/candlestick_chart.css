@@ -189,3 +189,45 @@
   .market-chart-layout-2,
   .market-chart-layout-4 { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Keep the candle plot above the fold on shorter desktop displays. The Market
+   toolbars contain many controls, so use denser sizing instead of shrinking
+   the plot or hiding controls when vertical space is limited. */
+@media (min-width: 761px) and (max-height: 850px) {
+  .market-chart-panel .candlestick-controls,
+  .market-chart-panel .candlestick-drawing-toolbar {
+    gap: 4px;
+    padding: 4px;
+  }
+
+  .market-chart-panel .candlestick-controls label,
+  .market-chart-panel .candlestick-drawing-toolbar label {
+    gap: 3px;
+    font-size: 10px;
+  }
+
+  .market-chart-panel .candlestick-controls input,
+  .market-chart-panel .candlestick-controls select,
+  .market-chart-panel .candlestick-drawing-toolbar input,
+  .market-chart-panel .candlestick-drawing-toolbar button {
+    min-height: 24px;
+    font-size: 10px;
+  }
+
+  .market-chart-panel .candlestick-controls select[aria-label='Exchange'] { width: 104px; }
+  .market-chart-panel .candlestick-controls select[aria-label='Instrument'] { width: 84px; }
+  .market-chart-panel .candlestick-controls select[aria-label='Interval'] { width: 52px; }
+  .market-chart-panel .candlestick-controls select[aria-label='History range preset'] { width: 112px; }
+  .market-chart-panel .candlestick-controls select[aria-label='Saved analysis'] { width: 82px; }
+  .market-chart-panel .candlestick-controls input[type='datetime-local'] { width: 88px; }
+  .market-chart-panel .candlestick-controls input[aria-label='New analysis name'] { width: 90px; }
+
+  .market-chart-panel .candlestick-controls button,
+  .market-chart-panel .candlestick-drawing-toolbar button {
+    padding: 2px 4px;
+  }
+
+  .market-chart-panel .candlestick-chart-canvas {
+    max-height: min(460px, calc(100dvh - 400px));
+  }
+}
