@@ -40,38 +40,27 @@ after(async () => {
   await viteServer?.close();
 });
 
-describe('QEPR candidate inspector formatting', () => {
-  it('shows executable status from runtime identity while distinguishing observation-only candidates', () => {
+describe('strategy performance inspector formatting', () => {
+  it('keeps the screen to one compact performance table and a details inspector', () => {
     const source = readFileSync(
       new URL('./QeprCandidateCatalogPanel.tsx', import.meta.url),
       'utf8',
     );
-    assert.match(source, /exact-hash registration and/);
-    assert.match(
-      source,
-      /Executable status is read from AutoTrader's exact-hash registration/,
-    );
+    assert.match(source, /Strategy actual and backtested performance/);
+    assert.match(source, /qepr-catalog__inspector/);
+    assert.match(source, /Candidate ID/);
+    assert.match(source, /Configuration hash/);
     assert.match(source, /approvalExpiresAtMs/);
     assert.match(source, /entryPermitted/);
-    assert.match(source, /Historical new entries: \{historicalEntriesStatus\}/);
-    assert.doesNotMatch(source, /Legacy new entries:/);
     assert.match(source, /attributedActivityStatus/);
     assert.match(source, /predicate\.predicateId \?\? predicate\.predicate_id/);
     assert.match(
       source,
       /predicate\.observedValue \?\? predicate\.observed_value/,
     );
-    assert.match(
-      source,
-      /Inspect \$\{candidate\.candidateId\} rules and parameters/,
-    );
-    assert.match(
-      source,
-      /View \$\{candidate\.candidateId\} persisted observation decisions/,
-    );
-    assert.match(source, /url\.searchParams\.set\('source', 'qepr'\)/);
-    assert.match(source, /Exact entry rules &amp; parameters/);
-    assert.match(source, /Exact exit, stop, target and holding rules/);
+    assert.doesNotMatch(source, /Strategy performance views/);
+    assert.doesNotMatch(source, /Recent history|Coverage|Browse strategies/);
+    assert.match(source, /uiReadRpc\('\/strategy-catalogue'/);
   });
 
   it('fails closed across unapproved, paused, observation-only and paper-enabled states', () => {
