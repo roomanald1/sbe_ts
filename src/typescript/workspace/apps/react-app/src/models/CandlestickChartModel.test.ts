@@ -92,6 +92,13 @@ describe('CandlestickChartModel', () => {
     model.setPriceScaleMode('percentage');
     model.setSma20Visible(true);
     model.setEma50Visible(true);
+    model.setChartIndicatorConfig({
+      ema20Visible: true,
+      sma200Visible: true,
+      vwapVisible: true,
+      bollingerVisible: true,
+      oscillatorMode: 'rsi',
+    });
     model.setCrosshairSync(true);
     model.setVisibleTimeRangeSync(true);
     const reloaded = new CandlestickChartModel({
@@ -101,6 +108,11 @@ describe('CandlestickChartModel', () => {
     assert.equal(reloaded.getSnapshot().priceScaleMode, 'percentage');
     assert.equal(reloaded.getSnapshot().sma20Visible, true);
     assert.equal(reloaded.getSnapshot().ema50Visible, true);
+    assert.equal(reloaded.getSnapshot().ema20Visible, true);
+    assert.equal(reloaded.getSnapshot().sma200Visible, true);
+    assert.equal(reloaded.getSnapshot().vwapVisible, true);
+    assert.equal(reloaded.getSnapshot().bollingerVisible, true);
+    assert.equal(reloaded.getSnapshot().oscillatorMode, 'rsi');
     assert.equal(reloaded.getSnapshot().syncCrosshair, true);
     assert.equal(reloaded.getSnapshot().syncVisibleTimeRange, true);
     model.stop();
@@ -133,6 +145,49 @@ describe('CandlestickChartModel', () => {
         config: {},
       });
       assert.equal(reloaded.getSnapshot().objectListVisible, true);
+      model.stop();
+      reloaded.stop();
+    } finally {
+      if (originalStorage)
+        Object.defineProperty(globalThis, 'localStorage', originalStorage);
+      else delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  });
+
+  it('persists Market indicator preferences for single-screen chart widgets', () => {
+    const originalStorage = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'localStorage',
+    );
+    const values = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+      } as unknown as Storage,
+    });
+    try {
+      const model = new CandlestickChartModel({
+        widgetId: 'single-screen-indicator-preferences',
+        config: {},
+      });
+      model.setChartIndicatorConfig({
+        ema20Visible: true,
+        sma200Visible: true,
+        vwapVisible: true,
+        bollingerVisible: true,
+        oscillatorMode: 'macd',
+      });
+      const reloaded = new CandlestickChartModel({
+        widgetId: 'single-screen-indicator-preferences',
+        config: {},
+      });
+      assert.equal(reloaded.getSnapshot().ema20Visible, true);
+      assert.equal(reloaded.getSnapshot().sma200Visible, true);
+      assert.equal(reloaded.getSnapshot().vwapVisible, true);
+      assert.equal(reloaded.getSnapshot().bollingerVisible, true);
+      assert.equal(reloaded.getSnapshot().oscillatorMode, 'macd');
       model.stop();
       reloaded.stop();
     } finally {

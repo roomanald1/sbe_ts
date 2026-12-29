@@ -135,6 +135,11 @@ export type CandlestickWidgetConfig = {
   priceScaleMode?: 'linear' | 'logarithmic' | 'percentage';
   sma20Visible?: boolean;
   ema50Visible?: boolean;
+  ema20Visible?: boolean;
+  sma200Visible?: boolean;
+  vwapVisible?: boolean;
+  bollingerVisible?: boolean;
+  oscillatorMode?: 'off' | 'rsi' | 'macd';
   syncCrosshair?: boolean;
   syncVisibleTimeRange?: boolean;
   volumeVisible?: boolean;
@@ -144,6 +149,68 @@ export type CandlestickWidgetConfig = {
   depthVisible?: boolean;
   objectListVisible?: boolean;
 };
+
+type ChartIndicatorPreferences = Required<
+  Pick<
+    CandlestickWidgetConfig,
+    | 'sma20Visible'
+    | 'ema50Visible'
+    | 'ema20Visible'
+    | 'sma200Visible'
+    | 'vwapVisible'
+    | 'bollingerVisible'
+    | 'oscillatorMode'
+  >
+>;
+
+function readChartIndicatorPreferences(
+  widgetId: string,
+): ChartIndicatorPreferences {
+  const defaults: ChartIndicatorPreferences = {
+    sma20Visible: false,
+    ema50Visible: false,
+    ema20Visible: false,
+    sma200Visible: false,
+    vwapVisible: false,
+    bollingerVisible: false,
+    oscillatorMode: 'off',
+  };
+  try {
+    const raw = globalThis.localStorage?.getItem(
+      `candlestick-indicators:${widgetId}`,
+    );
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<ChartIndicatorPreferences>;
+    return {
+      sma20Visible: parsed.sma20Visible === true,
+      ema50Visible: parsed.ema50Visible === true,
+      ema20Visible: parsed.ema20Visible === true,
+      sma200Visible: parsed.sma200Visible === true,
+      vwapVisible: parsed.vwapVisible === true,
+      bollingerVisible: parsed.bollingerVisible === true,
+      oscillatorMode:
+        parsed.oscillatorMode === 'rsi' || parsed.oscillatorMode === 'macd'
+          ? parsed.oscillatorMode
+          : 'off',
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function writeChartIndicatorPreferences(
+  widgetId: string,
+  preferences: ChartIndicatorPreferences,
+): void {
+  try {
+    globalThis.localStorage?.setItem(
+      `candlestick-indicators:${widgetId}`,
+      JSON.stringify(preferences),
+    );
+  } catch {
+    // Indicator controls remain usable when browser storage is unavailable.
+  }
+}
 
 function readObjectListVisibility(widgetId: string): boolean | undefined {
   try {
@@ -387,6 +454,11 @@ export type CandlestickChartState = {
   priceScaleMode: 'linear' | 'logarithmic' | 'percentage';
   sma20Visible: boolean;
   ema50Visible: boolean;
+  ema20Visible: boolean;
+  sma200Visible: boolean;
+  vwapVisible: boolean;
+  bollingerVisible: boolean;
+  oscillatorMode: 'off' | 'rsi' | 'macd';
   syncCrosshair: boolean;
   syncVisibleTimeRange: boolean;
   volumeVisible: boolean;
@@ -601,6 +673,9 @@ export class CandlestickChartModel {
     const analyses = options.analyses?.length
       ? [...options.analyses]
       : [selectedAnalysis];
+    const indicatorPreferences = readChartIndicatorPreferences(
+      options.widgetId,
+    );
     this.connection = options.connection;
     this.maxCandleCloseTimeMs = options.maxCandleCloseTimeMs;
     this.load = options.loadCandles ?? getHistoricalCandles;
@@ -625,8 +700,15 @@ export class CandlestickChartModel {
       drawingsVisible: config.drawingsVisible ?? true,
       tradingEvidenceVisible: config.tradingEvidenceVisible ?? true,
       priceScaleMode: config.priceScaleMode ?? 'linear',
-      sma20Visible: config.sma20Visible ?? false,
-      ema50Visible: config.ema50Visible ?? false,
+      sma20Visible: config.sma20Visible ?? indicatorPreferences.sma20Visible,
+      ema50Visible: config.ema50Visible ?? indicatorPreferences.ema50Visible,
+      ema20Visible: config.ema20Visible ?? indicatorPreferences.ema20Visible,
+      sma200Visible: config.sma200Visible ?? indicatorPreferences.sma200Visible,
+      vwapVisible: config.vwapVisible ?? indicatorPreferences.vwapVisible,
+      bollingerVisible:
+        config.bollingerVisible ?? indicatorPreferences.bollingerVisible,
+      oscillatorMode:
+        config.oscillatorMode ?? indicatorPreferences.oscillatorMode,
       syncCrosshair: config.syncCrosshair ?? false,
       syncVisibleTimeRange: config.syncVisibleTimeRange ?? false,
       volumeVisible: config.volumeVisible ?? true,
@@ -999,6 +1081,12 @@ export class CandlestickChartModel {
     const priceScaleMode = config.priceScaleMode ?? current.priceScaleMode;
     const sma20Visible = config.sma20Visible ?? current.sma20Visible;
     const ema50Visible = config.ema50Visible ?? current.ema50Visible;
+    const ema20Visible = config.ema20Visible ?? current.ema20Visible;
+    const sma200Visible = config.sma200Visible ?? current.sma200Visible;
+    const vwapVisible = config.vwapVisible ?? current.vwapVisible;
+    const bollingerVisible =
+      config.bollingerVisible ?? current.bollingerVisible;
+    const oscillatorMode = config.oscillatorMode ?? current.oscillatorMode;
     const syncCrosshair = config.syncCrosshair ?? current.syncCrosshair;
     const syncVisibleTimeRange =
       config.syncVisibleTimeRange ?? current.syncVisibleTimeRange;
@@ -1018,6 +1106,11 @@ export class CandlestickChartModel {
       priceScaleMode === current.priceScaleMode &&
       sma20Visible === current.sma20Visible &&
       ema50Visible === current.ema50Visible &&
+      ema20Visible === current.ema20Visible &&
+      sma200Visible === current.sma200Visible &&
+      vwapVisible === current.vwapVisible &&
+      bollingerVisible === current.bollingerVisible &&
+      oscillatorMode === current.oscillatorMode &&
       syncCrosshair === current.syncCrosshair &&
       syncVisibleTimeRange === current.syncVisibleTimeRange &&
       volumeVisible === current.volumeVisible &&
@@ -1041,6 +1134,11 @@ export class CandlestickChartModel {
       priceScaleMode,
       sma20Visible,
       ema50Visible,
+      ema20Visible,
+      sma200Visible,
+      vwapVisible,
+      bollingerVisible,
+      oscillatorMode,
       syncCrosshair,
       syncVisibleTimeRange,
       volumeVisible,
@@ -1155,11 +1253,25 @@ export class CandlestickChartModel {
   }
 
   setSma20Visible(sma20Visible: boolean): void {
-    this.updateMarketConfig({ sma20Visible });
+    this.setChartIndicatorConfig({ sma20Visible });
   }
 
   setEma50Visible(ema50Visible: boolean): void {
-    this.updateMarketConfig({ ema50Visible });
+    this.setChartIndicatorConfig({ ema50Visible });
+  }
+
+  setChartIndicatorConfig(config: Partial<ChartIndicatorPreferences>): void {
+    this.updateMarketConfig(config);
+    const state = this.state$.value;
+    writeChartIndicatorPreferences(this.widgetId, {
+      sma20Visible: state.sma20Visible,
+      ema50Visible: state.ema50Visible,
+      ema20Visible: state.ema20Visible,
+      sma200Visible: state.sma200Visible,
+      vwapVisible: state.vwapVisible,
+      bollingerVisible: state.bollingerVisible,
+      oscillatorMode: state.oscillatorMode,
+    });
   }
 
   setCrosshairSync(syncCrosshair: boolean): void {
