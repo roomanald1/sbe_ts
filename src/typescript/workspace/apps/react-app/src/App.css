@@ -15,6 +15,7 @@
 @import './styles/app_visual_system.css';
 @import './styles/decision_funnel_screen.css';
 @import './styles/single_screen_shell.css';
+@import './styles/single_screen_scroll.css';
 
 /* Shared surfaces inherit the global neutral dark palette. */
 .topbar {

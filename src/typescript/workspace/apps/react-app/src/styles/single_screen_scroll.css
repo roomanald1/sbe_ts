@@ -1,0 +1,43 @@
+/* The screen title and the screen panels are siblings. Keep that composition
+   in the page scroll flow so every single-screen view shares one scrollbar. */
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-composition {
+  flex: 0 0 auto;
+  min-height: max-content;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panels {
+  flex: 0 0 auto;
+  grid-template-rows: auto;
+  align-content: start;
+  min-height: max-content;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panel {
+  min-height: max-content;
+  overflow: visible;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view)
+  .dashboard-screen-panel > .dashboard-widget-content {
+  flex: 0 0 auto;
+  min-height: max-content;
+  overflow: visible;
+}
+
+/* Diagnostics has its own flex scroll region in the resizable dashboard. In
+   single-screen mode its contents join the page scroll just like other views. */
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions'])
+  .dashboard-screen-panel > .auto-trader-diagnostics {
+  min-height: max-content;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions'])
+  .auto-trader-diagnostics-content {
+  min-height: max-content;
+  flex: 0 0 auto;
+  overflow: visible;
+  overscroll-behavior: auto;
+}
