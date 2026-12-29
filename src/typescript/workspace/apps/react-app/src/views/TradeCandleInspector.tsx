@@ -139,7 +139,26 @@ export function QeprCandleInspector({
   const recordedInterval = CANDLE_INTERVALS.find(
     (candidate) => candidate === observation.timeframe,
   );
-  const interval = recordedInterval ?? '5m';
+  const contextIntervalBySource: Partial<
+    Record<CandleInterval, CandleInterval>
+  > = {
+    '1M': '1w',
+    '1w': '1d',
+    '3d': '1d',
+    '1d': '4h',
+    '12h': '1h',
+    '8h': '1h',
+    '6h': '1h',
+    '4h': '15m',
+    '2h': '15m',
+    '1h': '5m',
+    '30m': '5m',
+    '15m': '1m',
+    '5m': '1m',
+  };
+  const interval = recordedInterval
+    ? (contextIntervalBySource[recordedInterval] ?? recordedInterval)
+    : '5m';
   const intervalMs = CANDLE_INTERVAL_MILLISECONDS[interval];
   const decisionAt = observation.decisionAt ?? Date.now();
   const rangeStartMs = decisionAt - intervalMs * 12;
@@ -190,7 +209,12 @@ export function QeprCandleInspector({
       aria-label="QEPR decision candle chart"
     >
       <header>
-        <h3>Decision context · {observation.timeframe ?? interval}</h3>
+        <h3>
+          Decision context · {interval}
+          {observation.timeframe && observation.timeframe !== interval
+            ? ` · strategy ${observation.timeframe}`
+            : ''}
+        </h3>
       </header>
       {!decisionAvailable ? (
         <p role="status">
@@ -205,10 +229,11 @@ export function QeprCandleInspector({
       ) : (
         <>
           <p role="note">
-            Twelve candles before and after the recorded decision candle. The
-            vertical line marks its close; horizontal lines are explicit
-            configured price thresholds from the recorded strategy predicates.
-            Market candles are context, not execution evidence.
+            Twelve context candles before and after the recorded decision time.
+            The vertical line marks the completed strategy candle close;
+            horizontal lines are explicit configured price thresholds from the
+            recorded strategy predicates. Market candles are context, not
+            execution evidence.
           </p>
           <Chart
             key={widgetId}
