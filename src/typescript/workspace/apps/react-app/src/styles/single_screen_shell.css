@@ -200,17 +200,43 @@
   flex-basis: 17px;
 }
 
+.terminal:has(.market-dashboard.dashboard-single-view) .dashboard-view-menu-compact-label {
+  display: none;
+}
+
 .terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-item,
 .terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-nav-collapse-toggle {
   justify-content: center;
-  gap: 0;
+  flex-direction: column;
+  gap: 2px;
   padding-right: 0;
   padding-left: 0;
+  text-align: center;
 }
 
-.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-item span,
-.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-nav-collapse-toggle span {
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-item {
+  min-height: 42px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-nav-collapse-toggle {
+  min-height: 38px;
+  font-size: 8px;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-label {
   display: none;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-compact-label {
+  display: block;
+  color: #aebbd0;
+  font: 600 8px/1.1 var(--heading);
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-item[aria-current='page'] .dashboard-view-menu-compact-label {
+  color: #e5efff;
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-menu-item[aria-current='page']::before {
@@ -229,6 +255,8 @@
 
 .terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-toggle {
   justify-content: center;
+  flex-direction: column;
+  gap: 0;
   overflow: hidden;
   padding: 0;
   font-size: 0;
@@ -237,6 +265,11 @@
 .terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-toggle::before {
   content: '▦';
   font-size: 18px;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view .dashboard-view-menu[data-collapsed='true']) .dashboard-view-toggle::after {
+  content: 'Grid';
+  font: 600 8px/1 var(--heading);
 }
 
 .terminal:has(.market-dashboard.dashboard-single-view) .dashboard-single-content {

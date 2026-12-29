@@ -39,6 +39,18 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
       'M12 18V5m0 0C8 1 3 4 4 9c.5 2.5 3 3 5 2m3-6c4-4 9-1 8 4-.5 2.5-3 3-5 2m-3 7c-3-1-5-3-5-6m5 6c3-1 5-3 5-6',
     scouts: 'M2 10h8v5H2zM14 10h8v5h-8zM10 12.5h4M6 10V7h2l2 3m8 0V7h-2l-2 3',
   };
+  const compactLabels: Record<DashboardScreenTheme, string> = {
+    overview: 'Home',
+    decisions: 'Decide',
+    market: 'Market',
+    strategies: 'Strat',
+    portfolio: 'Trade',
+    allocation: 'Alloc',
+    orders: 'Orders',
+    history: 'History',
+    learning: 'Learn',
+    scouts: 'Scouts',
+  };
 
   useEffect(() => {
     const onCacheState = (event: Event) => {
@@ -127,7 +139,7 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d={expanded ? 'm15 18-6-6 6-6' : 'm9 18 6-6-6-6'} />
           </svg>
-          <span>{expanded ? 'Collapse' : 'Expand'}</span>
+          <span>{expanded ? 'Collapse' : 'Menu'}</span>
         </button>
         {DASHBOARD_SCREEN_DEFINITIONS.map((screen) => {
           return (
@@ -150,7 +162,13 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
               <svg viewBox="0 0 24 24" aria-hidden="true">
                 <path d={icons[screen.theme]} />
               </svg>
-              <span>{screen.label}</span>
+              <span className="dashboard-view-menu-label">{screen.label}</span>
+              <span
+                className="dashboard-view-menu-compact-label"
+                aria-hidden="true"
+              >
+                {compactLabels[screen.theme]}
+              </span>
             </button>
           );
         })}
