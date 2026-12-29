@@ -14,6 +14,53 @@ fn is_scheduled_order_reconcilable(
                 && failure_reason == Some("removed_from_execution_ledger")))
 }
 
+fn attach_scheduled_fill_candidate_identity(
+    order: &TraderOrder,
+    positions: &mut BTreeMap<String, TraderPosition>,
+    strategy_positions: &mut BTreeMap<String, BTreeMap<String, TraderPosition>>,
+) {
+    if order.purpose != "signal" {
+        return;
+    }
+    let Some(lifecycle) = order
+        .revalidation_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.submission_request.as_ref())
+        .and_then(|request| request.body.get("lifecycle"))
+    else {
+        return;
+    };
+    let candidate_snapshot = lifecycle.get("candidate_configuration_snapshot").cloned();
+    let lifecycle_identity = serde_json::from_value::<CanonicalLifecycleIdentity>(lifecycle.clone()).ok();
+    let attach = |position: &mut TraderPosition| {
+        if position.entry_decision_id.as_deref() != order.decision_id.as_deref() {
+            return;
+        }
+        if let Some(snapshot) = candidate_snapshot.as_ref() {
+            if position.candidate_configuration_snapshot.is_none() {
+                position.candidate_configuration_snapshot = Some(snapshot.clone());
+            }
+        }
+        if let Some(identity) = lifecycle_identity.as_ref() {
+            if position.lifecycle_identity.as_ref().is_none_or(|existing| existing == identity) {
+                position.trade_id = Some(identity.trade_id.clone());
+                position.lifecycle_identity = Some(identity.clone());
+            }
+        }
+    };
+    if let Some(position) = positions.get_mut(&order.symbol) {
+        attach(position);
+    }
+    if let Some(lots) = strategy_positions.get_mut(&order.symbol) {
+        if let Some(position) = lots
+            .values_mut()
+            .find(|position| position.entry_decision_id.as_deref() == order.decision_id.as_deref())
+        {
+            attach(position);
+        }
+    }
+}
+
 #[cfg(test)]
 mod scheduled_order_reconciliation_tests {
     use super::is_scheduled_order_reconcilable;
@@ -223,6 +270,7 @@ async fn reconcile_scheduled_fills(state: &AutoTraderState) -> Result<(), (Statu
                     None,
                     None,
                 );
+                attach_scheduled_fill_candidate_identity(order, positions, strategy_positions);
                 let prior_quantity = order.filled_quantity;
                 order.filled_quantity = (prior_quantity + qty).min(order.quantity);
                 order.fill_rate = (order.filled_quantity / order.quantity).clamp(0.0, 1.0);
@@ -302,6 +350,7 @@ async fn reconcile_scheduled_fills(state: &AutoTraderState) -> Result<(), (Statu
                         None,
                         None,
                     );
+                    attach_scheduled_fill_candidate_identity(order, positions, strategy_positions);
                     let previous_notional =
                         order.filled_quantity * order.average_price.unwrap_or(price);
                     let next_quantity = order.filled_quantity + delta_quantity;

@@ -455,6 +455,36 @@ fn maker_fill_strategy_decision(order: &TraderOrder) -> Option<serde_json::Value
         .as_ref()?
         .get("signal")?
         .get("strategy_decision")?;
+    // Strict QEPR decisions carry a different, exact-hash identity contract
+    // from historical worker events. Validate it against the same durable
+    // submission snapshot instead of dropping attribution at scheduled fills.
+    let lifecycle = snapshot
+        .submission_request
+        .as_ref()
+        .and_then(|request| request.body.get("lifecycle"));
+    let candidate_identity = lifecycle
+        .and_then(|lifecycle| lifecycle.get("candidate_configuration_identity"));
+    let candidate_snapshot = lifecycle
+        .and_then(|lifecycle| lifecycle.get("candidate_configuration_snapshot"));
+    let strict_evidence = decision.get("qepr_strict_entry_evidence");
+    if let (Some(identity), Some(candidate_snapshot), Some(strict_evidence)) =
+        (candidate_identity, candidate_snapshot, strict_evidence)
+    {
+        let canonical_identity = candidate_snapshot.get("identity");
+        if identity.is_object()
+            && canonical_identity == Some(identity)
+            && decision.get("candidate_configuration_identity") == Some(identity)
+            && strict_evidence.get("candidate_configuration_identity") == Some(identity)
+            && strict_evidence.get("completed_candle").and_then(serde_json::Value::as_bool)
+                == Some(true)
+            && strict_evidence.get("selection_mode").and_then(serde_json::Value::as_str)
+                == Some("strict_paper")
+            && identity.get("candidateId").and_then(serde_json::Value::as_str).is_some()
+            && identity.get("contentHash").and_then(serde_json::Value::as_str).is_some()
+        {
+            return Some(decision.clone());
+        }
+    }
     if let Some(assignment) = decision.get("scout_execution_assignment") {
         let request_id = assignment["request_id"].as_str()?;
         if assignment["schema_version"].as_u64() != Some(1)

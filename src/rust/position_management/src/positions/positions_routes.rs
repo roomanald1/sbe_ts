@@ -152,7 +152,7 @@ fn position_router_with_candidate_execution_context(
     store: Arc<PositionStore>,
     candidate_execution_context: Option<Arc<VerifiedCandidateExecutionContext>>,
 ) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/internal/persistence-timing", get(get_persistence_timing))
         .route("/positions", get(get_positions))
         .route("/positions/operational", get(get_operational_positions))
@@ -207,9 +207,33 @@ fn position_router_with_candidate_execution_context(
         .route(
             "/positions/orders/{id}/trigger",
             post(adjust_barrier_trigger),
-        )
+        );
+    #[cfg(feature = "test-support")]
+    let router = router.route(
+        "/__test/position-management/source-backed-market-mark",
+        get(get_test_source_backed_market_mark),
+    );
+    router
         .layer(axum::Extension(candidate_execution_context))
         .with_state(store)
+}
+
+#[cfg(feature = "test-support")]
+async fn get_test_source_backed_market_mark(
+    State(store): State<Arc<PositionStore>>,
+    Query(query): Query<MarketMarkQuery>,
+) -> Json<serde_json::Value> {
+    Json(
+        store
+            .test_source_backed_execution_market_mark(&query.symbol)
+            .unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Deserialize)]
+struct MarketMarkQuery {
+    symbol: String,
 }
 
 /// Start the real Position Management RSocket adapter against a test-owned
@@ -1017,6 +1041,16 @@ fn is_position_rpc_path(path: &str) -> bool {
     (path.starts_with("/positions") && !path.starts_with("/positions/auto-trader"))
         || matches!(path, "/account" | "/account/topups")
         || path == "/internal/persistence-timing"
+        || {
+            #[cfg(feature = "test-support")]
+            {
+                path == "/__test/position-management/source-backed-market-mark"
+            }
+            #[cfg(not(feature = "test-support"))]
+            {
+                false
+            }
+        }
 }
 
 fn start_position_rsocket(

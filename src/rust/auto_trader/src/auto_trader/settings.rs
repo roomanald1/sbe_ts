@@ -2056,6 +2056,41 @@ mod paper_account_epoch_reset_tests {
 mod strategy_settings_migration_tests {
     use super::*;
 
+    fn simulate_javascript_json_number_round_trip(value: &serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::Number(number) if number.is_f64() => {
+                let Some(number) = number.as_f64() else {
+                    return value.clone();
+                };
+                const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+                if number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER
+                {
+                    serde_json::json!(number as i64)
+                } else {
+                    serde_json::json!(number)
+                }
+            }
+            serde_json::Value::Array(values) => serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(simulate_javascript_json_number_round_trip)
+                    .collect(),
+            ),
+            serde_json::Value::Object(values) => serde_json::Value::Object(
+                values
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            simulate_javascript_json_number_round_trip(value),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+
     #[test]
     fn first_active_portfolio_migration_covers_catalogue_once_and_fails_closed_for_qepr() {
         let mut settings = Settings::default();
@@ -2095,9 +2130,17 @@ mod strategy_settings_migration_tests {
         assert_eq!(settings.active_portfolio_revision.as_ref(), Some(&previous));
         assert_eq!(settings.portfolio_revision_history.len(), 1);
 
+        let mut transport_round_tripped = previous.clone();
+        for entry in transport_round_tripped.entries.values_mut() {
+            entry.parameters = simulate_javascript_json_number_round_trip(&entry.parameters);
+        }
+        let de001_hash = previous.entries["DE001"].configuration_hash.clone();
+        let serialized = serde_json::to_value(&transport_round_tripped).unwrap();
+        transport_round_tripped = serde_json::from_value(serialized).unwrap();
+        assert_eq!(transport_round_tripped.entries["DE001"].configuration_hash, de001_hash);
         let first_id = activate_validated_portfolio_revision(
             &mut settings,
-            previous.clone(),
+            transport_round_tripped.clone(),
             456,
             "manual_activation",
         )
@@ -2107,6 +2150,7 @@ mod strategy_settings_migration_tests {
         assert_eq!(active.revision, previous.revision + 1);
         assert_eq!(active.revision_id, first_id);
         assert_eq!(settings.portfolio_revision_history[&previous.revision_id], previous);
+        assert_eq!(active.entries, transport_round_tripped.entries);
         assert!(!settings.learning_portfolio_promotion_enabled);
 
         let target = settings.portfolio_revision_history[&previous.revision_id].clone();

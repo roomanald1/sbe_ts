@@ -91,6 +91,58 @@ pub enum PortfolioValidationError {
     EnabledWithoutAllocationPool(String),
 }
 
+/// Compare JSON configuration values while allowing the lossless integer /
+/// floating representation change introduced by JSON clients such as
+/// JavaScript (`JSON.stringify(1.0)` emits `1`). The exact frozen content hash
+/// is still validated separately, so this does not permit parameter drift.
+fn catalogue_parameters_match(expected: &Value, actual: &Value) -> bool {
+    match (expected, actual) {
+        (Value::Number(expected), Value::Number(actual)) => {
+            if expected == actual {
+                return true;
+            }
+            let (integer, float) = if expected.is_f64() && !actual.is_f64() {
+                (actual, expected)
+            } else if actual.is_f64() && !expected.is_f64() {
+                (expected, actual)
+            } else {
+                return false;
+            };
+            let Some(float) = float.as_f64() else {
+                return false;
+            };
+            // Match only exactly representable safe integers. Never coerce
+            // larger integers through f64, where distinct values can alias.
+            const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+            if !float.is_finite() || float.fract() != 0.0 || float.abs() > MAX_SAFE_INTEGER {
+                return false;
+            }
+            integer
+                .as_i64()
+                .is_some_and(|integer| integer as f64 == float)
+                || integer
+                    .as_u64()
+                    .is_some_and(|integer| integer as f64 == float)
+        }
+        (Value::Array(expected), Value::Array(actual)) => {
+            expected.len() == actual.len()
+                && expected
+                    .iter()
+                    .zip(actual)
+                    .all(|(expected, actual)| catalogue_parameters_match(expected, actual))
+        }
+        (Value::Object(expected), Value::Object(actual)) => {
+            expected.len() == actual.len()
+                && expected.iter().all(|(key, expected)| {
+                    actual
+                        .get(key)
+                        .is_some_and(|actual| catalogue_parameters_match(expected, actual))
+                })
+        }
+        _ => expected == actual,
+    }
+}
+
 impl PortfolioRevision {
     /// Validate revision identity and every enabled entry against the shared
     /// canonical strategy catalogue. Runtime approvals remain an additional,
@@ -139,7 +191,7 @@ impl PortfolioRevision {
                 None
             };
             if let Some(expected_parameters) = expected_parameters {
-                if &entry.parameters != expected_parameters {
+                if !catalogue_parameters_match(expected_parameters, &entry.parameters) {
                     return Err(PortfolioValidationError::ParametersMismatch(key.clone()));
                 }
             }
@@ -175,6 +227,46 @@ impl PortfolioRevision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn normalize_javascript_json_numbers(value: &Value) -> Value {
+        match value {
+            Value::Number(number) if number.is_f64() => {
+                let Some(value) = number.as_f64() else {
+                    return value.clone();
+                };
+                const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+                if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER {
+                    Value::Number(serde_json::Number::from(value as i64))
+                } else {
+                    value.into()
+                }
+            }
+            Value::Array(values) => Value::Array(
+                values
+                    .iter()
+                    .map(normalize_javascript_json_numbers)
+                    .collect(),
+            ),
+            Value::Object(values) => Value::Object(
+                values
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            key.clone(),
+                            normalize_javascript_json_numbers(value),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+
+    fn javascript_json_round_trip(revision: &PortfolioRevision) -> PortfolioRevision {
+        let serialized = serde_json::to_value(revision).expect("portfolio revision serializes");
+        let normalized = normalize_javascript_json_numbers(&serialized);
+        serde_json::from_value(normalized).expect("JSON client payload deserializes")
+    }
 
     fn revision_with_catalogue_entries() -> (PortfolioRevision, Vec<super::super::super::StrategyCatalogueRecord>) {
         let catalogue = super::super::super::canonical_strategy_catalogue().unwrap();
@@ -268,6 +360,57 @@ mod tests {
             revision.validate_against_catalogue(&catalogue),
             Err(PortfolioValidationError::BlockedStrategy(
                 "QEPR00270".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn revision_extension_accepts_lossless_json_client_number_round_trip() {
+        let (mut revision, catalogue) = revision_with_catalogue_entries();
+        let de001_hash = revision.entries["DE001"].configuration_hash.clone();
+        revision = javascript_json_round_trip(&revision);
+        assert_eq!(revision.entries["DE001"].configuration_hash, de001_hash);
+        let de001 = revision.entries.get_mut("DE001").unwrap();
+        assert_eq!(
+            de001.parameters["entry"]["conditions"]["conditions"][0]["conditions"]
+                ["parameters"]["threshold_bps"]["value"],
+            serde_json::json!(0)
+        );
+
+        // Enabling an individually ready candidate must not fail because an
+        // unchanged, disabled DE001 entry crossed a JSON client boundary.
+        let day004 = revision.entries.get_mut("DAY004").unwrap();
+        day004.status = PortfolioEntryStatus::Enabled;
+        day004.execution_mode = PortfolioExecutionMode::Paper;
+        day004.execution_destination = Some("paper_exchange".to_owned());
+        day004.allocation_pool_id = Some("qepr_shared".to_owned());
+
+        revision
+            .validate_against_catalogue(&catalogue)
+            .expect("lossless JSON number representation changes preserve frozen parameters");
+        assert_eq!(
+            revision.entries["DE001"].status,
+            PortfolioEntryStatus::Disabled
+        );
+    }
+
+    #[test]
+    fn revision_extension_rejects_actual_de001_parameter_change() {
+        let (mut revision, catalogue) = revision_with_catalogue_entries();
+        revision = javascript_json_round_trip(&revision);
+        revision.entries.get_mut("DE001").unwrap().parameters["entry"]["conditions"]
+            ["conditions"][0]["conditions"]["parameters"]["threshold_bps"]["value"] =
+            serde_json::json!(0.25);
+        let day004 = revision.entries.get_mut("DAY004").unwrap();
+        day004.status = PortfolioEntryStatus::Enabled;
+        day004.execution_mode = PortfolioExecutionMode::Paper;
+        day004.execution_destination = Some("paper_exchange".to_owned());
+        day004.allocation_pool_id = Some("qepr_shared".to_owned());
+
+        assert_eq!(
+            revision.validate_against_catalogue(&catalogue),
+            Err(PortfolioValidationError::ParametersMismatch(
+                "DE001".to_owned()
             ))
         );
     }

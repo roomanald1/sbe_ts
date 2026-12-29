@@ -356,6 +356,24 @@ impl PositionStore {
             .clone()
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn test_source_backed_execution_market_mark(
+        &self,
+        symbol: &str,
+    ) -> Option<serde_json::Value> {
+        self.source_backed_execution_market_mark(symbol).map(|mark| {
+            serde_json::json!({
+                "symbol": mark.symbol,
+                "bid": mark.bid,
+                "ask": mark.ask,
+                "updated_at_ms": mark.updated_at_ms,
+                "source_epoch": mark.source_epoch,
+                "source_cursor": mark.source_cursor,
+                "source_record_id": mark.source_record_id,
+            })
+        })
+    }
+
     fn now_ms(&self) -> anyhow::Result<u64> {
         #[cfg(feature = "test-support")]
         if let Some(clock) = &self.test_clock {

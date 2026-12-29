@@ -47,6 +47,38 @@ fn positive_decimal_parts(value: &str) -> Option<(i128, u32)> {
     (coefficient > 0).then_some((coefficient, scale))
 }
 
+/// Quantize a QEPR passive limit price to the exact published tick. Buy
+/// prices are rounded down and sell prices up so alignment never makes a
+/// passive order more aggressive than the selected quote/retest price.
+fn align_candidate_limit_price(price: f64, tick_size: &str, side: &str) -> Option<f64> {
+    if !price.is_finite() || price <= 0.0 || !matches!(side, "buy" | "sell") {
+        return None;
+    }
+    let (tick_coefficient, tick_scale) = positive_decimal_parts(tick_size)?;
+    // Prices arrive through JSON/f64 book levels. A tick-aligned decimal such
+    // as 125.603 can round-trip as 125.60300000000001; that binary tail is not
+    // additional exchange precision. Normalize only the f64 representation to
+    // the maximum supported exchange precision before applying conservative
+    // side-aware integer tick quantization below.
+    let normalized_price = format!("{price:.12}");
+    let (price_coefficient, price_scale) = positive_decimal_parts(&normalized_price)?;
+    let scale = tick_scale.max(price_scale);
+    let factor = 10_i128.checked_pow(scale)?;
+    let tick = tick_coefficient.checked_mul(10_i128.checked_pow(scale - tick_scale)?)?;
+    let price = price_coefficient.checked_mul(10_i128.checked_pow(scale - price_scale)?)?;
+    let ticks = if side == "buy" {
+        price / tick
+    } else {
+        price.checked_add(tick.checked_sub(1)?)? / tick
+    };
+    let aligned = ticks.checked_mul(tick)?;
+    if aligned <= 0 {
+        return None;
+    }
+    let aligned = aligned as f64 / factor as f64;
+    (aligned.is_finite() && aligned > 0.0).then_some(aligned)
+}
+
 /// Floors a raw base-asset quantity onto an exact published lot step and
 /// returns the resulting quote notional. The cap comparison is repeated after
 /// f64 conversion so a representation edge cannot reserve above the budget.
@@ -95,7 +127,9 @@ fn floor_candidate_quantity_to_lot(
 
 #[cfg(test)]
 mod candidate_lot_alignment_tests {
-    use super::{floor_candidate_quantity_to_lot, positive_decimal_parts};
+    use super::{
+        align_candidate_limit_price, floor_candidate_quantity_to_lot, positive_decimal_parts,
+    };
 
     #[test]
     fn quantity_is_floored_to_exact_lot_boundaries() {
@@ -129,6 +163,45 @@ mod candidate_lot_alignment_tests {
         assert_eq!(quantity, 0.999);
         assert!(notional <= 99.9);
         assert_eq!(notional, quantity * 100.0);
+    }
+
+    #[test]
+    fn passive_limit_price_alignment_never_increases_aggressiveness() {
+        assert_eq!(
+            align_candidate_limit_price(125.6537, "0.001", "buy"),
+            Some(125.653)
+        );
+        assert_eq!(
+            align_candidate_limit_price(125.6537, "0.001", "sell"),
+            Some(125.654)
+        );
+        assert_eq!(
+            align_candidate_limit_price(10.03, "0.05", "buy"),
+            Some(10.0)
+        );
+        assert_eq!(
+            align_candidate_limit_price(10.03, "0.05", "sell"),
+            Some(10.05)
+        );
+        assert_eq!(align_candidate_limit_price(10.0, "0.05", "buy"), Some(10.0));
+        assert_eq!(
+            align_candidate_limit_price(10.0, "0.05", "sell"),
+            Some(10.0)
+        );
+        assert_eq!(align_candidate_limit_price(10.0, "0", "buy"), None);
+        assert_eq!(align_candidate_limit_price(f64::NAN, "0.01", "buy"), None);
+    }
+
+    #[test]
+    fn passive_limit_price_alignment_normalizes_f64_book_tail_at_exchange_precision() {
+        assert_eq!(
+            align_candidate_limit_price(125.60300000000001, "0.001", "buy"),
+            Some(125.603)
+        );
+        assert_eq!(
+            align_candidate_limit_price(125.60300000000001, "0.001", "sell"),
+            Some(125.603)
+        );
     }
 }
 
@@ -2384,8 +2457,25 @@ async fn submit_selected_signal_attempt(
         timestamp.saturating_sub(signal.timestamp) as f64,
     );
     let is_post_only = matches!(order_type, AutoOrderType::PostOnlyLimit);
-    let submitted_limit_price = scout_passive_retest_limit_price
+    let selected_limit_price = scout_passive_retest_limit_price
         .or_else(|| is_post_only.then_some(if side == "buy" { bid } else { ask }));
+    let submitted_limit_price = if candidate_instrument_filter.is_some()
+        && matches!(order_type, AutoOrderType::PostOnlyLimit)
+    {
+        selected_limit_price.and_then(|price| {
+            candidate_instrument_filter
+                .as_ref()
+                .and_then(|filter| align_candidate_limit_price(price, &filter.tick_size, side))
+        })
+    } else {
+        selected_limit_price
+    };
+    if selected_limit_price.is_some() && submitted_limit_price.is_none() {
+        return Ok(skipped_for_signal(
+            signal,
+            "Verified exchange tick size cannot safely align candidate limit price",
+        ));
+    }
     let limit_to_mid_bps = submitted_limit_price.map(|price| {
         if side == "buy" {
             (price / mid - 1.0) * 10_000.0
@@ -2784,6 +2874,13 @@ async fn submit_selected_signal_attempt(
             false,
             Some(&lifecycle_identity),
         );
+        if candidate_instrument_filter.is_some()
+            && matches!(order_type, AutoOrderType::PostOnlyLimit)
+        {
+            if let Some(limit_price) = submitted_limit_price {
+                request_body["limit_price"] = serde_json::json!(limit_price);
+            }
+        }
         if let Some(identity) = candidate_identity.as_ref() {
             request_body["lifecycle"]["candidate_configuration_identity"] =
                 serde_json::to_value(identity).expect("candidate identity is serializable");

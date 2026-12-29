@@ -197,7 +197,11 @@ async fn execute_vwap_child(
         .map(|(fill, evidence)| (fill.quantity, fill.price, evidence))
         .collect::<Vec<_>>();
     let fee_rate = configured_fee_rates().taker.abs();
-    let timestamp = now_ms().map_err(|error| error.to_string())?;
+    // Keep PM's durable fill timestamp on the same clock as order submission
+    // and the rest of the service. Production stores still resolve this to
+    // wall time; deterministic Paper Exchange lifecycle tests inject the
+    // service clock so fee-schedule and fill evidence share one timeline.
+    let timestamp = store.now_ms().map_err(|error| error.to_string())?;
     let mut ledger = store.ledger.lock().await;
     let offset = ledger.trades.len();
     for (index, (qty, execution_price, source_evidence)) in fills.into_iter().enumerate() {
