@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import {
   CANDLE_INTERVAL_MILLISECONDS,
+  CANDLE_INTERVALS,
   CANDLE_HISTORY_PAGE_LIMIT,
   CANDLE_SUPPORTED_INSTRUMENTS,
   type CandleInterval,
@@ -63,6 +64,171 @@ export function tradeOutcomeCandleInterval(durationMs: number): CandleInterval {
 
 function validTime(value: number | null | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+type QeprCandleInspectionSource = {
+  rowId: string;
+  symbol: string;
+  timeframe?: string | null;
+  decisionAt?: number | null;
+  gateEvidence?: unknown[];
+};
+
+function configuredNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return undefined;
+  const record = value as Record<string, unknown>;
+  const candidate = record.value ?? record.number ?? record.threshold;
+  return typeof candidate === 'number' && Number.isFinite(candidate)
+    ? candidate
+    : undefined;
+}
+
+function qeprPriceThresholds(gates: unknown[]): Array<{
+  id: string;
+  label: string;
+  price: number;
+  color: string;
+}> {
+  return gates.flatMap((rawGate, gateIndex) => {
+    if (
+      typeof rawGate !== 'object' ||
+      rawGate === null ||
+      Array.isArray(rawGate)
+    )
+      return [];
+    const results = (rawGate as Record<string, unknown>).predicateResults;
+    if (!Array.isArray(results)) return [];
+    return results.flatMap((rawResult, resultIndex) => {
+      if (
+        typeof rawResult !== 'object' ||
+        rawResult === null ||
+        Array.isArray(rawResult)
+      )
+        return [];
+      const result = rawResult as Record<string, unknown>;
+      const predicate = result.predicate;
+      if (predicate !== 'price_above' && predicate !== 'price_below') return [];
+      const parameters = result.configuredParameters;
+      if (typeof parameters !== 'object' || parameters === null) return [];
+      const price = configuredNumber(
+        (parameters as Record<string, unknown>).value,
+      );
+      if (price === undefined || price <= 0) return [];
+      return [
+        {
+          id: `strategy-threshold-${gateIndex}-${resultIndex}`,
+          label: `${predicate === 'price_above' ? 'Above' : 'Below'} ${price}`,
+          price,
+          color: predicate === 'price_above' ? 'var(--green)' : 'var(--coral)',
+        },
+      ];
+    });
+  });
+}
+
+/** QEPR chart with candles on both sides of the persisted evaluation candle. */
+export function QeprCandleInspector({
+  observation,
+}: {
+  observation: QeprCandleInspectionSource;
+}) {
+  const instrument = instrumentFor(observation.symbol);
+  const decisionAvailable = validTime(observation.decisionAt);
+  const recordedInterval = CANDLE_INTERVALS.find(
+    (candidate) => candidate === observation.timeframe,
+  );
+  const interval = recordedInterval ?? '5m';
+  const intervalMs = CANDLE_INTERVAL_MILLISECONDS[interval];
+  const decisionAt = observation.decisionAt ?? Date.now();
+  const rangeStartMs = decisionAt - intervalMs * 12;
+  const rangeEndMs = decisionAt + intervalMs * 12;
+  const thresholds = qeprPriceThresholds(observation.gateEvidence ?? []);
+  const widgetId = `qepr-candles-${observation.rowId}`;
+  const config: CandlestickWidgetConfig = {
+    exchange: 'binance',
+    instrument,
+    interval,
+    rangePreset: 'custom',
+    rangeStartMs,
+    rangeEndMs,
+  };
+  const widget = {
+    id: widgetId,
+    type: 'candlestick',
+    symbol: observation.symbol,
+    x: 0,
+    y: 0,
+    w: 24,
+    h: 10,
+    collapsed: false,
+    candlestickConfig: config,
+  } as DashboardWidget;
+  const markers = [
+    ...(decisionAvailable
+      ? [
+          {
+            id: 'qepr-decision',
+            label: 'QEPR decision candle close',
+            timestampMs: decisionAt,
+            sourceId: observation.rowId,
+            color: 'var(--blue-bright)',
+          },
+        ]
+      : []),
+    ...thresholds.map((threshold) => ({
+      ...threshold,
+      timestampMs: decisionAt,
+      sourceId: observation.rowId,
+    })),
+  ];
+
+  return (
+    <section
+      className="trade-candle-inspector qepr-candle-inspector"
+      aria-label="QEPR decision candle chart"
+    >
+      <header>
+        <h3>Decision context · {observation.timeframe ?? interval}</h3>
+      </header>
+      {!decisionAvailable ? (
+        <p role="status">
+          Candles unavailable: no authoritative completed-candle timestamp was
+          recorded.
+        </p>
+      ) : !instrument ? (
+        <p role="status">
+          Candles unavailable: {observation.symbol} is not supported by the
+          existing history API.
+        </p>
+      ) : (
+        <>
+          <p role="note">
+            Twelve candles before and after the recorded decision candle. The
+            vertical line marks its close; horizontal lines are explicit
+            configured price thresholds from the recorded strategy predicates.
+            Market candles are context, not execution evidence.
+          </p>
+          <Chart
+            key={widgetId}
+            widget={widget}
+            inspection
+            maxCandleCloseTimeMs={rangeEndMs}
+            inspectionMarkers={markers}
+            analyses={[]}
+            onWidgetConfigChange={() => {}}
+            onAnalysesChange={() => {}}
+          />
+        </>
+      )}
+      {decisionAvailable && thresholds.length === 0 && (
+        <p className="qepr-candle-no-thresholds">
+          No explicit price threshold was retained in predicate evidence.
+        </p>
+      )}
+    </section>
+  );
 }
 
 export function TradeCandleInspector({

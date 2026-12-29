@@ -22,7 +22,10 @@ import {
   useBehaviorSnapshot,
 } from '@workspace/ui-platform';
 import { FeedToolbar } from './FeedToolbar';
-import { TradeCandleInspector } from './TradeCandleInspector';
+import {
+  QeprCandleInspector,
+  TradeCandleInspector,
+} from './TradeCandleInspector';
 import { uiReadRpc } from '../ui_read_api';
 import {
   AutoTraderDiagnosticsModel,
@@ -1899,6 +1902,15 @@ function PersistedAutoTraderFunnelContent({
                               </div>
                             )}
                           </dl>
+                          <QeprCandleInspector
+                            observation={{
+                              rowId: qeprItemKey(item),
+                              symbol: item.symbol ?? '',
+                              timeframe: item.timeframe,
+                              decisionAt: item.signalCloseTimeMs,
+                              gateEvidence: item.gateEvidence,
+                            }}
+                          />
                           <h4>Recorded predicate evidence</h4>
                           {evidence.length === 0 ? (
                             <p className="decision-qepr-no-evidence">
