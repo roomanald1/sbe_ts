@@ -1655,6 +1655,31 @@ function PersistedAutoTraderFunnelContent({
                     <tbody>
                       {qeprActivity.items.map((item) => {
                         const key = qeprItemKey(item);
+                        const failedPredicates = (item.gateEvidence ?? [])
+                          .flatMap((rawGate) => {
+                            if (
+                              typeof rawGate !== 'object' ||
+                              rawGate === null ||
+                              Array.isArray(rawGate)
+                            )
+                              return [];
+                            const results = (rawGate as Record<string, unknown>)
+                              .predicateResults;
+                            return Array.isArray(results) ? results : [];
+                          })
+                          .flatMap((rawResult) => {
+                            if (
+                              typeof rawResult !== 'object' ||
+                              rawResult === null ||
+                              Array.isArray(rawResult)
+                            )
+                              return [];
+                            const result = rawResult as Record<string, unknown>;
+                            return result.outcome === 'fail' &&
+                              typeof result.predicate === 'string'
+                              ? [`${result.predicate}: fail`]
+                              : [];
+                          });
                         const evaluatedAt =
                           item.evaluatedAtMs === null
                             ? 'Not evaluated'
@@ -1698,6 +1723,11 @@ function PersistedAutoTraderFunnelContent({
                               >
                                 {status}
                               </span>
+                              {failedPredicates.length > 0 && (
+                                <small className="decision-qepr-failed-predicates">
+                                  {failedPredicates.join(' · ')}
+                                </small>
+                              )}
                             </td>
                             <td>
                               {item.entryConditionsMet === undefined
@@ -2198,7 +2228,12 @@ function DecisionFunnelPanelContent({
     cycleFilter,
     selectedStage,
   } = controls;
-  const persistedMode = sourceMode === 'auto_trader' && timeRange !== 'latest';
+  const persistedMode =
+    sourceMode === 'auto_trader' &&
+    (timeRange === 'last_cycle' ||
+      timeRange === '1h' ||
+      timeRange === '24h' ||
+      timeRange === '7d');
   const selectedPersistedWindow =
     timeRange !== 'last_cycle' && timeRange !== 'latest'
       ? (persistedAutoTraderFunnel.data?.windows.find(
