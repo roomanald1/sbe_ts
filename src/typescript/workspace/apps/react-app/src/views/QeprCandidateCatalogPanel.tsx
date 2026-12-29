@@ -82,8 +82,10 @@ type QeprCandidate = {
       sourceCandleIdentity?: string;
       predicateEvidence?: Array<{
         predicateId?: string;
+        predicate_id?: string;
         outcome?: string;
         observedValue?: boolean | null;
+        observed_value?: boolean | null;
       }>;
     } | null;
     evaluationCount24h?: number | null;
@@ -253,7 +255,13 @@ const decisionSummary = (candidate: QeprCandidate) => {
   if (!decision) return 'No persisted candidate decision';
   const failedPredicates = (decision.predicateEvidence ?? [])
     .filter((predicate) => predicate.outcome === 'fail')
-    .map((predicate) => predicate.predicateId)
+    .map((predicate) => {
+      const predicateId = predicate.predicateId ?? predicate.predicate_id;
+      const observedValue = predicate.observedValue ?? predicate.observed_value;
+      return predicateId
+        ? `${predicateId}=${observedValue ?? 'unavailable'}`
+        : undefined;
+    })
     .filter((predicateId): predicateId is string => Boolean(predicateId));
   const predicateReason = failedPredicates.length
     ? ` · failed: ${failedPredicates.join(', ')}`

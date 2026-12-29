@@ -56,6 +56,11 @@ describe('QEPR candidate inspector formatting', () => {
     assert.match(source, /Historical new entries: \{historicalEntriesStatus\}/);
     assert.doesNotMatch(source, /Legacy new entries:/);
     assert.match(source, /attributedActivityStatus/);
+    assert.match(source, /predicate\.predicateId \?\? predicate\.predicate_id/);
+    assert.match(
+      source,
+      /predicate\.observedValue \?\? predicate\.observed_value/,
+    );
     assert.match(
       source,
       /Inspect \$\{candidate\.candidateId\} rules and parameters/,
