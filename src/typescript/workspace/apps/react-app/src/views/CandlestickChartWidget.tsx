@@ -2195,6 +2195,14 @@ export function CandlestickChartWidget({
                   const atr = atrValues[candleIndex];
                   const volatility = volatilityValues[candleIndex];
                   const y = PLOT.top + 14;
+                  const tooltipWidth = inspection
+                    ? Math.min(300, width - PLOT.left - PLOT.right - 10)
+                    : 390;
+                  const candleX = scales.x(candle.open_time_ms);
+                  const tooltipX =
+                    inspection && candleX < width / 2
+                      ? width - PLOT.right - tooltipWidth - 5
+                      : PLOT.left + 5;
                   return (
                     <g
                       pointerEvents="none"
@@ -2221,22 +2229,25 @@ export function CandlestickChartWidget({
                         />
                       )}
                       <rect
-                        x={PLOT.left + 5}
+                        x={tooltipX}
                         y={y}
-                        width="390"
-                        height="54"
+                        width={tooltipWidth}
+                        height={inspection ? 36 : 54}
                         rx="4"
                         fill="var(--surface)"
                         stroke="var(--border)"
                         opacity=".96"
                       />
                       <text
-                        x={PLOT.left + 12}
+                        x={tooltipX + 7}
                         y={y + 14}
                         fill="var(--ink)"
                         fontSize="10"
                       >
-                        {new Date(candle.open_time_ms).toISOString()} · O{' '}
+                        {inspection
+                          ? `${new Date(candle.open_time_ms).toISOString().slice(5, 16).replace('T', ' ')}Z · `
+                          : `${new Date(candle.open_time_ms).toISOString()} · O `}
+                        {inspection ? 'O ' : ''}
                         {formatForSymbol(
                           candle.open,
                           state.instrument,
@@ -2258,26 +2269,31 @@ export function CandlestickChartWidget({
                         )}
                       </text>
                       <text
-                        x={PLOT.left + 12}
+                        x={tooltipX + 7}
                         y={y + 29}
                         fill="var(--ink)"
                         fontSize="10"
                       >
-                        Volume {candle.base_volume ?? '—'} · Range{' '}
-                        {rangePct.toFixed(2)}% · Prev close{' '}
+                        {inspection ? 'Vol ' : 'Volume '}
+                        {inspection && typeof candle.base_volume === 'number'
+                          ? candle.base_volume.toFixed(0)
+                          : (candle.base_volume ?? '—')}{' '}
+                        · Range {rangePct.toFixed(2)}% · Prev close{' '}
                         {changePct === undefined
                           ? '—'
                           : `${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%`}
                       </text>
-                      <text
-                        x={PLOT.left + 12}
-                        y={y + 44}
-                        fill="var(--muted)"
-                        fontSize="10"
-                      >
-                        ATR(14) {atr?.toPrecision(4) ?? '—'} · Volatility(20){' '}
-                        {volatility?.toFixed(3) ?? '—'}%
-                      </text>
+                      {!inspection && (
+                        <text
+                          x={tooltipX + 7}
+                          y={y + 44}
+                          fill="var(--muted)"
+                          fontSize="10"
+                        >
+                          ATR(14) {atr?.toPrecision(4) ?? '—'} · Volatility(20){' '}
+                          {volatility?.toFixed(3) ?? '—'}%
+                        </text>
+                      )}
                       {hoveredPoint && (
                         <text
                           x={width - PLOT.right - 4}
@@ -2293,22 +2309,24 @@ export function CandlestickChartWidget({
                           )}
                         </text>
                       )}
-                      <text
-                        x={scales.x(candle.open_time_ms)}
-                        y={PLOT.top + scales.plot.height + 14}
-                        textAnchor="middle"
-                        fill="var(--paper)"
-                        stroke="var(--blue-bright)"
-                        strokeWidth="3"
-                        paintOrder="stroke"
-                        fontSize="9"
-                      >
-                        {new Date(candle.open_time_ms)
-                          .toISOString()
-                          .replace('T', ' ')
-                          .slice(0, 16)}
-                        Z
-                      </text>
+                      {!inspection && (
+                        <text
+                          x={scales.x(candle.open_time_ms)}
+                          y={PLOT.top + scales.plot.height + 14}
+                          textAnchor="middle"
+                          fill="var(--paper)"
+                          stroke="var(--blue-bright)"
+                          strokeWidth="3"
+                          paintOrder="stroke"
+                          fontSize="9"
+                        >
+                          {new Date(candle.open_time_ms)
+                            .toISOString()
+                            .replace('T', ' ')
+                            .slice(0, 16)}
+                          Z
+                        </text>
+                      )}
                     </g>
                   );
                 })()}
