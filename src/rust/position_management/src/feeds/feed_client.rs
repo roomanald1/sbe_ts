@@ -8,6 +8,15 @@ use std::pin::Pin;
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
+#[derive(Clone, Debug)]
+pub struct OkxInstrumentFilterSnapshot {
+    pub source_id: String,
+    pub instrument_type: OkxInstrumentType,
+    pub observed_at_utc_ms: u64,
+    pub valid_until_utc_ms: u64,
+    pub filters: Vec<OkxInstrumentFilters>,
+}
+
 pub async fn stream(request: String) -> Result<ByteStream> {
     let url = std::env::var("FEED_HANDLERS_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
@@ -35,6 +44,14 @@ pub async fn stream(request: String) -> Result<ByteStream> {
 pub async fn get_okx_instrument_filters(
     instrument_type: OkxInstrumentType,
 ) -> Result<Vec<OkxInstrumentFilters>> {
+    Ok(get_okx_instrument_filter_snapshot(instrument_type)
+        .await?
+        .filters)
+}
+
+pub async fn get_okx_instrument_filter_snapshot(
+    instrument_type: OkxInstrumentType,
+) -> Result<OkxInstrumentFilterSnapshot> {
     let request = format!("instruments:list:{}", instrument_type.as_okx_parameter());
     let url = std::env::var("FEED_HANDLERS_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
@@ -53,14 +70,53 @@ pub async fn get_okx_instrument_filters(
         .data()
         .ok_or_else(|| anyhow::anyhow!("FeedHandlers returned an empty catalogue payload"))?;
     let body: serde_json::Value = serde_json::from_slice(data)?;
+    let source_id = body
+        .get("source_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("FeedHandlers catalogue response is missing source_id"))?
+        .to_owned();
+    let response_instrument_type = body
+        .get("instrument_type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            anyhow::anyhow!("FeedHandlers catalogue response is missing instrument_type")
+        })?;
+    anyhow::ensure!(
+        response_instrument_type == instrument_type.as_okx_parameter(),
+        "FeedHandlers returned a different instrument type"
+    );
+    let observed_at_utc_ms = body
+        .get("observed_at_utc_ms")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("FeedHandlers catalogue response has invalid observation time")
+        })?;
+    let valid_until_utc_ms = body
+        .get("valid_until_utc_ms")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|value| *value > observed_at_utc_ms)
+        .ok_or_else(|| anyhow::anyhow!("FeedHandlers catalogue response has invalid expiry"))?;
     let instruments = body
         .get("instruments")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("FeedHandlers catalogue response is missing instruments"))?;
-    instruments
+    let filters = instruments
         .iter()
         .map(parse_okx_instrument_filter)
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        !filters.is_empty(),
+        "FeedHandlers returned no authoritative instrument filters"
+    );
+    Ok(OkxInstrumentFilterSnapshot {
+        source_id,
+        instrument_type,
+        observed_at_utc_ms,
+        valid_until_utc_ms,
+        filters,
+    })
 }
 
 fn parse_okx_instrument_filter(value: &serde_json::Value) -> Result<OkxInstrumentFilters> {

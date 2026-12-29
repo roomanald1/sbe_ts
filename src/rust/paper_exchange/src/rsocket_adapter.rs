@@ -66,6 +66,7 @@ impl RSocket for PaperExchangeRSocketResponder {
             let rpc: PositionManagementRequest = serde_json::from_slice(bytes.as_ref())?;
             let path = rpc.path.split('?').next().unwrap_or(&rpc.path);
             let allowed = [
+                "/internal/execution-capabilities",
                 "/positions/orders",
                 "/positions/vwap",
                 "/positions/twap",

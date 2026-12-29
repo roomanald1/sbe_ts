@@ -281,7 +281,20 @@ impl RSocket for ServerResponder {
             let instrument_filters =
                 crate::okx::connectivity::get_instrument_filters(instrument_type)
                     .await
-                    .unwrap_or_default();
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "authoritative OKX {instrument_type:?} instrument filter retrieval failed: {error:#}"
+                        )
+                    })?;
+            let observed_at_utc_ms: u64 = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|error| anyhow::anyhow!("system clock is before Unix epoch: {error}"))?
+                .as_millis()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("instrument filter timestamp overflow"))?;
+            let valid_until_utc_ms = observed_at_utc_ms
+                .checked_add(30_000)
+                .ok_or_else(|| anyhow::anyhow!("instrument filter expiry overflow"))?;
             let symbols = if instrument_type == crate::okx::connectivity::OkxInstrumentType::Spot {
                 match get_all_spot_instruments().await {
                     Ok(symbols) => symbols,
@@ -300,9 +313,16 @@ impl RSocket for ServerResponder {
                     .map(|instrument| instrument.symbol.clone())
                     .collect()
             };
-            let data = serde_json::to_vec(
-                &serde_json::json!({"symbols": symbols, "instruments": instrument_filters}),
-            )?;
+            let source_id = format!("okx-public-instruments-v1:{}", instrument_type.as_okx_parameter());
+            let data = serde_json::to_vec(&serde_json::json!({
+                "schema_version": "okx_instrument_filters:v1",
+                "source_id": source_id,
+                "instrument_type": instrument_type.as_okx_parameter(),
+                "observed_at_utc_ms": observed_at_utc_ms,
+                "valid_until_utc_ms": valid_until_utc_ms,
+                "symbols": symbols,
+                "instruments": instrument_filters
+            }))?;
             Ok(Some(Payload::new(Some(Bytes::from(data)), None)))
         })
     }

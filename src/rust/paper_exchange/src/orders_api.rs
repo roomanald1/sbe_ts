@@ -117,6 +117,15 @@ pub struct MatchResponse {
 struct OrderApiState {
     market: Arc<MarketData>,
     ledger_path: PathBuf,
+    execution_account: Option<SimulatorExecutionAccount>,
+    capability_key: Result<Option<Vec<u8>>, String>,
+}
+
+#[derive(Clone)]
+struct SimulatorExecutionAccount {
+    account_id: String,
+    account_epoch: String,
+    account_profile: String,
 }
 
 #[derive(Clone)]
@@ -2753,19 +2762,58 @@ pub fn router(market: Arc<MarketData>) -> anyhow::Result<Router> {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join("paper_exchange_matches.sqlite")
         });
-    let ledger_path = if let Some(marker_path) = std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE") {
+    let (ledger_path, execution_account) = if let Some(marker_path) =
+        std::env::var_os("PAPER_ACCOUNT_EPOCH_FILE")
+    {
         let (path, marker) =
             paper_account_epoch::state_path_for_marker(&ledger_path, &PathBuf::from(marker_path))?;
-        if let Some(marker) = marker {
-            let configured_cash = std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
-            marker.validate_configured_balance(configured_cash)?;
-        }
-        path
+        let execution_account = marker
+            .map(|marker| {
+                let configured_cash =
+                    std::env::var("PAPER_ACCOUNT_INITIAL_CASH")?.parse::<f64>()?;
+                marker.validate_configured_balance(configured_cash)?;
+                let account_id = std::env::var("PAPER_EXCHANGE_PORTFOLIO_ID")?;
+                let account_profile = std::env::var("PAPER_EXCHANGE_FEE_SCHEDULE_ID")?;
+                anyhow::ensure!(!account_id.trim().is_empty(), "paper account id is empty");
+                anyhow::ensure!(
+                    account_profile == "v35-paper-sim-spot",
+                    "QEPR capability provider only supports the configured spot simulator profile"
+                );
+                Ok(SimulatorExecutionAccount {
+                    account_id,
+                    account_epoch: marker.epoch_id,
+                    account_profile,
+                })
+            })
+            .transpose()?;
+        (path, execution_account)
     } else {
-        ledger_path
+        (ledger_path, None)
     };
     initialize_simulator_account_evidence(&ledger_path)?;
-    Ok(router_with_path(market, ledger_path))
+    let capability_key = load_capability_key();
+    Ok(router_with_execution_account(
+        market,
+        ledger_path,
+        execution_account,
+        capability_key,
+    ))
+}
+
+fn load_capability_key() -> Result<Option<Vec<u8>>, String> {
+    let Some(path) =
+        std::env::var_os("PAPER_EXECUTION_CAPABILITY_HMAC_KEY_FILE").map(PathBuf::from)
+    else {
+        return Ok(None);
+    };
+    let mut key = std::fs::read(&path)
+        .map_err(|_| "Paper Exchange capability authentication key is unavailable".to_owned())?;
+    while key.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+        key.pop();
+    }
+    crate::execution_capabilities::validate_key(&key)
+        .map_err(|_| "Paper Exchange capability authentication key is invalid".to_owned())?;
+    Ok(Some(key))
 }
 
 /// A test-only Paper Exchange instance with an instance-owned market source
@@ -2836,12 +2884,27 @@ fn initialize_simulator_account_evidence(path: &PathBuf) -> anyhow::Result<()> {
 }
 
 pub(crate) fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) -> Router {
+    router_with_execution_account(market, ledger_path, None, Ok(None))
+}
+
+fn router_with_execution_account(
+    market: Arc<MarketData>,
+    ledger_path: PathBuf,
+    execution_account: Option<SimulatorExecutionAccount>,
+    capability_key: Result<Option<Vec<u8>>, String>,
+) -> Router {
     let state = OrderApiState {
         market,
         ledger_path,
+        execution_account,
+        capability_key,
     };
     Router::new()
         .route("/internal/orders/match", post(match_order))
+        .route(
+            "/internal/execution-capabilities",
+            get(execution_capabilities),
+        )
         .route("/internal/orders/match/ledger", get(ledger_history))
         .route(
             "/internal/financial/evidence",
@@ -2858,11 +2921,126 @@ pub(crate) fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) ->
         .with_state(state)
 }
 
+async fn execution_capabilities(
+    State(state): State<OrderApiState>,
+) -> Result<
+    Json<crate::execution_capabilities::SignedPaperExecutionCapabilities>,
+    (StatusCode, String),
+> {
+    let account = state.execution_account.ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Paper Exchange account epoch/profile is unavailable".to_owned(),
+    ))?;
+    let key = state
+        .capability_key
+        .as_ref()
+        .map_err(|reason| (StatusCode::SERVICE_UNAVAILABLE, reason.clone()))?
+        .as_deref()
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Paper Exchange capability authentication key is not configured".to_owned(),
+        ))?;
+    let observed_at_utc_ms = now_ms().map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not timestamp Paper Exchange capability snapshot: {error}"),
+        )
+    })?;
+    let valid_until_utc_ms = observed_at_utc_ms.checked_add(5_000).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Paper Exchange capability expiry overflow".to_owned(),
+    ))?;
+    let snapshot = crate::execution_capabilities::PaperExecutionCapabilitySnapshot {
+        schema_version: crate::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA.to_owned(),
+        source_id: crate::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE.to_owned(),
+        account_id: account.account_id,
+        account_epoch: account.account_epoch,
+        account_profile: account.account_profile,
+        observed_at_utc_ms,
+        valid_until_utc_ms,
+        execution_destination: "paper_exchange".to_owned(),
+        account_mode: "cash".to_owned(),
+        position_mode: None,
+        instrument_types: vec!["SPOT".to_owned()],
+        can_open_long: true,
+        can_close_long: true,
+        can_open_short: false,
+        can_close_short: false,
+    };
+    let signed =
+        crate::execution_capabilities::SignedPaperExecutionCapabilities::sign(snapshot, key)
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Could not authenticate Paper Exchange capability snapshot: {error}"),
+                )
+            })?;
+    Ok(Json(signed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::market_data::BookLevel;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn paper_capability_endpoint_authenticates_spot_long_only_account_state() {
+        let key = vec![9; 32];
+        let state = OrderApiState {
+            market: MarketData::new(),
+            ledger_path: temp_db("capability-endpoint"),
+            execution_account: Some(SimulatorExecutionAccount {
+                account_id: "paper-default".into(),
+                account_epoch: "epoch-7".into(),
+                account_profile: "v35-paper-sim-spot".into(),
+            }),
+            capability_key: Ok(Some(key.clone())),
+        };
+        let Json(signed) = execution_capabilities(State(state)).await.unwrap();
+        signed.verify(&key).unwrap();
+        assert_eq!(signed.snapshot.account_id, "paper-default");
+        assert_eq!(signed.snapshot.account_epoch, "epoch-7");
+        assert_eq!(signed.snapshot.account_mode, "cash");
+        assert_eq!(signed.snapshot.execution_destination, "paper_exchange");
+        assert!(signed.snapshot.can_open_long && signed.snapshot.can_close_long);
+        assert!(!signed.snapshot.can_open_short && !signed.snapshot.can_close_short);
+        assert!(signed.snapshot.valid_until_utc_ms > signed.snapshot.observed_at_utc_ms);
+    }
+
+    #[tokio::test]
+    async fn paper_capability_endpoint_fails_closed_without_account_or_key() {
+        let missing_account = OrderApiState {
+            market: MarketData::new(),
+            ledger_path: temp_db("capability-no-account"),
+            execution_account: None,
+            capability_key: Ok(Some(vec![9; 32])),
+        };
+        assert_eq!(
+            execution_capabilities(State(missing_account))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let missing_key = OrderApiState {
+            market: MarketData::new(),
+            ledger_path: temp_db("capability-no-key"),
+            execution_account: Some(SimulatorExecutionAccount {
+                account_id: "paper-default".into(),
+                account_epoch: "epoch-7".into(),
+                account_profile: "v35-paper-sim-spot".into(),
+            }),
+            capability_key: Ok(None),
+        };
+        assert_eq!(
+            execution_capabilities(State(missing_key))
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     fn book() -> BookSnapshot {
         BookSnapshot {

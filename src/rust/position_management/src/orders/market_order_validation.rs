@@ -148,6 +148,203 @@ fn validate_candidate_execution_context(
     Ok(())
 }
 
+static PAPER_CAPABILITY_HMAC_KEY: std::sync::OnceLock<Result<Vec<u8>, String>> =
+    std::sync::OnceLock::new();
+
+fn paper_capability_hmac_key() -> Result<&'static [u8], (StatusCode, String)> {
+    let result = PAPER_CAPABILITY_HMAC_KEY.get_or_init(|| {
+        let path = std::env::var_os("PAPER_EXECUTION_CAPABILITY_HMAC_KEY_FILE")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "capability HMAC key file is not configured".to_owned())?;
+        let key = std::fs::read(&path).map_err(|_| "capability HMAC key file is unavailable".to_owned())?;
+        let key = key
+            .strip_suffix(b"\n")
+            .or_else(|| key.strip_suffix(b"\r"))
+            .unwrap_or(&key)
+            .to_vec();
+        paper_exchange::execution_capabilities::validate_key(&key)
+            .map_err(|_| "capability HMAC key is invalid".to_owned())?;
+        Ok(key)
+    });
+    result.as_ref().map(Vec::as_slice).map_err(|reason| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("QEPR entry rejected: {reason}"),
+        )
+    })
+}
+
+async fn load_verified_paper_candidate_execution_context(
+    request: &NewOrder,
+) -> Result<VerifiedCandidateExecutionContext, (StatusCode, String)> {
+    if request.side != TradeSide::Buy {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: configured Paper Exchange simulator is cash/spot and does not authorize short opens".into(),
+        ));
+    }
+    let now_ms: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("QEPR entry rejected: system clock unavailable: {error}"),
+            )
+        })?
+        .as_millis()
+        .try_into()
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "QEPR entry rejected: system clock timestamp overflow".into(),
+            )
+        })?;
+
+    let response = paper_exchange_client::paper_exchange_get(
+        "/internal/execution-capabilities",
+    )
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("QEPR entry rejected: Paper Exchange capability source unavailable: {error:#}"),
+        )
+    })?;
+    let signed: paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities =
+        serde_json::from_value(response).map_err(|error| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("QEPR entry rejected: Paper Exchange capability response invalid: {error}"),
+            )
+        })?;
+    let instrument_snapshot = crate::feed_client::get_okx_instrument_filter_snapshot(
+        feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+    )
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("QEPR entry rejected: authoritative OKX spot filters unavailable: {error:#}"),
+        )
+    })?;
+    verified_paper_candidate_execution_context(
+        &request.symbol,
+        signed,
+        instrument_snapshot,
+        paper_capability_hmac_key()?,
+        now_ms,
+    )
+}
+
+fn verified_paper_candidate_execution_context(
+    symbol: &str,
+    signed: paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities,
+    instrument_snapshot: crate::feed_client::OkxInstrumentFilterSnapshot,
+    hmac_key: &[u8],
+    now_ms: u64,
+) -> Result<VerifiedCandidateExecutionContext, (StatusCode, String)> {
+    signed.verify(hmac_key).map_err(|error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("QEPR entry rejected: Paper Exchange capability authentication failed: {error}"),
+        )
+    })?;
+    let account = signed.snapshot;
+    if account.schema_version
+        != paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA
+        || account.source_id != paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE
+        || account.account_id.trim().is_empty()
+        || account.account_epoch.trim().is_empty()
+        || account.account_profile != "v35-paper-sim-spot"
+        || account.execution_destination != "paper_exchange"
+        || account.account_mode != "cash"
+        || account.position_mode.is_some()
+        || !account.instrument_types.iter().any(|kind| kind == "SPOT")
+        || !account.can_open_long
+        || !account.can_close_long
+        || account.can_open_short
+        || account.can_close_short
+        || account.observed_at_utc_ms > now_ms
+        || account.valid_until_utc_ms < now_ms
+        || account
+            .valid_until_utc_ms
+            .saturating_sub(account.observed_at_utc_ms)
+            > 5_000
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QEPR entry rejected: Paper Exchange account capability is stale, inconsistent or outside the spot-long profile".into(),
+        ));
+    }
+
+    if instrument_snapshot.source_id != "okx-public-instruments-v1:SPOT"
+        || instrument_snapshot.instrument_type
+            != feed_handlers::okx::connectivity::OkxInstrumentType::Spot
+        || instrument_snapshot.observed_at_utc_ms > now_ms
+        || instrument_snapshot.valid_until_utc_ms < now_ms
+        || instrument_snapshot
+            .valid_until_utc_ms
+            .saturating_sub(instrument_snapshot.observed_at_utc_ms)
+            > 30_000
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QEPR entry rejected: OKX instrument filter source is stale or inconsistent".into(),
+        ));
+    }
+    let instrument_source_id = instrument_snapshot.source_id.clone();
+    let instrument_observed_at_utc_ms = instrument_snapshot.observed_at_utc_ms;
+    let instrument_valid_until_utc_ms = instrument_snapshot.valid_until_utc_ms;
+    let normalized_symbol = normalize_instrument_symbol(symbol);
+    if normalized_symbol.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: canonical candidate symbol is unavailable".into(),
+        ));
+    }
+    let mut matches = instrument_snapshot
+        .filters
+        .into_iter()
+        .filter(|filter| normalize_instrument_symbol(&filter.symbol) == normalized_symbol);
+    let filter = matches.next().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "QEPR entry rejected: configured symbol is absent from the authoritative OKX spot catalogue".into(),
+    ))?;
+    if matches.next().is_some() || filter.instrument_type != "SPOT" || filter.status != "live" {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "QEPR entry rejected: OKX spot instrument identity is ambiguous or not live".into(),
+        ));
+    }
+
+    Ok(VerifiedCandidateExecutionContext {
+        approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+        filters: filter,
+        instrument_source_id,
+        instrument_observed_at_ms: instrument_observed_at_utc_ms,
+        instrument_valid_until_ms: instrument_valid_until_utc_ms,
+        account_source_id: format!("{}:{}", account.source_id, account.account_id),
+        account_observed_at_ms: account.observed_at_utc_ms,
+        account_valid_until_ms: account.valid_until_utc_ms,
+        account_mode: Some(OkxAccountMode::Cash),
+        position_mode: None,
+        position_effect: CandidatePositionEffect::OpenLong,
+        side: TradeSide::Buy,
+        can_open_long: account.can_open_long,
+        can_open_short: account.can_open_short,
+        can_close_long: account.can_close_long,
+        can_close_short: account.can_close_short,
+    })
+}
+
+fn normalize_instrument_symbol(symbol: &str) -> String {
+    symbol
+        .bytes()
+        .filter(|byte| byte.is_ascii_alphanumeric())
+        .map(|byte| byte.to_ascii_uppercase() as char)
+        .collect()
+}
+
 struct MarketOrderOptions {
     maker_fee_rate: f64,
     taker_fee_rate: f64,
@@ -231,6 +428,148 @@ fn validate_market_order_options(
 #[cfg(test)]
 mod market_order_validation_tests {
     use super::*;
+
+    fn signed_spot_capabilities() -> paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities {
+        let snapshot = paper_exchange::execution_capabilities::PaperExecutionCapabilitySnapshot {
+            schema_version: paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA.into(),
+            source_id: paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE.into(),
+            account_id: "paper-default".into(),
+            account_epoch: "epoch-1".into(),
+            account_profile: "v35-paper-sim-spot".into(),
+            observed_at_utc_ms: 1_000,
+            valid_until_utc_ms: 6_000,
+            execution_destination: "paper_exchange".into(),
+            account_mode: "cash".into(),
+            position_mode: None,
+            instrument_types: vec!["SPOT".into()],
+            can_open_long: true,
+            can_close_long: true,
+            can_open_short: false,
+            can_close_short: false,
+        };
+        paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities::sign(
+            snapshot,
+            &[7; 32],
+        )
+        .unwrap()
+    }
+
+    fn spot_filter_snapshot() -> crate::feed_client::OkxInstrumentFilterSnapshot {
+        crate::feed_client::OkxInstrumentFilterSnapshot {
+            source_id: "okx-public-instruments-v1:SPOT".into(),
+            instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
+            observed_at_utc_ms: 1_000,
+            valid_until_utc_ms: 31_000,
+            filters: vec![feed_handlers::okx::connectivity::OkxInstrumentFilters {
+                symbol: "BTC-USDT".into(),
+                instrument_type: "SPOT".into(),
+                status: "live".into(),
+                tick_size: "0.01".into(),
+                lot_size: "0.001".into(),
+                minimum_size: "0.001".into(),
+                minimum_notional: None,
+                contract_type: None,
+                contract_value: None,
+                base_currency: Some("BTC".into()),
+                quote_currency: Some("USDT".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn authenticated_fresh_spot_sources_authorize_only_long_candidate_context() {
+        let context = verified_paper_candidate_execution_context(
+            "BTCUSDT",
+            signed_spot_capabilities(),
+            spot_filter_snapshot(),
+            &[7; 32],
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(context.position_effect, CandidatePositionEffect::OpenLong);
+        assert_eq!(context.side, TradeSide::Buy);
+        assert!(context.can_open_long && context.can_close_long);
+        assert!(!context.can_open_short && !context.can_close_short);
+        assert_eq!(context.filters.lot_size, "0.001");
+        assert_eq!(context.account_source_id, "paper_exchange_simulator:paper-default");
+    }
+
+    #[test]
+    fn candidate_context_rejects_untrusted_stale_or_inconsistent_sources() {
+        let signed = signed_spot_capabilities();
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            signed.clone(),
+            spot_filter_snapshot(),
+            &[8; 32],
+            2_000,
+        )
+        .is_err());
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            signed.clone(),
+            spot_filter_snapshot(),
+            &[7; 32],
+            7_000,
+        )
+        .is_err());
+        let mut stale_filters = spot_filter_snapshot();
+        stale_filters.valid_until_utc_ms = 1_500;
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            signed,
+            stale_filters,
+            &[7; 32],
+            2_000,
+        )
+        .is_err());
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            signed_spot_capabilities(),
+            spot_filter_snapshot(),
+            &[7; 32],
+            2_000,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn candidate_context_rejects_short_capability_and_unknown_or_ambiguous_instrument() {
+        let key = [7; 32];
+        let mut snapshot = signed_spot_capabilities().snapshot;
+        snapshot.can_open_short = true;
+        let short_capable = paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities::sign(
+            snapshot,
+            &key,
+        )
+        .unwrap();
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            short_capable,
+            spot_filter_snapshot(),
+            &key,
+            2_000,
+        )
+        .is_err());
+        assert!(verified_paper_candidate_execution_context(
+            "NOT-LISTED-USDT",
+            signed_spot_capabilities(),
+            spot_filter_snapshot(),
+            &key,
+            2_000,
+        )
+        .is_err());
+        let mut ambiguous = spot_filter_snapshot();
+        ambiguous.filters.push(ambiguous.filters[0].clone());
+        assert!(verified_paper_candidate_execution_context(
+            "BTC-USDT",
+            signed_spot_capabilities(),
+            ambiguous,
+            &key,
+            2_000,
+        )
+        .is_err());
+    }
 
     fn request(
         order_type: &str,

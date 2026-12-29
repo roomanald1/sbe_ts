@@ -21,10 +21,23 @@ pub(super) async fn submit_order_with_candidate_context(
     >,
     Json(request): Json<NewOrder>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
+    let candidate_entry = !request.reduce_only
+        && request
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle.candidate_configuration_identity.as_ref())
+            .is_some();
+    let verified_candidate_execution = match verified_candidate_execution.as_deref() {
+        Some(context) => Some(context.clone()),
+        None if candidate_entry => {
+            Some(load_verified_paper_candidate_execution_context(&request).await?)
+        }
+        None => None,
+    };
     submit_order_with_context(
         store,
         request,
-        verified_candidate_execution.as_deref().cloned(),
+        verified_candidate_execution,
     )
     .await
 }
