@@ -156,12 +156,13 @@ fn paper_capability_hmac_key() -> Result<&'static [u8], (StatusCode, String)> {
         let path = std::env::var_os("PAPER_EXECUTION_CAPABILITY_HMAC_KEY_FILE")
             .map(std::path::PathBuf::from)
             .ok_or_else(|| "capability HMAC key file is not configured".to_owned())?;
-        let key = std::fs::read(&path).map_err(|_| "capability HMAC key file is unavailable".to_owned())?;
-        let key = key
-            .strip_suffix(b"\n")
-            .or_else(|| key.strip_suffix(b"\r"))
-            .unwrap_or(&key)
-            .to_vec();
+        let key = std::fs::read(&path)
+            .map_err(|_| "capability HMAC key file is unavailable".to_owned())?;
+        let trimmed_len = key
+            .iter()
+            .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+            .map_or(0, |index| index + 1);
+        let key = key[..trimmed_len].to_vec();
         paper_exchange::execution_capabilities::validate_key(&key)
             .map_err(|_| "capability HMAC key is invalid".to_owned())?;
         Ok(key)
@@ -177,6 +178,20 @@ fn paper_capability_hmac_key() -> Result<&'static [u8], (StatusCode, String)> {
 async fn load_verified_paper_candidate_execution_context(
     request: &NewOrder,
 ) -> Result<VerifiedCandidateExecutionContext, (StatusCode, String)> {
+    let (identity, configuration) = candidate_entry_configuration(request)?;
+    let requested_symbol = normalize_instrument_symbol(&request.symbol);
+    if requested_symbol.is_empty()
+        || !configuration
+            .market
+            .symbols
+            .iter()
+            .any(|symbol| normalize_instrument_symbol(symbol) == requested_symbol)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: order symbol is outside the exact candidate configuration".into(),
+        ));
+    }
     if request.side != TradeSide::Buy {
         return Err((
             StatusCode::FORBIDDEN,
@@ -200,16 +215,15 @@ async fn load_verified_paper_candidate_execution_context(
             )
         })?;
 
-    let response = paper_exchange_client::paper_exchange_get(
-        "/internal/execution-capabilities",
-    )
-    .await
-    .map_err(|error| {
-        (
+    let response =
+        paper_exchange_client::paper_exchange_get("/internal/execution-capabilities")
+            .await
+            .map_err(|error| {
+                (
             StatusCode::SERVICE_UNAVAILABLE,
             format!("QEPR entry rejected: Paper Exchange capability source unavailable: {error:#}"),
         )
-    })?;
+            })?;
     let signed: paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities =
         serde_json::from_value(response).map_err(|error| {
             (
@@ -229,6 +243,8 @@ async fn load_verified_paper_candidate_execution_context(
     })?;
     verified_paper_candidate_execution_context(
         &request.symbol,
+        &identity,
+        &configuration,
         signed,
         instrument_snapshot,
         paper_capability_hmac_key()?,
@@ -236,8 +252,72 @@ async fn load_verified_paper_candidate_execution_context(
     )
 }
 
+fn candidate_entry_configuration(
+    request: &NewOrder,
+) -> Result<
+    (
+        strategy::CandidateConfigurationIdentity,
+        strategy::StrategyConfiguration,
+    ),
+    (StatusCode, String),
+> {
+    let lifecycle = request.lifecycle.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "QEPR entry rejected: candidate lifecycle identity is unavailable".into(),
+    ))?;
+    let identity = lifecycle.candidate_configuration_identity.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "QEPR entry rejected: exact candidate configuration identity is unavailable".into(),
+    ))?;
+    let snapshot = lifecycle.candidate_configuration_snapshot.as_ref().ok_or((
+        StatusCode::FORBIDDEN,
+        "QEPR entry rejected: immutable candidate configuration snapshot is unavailable".into(),
+    ))?;
+    let snapshot_identity: strategy::CandidateConfigurationIdentity =
+        serde_json::from_value(snapshot.get("identity").cloned().ok_or((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: immutable candidate snapshot identity is unavailable".into(),
+        ))?)
+        .map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "QEPR entry rejected: immutable candidate snapshot identity is invalid".into(),
+            )
+        })?;
+    let configuration: strategy::StrategyConfiguration =
+        serde_json::from_value(snapshot.get("configuration").cloned().ok_or((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: frozen candidate configuration is unavailable".into(),
+        ))?)
+        .map_err(|_| {
+            (
+                StatusCode::FORBIDDEN,
+                "QEPR entry rejected: frozen candidate configuration is invalid".into(),
+            )
+        })?;
+    let hash = configuration.content_hash().map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: frozen candidate configuration hash is invalid".into(),
+        )
+    })?;
+    if &snapshot_identity != identity
+        || configuration.candidate_id != identity.candidate_id
+        || configuration.configuration_version != identity.configuration_version
+        || hash != identity.content_hash
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: candidate identity, immutable snapshot and exact configuration hash disagree".into(),
+        ));
+    }
+    Ok((identity.clone(), configuration))
+}
+
 fn verified_paper_candidate_execution_context(
     symbol: &str,
+    identity: &strategy::CandidateConfigurationIdentity,
+    configuration: &strategy::StrategyConfiguration,
     signed: paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities,
     instrument_snapshot: crate::feed_client::OkxInstrumentFilterSnapshot,
     hmac_key: &[u8],
@@ -246,13 +326,16 @@ fn verified_paper_candidate_execution_context(
     signed.verify(hmac_key).map_err(|error| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("QEPR entry rejected: Paper Exchange capability authentication failed: {error}"),
+            format!(
+                "QEPR entry rejected: Paper Exchange capability authentication failed: {error}"
+            ),
         )
     })?;
     let account = signed.snapshot;
     if account.schema_version
         != paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA
-        || account.source_id != paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE
+        || account.source_id
+            != paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE
         || account.account_id.trim().is_empty()
         || account.account_epoch.trim().is_empty()
         || account.account_profile != "v35-paper-sim-spot"
@@ -317,13 +400,29 @@ fn verified_paper_candidate_execution_context(
         ));
     }
 
+    if !configuration
+        .market
+        .symbols
+        .iter()
+        .any(|candidate_symbol| normalize_instrument_symbol(candidate_symbol) == normalized_symbol)
+        || configuration.candidate_id != identity.candidate_id
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "QEPR entry rejected: requested instrument does not match the exact frozen candidate identity".into(),
+        ));
+    }
+
     Ok(VerifiedCandidateExecutionContext {
         approved_instrument_type: feed_handlers::okx::connectivity::OkxInstrumentType::Spot,
         filters: filter,
         instrument_source_id,
         instrument_observed_at_ms: instrument_observed_at_utc_ms,
         instrument_valid_until_ms: instrument_valid_until_utc_ms,
-        account_source_id: format!("{}:{}", account.source_id, account.account_id),
+        account_source_id: format!(
+            "{}:{}:{}",
+            account.source_id, account.account_id, identity.candidate_id
+        ),
         account_observed_at_ms: account.observed_at_utc_ms,
         account_valid_until_ms: account.valid_until_utc_ms,
         account_mode: Some(OkxAccountMode::Cash),
@@ -429,10 +528,32 @@ fn validate_market_order_options(
 mod market_order_validation_tests {
     use super::*;
 
-    fn signed_spot_capabilities() -> paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities {
+    fn candidate_identity_configuration() -> (
+        strategy::CandidateConfigurationIdentity,
+        strategy::StrategyConfiguration,
+    ) {
+        let record = strategy::canonical_strategy_catalogue()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.strategy_id == "DAY001")
+            .unwrap();
+        let configuration: strategy::StrategyConfiguration =
+            serde_json::from_value(record.definition).unwrap();
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: configuration.candidate_id.clone(),
+            configuration_version: configuration.configuration_version,
+            content_hash: configuration.content_hash().unwrap(),
+        };
+        (identity, configuration)
+    }
+
+    fn signed_spot_capabilities(
+    ) -> paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities {
         let snapshot = paper_exchange::execution_capabilities::PaperExecutionCapabilitySnapshot {
-            schema_version: paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA.into(),
-            source_id: paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE.into(),
+            schema_version:
+                paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SCHEMA.into(),
+            source_id: paper_exchange::execution_capabilities::PAPER_EXECUTION_CAPABILITY_SOURCE
+                .into(),
             account_id: "paper-default".into(),
             account_epoch: "epoch-1".into(),
             account_profile: "v35-paper-sim-spot".into(),
@@ -448,8 +569,7 @@ mod market_order_validation_tests {
             can_close_short: false,
         };
         paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities::sign(
-            snapshot,
-            &[7; 32],
+            snapshot, &[7; 32],
         )
         .unwrap()
     }
@@ -476,10 +596,84 @@ mod market_order_validation_tests {
         }
     }
 
+    fn candidate_request_with_snapshot(
+        identity: &strategy::CandidateConfigurationIdentity,
+        configuration: &strategy::StrategyConfiguration,
+    ) -> NewOrder {
+        let snapshot = serde_json::json!({
+            "identity": serde_json::to_value(identity).unwrap(),
+            "configuration": serde_json::to_value(configuration).unwrap(),
+        });
+        serde_json::from_value(serde_json::json!({
+            "symbol": "BTC-USDT",
+            "side": "buy",
+            "order_type": "market",
+            "quantity": 1.0,
+            "lifecycle": {
+                "schema_version": 1,
+                "opportunity_id": "opportunity-day001",
+                "episode_id": "episode-day001",
+                "trade_id": "trade-day001",
+                "candidate_configuration_identity": serde_json::to_value(identity).unwrap(),
+                "candidate_configuration_snapshot": snapshot,
+                "execution_mode": "paper",
+                "entry_policy": "strict",
+                "source": "auto_trader_entry_reservation"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn candidate_entry_requires_exact_immutable_configuration_snapshot() {
+        let (identity, configuration) = candidate_identity_configuration();
+        let request = candidate_request_with_snapshot(&identity, &configuration);
+        let (resolved_identity, resolved_configuration) =
+            candidate_entry_configuration(&request).unwrap();
+        assert_eq!(resolved_identity, identity);
+        assert_eq!(resolved_configuration, configuration);
+
+        let mut missing_snapshot = candidate_request_with_snapshot(&identity, &configuration);
+        missing_snapshot
+            .lifecycle
+            .as_mut()
+            .unwrap()
+            .candidate_configuration_snapshot = None;
+        assert!(candidate_entry_configuration(&missing_snapshot).is_err());
+
+        let mut mismatched_hash = candidate_request_with_snapshot(&identity, &configuration);
+        let changed_configuration = serde_json::to_value(&configuration).unwrap();
+        let mut changed_configuration = changed_configuration;
+        changed_configuration["risk"]["maximum_stop_risk_usd"] =
+            serde_json::json!(configuration.risk.maximum_stop_risk_usd + 1.0);
+        mismatched_hash
+            .lifecycle
+            .as_mut()
+            .unwrap()
+            .candidate_configuration_snapshot
+            .as_mut()
+            .unwrap()["configuration"] = changed_configuration;
+        assert!(candidate_entry_configuration(&mismatched_hash).is_err());
+
+        let mut mismatched_identity = candidate_request_with_snapshot(&identity, &configuration);
+        mismatched_identity
+            .lifecycle
+            .as_mut()
+            .unwrap()
+            .candidate_configuration_identity
+            .as_mut()
+            .unwrap()
+            .content_hash = format!("sha256:{}", "0".repeat(64));
+        assert!(candidate_entry_configuration(&mismatched_identity).is_err());
+    }
+
     #[test]
     fn authenticated_fresh_spot_sources_authorize_only_long_candidate_context() {
+        let (identity, configuration) = candidate_identity_configuration();
         let context = verified_paper_candidate_execution_context(
             "BTCUSDT",
+            &identity,
+            &configuration,
             signed_spot_capabilities(),
             spot_filter_snapshot(),
             &[7; 32],
@@ -491,14 +685,20 @@ mod market_order_validation_tests {
         assert!(context.can_open_long && context.can_close_long);
         assert!(!context.can_open_short && !context.can_close_short);
         assert_eq!(context.filters.lot_size, "0.001");
-        assert_eq!(context.account_source_id, "paper_exchange_simulator:paper-default");
+        assert_eq!(
+            context.account_source_id,
+            "paper_exchange_simulator:paper-default:DAY001"
+        );
     }
 
     #[test]
     fn candidate_context_rejects_untrusted_stale_or_inconsistent_sources() {
         let signed = signed_spot_capabilities();
+        let (identity, configuration) = candidate_identity_configuration();
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             signed.clone(),
             spot_filter_snapshot(),
             &[8; 32],
@@ -507,6 +707,8 @@ mod market_order_validation_tests {
         .is_err());
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             signed.clone(),
             spot_filter_snapshot(),
             &[7; 32],
@@ -517,6 +719,8 @@ mod market_order_validation_tests {
         stale_filters.valid_until_utc_ms = 1_500;
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             signed,
             stale_filters,
             &[7; 32],
@@ -525,6 +729,8 @@ mod market_order_validation_tests {
         .is_err());
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             signed_spot_capabilities(),
             spot_filter_snapshot(),
             &[7; 32],
@@ -536,15 +742,18 @@ mod market_order_validation_tests {
     #[test]
     fn candidate_context_rejects_short_capability_and_unknown_or_ambiguous_instrument() {
         let key = [7; 32];
+        let (identity, configuration) = candidate_identity_configuration();
         let mut snapshot = signed_spot_capabilities().snapshot;
         snapshot.can_open_short = true;
-        let short_capable = paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities::sign(
-            snapshot,
-            &key,
-        )
-        .unwrap();
+        let short_capable =
+            paper_exchange::execution_capabilities::SignedPaperExecutionCapabilities::sign(
+                snapshot, &key,
+            )
+            .unwrap();
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             short_capable,
             spot_filter_snapshot(),
             &key,
@@ -553,6 +762,8 @@ mod market_order_validation_tests {
         .is_err());
         assert!(verified_paper_candidate_execution_context(
             "NOT-LISTED-USDT",
+            &identity,
+            &configuration,
             signed_spot_capabilities(),
             spot_filter_snapshot(),
             &key,
@@ -563,6 +774,8 @@ mod market_order_validation_tests {
         ambiguous.filters.push(ambiguous.filters[0].clone());
         assert!(verified_paper_candidate_execution_context(
             "BTC-USDT",
+            &identity,
+            &configuration,
             signed_spot_capabilities(),
             ambiguous,
             &key,
