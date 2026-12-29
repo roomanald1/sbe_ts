@@ -1234,6 +1234,17 @@ function PersistedAutoTraderFunnelContent({
   onRefresh: () => void;
 }) {
   const qeprActivity = state.data?.qeprCompletedCandleActivity;
+  const [selectedQeprItemKey, setSelectedQeprItemKey] = useState<string | null>(
+    null,
+  );
+  const qeprItemKey = (
+    item: NonNullable<typeof qeprActivity>['items'][number],
+  ) =>
+    `${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}`;
+  const selectedQeprItem =
+    qeprActivity?.items.find(
+      (item) => qeprItemKey(item) === selectedQeprItemKey,
+    ) ?? qeprActivity?.items[0];
   const window =
     windowName === 'latest' || windowName === 'last_cycle'
       ? undefined
@@ -1605,166 +1616,278 @@ function PersistedAutoTraderFunnelContent({
                 record.
               </p>
             ) : (
-              <div className="decision-overview-visual-grid">
-                {qeprActivity.items.map((item) => {
-                  const evaluatedAt =
-                    item.evaluatedAtMs === null
-                      ? 'No persisted completed-candle evaluation'
-                      : new Date(item.evaluatedAtMs).toISOString();
-                  const gateEvidence = (item.gateEvidence ?? []).flatMap(
-                    (rawGate) => {
-                      if (
-                        typeof rawGate !== 'object' ||
-                        rawGate === null ||
-                        Array.isArray(rawGate)
-                      )
-                        return [];
-                      const gate = rawGate as Record<string, unknown>;
-                      const gateId =
-                        typeof gate.gateId === 'string'
-                          ? gate.gateId
-                          : 'unnamed gate';
-                      const results = Array.isArray(gate.predicateResults)
-                        ? gate.predicateResults
-                        : [];
-                      const summary = results.flatMap((rawResult) => {
+              <div className="decision-qepr-workspace">
+                <div className="decision-qepr-table-scroll">
+                  <table className="decision-qepr-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Candidate</th>
+                        <th scope="col">Market</th>
+                        <th scope="col">Evaluation</th>
+                        <th scope="col">Entry / regime</th>
+                        <th scope="col">Last evaluated</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {qeprActivity.items.map((item) => {
+                        const key = qeprItemKey(item);
+                        const evaluatedAt =
+                          item.evaluatedAtMs === null
+                            ? 'Not evaluated'
+                            : new Date(item.evaluatedAtMs).toLocaleString();
+                        const status =
+                          item.state === 'no_completed_candle_record'
+                            ? 'No completed-candle record'
+                            : item.eligible
+                              ? 'Qualifying signal'
+                              : 'Evaluated; no qualifying entry';
+                        return (
+                          <tr
+                            key={key}
+                            className={
+                              qeprItemKey(selectedQeprItem!) === key
+                                ? 'is-selected'
+                                : undefined
+                            }
+                          >
+                            <td>
+                              <button
+                                type="button"
+                                className="decision-qepr-row-select"
+                                aria-pressed={
+                                  qeprItemKey(selectedQeprItem!) === key
+                                }
+                                onClick={() => setSelectedQeprItemKey(key)}
+                              >
+                                {item.candidateId}
+                              </button>
+                            </td>
+                            <td>
+                              {item.symbol ?? 'Unknown'} ·{' '}
+                              {item.timeframe ?? 'Unknown'}
+                            </td>
+                            <td>
+                              <span
+                                className={`decision-qepr-status ${item.eligible ? 'is-pass' : 'is-fail'}`}
+                              >
+                                {status}
+                              </span>
+                            </td>
+                            <td>
+                              {item.entryConditionsMet === undefined
+                                ? 'Unknown'
+                                : `${item.entryConditionsMet ? 'Pass' : 'Fail'} / ${item.regimeConditionsMet ? 'Pass' : 'Fail'}`}
+                            </td>
+                            <td>{evaluatedAt}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {selectedQeprItem &&
+                  (() => {
+                    const item = selectedQeprItem;
+                    const evaluatedAt =
+                      item.evaluatedAtMs === null
+                        ? 'No persisted completed-candle evaluation'
+                        : new Date(item.evaluatedAtMs).toISOString();
+                    const evidence = (item.gateEvidence ?? []).flatMap(
+                      (rawGate) => {
                         if (
-                          typeof rawResult !== 'object' ||
-                          rawResult === null ||
-                          Array.isArray(rawResult)
+                          typeof rawGate !== 'object' ||
+                          rawGate === null ||
+                          Array.isArray(rawGate)
                         )
                           return [];
-                        const result = rawResult as Record<string, unknown>;
-                        const predicate =
-                          typeof result.predicate === 'string'
-                            ? result.predicate
-                            : 'predicate';
+                        const gate = rawGate as Record<string, unknown>;
+                        const gateId =
+                          typeof gate.gateId === 'string'
+                            ? gate.gateId
+                            : 'unnamed gate';
+                        const results = Array.isArray(gate.predicateResults)
+                          ? gate.predicateResults
+                          : [];
                         const outcome =
-                          typeof result.outcome === 'string'
-                            ? result.outcome
-                            : 'unknown';
-                        const observed =
-                          result.observedValue === undefined
-                            ? 'not recorded'
-                            : String(result.observedValue);
-                        const parameters =
-                          typeof result.configuredParameters === 'object' &&
-                          result.configuredParameters !== null
-                            ? ` · parameters ${JSON.stringify(result.configuredParameters)}`
-                            : '';
-                        return [
-                          `${predicate}: ${outcome} (observed ${observed}${parameters})`,
-                        ];
-                      });
-                      return [
-                        <li key={`${item.candidateId}-${gateId}`}>
-                          <strong>{gateId}</strong>:{' '}
-                          {typeof gate.outcome === 'string'
+                          typeof gate.outcome === 'string'
                             ? gate.outcome
                             : gate.observedValue === true
                               ? 'pass'
                               : gate.observedValue === false
                                 ? 'fail'
-                                : 'unknown'}
-                          {summary.length > 0 && (
-                            <ul>
-                              {summary.map((line) => (
-                                <li key={line}>{line}</li>
-                              ))}
-                            </ul>
-                          )}
-                        </li>,
-                      ];
-                    },
-                  );
-                  return (
-                    <article
-                      className="decision-visual-funnel-stage"
-                      key={`${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}`}
-                      aria-label={`${item.candidateId} completed-candle evaluation`}
-                    >
-                      <h3>{item.candidateId}</h3>
-                      <dl>
-                        <div>
-                          <dt>State</dt>
-                          <dd>
-                            {item.state === 'no_completed_candle_record'
-                              ? 'No completed-candle record'
-                              : item.eligible
-                                ? 'Qualifying signal'
-                                : 'Evaluated; no qualifying entry'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Portfolio revision</dt>
-                          <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
-                        </div>
-                        <div>
-                          <dt>Configuration hash</dt>
-                          <dd>
-                            <code>{item.configurationHash}</code>
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Market</dt>
-                          <dd>
-                            {item.symbol ?? 'Unknown'} ·{' '}
-                            {item.timeframe ?? 'Unknown'}
-                          </dd>
-                        </div>
-                        <div>
-                          <dt>Last persisted evaluation</dt>
-                          <dd>{evaluatedAt}</dd>
-                        </div>
-                        {item.signalCloseTimeMs !== undefined && (
+                                : 'unknown';
+                        const predicates = results.flatMap((rawResult) => {
+                          if (
+                            typeof rawResult !== 'object' ||
+                            rawResult === null ||
+                            Array.isArray(rawResult)
+                          )
+                            return [];
+                          const result = rawResult as Record<string, unknown>;
+                          const name =
+                            typeof result.predicate === 'string'
+                              ? result.predicate
+                              : 'predicate';
+                          const resultOutcome =
+                            typeof result.outcome === 'string'
+                              ? result.outcome
+                              : 'unknown';
+                          const observed =
+                            result.observedValue === undefined
+                              ? 'not recorded'
+                              : String(result.observedValue);
+                          const params =
+                            typeof result.configuredParameters === 'object' &&
+                            result.configuredParameters !== null
+                              ? JSON.stringify(result.configuredParameters)
+                              : null;
+                          return [{ name, resultOutcome, observed, params }];
+                        });
+                        return [{ gateId, outcome, predicates }];
+                      },
+                    );
+                    const flowSteps = [
+                      [
+                        'Candle',
+                        item.state === 'no_completed_candle_record'
+                          ? 'unknown'
+                          : 'pass',
+                      ],
+                      [
+                        'Entry',
+                        item.entryConditionsMet === undefined
+                          ? 'unknown'
+                          : item.entryConditionsMet
+                            ? 'pass'
+                            : 'fail',
+                      ],
+                      [
+                        'Regime',
+                        item.regimeConditionsMet === undefined
+                          ? 'unknown'
+                          : item.regimeConditionsMet
+                            ? 'pass'
+                            : 'fail',
+                      ],
+                      ['Eligible', item.eligible ? 'pass' : 'fail'],
+                    ];
+                    return (
+                      <aside
+                        className="decision-qepr-detail"
+                        aria-label="Selected QEPR evaluation details"
+                      >
+                        <header>
                           <div>
-                            <dt>Completed signal candle close</dt>
+                            <span>Selected candidate</span>
+                            <h3>{item.candidateId}</h3>
+                          </div>
+                          <span
+                            className={`decision-qepr-status ${item.eligible ? 'is-pass' : 'is-fail'}`}
+                          >
+                            {item.eligible
+                              ? 'Qualifying signal'
+                              : 'Evaluated; no qualifying entry'}
+                          </span>
+                        </header>
+                        <p className="decision-qepr-market">
+                          {item.symbol ?? 'Unknown'} ·{' '}
+                          {item.timeframe ?? 'Unknown'}
+                        </p>
+                        <ol
+                          className="decision-qepr-flow"
+                          aria-label="Candle to eligibility evidence flow"
+                        >
+                          {flowSteps.map(([label, outcome]) => (
+                            <li key={label} data-outcome={outcome}>
+                              <span>{label}</span>
+                              <strong>{outcome}</strong>
+                            </li>
+                          ))}
+                        </ol>
+                        <dl className="decision-qepr-identities">
+                          <div>
+                            <dt>Portfolio revision</dt>
+                            <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
+                          </div>
+                          <div>
+                            <dt>Configuration hash</dt>
                             <dd>
-                              {new Date(item.signalCloseTimeMs).toISOString()}
+                              <code>{item.configurationHash}</code>
                             </dd>
                           </div>
-                        )}
-                        {item.signalCloseTimeMs !== undefined &&
-                          item.timeframe === '1d' && (
+                          <div>
+                            <dt>Last persisted evaluation</dt>
+                            <dd>{evaluatedAt}</dd>
+                          </div>
+                          {item.signalCloseTimeMs !== undefined && (
                             <div>
-                              <dt>Next expected daily candle boundary</dt>
+                              <dt>Completed signal candle close</dt>
                               <dd>
-                                {new Date(
-                                  item.signalCloseTimeMs + 86_400_000,
-                                ).toISOString()}{' '}
-                                UTC; evaluated only after the source provides a
-                                new validated completed candle
+                                {new Date(item.signalCloseTimeMs).toISOString()}
                               </dd>
                             </div>
                           )}
-                        {item.sourceCandleIdentity && (
-                          <div>
-                            <dt>Source candle identity</dt>
-                            <dd>
-                              <code>{item.sourceCandleIdentity}</code>
-                            </dd>
-                          </div>
+                          {item.signalCloseTimeMs !== undefined &&
+                            item.timeframe === '1d' && (
+                              <div>
+                                <dt>Next expected daily candle boundary</dt>
+                                <dd>
+                                  {new Date(
+                                    item.signalCloseTimeMs + 86_400_000,
+                                  ).toISOString()}{' '}
+                                  UTC; evaluated only after a new validated
+                                  completed candle
+                                </dd>
+                              </div>
+                            )}
+                          {item.sourceCandleIdentity && (
+                            <div>
+                              <dt>Source candle identity</dt>
+                              <dd>
+                                <code>{item.sourceCandleIdentity}</code>
+                              </dd>
+                            </div>
+                          )}
+                        </dl>
+                        <h4>Recorded predicate evidence</h4>
+                        {evidence.length === 0 ? (
+                          <p className="decision-qepr-no-evidence">
+                            No predicate details were retained for this
+                            observation.
+                          </p>
+                        ) : (
+                          <ul className="decision-qepr-predicates">
+                            {evidence.map((gate) => (
+                              <li key={gate.gateId}>
+                                <strong>
+                                  {gate.gateId}: {gate.outcome}
+                                </strong>
+                                {gate.predicates.length > 0 && (
+                                  <ul>
+                                    {gate.predicates.map((predicate, index) => (
+                                      <li key={`${predicate.name}-${index}`}>
+                                        <code>
+                                          {predicate.name}:{' '}
+                                          {predicate.resultOutcome}
+                                        </code>{' '}
+                                        <span>
+                                          (observed {predicate.observed}
+                                          {predicate.params
+                                            ? ` · parameters ${predicate.params}`
+                                            : ''}
+                                          )
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
                         )}
-                        {item.entryConditionsMet !== undefined && (
-                          <div>
-                            <dt>Entry / regime</dt>
-                            <dd>
-                              {item.entryConditionsMet ? 'pass' : 'fail'} /{' '}
-                              {item.regimeConditionsMet ? 'pass' : 'fail'} ·
-                              eligible: {item.eligible ? 'yes' : 'no'}
-                            </dd>
-                          </div>
-                        )}
-                      </dl>
-                      {gateEvidence.length > 0 && (
-                        <>
-                          <h4>Recorded predicate evidence</h4>
-                          <ul>{gateEvidence}</ul>
-                        </>
-                      )}
-                    </article>
-                  );
-                })}
+                      </aside>
+                    );
+                  })()}
               </div>
             )}
             <p className="decision-overview-footnote">
