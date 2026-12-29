@@ -2423,7 +2423,7 @@ export function CandlestickChartWidget({
                       data-indicator="ema-50"
                       d={path}
                       fill="none"
-                      stroke="var(--purple)"
+                      stroke="var(--blue-bright)"
                       strokeWidth="1.5"
                       pointerEvents="none"
                     />
