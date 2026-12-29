@@ -79,6 +79,34 @@ describe('CandlestickChartModel', () => {
     reloaded.stop();
   });
 
+  it('persists price scale, indicator and chart synchronization preferences', () => {
+    let savedConfig: import('./CandlestickChartModel').CandlestickWidgetConfig =
+      {};
+    const model = new CandlestickChartModel({
+      widgetId: 'market-chart-preferences',
+      config: savedConfig,
+      onConfigChange: (config) => {
+        savedConfig = { ...config };
+      },
+    });
+    model.setPriceScaleMode('percentage');
+    model.setSma20Visible(true);
+    model.setEma50Visible(true);
+    model.setCrosshairSync(true);
+    model.setVisibleTimeRangeSync(true);
+    const reloaded = new CandlestickChartModel({
+      widgetId: 'market-chart-preferences-reloaded',
+      config: savedConfig,
+    });
+    assert.equal(reloaded.getSnapshot().priceScaleMode, 'percentage');
+    assert.equal(reloaded.getSnapshot().sma20Visible, true);
+    assert.equal(reloaded.getSnapshot().ema50Visible, true);
+    assert.equal(reloaded.getSnapshot().syncCrosshair, true);
+    assert.equal(reloaded.getSnapshot().syncVisibleTimeRange, true);
+    model.stop();
+    reloaded.stop();
+  });
+
   it('restores object-list visibility after widget reload from browser storage', () => {
     const originalStorage = Object.getOwnPropertyDescriptor(
       globalThis,
@@ -540,6 +568,59 @@ describe('CandlestickChartModel', () => {
       assert.equal(live.close, 108);
       assert.equal(live.base_volume, null);
       assert.equal(model.getSnapshot().liveConnected, true);
+    } finally {
+      model.stop();
+    }
+  });
+
+  it('keeps replay cursor on closed bars and isolates the chart model from live ticks', async () => {
+    const second = {
+      ...candle,
+      open_time_ms: candle.open_time_ms + CANDLE_INTERVAL_MILLISECONDS['1h'],
+      close_time_ms: candle.close_time_ms + CANDLE_INTERVAL_MILLISECONDS['1h'],
+      open: 105,
+      high: 115,
+      low: 100,
+      close: 112,
+    };
+    const data = new BehaviorSubject<unknown>(undefined);
+    const model = new CandlestickChartModel({
+      widgetId: 'historical-replay-isolation',
+      connection: {
+        data,
+        connection_state: new BehaviorSubject<ConnectionState>('connected'),
+      },
+      config: {
+        instrument: 'BTC-USDT',
+        interval: '1h',
+        rangePreset: 'custom',
+        rangeStartMs: candle.open_time_ms,
+        rangeEndMs: second.close_time_ms,
+      },
+      loadCandles: async () => ({
+        ...response,
+        interval: '1h',
+        candles: { BTCUSDT: [candle, second] },
+      }),
+    });
+    try {
+      model.start();
+      await new Promise((resolve) => setImmediate(resolve));
+      model.setReplayCursor(candle.open_time_ms);
+      assert.equal(model.getSnapshot().replayEnabled, true);
+      assert.equal(model.getSnapshot().replayCursorMs, candle.open_time_ms);
+      model.stepReplay(1);
+      assert.equal(model.getSnapshot().replayCursorMs, second.open_time_ms);
+      const candlesBeforeLiveTick = model.getSnapshot().candles;
+      data.next(priceMessage(999, Date.now()));
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      assert.equal(model.getSnapshot().candles, candlesBeforeLiveTick);
+      assert.equal(
+        model.getSnapshot().candles.some((item) => item.live),
+        false,
+      );
+      model.exitReplay();
+      assert.equal(model.getSnapshot().replayEnabled, false);
     } finally {
       model.stop();
     }

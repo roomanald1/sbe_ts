@@ -127,6 +127,42 @@ export function resolveDashboardScreenWidgets(
     (screen) => screen.theme === theme,
   );
   if (!definition) return [];
+  if (theme === 'market') {
+    const charts = existingWidgets.filter(
+      (widget) => widget.type === 'candlestick-chart',
+    );
+    const news = existingWidgets.find((widget) => widget.type === 'news');
+    return [
+      ...(charts.length
+        ? charts
+        : [
+            {
+              id: 'single-screen-market-candlestick-chart',
+              type: 'candlestick-chart' as const,
+              symbol: '',
+              x: 0,
+              y: 0,
+              w: DEFAULT_WIDGET_WIDTH,
+              h: DEFAULT_WIDGET_HEIGHT,
+              collapsed: false,
+            },
+          ]),
+      ...(news
+        ? [news]
+        : [
+            {
+              id: 'single-screen-market-news',
+              type: 'news' as const,
+              symbol: '',
+              x: 0,
+              y: 0,
+              w: DEFAULT_WIDGET_WIDTH,
+              h: DEFAULT_WIDGET_HEIGHT,
+              collapsed: false,
+            },
+          ]),
+    ];
+  }
   return definition.widgets.map(
     (type) =>
       existingWidgets.find((widget) => widget.type === type) ?? {

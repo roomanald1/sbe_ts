@@ -10,6 +10,7 @@ import type { DashboardWidget } from '@workspace/ui-platform';
 import type { Connection } from '../connection';
 import { formatForSymbol } from '../instrument_precision';
 import { decodeBookDepth, type BookDepth } from '../types/symbol_price';
+import { uiReadRpc } from '../ui_read_api';
 import {
   CANDLE_RANGE_PRESETS,
   CANDLE_SUPPORTED_INSTRUMENTS,
@@ -25,6 +26,24 @@ import {
   AutoTraderOutcomesModel,
   type AutoTraderOutcome,
 } from '../models/AutoTraderOutcomesModel';
+import {
+  parsePaperExchangeFillEvidence,
+  type PaperExchangeFillEvidence,
+} from '../models/OrdersPositionsWidgetModel';
+import {
+  projectMarketChartEvidence,
+  type MarketChartEvidenceMarker,
+  type MarketChartEvidenceQuery,
+} from '../models/MarketChartEvidenceModel';
+import {
+  exponentialMovingAverage,
+  simpleMovingAverage,
+} from '../models/MarketChartIndicators';
+import type {
+  DecisionExplorerPage,
+  DecisionExplorerRow,
+  DecisionExplorerState,
+} from '../models/AutoTraderDiagnosticsModel';
 import { projectPositionStructureOverlay } from '../models/OrdersPositionsWidgetModel';
 import {
   THREE_POINT_DRAWINGS,
@@ -94,6 +113,47 @@ type SourceHarmonicPattern = {
   projection: NonNullable<ReturnType<typeof projectPositionStructureOverlay>>;
   chartTimeframeMatches: boolean;
 };
+
+function loadingDecisionEvidence(): DecisionExplorerState {
+  return {
+    status: 'loading',
+    items: [],
+    page: null,
+    completeness: null,
+    gateEvidence: null,
+    selectedRowId: null,
+  };
+}
+
+type DecisionEvidenceResponse = {
+  items?: DecisionExplorerRow[];
+  page?: DecisionExplorerPage;
+  completeness?: DecisionExplorerState['completeness'];
+  sourceStatus?: string;
+};
+
+function sourceEvidenceColor(kind: MarketChartEvidenceMarker['kind']): string {
+  switch (kind) {
+    case 'admission-rejection':
+      return 'var(--coral)';
+    case 'observation-only-evaluation':
+      return 'var(--muted)';
+    case 'eligible-candidate':
+      return 'var(--green)';
+    case 'actual-fill':
+      return 'var(--blue-bright)';
+    default:
+      return 'var(--amber)';
+  }
+}
+
+function evidenceIdentityText<T>(
+  identity: { status: 'known'; value: T } | { status: 'unknown' },
+): string {
+  return identity.status === 'known'
+    ? String(identity.value)
+    : 'Unknown / not supplied';
+}
 
 type XabcdDefinition = {
   id: string;
@@ -366,8 +426,28 @@ function plotDimensions(width: number, height: number) {
   };
 }
 
-function chartScales(width: number, height: number, viewport: CandleViewport) {
+function chartScales(
+  width: number,
+  height: number,
+  viewport: CandleViewport,
+  mode: 'linear' | 'logarithmic' | 'percentage' = 'linear',
+  basePrice = 1,
+) {
   const plot = plotDimensions(width, height);
+  const toScale = (price: number) =>
+    mode === 'logarithmic'
+      ? Math.log(Math.max(Number.MIN_VALUE, price))
+      : mode === 'percentage'
+        ? (price / basePrice - 1) * 100
+        : price;
+  const fromScale = (value: number) =>
+    mode === 'logarithmic'
+      ? Math.exp(value)
+      : mode === 'percentage'
+        ? basePrice * (1 + value / 100)
+        : value;
+  const min = toScale(viewport.minPrice);
+  const max = toScale(viewport.maxPrice);
   return {
     x: (timeMs: number) =>
       PLOT.left +
@@ -375,12 +455,13 @@ function chartScales(width: number, height: number, viewport: CandleViewport) {
         (viewport.endTimeMs - viewport.startTimeMs)) *
         plot.width,
     y: (price: number) =>
-      PLOT.top +
-      ((viewport.maxPrice - price) / (viewport.maxPrice - viewport.minPrice)) *
-        plot.height,
+      PLOT.top + ((max - toScale(price)) / (max - min)) * plot.height,
     priceAt: (y: number) =>
-      viewport.maxPrice -
-      ((y - PLOT.top) / plot.height) * (viewport.maxPrice - viewport.minPrice),
+      fromScale(max - ((y - PLOT.top) / plot.height) * (max - min)),
+    priceAtFraction: (fraction: number) =>
+      fromScale(max - fraction * (max - min)),
+    priceScale: toScale,
+    priceUnscale: fromScale,
     timeAt: (x: number) =>
       viewport.startTimeMs +
       ((x - PLOT.left) / plot.width) *
@@ -578,7 +659,21 @@ export function CandlestickChartWidget({
   const state = useBehaviorSnapshot(model.state$);
   const outcomesModel = useMemo(() => new AutoTraderOutcomesModel(), []);
   const outcomesState = useBehaviorSnapshot(outcomesModel.state$);
-  const candles = state.candles;
+  const [decisionEvidence, setDecisionEvidence] =
+    useState<DecisionExplorerState>(loadingDecisionEvidence);
+  const [fillEvidence, setFillEvidence] = useState<
+    MarketChartEvidenceQuery<PaperExchangeFillEvidence>
+  >({ status: 'loading' });
+  const [selectedTradingEvidenceId, setSelectedTradingEvidenceId] =
+    useState<string>();
+  const candles =
+    state.replayEnabled && state.replayCursorMs !== undefined
+      ? state.candles.filter(
+          (candle) =>
+            !candle.live && candle.open_time_ms <= state.replayCursorMs!,
+        )
+      : state.candles;
+  const scaleBasePrice = candles[0]?.open ?? 1;
   const historyFetchedAtMs = state.historyFetchedAtMs;
   const inspectionPrices = inspection
     ? inspectionMarkers
@@ -595,21 +690,67 @@ export function CandlestickChartWidget({
       )
     : 0;
   const viewport = state.viewport
-    ? {
-        ...state.viewport,
-        minPrice: inspectionPrices.length
-          ? Math.min(
-              state.viewport.minPrice,
-              Math.min(...inspectionPrices) - inspectionPricePadding,
-            )
-          : state.viewport.minPrice,
-        maxPrice: inspectionPrices.length
-          ? Math.max(
-              state.viewport.maxPrice,
-              Math.max(...inspectionPrices) + inspectionPricePadding,
-            )
-          : state.viewport.maxPrice,
-      }
+    ? (() => {
+        const replayEndMs =
+          state.replayEnabled && state.replayCursorMs !== undefined
+            ? state.replayCursorMs +
+              CANDLE_INTERVAL_MILLISECONDS[state.interval]
+            : state.viewport!.endTimeMs;
+        const replayStartMs =
+          state.replayEnabled && state.replayCursorMs !== undefined
+            ? Math.max(
+                state.rangeStartMs,
+                replayEndMs -
+                  (state.viewport!.endTimeMs - state.viewport!.startTimeMs),
+              )
+            : state.viewport!.startTimeMs;
+        const visibleCandles = candles.filter(
+          (candle) =>
+            candle.open_time_ms >= replayStartMs &&
+            candle.open_time_ms <= replayEndMs,
+        );
+        const replayMin = visibleCandles.length
+          ? Math.min(...visibleCandles.map((candle) => candle.low))
+          : state.viewport!.minPrice;
+        const replayMax = visibleCandles.length
+          ? Math.max(...visibleCandles.map((candle) => candle.high))
+          : state.viewport!.maxPrice;
+        const replayPadding = Math.max(
+          (replayMax - replayMin) * 0.06,
+          Math.abs(replayMax) * 0.0001,
+        );
+        return {
+          ...state.viewport!,
+          ...(state.replayEnabled
+            ? {
+                startTimeMs: replayStartMs,
+                endTimeMs: replayEndMs,
+                minPrice: replayMin - replayPadding,
+                maxPrice: replayMax + replayPadding,
+              }
+            : {}),
+          minPrice: inspectionPrices.length
+            ? Math.min(
+                state.replayEnabled
+                  ? replayMin - replayPadding
+                  : state.viewport!.minPrice,
+                Math.min(...inspectionPrices) - inspectionPricePadding,
+              )
+            : state.replayEnabled
+              ? replayMin - replayPadding
+              : state.viewport!.minPrice,
+          maxPrice: inspectionPrices.length
+            ? Math.max(
+                state.replayEnabled
+                  ? replayMax + replayPadding
+                  : state.viewport!.maxPrice,
+                Math.max(...inspectionPrices) + inspectionPricePadding,
+              )
+            : state.replayEnabled
+              ? replayMax + replayPadding
+              : state.viewport!.maxPrice,
+        };
+      })()
     : undefined;
   const width = state.chartSize.width;
   const height = state.chartSize.height;
@@ -633,6 +774,301 @@ export function CandlestickChartWidget({
   const copiedDrawing = useRef<CandlestickDrawing | undefined>(undefined);
   const [marketDepth, setMarketDepth] = useState<BookDepth>();
   const [marketDepthError, setMarketDepthError] = useState<string>();
+  const receivedSyncedRange = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!state.syncCrosshair) return;
+    const receive = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ sourceId: string; timeMs: number | null }>
+      ).detail;
+      if (!detail || detail.sourceId === widgetId) return;
+      setHoveredTime(detail.timeMs ?? undefined);
+    };
+    window.addEventListener('market-chart-crosshair', receive);
+    return () => window.removeEventListener('market-chart-crosshair', receive);
+  }, [state.syncCrosshair, widgetId]);
+
+  useEffect(() => {
+    if (!state.syncVisibleTimeRange || !state.viewport) return;
+    const signature = [
+      state.viewport.startTimeMs,
+      state.viewport.endTimeMs,
+      state.viewport.minPrice,
+      state.viewport.maxPrice,
+    ].join(':');
+    if (receivedSyncedRange.current === signature) {
+      receivedSyncedRange.current = undefined;
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent('market-chart-visible-range', {
+        detail: { sourceId: widgetId, viewport: state.viewport },
+      }),
+    );
+  }, [state.syncVisibleTimeRange, state.viewport, widgetId]);
+
+  useEffect(() => {
+    if (!state.syncVisibleTimeRange) return;
+    const receive = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ sourceId: string; viewport: CandleViewport }>
+      ).detail;
+      if (!detail || detail.sourceId === widgetId || !detail.viewport) return;
+      const signature = [
+        detail.viewport.startTimeMs,
+        detail.viewport.endTimeMs,
+        detail.viewport.minPrice,
+        detail.viewport.maxPrice,
+      ].join(':');
+      const current = model.getSnapshot().viewport;
+      if (
+        current &&
+        [
+          current.startTimeMs,
+          current.endTimeMs,
+          current.minPrice,
+          current.maxPrice,
+        ].join(':') === signature
+      )
+        return;
+      receivedSyncedRange.current = signature;
+      model.setViewport(detail.viewport);
+    };
+    window.addEventListener('market-chart-visible-range', receive);
+    return () =>
+      window.removeEventListener('market-chart-visible-range', receive);
+  }, [model, state.syncVisibleTimeRange, widgetId]);
+
+  useEffect(() => {
+    if (widget.collapsed) return;
+    const controller = new AbortController();
+    let current = true;
+    setDecisionEvidence(loadingDecisionEvidence());
+    setFillEvidence({ status: 'loading' });
+    setSelectedTradingEvidenceId(undefined);
+
+    const load = async () => {
+      const fromMs = Math.max(0, Math.floor(state.rangeStartMs));
+      const toMs = Math.max(fromMs, Math.floor(state.rangeEndMs));
+      const decisionItems: DecisionExplorerRow[] = [];
+      let decisionCompleteness: DecisionExplorerState['completeness'] = null;
+      let decisionPage: DecisionExplorerPage | null = null;
+      let decisionUnavailable: string | undefined;
+      let cursor: string | null = null;
+      let decisionPages = 0;
+      try {
+        do {
+          const query = new URLSearchParams({
+            from_ms: String(fromMs),
+            to_ms: String(toMs),
+            symbol: state.instrument,
+            limit: '500',
+          });
+          if (cursor) query.set('cursor', cursor);
+          const response = await uiReadRpc(
+            `/autotrader/decisions?${query.toString()}`,
+            undefined,
+            controller.signal,
+          );
+          if (!response.ok)
+            throw new Error(
+              `Decision evidence unavailable (${response.status})`,
+            );
+          const payload = (await response.json()) as DecisionEvidenceResponse;
+          if (payload.sourceStatus === 'unavailable')
+            throw new Error('Decision evidence source unavailable');
+          if (!Array.isArray(payload.items) || !payload.page)
+            throw new Error('Decision evidence response contract unavailable');
+          decisionItems.push(...payload.items);
+          decisionPage = payload.page;
+          const nextCompleteness = payload.completeness ?? null;
+          decisionCompleteness = decisionCompleteness
+            ? {
+                partial:
+                  decisionCompleteness.partial ||
+                  Boolean(nextCompleteness?.partial),
+                queryTruncated:
+                  decisionCompleteness.queryTruncated ||
+                  Boolean(nextCompleteness?.queryTruncated),
+                missingSourceEvidence:
+                  decisionCompleteness.missingSourceEvidence ||
+                  Boolean(nextCompleteness?.missingSourceEvidence),
+                scanCap:
+                  decisionCompleteness.scanCap ?? nextCompleteness?.scanCap,
+              }
+            : nextCompleteness;
+          decisionPages += 1;
+          if (!payload.page.hasMore) break;
+          if (!payload.page.nextCursor || decisionPages >= 5) {
+            decisionUnavailable = undefined;
+            decisionCompleteness = {
+              partial: true,
+              queryTruncated: true,
+              missingSourceEvidence:
+                decisionCompleteness?.missingSourceEvidence ?? false,
+              scanCap: decisionCompleteness?.scanCap,
+            };
+            decisionPage = { ...payload.page, hasMore: true };
+            break;
+          }
+          cursor = payload.page.nextCursor;
+        } while (true);
+        if (current) {
+          setDecisionEvidence({
+            status: 'available',
+            items: decisionItems,
+            page: decisionPage,
+            completeness: decisionCompleteness,
+            gateEvidence: null,
+            selectedRowId: null,
+            ...(decisionUnavailable ? { error: decisionUnavailable } : {}),
+          });
+        }
+      } catch (error) {
+        if (!controller.signal.aborted && current)
+          setDecisionEvidence({
+            ...loadingDecisionEvidence(),
+            status: 'unavailable',
+            error:
+              error instanceof Error
+                ? error.message
+                : 'Decision evidence unavailable',
+          });
+      }
+
+      const fillItems = new Map<
+        string,
+        PaperExchangeFillEvidence['items'][number]
+      >();
+      let fillEpoch: string | undefined;
+      let fillPartial = false;
+      let fillHasMore = false;
+      let fillCursor: number | null = null;
+      let fillRetrievedAtMs = Date.now();
+      let fillScannedRows = 0;
+      let fillScanLimit = 0;
+      let fillPageLimit = 0;
+      let fillWindowStartMs: number | null = fromMs;
+      try {
+        let fillPageCount = 0;
+        let beforeCursor: number | null = null;
+        while (fillPageCount < 5) {
+          const query = new URLSearchParams({
+            since_ms: String(fromMs),
+            limit: '500',
+          });
+          if (beforeCursor !== null)
+            query.set('before_cursor', String(beforeCursor));
+          const response = await uiReadRpc(
+            `/paper-exchange/fills?${query.toString()}`,
+            undefined,
+            controller.signal,
+          );
+          if (!response.ok)
+            throw new Error(`Fill evidence unavailable (${response.status})`);
+          const page = parsePaperExchangeFillEvidence(await response.json());
+          if (!page)
+            throw new Error('Fill evidence response contract unavailable');
+          fillEpoch ??= page.sourceEpoch;
+          if (fillEpoch !== page.sourceEpoch) fillPartial = true;
+          fillRetrievedAtMs = page.retrievedAtMs;
+          fillScannedRows += page.scannedRows;
+          fillScanLimit += page.scanLimit;
+          fillPageLimit = page.pageLimit;
+          fillWindowStartMs = page.windowStartMs;
+          for (const fill of page.items) {
+            if (
+              fill.timestampMs >= fromMs &&
+              fill.timestampMs <= toMs &&
+              fill.symbol.replace(/[^a-z0-9]/gi, '').toUpperCase() ===
+                state.instrument.replace(/[^a-z0-9]/gi, '').toUpperCase()
+            )
+              fillItems.set(fill.executionId, fill);
+          }
+          fillPartial ||=
+            page.sourceStatus === 'partial' ||
+            page.totalStatus === 'partial' ||
+            page.scanTruncated;
+          fillHasMore = page.hasMore;
+          fillCursor = page.nextCursor;
+          fillPageCount += 1;
+          if (!page.hasMore) break;
+          if (page.nextCursor === null) {
+            fillPartial = true;
+            break;
+          }
+          beforeCursor = page.nextCursor;
+        }
+        if (fillHasMore && fillPageLimit === 500 && fillItems.size > 0) {
+          // More pages than the bounded chart read can certify; keep returned fills visible as partial evidence.
+          fillPartial = true;
+        }
+        if (current) {
+          const items = [...fillItems.values()].sort(
+            (left, right) => left.timestampMs - right.timestampMs,
+          );
+          setFillEvidence({
+            status: 'available',
+            data: {
+              sourceStatus: fillPartial ? 'partial' : 'available',
+              sourceEpoch: fillEpoch ?? 'unknown',
+              retrievedAtMs: fillRetrievedAtMs,
+              windowStartMs: fillWindowStartMs,
+              items,
+              totalMatching: fillPartial ? null : items.length,
+              totalStatus: fillPartial ? 'partial' : 'complete',
+              hasMore: fillHasMore,
+              nextCursor: fillCursor,
+              scanTruncated: fillPartial,
+              scannedRows: fillScannedRows,
+              scanLimit: fillScanLimit,
+              pageLimit: fillPageLimit,
+            },
+          });
+        }
+      } catch (error) {
+        if (!controller.signal.aborted && current)
+          setFillEvidence({
+            status: 'unavailable',
+            detail:
+              error instanceof Error
+                ? error.message
+                : 'Fill evidence unavailable',
+          });
+      }
+    };
+
+    void load();
+    return () => {
+      current = false;
+      controller.abort();
+    };
+  }, [
+    state.instrument,
+    state.rangeEndMs,
+    state.rangeStartMs,
+    widget.collapsed,
+  ]);
+
+  useEffect(() => {
+    if (!state.replayEnabled || !state.replayPlaying) return;
+    const timer = window.setInterval(
+      () => {
+        const closed = model
+          .getSnapshot()
+          .candles.filter((candle) => !candle.live);
+        const cursor = model.getSnapshot().replayCursorMs;
+        if (!closed.length || cursor === closed.at(-1)?.open_time_ms) {
+          model.setReplayPlaying(false);
+          return;
+        }
+        model.stepReplay(1);
+      },
+      Math.max(80, 1_000 / state.replaySpeed),
+    );
+    return () => window.clearInterval(timer);
+  }, [model, state.replayEnabled, state.replayPlaying, state.replaySpeed]);
   const sizeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -697,6 +1133,13 @@ export function CandlestickChartWidget({
     if (!element) return;
     const handleWheel = (event: WheelEvent) => {
       if (!viewport || !svgRef.current) return;
+      const scales = chartScales(
+        width,
+        height,
+        viewport,
+        state.priceScaleMode,
+        scaleBasePrice,
+      );
       event.preventDefault();
       const rect = svgRef.current.getBoundingClientRect();
       const pointerX = ((event.clientX - rect.left) / rect.width) * width;
@@ -711,27 +1154,43 @@ export function CandlestickChartWidget({
       const anchorTime = viewport.startTimeMs + span * ratio;
       const startTimeMs = anchorTime - nextSpan * ratio;
       const endTimeMs = startTimeMs + nextSpan;
-      const priceSpan = viewport.maxPrice - viewport.minPrice;
+      const minScale = scales.priceScale(viewport.minPrice);
+      const maxScale = scales.priceScale(viewport.maxPrice);
+      const priceSpan = maxScale - minScale;
       const nextPriceSpan = priceSpan * factor;
-      const priceAtPointer =
-        viewport.maxPrice -
-        ((((event.clientY - rect.top) / rect.height) * height - PLOT.top) /
-          plotDimensions(width, height).height) *
-          priceSpan;
-      const priceRatio = (priceAtPointer - viewport.minPrice) / priceSpan;
-      const minPrice = priceAtPointer - nextPriceSpan * priceRatio;
+      const priceAtPointer = scales.priceAt(
+        ((event.clientY - rect.top) / rect.height) * height,
+      );
+      const priceScaleAtPointer = scales.priceScale(priceAtPointer);
+      const priceRatio = (priceScaleAtPointer - minScale) / priceSpan;
+      const minPrice = scales.priceUnscale(
+        priceScaleAtPointer - nextPriceSpan * priceRatio,
+      );
+      const maxPrice = scales.priceUnscale(
+        priceScaleAtPointer + nextPriceSpan * (1 - priceRatio),
+      );
       model.setViewport({
         startTimeMs,
         endTimeMs,
         minPrice,
-        maxPrice: minPrice + nextPriceSpan,
+        maxPrice,
       });
     };
     element.addEventListener('wheel', handleWheel, { passive: false });
     return () => element.removeEventListener('wheel', handleWheel);
-  }, [model, viewport, state.interval, width, height]);
+  }, [
+    model,
+    viewport,
+    state.interval,
+    width,
+    height,
+    state.priceScaleMode,
+    scaleBasePrice,
+  ]);
 
-  const scales = viewport ? chartScales(width, height, viewport) : undefined;
+  const scales = viewport
+    ? chartScales(width, height, viewport, state.priceScaleMode, scaleBasePrice)
+    : undefined;
   const activeAnalysis = state.analyses.find(
     (item) => item.id === state.selectedAnalysisId,
   );
@@ -742,6 +1201,10 @@ export function CandlestickChartWidget({
   const selectedDrawing = activeAnalysis?.drawings.find(
     (item) => item.id === state.selectedDrawingId,
   );
+  const manualDrawings = activeAnalysis?.drawings ?? [];
+  const hasDrawings = manualDrawings.length > 0;
+  const allDrawingsLocked =
+    hasDrawings && manualDrawings.every((item) => item.locked);
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
@@ -791,10 +1254,13 @@ export function CandlestickChartWidget({
   );
   const atrValues = atrSeries(candles);
   const volatilityValues = realizedVolatilitySeries(candles);
+  const sma20Values = simpleMovingAverage(candles, 20);
+  const ema50Values = exponentialMovingAverage(candles, 50);
   const harmonicPatterns = state.patternsVisible
     ? detectHarmonicPatterns(candles)
     : [];
   const sourceHarmonicPatterns = useMemo(() => {
+    if (state.replayEnabled) return [];
     const outcomes = new Map<string, AutoTraderOutcome>();
     for (const outcome of [
       ...outcomesState.rows,
@@ -860,7 +1326,105 @@ export function CandlestickChartWidget({
     outcomesState.closedLedgerRows,
     state.instrument,
     state.interval,
+    state.replayEnabled,
   ]);
+  const tradingEvidence = useMemo(
+    () =>
+      projectMarketChartEvidence({
+        decisions: decisionEvidence,
+        observations: {
+          status: 'unavailable',
+          detail:
+            'Completed-candle observations are exposed by candidate ID only; no chart-wide observation query is available.',
+        },
+        fills: fillEvidence,
+      }),
+    [decisionEvidence, fillEvidence],
+  );
+  const selectedTradingEvidence = tradingEvidence.markers.find(
+    (marker) => marker.id === selectedTradingEvidenceId,
+  );
+  const normalizedChartSymbol = state.instrument
+    .replace(/[^a-z0-9]/gi, '')
+    .toUpperCase();
+  const visibleTradingMarkers = state.tradingEvidenceVisible
+    ? tradingEvidence.markers
+        .filter(
+          (marker) =>
+            marker.symbol.status === 'known' &&
+            marker.symbol.value.replace(/[^a-z0-9]/gi, '').toUpperCase() ===
+              normalizedChartSymbol &&
+            marker.timestampMs >=
+              (viewport?.startTimeMs ?? state.rangeStartMs) &&
+            marker.timestampMs <=
+              (state.replayEnabled && state.replayCursorMs !== undefined
+                ? state.replayCursorMs
+                : (viewport?.endTimeMs ?? state.rangeEndMs)),
+        )
+        .slice(-96)
+    : [];
+  const currentPositionLevels = state.replayEnabled
+    ? []
+    : outcomesState.rows.flatMap((position) => {
+        if (
+          position.status === 'Closed' ||
+          position.symbol.replace(/[^a-z0-9]/gi, '').toUpperCase() !==
+            normalizedChartSymbol
+        )
+          return [];
+        const levels: Array<{
+          id: string;
+          label: string;
+          price: number;
+          decisionId: string;
+          strategy: string;
+          orderId?: string;
+        }> = [];
+        if (Number.isFinite(position.entryPrice) && position.entryPrice > 0)
+          levels.push({
+            id: `${position.rowId}:entry`,
+            label: 'Current position entry',
+            price: position.entryPrice,
+            decisionId: position.decisionId,
+            strategy: position.strategy ?? 'Strategy unavailable',
+          });
+        const barriers = [
+          ...(position.currentPmBarrier ? [position.currentPmBarrier] : []),
+          ...(position.operationalPosition?.protection_orders ?? []),
+        ];
+        for (const barrier of barriers) {
+          if (
+            typeof barrier.trigger_price !== 'number' ||
+            !Number.isFinite(barrier.trigger_price) ||
+            barrier.trigger_price <= 0
+          )
+            continue;
+          const orderKind =
+            'order_kind' in barrier ? barrier.order_kind : undefined;
+          const label =
+            orderKind === 'take-profit'
+              ? 'Current take-profit order'
+              : orderKind === 'stop-loss'
+                ? 'Current stop order'
+                : 'Current protective order';
+          levels.push({
+            id: `${position.rowId}:barrier:${barrier.id ?? levels.length}`,
+            label,
+            price: barrier.trigger_price,
+            decisionId: position.decisionId,
+            strategy: position.strategy ?? 'Strategy unavailable',
+            ...(barrier.id ? { orderId: barrier.id } : {}),
+          });
+        }
+        return levels;
+      });
+  const positionEvidenceStatus = outcomesState.loading
+    ? 'loading'
+    : outcomesState.error || !outcomesState.autoTraderStatusAvailable
+      ? 'unavailable'
+      : currentPositionLevels.length
+        ? 'available-with-levels'
+        : 'available-empty';
   const xStep =
     scales && candles.length > 1
       ? scales.x(candles[1].open_time_ms) - scales.x(candles[0].open_time_ms)
@@ -964,7 +1528,7 @@ export function CandlestickChartWidget({
       if (anchors.length >= required) {
         model.addDrawing(state.activeTool, anchors.slice(0, required));
         setDraftAnchors([]);
-        model.setActiveTool(undefined);
+        if (!state.keepDrawing) model.setActiveTool(undefined);
       } else setDraftAnchors(anchors);
       return;
     }
@@ -1018,6 +1582,12 @@ export function CandlestickChartWidget({
     const point = eventPoint(event);
     if (!point) return;
     setHoveredTime(point.timeMs);
+    if (state.syncCrosshair)
+      window.dispatchEvent(
+        new CustomEvent('market-chart-crosshair', {
+          detail: { sourceId: widgetId, timeMs: point.timeMs },
+        }),
+      );
     setHoveredPoint(point);
     if (!drag) return;
     if (!drag.drawingId) {
@@ -1295,6 +1865,15 @@ export function CandlestickChartWidget({
           />{' '}
           Snap to OHLC
         </label>
+        <label title="Keep the current drawing tool active after placing an object">
+          <input
+            type="checkbox"
+            aria-label="Keep drawing"
+            checked={state.keepDrawing}
+            onChange={(event) => model.setKeepDrawing(event.target.checked)}
+          />{' '}
+          Keep drawing
+        </label>
         <button
           type="button"
           aria-label="Undo drawing"
@@ -1336,6 +1915,17 @@ export function CandlestickChartWidget({
         </button>
         <button
           type="button"
+          aria-label={
+            allDrawingsLocked ? 'Unlock all drawings' : 'Lock all drawings'
+          }
+          aria-pressed={allDrawingsLocked}
+          disabled={!hasDrawings}
+          onClick={() => model.setAllDrawingsLocked(!allDrawingsLocked)}
+        >
+          {allDrawingsLocked ? 'Unlock all' : 'Lock all'}
+        </button>
+        <button
+          type="button"
           aria-label="Toggle volume"
           aria-pressed={state.volumeVisible}
           onClick={() =>
@@ -1367,6 +1957,38 @@ export function CandlestickChartWidget({
         >
           Volatility (20)
         </button>
+        <label title="Use price, log-price or percentage-relative vertical coordinates">
+          Price scale
+          <select
+            aria-label="Price scale"
+            value={state.priceScaleMode}
+            onChange={(event) =>
+              model.setPriceScaleMode(
+                event.target.value as typeof state.priceScaleMode,
+              )
+            }
+          >
+            <option value="linear">Linear</option>
+            <option value="logarithmic">Logarithmic</option>
+            <option value="percentage">Percentage</option>
+          </select>
+        </label>
+        <button
+          type="button"
+          aria-label="Toggle SMA 20"
+          aria-pressed={state.sma20Visible}
+          onClick={() => model.setSma20Visible(!state.sma20Visible)}
+        >
+          SMA 20
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle EMA 50"
+          aria-pressed={state.ema50Visible}
+          onClick={() => model.setEma50Visible(!state.ema50Visible)}
+        >
+          EMA 50
+        </button>
         <button
           type="button"
           aria-label="Toggle harmonic patterns"
@@ -1387,6 +2009,95 @@ export function CandlestickChartWidget({
         >
           Market depth
         </button>
+        <button
+          type="button"
+          aria-label="Toggle trading evidence overlays"
+          aria-pressed={state.tradingEvidenceVisible}
+          onClick={() =>
+            model.setTradingEvidenceVisible(!state.tradingEvidenceVisible)
+          }
+        >
+          Trading evidence
+        </button>
+        {!state.replayEnabled ? (
+          <button
+            type="button"
+            aria-label="Start historical bar replay"
+            disabled={!candles.some((candle) => !candle.live)}
+            onClick={() => model.startReplay()}
+          >
+            Bar replay
+          </button>
+        ) : (
+          <div
+            className="candlestick-replay-controls"
+            aria-label="Historical bar replay"
+          >
+            <strong>Replay · price-only · no strategy evaluation</strong>
+            <label>
+              Replay date
+              <input
+                aria-label="Replay date"
+                type="datetime-local"
+                step="60"
+                value={
+                  state.replayCursorMs === undefined
+                    ? ''
+                    : dateTimeInput(state.replayCursorMs)
+                }
+                onChange={(event) => {
+                  const selected = Date.parse(event.target.value);
+                  if (Number.isFinite(selected))
+                    model.setReplayCursor(selected);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              aria-label="Replay previous candle"
+              onClick={() => model.stepReplay(-1)}
+            >
+              ◀
+            </button>
+            <button
+              type="button"
+              aria-label={state.replayPlaying ? 'Pause replay' : 'Play replay'}
+              onClick={() => model.setReplayPlaying(!state.replayPlaying)}
+            >
+              {state.replayPlaying ? 'Pause' : 'Play'}
+            </button>
+            <button
+              type="button"
+              aria-label="Replay next candle"
+              onClick={() => model.stepReplay(1)}
+            >
+              ▶
+            </button>
+            <label>
+              Speed
+              <select
+                aria-label="Replay speed"
+                value={state.replaySpeed}
+                onChange={(event) =>
+                  model.setReplaySpeed(Number(event.target.value))
+                }
+              >
+                {[0.25, 0.5, 1, 2, 5, 10].map((speed) => (
+                  <option key={speed} value={speed}>
+                    {speed}×
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              aria-label="Exit replay"
+              onClick={() => model.exitReplay()}
+            >
+              Exit replay
+            </button>
+          </div>
+        )}
         {selectedDrawing && (
           <>
             <label>
@@ -1503,6 +2214,12 @@ export function CandlestickChartWidget({
           onPointerLeave={() => {
             setHoveredPoint(undefined);
             setHoveredTime(undefined);
+            if (state.syncCrosshair)
+              window.dispatchEvent(
+                new CustomEvent('market-chart-crosshair', {
+                  detail: { sourceId: widgetId, timeMs: null },
+                }),
+              );
           }}
         >
           <rect
@@ -1516,9 +2233,7 @@ export function CandlestickChartWidget({
           {viewport && scales && (
             <>
               {[0, 1, 2, 3, 4].map((i) => {
-                const price =
-                  viewport.maxPrice -
-                  ((viewport.maxPrice - viewport.minPrice) * i) / 4;
+                const price = scales.priceAtFraction(i / 4);
                 const y = scales.y(price);
                 return (
                   <g key={i}>
@@ -1536,7 +2251,9 @@ export function CandlestickChartWidget({
                       fill="var(--ink)"
                       fontSize="11"
                     >
-                      {price.toPrecision(6)}
+                      {state.priceScaleMode === 'percentage'
+                        ? `${scales.priceScale(price) >= 0 ? '+' : ''}${scales.priceScale(price).toFixed(2)}%`
+                        : formatForSymbol(price, state.instrument, 'price')}
                     </text>
                   </g>
                 );
@@ -1651,6 +2368,168 @@ export function CandlestickChartWidget({
                     </g>
                   );
                 })}
+              {state.sma20Visible &&
+                (() => {
+                  const path = candles
+                    .map((candle, index) => ({
+                      candle,
+                      value: sma20Values[index],
+                    }))
+                    .filter(
+                      ({ candle, value }) =>
+                        value !== undefined &&
+                        candle.open_time_ms >= viewport.startTimeMs &&
+                        candle.open_time_ms <= viewport.endTimeMs,
+                    )
+                    .map(
+                      ({ candle, value }, index) =>
+                        `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${scales.y(value!)}`,
+                    )
+                    .join(' ');
+                  return path ? (
+                    <path
+                      data-indicator="sma-20"
+                      d={path}
+                      fill="none"
+                      stroke="var(--amber)"
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                  ) : null;
+                })()}
+              {state.ema50Visible &&
+                (() => {
+                  const path = candles
+                    .map((candle, index) => ({
+                      candle,
+                      value: ema50Values[index],
+                    }))
+                    .filter(
+                      ({ candle, value }) =>
+                        value !== undefined &&
+                        candle.open_time_ms >= viewport.startTimeMs &&
+                        candle.open_time_ms <= viewport.endTimeMs,
+                    )
+                    .map(
+                      ({ candle, value }, index) =>
+                        `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${scales.y(value!)}`,
+                    )
+                    .join(' ');
+                  return path ? (
+                    <path
+                      data-indicator="ema-50"
+                      d={path}
+                      fill="none"
+                      stroke="var(--purple)"
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                  ) : null;
+                })()}
+              {currentPositionLevels.map((level) => {
+                if (
+                  level.price < viewport.minPrice ||
+                  level.price > viewport.maxPrice
+                )
+                  return null;
+                const y = scales.y(level.price);
+                return (
+                  <g
+                    key={`position-level:${level.id}`}
+                    data-evidence-source="current-position-snapshot"
+                    pointerEvents="none"
+                  >
+                    <line
+                      x1={PLOT.left}
+                      x2={width - PLOT.right}
+                      y1={y}
+                      y2={y}
+                      stroke="var(--blue-bright)"
+                      strokeDasharray="5 4"
+                      strokeWidth="1.5"
+                    />
+                    <text
+                      x={width - PLOT.right - 4}
+                      y={y - 4}
+                      textAnchor="end"
+                      fill="var(--blue-bright)"
+                      fontSize="10"
+                    >
+                      {level.label} ·{' '}
+                      {formatForSymbol(level.price, state.instrument, 'price')}
+                    </text>
+                  </g>
+                );
+              })}
+              {visibleTradingMarkers.map((marker) => {
+                const x = scales.x(marker.timestampMs);
+                const hasExactPrice =
+                  marker.price !== undefined &&
+                  marker.price >= viewport.minPrice &&
+                  marker.price <= viewport.maxPrice;
+                const y = hasExactPrice
+                  ? scales.y(marker.price!)
+                  : PLOT.top + scales.plot.height - 5;
+                const color = sourceEvidenceColor(marker.kind);
+                const selected = marker.id === selectedTradingEvidenceId;
+                return (
+                  <g
+                    key={marker.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`${marker.kind.replaceAll('-', ' ')} at ${new Date(marker.timestampMs).toISOString()}${hasExactPrice ? ` price ${formatForSymbol(marker.price!, state.instrument, 'price')}` : ', exact price unavailable'}`}
+                    data-evidence-source={marker.source}
+                    data-evidence-kind={marker.kind}
+                    onPointerDown={(event) => event.stopPropagation()}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      model.selectDrawing(undefined);
+                      setSelectedPattern(undefined);
+                      setSelectedSourcePattern(undefined);
+                      setSelectedTradingEvidenceId(marker.id);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        model.selectDrawing(undefined);
+                        setSelectedPattern(undefined);
+                        setSelectedSourcePattern(undefined);
+                        setSelectedTradingEvidenceId(marker.id);
+                      }
+                    }}
+                    style={{ cursor: 'pointer', outline: 'none' }}
+                  >
+                    <title>{`${marker.kind.replaceAll('-', ' ')} · ${new Date(marker.timestampMs).toISOString()} · ${hasExactPrice ? formatForSymbol(marker.price!, state.instrument, 'price') : 'price unavailable'} · ${marker.source} · record ${marker.provenance.recordId}`}</title>
+                    <circle
+                      cx={x}
+                      cy={y}
+                      r={selected ? 7 : 5}
+                      fill={color}
+                      stroke="var(--paper)"
+                      strokeWidth={selected ? 2.5 : 1.5}
+                    />
+                    <text
+                      x={x}
+                      y={y - 9}
+                      textAnchor="middle"
+                      fill={color}
+                      fontSize="9"
+                      fontWeight="700"
+                      pointerEvents="none"
+                    >
+                      {marker.kind === 'actual-fill'
+                        ? 'FILL'
+                        : marker.kind === 'admission-rejection'
+                          ? 'REJ'
+                          : marker.kind === 'observation-only-evaluation'
+                            ? 'OBS'
+                            : marker.kind === 'eligible-candidate'
+                              ? 'CAND'
+                              : 'DEC'}
+                    </text>
+                  </g>
+                );
+              })}
               {state.atrVisible &&
                 (() => {
                   const visible = candles
@@ -1983,43 +2862,44 @@ export function CandlestickChartWidget({
                       </g>
                     );
                   })}
-              {state.structureOccurrences
-                .slice(0, 64)
-                .map((occurrence, index) => (
-                  <g
-                    key={`${occurrence.detectorId}:${occurrence.lineage.opportunityClusterId ?? 'unknown'}:${index}`}
-                    data-structure-occurrence={occurrence.detectorId}
-                    data-lineage={occurrence.lineage.status}
-                    data-lifecycle={occurrence.lifecycle}
-                    pointerEvents="none"
-                  >
-                    {occurrence.points
-                      .filter(
-                        (point) =>
-                          point.timeMs >= viewport.startTimeMs &&
-                          point.timeMs <= viewport.endTimeMs &&
-                          point.price >= viewport.minPrice &&
-                          point.price <= viewport.maxPrice,
-                      )
-                      .map((point, pointIndex) => (
-                        <circle
-                          key={`${point.role}:${pointIndex}`}
-                          cx={scales.x(point.timeMs)}
-                          cy={scales.y(point.price)}
-                          r={point.role === 'retest' ? 5 : 4}
-                          fill={
-                            occurrence.direction === 'bearish'
-                              ? 'var(--coral)'
-                              : 'var(--ink)'
-                          }
-                          stroke="var(--paper)"
-                          strokeWidth="1.5"
-                        >
-                          <title>{`${occurrence.detectorId} · ${point.role} · ${occurrence.sourceResult} · lineage ${occurrence.lineage.status} · lifecycle unknown · ${new Date(point.timeMs).toISOString()} · ${point.price}`}</title>
-                        </circle>
-                      ))}
-                  </g>
-                ))}
+              {!state.replayEnabled &&
+                state.structureOccurrences
+                  .slice(0, 64)
+                  .map((occurrence, index) => (
+                    <g
+                      key={`${occurrence.detectorId}:${occurrence.lineage.opportunityClusterId ?? 'unknown'}:${index}`}
+                      data-structure-occurrence={occurrence.detectorId}
+                      data-lineage={occurrence.lineage.status}
+                      data-lifecycle={occurrence.lifecycle}
+                      pointerEvents="none"
+                    >
+                      {occurrence.points
+                        .filter(
+                          (point) =>
+                            point.timeMs >= viewport.startTimeMs &&
+                            point.timeMs <= viewport.endTimeMs &&
+                            point.price >= viewport.minPrice &&
+                            point.price <= viewport.maxPrice,
+                        )
+                        .map((point, pointIndex) => (
+                          <circle
+                            key={`${point.role}:${pointIndex}`}
+                            cx={scales.x(point.timeMs)}
+                            cy={scales.y(point.price)}
+                            r={point.role === 'retest' ? 5 : 4}
+                            fill={
+                              occurrence.direction === 'bearish'
+                                ? 'var(--coral)'
+                                : 'var(--ink)'
+                            }
+                            stroke="var(--paper)"
+                            strokeWidth="1.5"
+                          >
+                            <title>{`${occurrence.detectorId} · ${point.role} · ${occurrence.sourceResult} · lineage ${occurrence.lineage.status} · lifecycle unknown · ${new Date(point.timeMs).toISOString()} · ${point.price}`}</title>
+                          </circle>
+                        ))}
+                    </g>
+                  ))}
               {state.drawingsVisible &&
                 activeAnalysis?.drawings
                   .filter((drawing) => drawing.visible)
@@ -2354,6 +3234,133 @@ export function CandlestickChartWidget({
           />
         </svg>
       </div>
+      <aside
+        className="candlestick-measurements"
+        aria-label="Trading evidence coverage"
+      >
+        <strong>Trading evidence · source-backed</strong>
+        {state.replayEnabled && (
+          <span>
+            Replay cutoff:{' '}
+            {state.replayCursorMs === undefined
+              ? 'unavailable'
+              : new Date(state.replayCursorMs).toISOString()}{' '}
+            · evidence counts below are through this bar only.
+          </span>
+        )}
+        <span>
+          Decisions: {tradingEvidence.coverage.decisions.status} ·{' '}
+          {state.replayEnabled
+            ? tradingEvidence.markers.filter(
+                (marker) =>
+                  marker.source === 'autotrader.decisions' &&
+                  marker.timestampMs <= (state.replayCursorMs ?? 0),
+              ).length
+            : tradingEvidence.coverage.decisions.eventCount}{' '}
+          event(s)
+          {tradingEvidence.coverage.decisions.detail
+            ? ` · ${tradingEvidence.coverage.decisions.detail}`
+            : ''}
+        </span>
+        <span>
+          Completed-candle evaluations:{' '}
+          {tradingEvidence.coverage.observations.status} ·{' '}
+          {tradingEvidence.coverage.observations.detail ??
+            'No chart-wide historical observation query is available.'}
+        </span>
+        <span>
+          Paper fills: {tradingEvidence.coverage.fills.status} ·{' '}
+          {state.replayEnabled
+            ? tradingEvidence.markers.filter(
+                (marker) =>
+                  marker.source === 'paper-exchange.fills' &&
+                  marker.timestampMs <= (state.replayCursorMs ?? 0),
+              ).length
+            : tradingEvidence.coverage.fills.eventCount}{' '}
+          fill(s)
+          {tradingEvidence.coverage.fills.detail
+            ? ` · ${tradingEvidence.coverage.fills.detail}`
+            : ''}
+        </span>
+        <span>
+          Current positions:{' '}
+          {state.replayEnabled
+            ? 'suppressed during replay; live position state is not historical evidence'
+            : positionEvidenceStatus === 'available-empty'
+              ? 'available, no open position levels'
+              : positionEvidenceStatus === 'available-with-levels'
+                ? `${currentPositionLevels.length} current level(s); not historical execution evidence`
+                : positionEvidenceStatus}
+        </span>
+      </aside>
+      {selectedTradingEvidence && (
+        <aside
+          className="candlestick-pattern-inspector"
+          aria-label="Trading evidence details"
+          data-evidence-source={selectedTradingEvidence.source}
+        >
+          <button
+            type="button"
+            aria-label="Close trading evidence inspector"
+            onClick={() => setSelectedTradingEvidenceId(undefined)}
+          >
+            ×
+          </button>
+          <strong>{selectedTradingEvidence.kind.replaceAll('-', ' ')}</strong>
+          <span>
+            {selectedTradingEvidence.source} · record{' '}
+            {selectedTradingEvidence.provenance.recordId}
+          </span>
+          <span>
+            Timestamp:{' '}
+            {new Date(selectedTradingEvidence.timestampMs).toISOString()}
+          </span>
+          <span>
+            Exact price:{' '}
+            {selectedTradingEvidence.price === undefined
+              ? 'not supplied'
+              : formatForSymbol(
+                  selectedTradingEvidence.price,
+                  state.instrument,
+                  'price',
+                )}
+          </span>
+          <span>
+            Symbol: {evidenceIdentityText(selectedTradingEvidence.symbol)}
+          </span>
+          <span>
+            Strategy ID:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.strategyId)} · name:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.strategyName)}
+          </span>
+          <span>
+            Decision: {evidenceIdentityText(selectedTradingEvidence.decisionId)}{' '}
+            · opportunity:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.opportunityId)}
+          </span>
+          <span>
+            Order: {evidenceIdentityText(selectedTradingEvidence.orderId)} ·
+            execution:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.executionId)}
+          </span>
+          <span>
+            Configuration hash:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.configurationHash)}
+          </span>
+          <span>
+            Portfolio revision:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.portfolioRevisionId)}
+          </span>
+          <span>
+            Source candle identity:{' '}
+            {evidenceIdentityText(selectedTradingEvidence.sourceCandleIdentity)}
+          </span>
+          <span>
+            Only fields supplied by the source record are shown; no missing
+            strategy, execution, or candle association is inferred.
+          </span>
+        </aside>
+      )}
       {selectedDrawing && (
         <aside
           className="candlestick-measurements"
@@ -2554,7 +3561,11 @@ export function CandlestickChartWidget({
             </span>
           )}
           <strong>Strategy evidence · read only</strong>
-          <span>{state.structureOccurrences.length} structure overlays</span>
+          <span>
+            {state.replayEnabled
+              ? 'Suppressed during replay to avoid later detector evidence.'
+              : `${state.structureOccurrences.length} structure overlays`}
+          </span>
         </aside>
       )}
       {selectedPattern && (

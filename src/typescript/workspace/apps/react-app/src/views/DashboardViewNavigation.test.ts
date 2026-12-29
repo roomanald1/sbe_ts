@@ -10,6 +10,7 @@ import {
   resolveDashboardScreenWidgets,
 } from '../dashboard/screen_visual_theme';
 import type { DashboardWidgetType } from '../dashboard/widget_catalog';
+import type { CandlestickWidgetConfig } from '../models/CandlestickChartModel';
 
 describe('DashboardViewNavigation', () => {
   it('keeps the active screen identified in desktop and compact navigation', () => {
@@ -105,5 +106,60 @@ describe('DashboardViewNavigation', () => {
     );
     assert.equal(orders[0], saved[0]);
     assert.equal(resolved[0].id, 'single-screen-allocation-capital-allocation');
+  });
+
+  it('keeps every independent market chart pane in the Market screen composition', () => {
+    const widgets = [
+      ...['btc', 'eth', 'sol', 'bnb'].map((id, index) => ({
+        id,
+        type: 'candlestick-chart' as const,
+        symbol: '',
+        x: index % 2,
+        y: Math.floor(index / 2),
+        w: 6,
+        h: 8,
+        collapsed: false,
+        candlestickConfig: {
+          instrument: (
+            ['BTC-USDT', 'ETH-USDT', 'SOL-USDT', 'BNB-USDT'] as const
+          )[index],
+          interval: (['1h', '4h', '1d', '15m'] as const)[index],
+        } satisfies CandlestickWidgetConfig,
+      })),
+      {
+        id: 'news',
+        type: 'news' as const,
+        symbol: '',
+        x: 0,
+        y: 2,
+        w: 12,
+        h: 8,
+        collapsed: false,
+      },
+    ] as DashboardWidget<DashboardWidgetType>[];
+    const resolved = resolveDashboardScreenWidgets('market', widgets);
+    assert.deepEqual(
+      resolved.map((widget) => widget.id),
+      ['btc', 'eth', 'sol', 'bnb', 'news'],
+    );
+    const chartPanes = resolved.filter(
+      (widget) => widget.type === 'candlestick-chart',
+    );
+    assert.deepEqual(
+      chartPanes.map(
+        (widget) =>
+          (widget.candlestickConfig as CandlestickWidgetConfig | undefined)
+            ?.instrument,
+      ),
+      ['BTC-USDT', 'ETH-USDT', 'SOL-USDT', 'BNB-USDT'],
+    );
+    assert.deepEqual(
+      chartPanes.map(
+        (widget) =>
+          (widget.candlestickConfig as CandlestickWidgetConfig | undefined)
+            ?.interval,
+      ),
+      ['1h', '4h', '1d', '15m'],
+    );
   });
 });

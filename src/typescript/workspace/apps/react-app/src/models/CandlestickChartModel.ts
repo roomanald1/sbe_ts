@@ -130,6 +130,13 @@ export type CandlestickWidgetConfig = {
   rangePreset?: CandleRangePreset;
   selectedAnalysisId?: string;
   drawingsVisible?: boolean;
+  keepDrawing?: boolean;
+  tradingEvidenceVisible?: boolean;
+  priceScaleMode?: 'linear' | 'logarithmic' | 'percentage';
+  sma20Visible?: boolean;
+  ema50Visible?: boolean;
+  syncCrosshair?: boolean;
+  syncVisibleTimeRange?: boolean;
   volumeVisible?: boolean;
   atrVisible?: boolean;
   volatilityVisible?: boolean;
@@ -374,7 +381,14 @@ export type CandlestickChartState = {
   selectedDrawingId?: string;
   activeTool?: DrawingType;
   snapToOhlc: boolean;
+  keepDrawing: boolean;
   drawingsVisible: boolean;
+  tradingEvidenceVisible: boolean;
+  priceScaleMode: 'linear' | 'logarithmic' | 'percentage';
+  sma20Visible: boolean;
+  ema50Visible: boolean;
+  syncCrosshair: boolean;
+  syncVisibleTimeRange: boolean;
   volumeVisible: boolean;
   atrVisible: boolean;
   volatilityVisible: boolean;
@@ -386,6 +400,10 @@ export type CandlestickChartState = {
   redoAvailable: boolean;
   liveConnected: boolean;
   liveVolumeAvailable: false;
+  replayEnabled: boolean;
+  replayCursorMs?: number;
+  replayPlaying: boolean;
+  replaySpeed: number;
 };
 
 export type HistoricalCandleLoader = (
@@ -603,7 +621,14 @@ export class CandlestickChartModel {
       selectedAnalysisId: selectedAnalysis.id,
       analyses,
       snapToOhlc: false,
+      keepDrawing: config.keepDrawing ?? false,
       drawingsVisible: config.drawingsVisible ?? true,
+      tradingEvidenceVisible: config.tradingEvidenceVisible ?? true,
+      priceScaleMode: config.priceScaleMode ?? 'linear',
+      sma20Visible: config.sma20Visible ?? false,
+      ema50Visible: config.ema50Visible ?? false,
+      syncCrosshair: config.syncCrosshair ?? false,
+      syncVisibleTimeRange: config.syncVisibleTimeRange ?? false,
       volumeVisible: config.volumeVisible ?? true,
       atrVisible: config.atrVisible ?? false,
       volatilityVisible: config.volatilityVisible ?? false,
@@ -618,6 +643,9 @@ export class CandlestickChartModel {
       redoAvailable: false,
       liveConnected: false,
       liveVolumeAvailable: false,
+      replayEnabled: false,
+      replayPlaying: false,
+      replaySpeed: 1,
     });
   }
 
@@ -683,6 +711,65 @@ export class CandlestickChartModel {
   setChartSize(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
     this.patch({ chartSize: { width, height } });
+  }
+
+  startReplay(): void {
+    const closed = this.state$.value.candles.filter((candle) => !candle.live);
+    if (!closed.length) return;
+    this.patch({
+      replayEnabled: true,
+      replayPlaying: false,
+      replayCursorMs: closed.at(-1)!.open_time_ms,
+    });
+  }
+
+  exitReplay(): void {
+    this.patch({ replayEnabled: false, replayPlaying: false });
+  }
+
+  setReplayCursor(timestampMs: number): void {
+    const closed = this.state$.value.candles.filter((candle) => !candle.live);
+    if (!closed.length || !Number.isFinite(timestampMs)) return;
+    const selected = closed.reduce((nearest, candle) =>
+      Math.abs(candle.open_time_ms - timestampMs) <
+      Math.abs(nearest.open_time_ms - timestampMs)
+        ? candle
+        : nearest,
+    );
+    this.patch({
+      replayEnabled: true,
+      replayPlaying: false,
+      replayCursorMs: selected.open_time_ms,
+    });
+  }
+
+  stepReplay(delta: -1 | 1): void {
+    const closed = this.state$.value.candles.filter((candle) => !candle.live);
+    if (!closed.length) return;
+    const current = this.state$.value.replayCursorMs;
+    const index =
+      current === undefined
+        ? closed.length - 1
+        : Math.max(
+            0,
+            closed.findIndex((candle) => candle.open_time_ms === current),
+          );
+    const nextIndex = Math.max(0, Math.min(closed.length - 1, index + delta));
+    this.patch({
+      replayEnabled: true,
+      replayPlaying: false,
+      replayCursorMs: closed[nextIndex].open_time_ms,
+    });
+  }
+
+  setReplayPlaying(replayPlaying: boolean): void {
+    if (replayPlaying && !this.state$.value.replayEnabled) this.startReplay();
+    this.patch({ replayEnabled: true, replayPlaying });
+  }
+
+  setReplaySpeed(replaySpeed: number): void {
+    if (![0.25, 0.5, 1, 2, 5, 10].includes(replaySpeed)) return;
+    this.patch({ replaySpeed });
   }
 
   setExchange(exchange: string): void {
@@ -906,6 +993,15 @@ export class CandlestickChartModel {
     const selectedAnalysisId =
       config.selectedAnalysisId ?? current.selectedAnalysisId;
     const drawingsVisible = config.drawingsVisible ?? current.drawingsVisible;
+    const keepDrawing = config.keepDrawing ?? current.keepDrawing;
+    const tradingEvidenceVisible =
+      config.tradingEvidenceVisible ?? current.tradingEvidenceVisible;
+    const priceScaleMode = config.priceScaleMode ?? current.priceScaleMode;
+    const sma20Visible = config.sma20Visible ?? current.sma20Visible;
+    const ema50Visible = config.ema50Visible ?? current.ema50Visible;
+    const syncCrosshair = config.syncCrosshair ?? current.syncCrosshair;
+    const syncVisibleTimeRange =
+      config.syncVisibleTimeRange ?? current.syncVisibleTimeRange;
     const volumeVisible = config.volumeVisible ?? current.volumeVisible;
     const atrVisible = config.atrVisible ?? current.atrVisible;
     const volatilityVisible =
@@ -917,6 +1013,13 @@ export class CandlestickChartModel {
       !changed &&
       selectedAnalysisId === current.selectedAnalysisId &&
       drawingsVisible === current.drawingsVisible &&
+      keepDrawing === current.keepDrawing &&
+      tradingEvidenceVisible === current.tradingEvidenceVisible &&
+      priceScaleMode === current.priceScaleMode &&
+      sma20Visible === current.sma20Visible &&
+      ema50Visible === current.ema50Visible &&
+      syncCrosshair === current.syncCrosshair &&
+      syncVisibleTimeRange === current.syncVisibleTimeRange &&
       volumeVisible === current.volumeVisible &&
       atrVisible === current.atrVisible &&
       volatilityVisible === current.volatilityVisible &&
@@ -933,6 +1036,13 @@ export class CandlestickChartModel {
       rangePreset,
       selectedAnalysisId,
       drawingsVisible,
+      keepDrawing,
+      tradingEvidenceVisible,
+      priceScaleMode,
+      sma20Visible,
+      ema50Visible,
+      syncCrosshair,
+      syncVisibleTimeRange,
       volumeVisible,
       atrVisible,
       volatilityVisible,
@@ -1028,6 +1138,36 @@ export class CandlestickChartModel {
   setDrawingsVisible(drawingsVisible: boolean): void {
     this.patch({ drawingsVisible });
     this.updateConfig({ drawingsVisible });
+  }
+
+  setKeepDrawing(keepDrawing: boolean): void {
+    this.updateMarketConfig({ keepDrawing });
+  }
+
+  setTradingEvidenceVisible(tradingEvidenceVisible: boolean): void {
+    this.updateMarketConfig({ tradingEvidenceVisible });
+  }
+
+  setPriceScaleMode(
+    priceScaleMode: CandlestickChartState['priceScaleMode'],
+  ): void {
+    this.updateMarketConfig({ priceScaleMode });
+  }
+
+  setSma20Visible(sma20Visible: boolean): void {
+    this.updateMarketConfig({ sma20Visible });
+  }
+
+  setEma50Visible(ema50Visible: boolean): void {
+    this.updateMarketConfig({ ema50Visible });
+  }
+
+  setCrosshairSync(syncCrosshair: boolean): void {
+    this.updateMarketConfig({ syncCrosshair });
+  }
+
+  setVisibleTimeRangeSync(syncVisibleTimeRange: boolean): void {
+    this.updateMarketConfig({ syncVisibleTimeRange });
   }
 
   setObjectListVisible(objectListVisible: boolean): void {
@@ -1207,6 +1347,31 @@ export class CandlestickChartModel {
       );
   }
 
+  setAllDrawingsLocked(locked: boolean): void {
+    const current = this.state$.value;
+    const analysis = current.analyses.find(
+      (item) => item.id === current.selectedAnalysisId,
+    );
+    if (
+      !analysis?.drawings.length ||
+      analysis.drawings.every((item) => item.locked === locked)
+    )
+      return;
+    this.commitDrawingEdit(
+      current.analyses.map((item) =>
+        item.id === current.selectedAnalysisId
+          ? {
+              ...item,
+              drawings: item.drawings.map((drawing) => ({
+                ...drawing,
+                locked,
+              })),
+            }
+          : item,
+      ),
+    );
+  }
+
   toggleSelectedDrawingVisibility(): void {
     const id = this.state$.value.selectedDrawingId;
     if (id)
@@ -1327,6 +1492,7 @@ export class CandlestickChartModel {
 
   private acceptLiveTicks(ticks: SymbolPriceTick[]): void {
     const current = this.state$.value;
+    if (current.replayEnabled) return;
     const matching = ticks.filter((tick) =>
       sameInstrument(tick.symbol, current.instrument),
     );
