@@ -1237,14 +1237,35 @@ function PersistedAutoTraderFunnelContent({
   const [selectedQeprItemKey, setSelectedQeprItemKey] = useState<string | null>(
     null,
   );
+  const qeprDetailCloseButtonRef = useRef<HTMLButtonElement>(null);
+  const qeprRowTriggerRef = useRef<HTMLButtonElement | null>(null);
   const qeprItemKey = (
     item: NonNullable<typeof qeprActivity>['items'][number],
   ) =>
     `${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}`;
-  const selectedQeprItem =
-    qeprActivity?.items.find(
-      (item) => qeprItemKey(item) === selectedQeprItemKey,
-    ) ?? qeprActivity?.items[0];
+  const selectedQeprItem = qeprActivity?.items.find(
+    (item) => qeprItemKey(item) === selectedQeprItemKey,
+  );
+  useEffect(() => {
+    if (selectedQeprItemKey === null) return;
+    const previousBodyOverflow = document.body.style.overflow;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedQeprItemKey(null);
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        qeprDetailCloseButtonRef.current?.focus();
+      }
+    };
+    document.body.style.overflow = 'hidden';
+    globalThis.window.addEventListener('keydown', closeOnEscape);
+    qeprDetailCloseButtonRef.current?.focus();
+    return () => {
+      document.body.style.overflow = previousBodyOverflow;
+      globalThis.window.removeEventListener('keydown', closeOnEscape);
+      qeprRowTriggerRef.current?.focus();
+    };
+  }, [selectedQeprItemKey]);
   const window =
     windowName === 'latest' || windowName === 'last_cycle'
       ? undefined
@@ -1645,7 +1666,7 @@ function PersistedAutoTraderFunnelContent({
                           <tr
                             key={key}
                             className={
-                              qeprItemKey(selectedQeprItem!) === key
+                              selectedQeprItemKey === key
                                 ? 'is-selected'
                                 : undefined
                             }
@@ -1654,10 +1675,12 @@ function PersistedAutoTraderFunnelContent({
                               <button
                                 type="button"
                                 className="decision-qepr-row-select"
-                                aria-pressed={
-                                  qeprItemKey(selectedQeprItem!) === key
-                                }
-                                onClick={() => setSelectedQeprItemKey(key)}
+                                aria-pressed={selectedQeprItemKey === key}
+                                onClick={(event) => {
+                                  qeprRowTriggerRef.current =
+                                    event.currentTarget;
+                                  setSelectedQeprItemKey(key);
+                                }}
                               >
                                 {item.candidateId}
                               </button>
@@ -1772,120 +1795,152 @@ function PersistedAutoTraderFunnelContent({
                       ['Eligible', item.eligible ? 'pass' : 'fail'],
                     ];
                     return (
-                      <aside
-                        className="decision-qepr-detail"
-                        aria-label="Selected QEPR evaluation details"
+                      <div
+                        className="decision-qepr-backdrop"
+                        role="presentation"
+                        onClick={(event) => {
+                          if (event.target === event.currentTarget) {
+                            setSelectedQeprItemKey(null);
+                          }
+                        }}
                       >
-                        <header>
-                          <div>
-                            <span>Selected candidate</span>
-                            <h3>{item.candidateId}</h3>
-                          </div>
-                          <span
-                            className={`decision-qepr-status ${item.eligible ? 'is-pass' : 'is-fail'}`}
-                          >
-                            {item.eligible
-                              ? 'Qualifying signal'
-                              : 'Evaluated; no qualifying entry'}
-                          </span>
-                        </header>
-                        <p className="decision-qepr-market">
-                          {item.symbol ?? 'Unknown'} ·{' '}
-                          {item.timeframe ?? 'Unknown'}
-                        </p>
-                        <ol
-                          className="decision-qepr-flow"
-                          aria-label="Candle to eligibility evidence flow"
+                        <aside
+                          className="decision-qepr-detail"
+                          role="dialog"
+                          aria-modal="true"
+                          aria-labelledby="decision-qepr-detail-title"
+                          aria-label="Selected QEPR evaluation details"
+                          onClick={(event) => event.stopPropagation()}
                         >
-                          {flowSteps.map(([label, outcome]) => (
-                            <li key={label} data-outcome={outcome}>
-                              <span>{label}</span>
-                              <strong>{outcome}</strong>
-                            </li>
-                          ))}
-                        </ol>
-                        <dl className="decision-qepr-identities">
-                          <div>
-                            <dt>Portfolio revision</dt>
-                            <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
-                          </div>
-                          <div>
-                            <dt>Configuration hash</dt>
-                            <dd>
-                              <code>{item.configurationHash}</code>
-                            </dd>
-                          </div>
-                          <div>
-                            <dt>Last persisted evaluation</dt>
-                            <dd>{evaluatedAt}</dd>
-                          </div>
-                          {item.signalCloseTimeMs !== undefined && (
+                          <header>
                             <div>
-                              <dt>Completed signal candle close</dt>
+                              <span>Selected candidate</span>
+                              <h3 id="decision-qepr-detail-title">
+                                {item.candidateId}
+                              </h3>
+                            </div>
+                            <div className="decision-qepr-detail-actions">
+                              <span
+                                className={`decision-qepr-status ${item.eligible ? 'is-pass' : 'is-fail'}`}
+                              >
+                                {item.eligible
+                                  ? 'Qualifying signal'
+                                  : 'Evaluated; no qualifying entry'}
+                              </span>
+                              <button
+                                ref={qeprDetailCloseButtonRef}
+                                type="button"
+                                aria-label="Close candidate details"
+                                onClick={() => setSelectedQeprItemKey(null)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </header>
+                          <p className="decision-qepr-market">
+                            {item.symbol ?? 'Unknown'} ·{' '}
+                            {item.timeframe ?? 'Unknown'}
+                          </p>
+                          <ol
+                            className="decision-qepr-flow"
+                            aria-label="Candle to eligibility evidence flow"
+                          >
+                            {flowSteps.map(([label, outcome]) => (
+                              <li key={label} data-outcome={outcome}>
+                                <span>{label}</span>
+                                <strong>{outcome}</strong>
+                              </li>
+                            ))}
+                          </ol>
+                          <dl className="decision-qepr-identities">
+                            <div>
+                              <dt>Portfolio revision</dt>
+                              <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
+                            </div>
+                            <div>
+                              <dt>Configuration hash</dt>
                               <dd>
-                                {new Date(item.signalCloseTimeMs).toISOString()}
+                                <code>{item.configurationHash}</code>
                               </dd>
                             </div>
-                          )}
-                          {item.signalCloseTimeMs !== undefined &&
-                            item.timeframe === '1d' && (
+                            <div>
+                              <dt>Last persisted evaluation</dt>
+                              <dd>{evaluatedAt}</dd>
+                            </div>
+                            {item.signalCloseTimeMs !== undefined && (
                               <div>
-                                <dt>Next expected daily candle boundary</dt>
+                                <dt>Completed signal candle close</dt>
                                 <dd>
                                   {new Date(
-                                    item.signalCloseTimeMs + 86_400_000,
-                                  ).toISOString()}{' '}
-                                  UTC; evaluated only after a new validated
-                                  completed candle
+                                    item.signalCloseTimeMs,
+                                  ).toISOString()}
                                 </dd>
                               </div>
                             )}
-                          {item.sourceCandleIdentity && (
-                            <div>
-                              <dt>Source candle identity</dt>
-                              <dd>
-                                <code>{item.sourceCandleIdentity}</code>
-                              </dd>
-                            </div>
+                            {item.signalCloseTimeMs !== undefined &&
+                              item.timeframe === '1d' && (
+                                <div>
+                                  <dt>Next expected daily candle boundary</dt>
+                                  <dd>
+                                    {new Date(
+                                      item.signalCloseTimeMs + 86_400_000,
+                                    ).toISOString()}{' '}
+                                    UTC; evaluated only after a new validated
+                                    completed candle
+                                  </dd>
+                                </div>
+                              )}
+                            {item.sourceCandleIdentity && (
+                              <div>
+                                <dt>Source candle identity</dt>
+                                <dd>
+                                  <code>{item.sourceCandleIdentity}</code>
+                                </dd>
+                              </div>
+                            )}
+                          </dl>
+                          <h4>Recorded predicate evidence</h4>
+                          {evidence.length === 0 ? (
+                            <p className="decision-qepr-no-evidence">
+                              No predicate details were retained for this
+                              observation.
+                            </p>
+                          ) : (
+                            <ul className="decision-qepr-predicates">
+                              {evidence.map((gate) => (
+                                <li key={gate.gateId}>
+                                  <strong>
+                                    {gate.gateId}: {gate.outcome}
+                                  </strong>
+                                  {gate.predicates.length > 0 && (
+                                    <ul>
+                                      {gate.predicates.map(
+                                        (predicate, index) => (
+                                          <li
+                                            key={`${predicate.name}-${index}`}
+                                          >
+                                            <code>
+                                              {predicate.name}:{' '}
+                                              {predicate.resultOutcome}
+                                            </code>{' '}
+                                            <span>
+                                              (observed {predicate.observed}
+                                              {predicate.params
+                                                ? ` · parameters ${predicate.params}`
+                                                : ''}
+                                              )
+                                            </span>
+                                          </li>
+                                        ),
+                                      )}
+                                    </ul>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
                           )}
-                        </dl>
-                        <h4>Recorded predicate evidence</h4>
-                        {evidence.length === 0 ? (
-                          <p className="decision-qepr-no-evidence">
-                            No predicate details were retained for this
-                            observation.
-                          </p>
-                        ) : (
-                          <ul className="decision-qepr-predicates">
-                            {evidence.map((gate) => (
-                              <li key={gate.gateId}>
-                                <strong>
-                                  {gate.gateId}: {gate.outcome}
-                                </strong>
-                                {gate.predicates.length > 0 && (
-                                  <ul>
-                                    {gate.predicates.map((predicate, index) => (
-                                      <li key={`${predicate.name}-${index}`}>
-                                        <code>
-                                          {predicate.name}:{' '}
-                                          {predicate.resultOutcome}
-                                        </code>{' '}
-                                        <span>
-                                          (observed {predicate.observed}
-                                          {predicate.params
-                                            ? ` · parameters ${predicate.params}`
-                                            : ''}
-                                          )
-                                        </span>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                )}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </aside>
+                        </aside>
+                      </div>
                     );
                   })()}
               </div>
