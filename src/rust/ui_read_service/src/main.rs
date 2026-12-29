@@ -941,6 +941,7 @@ fn read_normalized_settings_field(
                 | "approved_candidate_loaded_at_ms"
                 | "candidate_paper_parity_gates"
                 | "configured_candidate_observations"
+                | "configured_candidate_execution_evaluations"
                 | "entries_paused"
                 | "enabled"
                 | "signal_strategies_enabled"
@@ -1115,9 +1116,7 @@ fn catalog_bounded_runtime_value_field(
     if byte_len > max_bytes {
         return Ok((None, false));
     }
-    let value = value
-        .map(|text| serde_json::from_str(&text))
-        .transpose()?;
+    let value = value.map(|text| serde_json::from_str(&text)).transpose()?;
     let available = value.is_some();
     Ok((value, available))
 }
@@ -1221,6 +1220,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
     let (observations, observations_available) =
         catalog_runtime_field(&connection, "configured_candidate_observations")?;
+    let (execution_evaluations, execution_evaluations_available) =
+        catalog_runtime_field(&connection, "configured_candidate_execution_evaluations")?;
     let (entries_paused_value, entries_paused_available) =
         catalog_runtime_value_field(&connection, "entries_paused")?;
     let (autotrader_enabled_value, autotrader_enabled_available) =
@@ -1232,11 +1233,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     // Order history can be much larger than the compact execution registry.
     // Keep this dashboard request bounded and report activity as unknown rather
     // than failing the entire QEPR catalogue when old ledger history exceeds it.
-    let (orders_value, orders_available) = catalog_bounded_runtime_value_field(
-        &connection,
-        "orders",
-        SETTINGS_FIELD_MAX_BYTES,
-    )?;
+    let (orders_value, orders_available) =
+        catalog_bounded_runtime_value_field(&connection, "orders", SETTINGS_FIELD_MAX_BYTES)?;
     let (positions_value, positions_available) = catalog_runtime_field(&connection, "positions")?;
     let (strategy_positions_value, strategy_positions_available) =
         catalog_runtime_field(&connection, "strategy_positions")?;
@@ -1253,11 +1251,17 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     let loaded_values = loaded_at.as_object().cloned().unwrap_or_default();
     let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
     let observation_values = observations.as_object().cloned().unwrap_or_default();
+    let execution_evaluation_values = execution_evaluations
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let entries_paused = entries_paused_value.as_ref().and_then(Value::as_bool);
     let autotrader_enabled = autotrader_enabled_value.as_ref().and_then(Value::as_bool);
-    let active_portfolio = active_portfolio_value.as_ref().filter(|value| value.is_object());
-    let portfolio_revision_id = active_portfolio
-        .and_then(|revision| revision["revisionId"].as_str());
+    let active_portfolio = active_portfolio_value
+        .as_ref()
+        .filter(|value| value.is_object());
+    let portfolio_revision_id =
+        active_portfolio.and_then(|revision| revision["revisionId"].as_str());
     let portfolio_entries = active_portfolio
         .and_then(|revision| revision["entries"].as_object())
         .cloned()
@@ -1296,11 +1300,18 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         .iter()
         .filter(|record| record.provenance == "qepr_frozen")
         .collect::<Vec<_>>();
-    for catalogue_record in qepr_records.iter().copied().filter(|record| record.configuration_hash.is_some()) {
+    for catalogue_record in qepr_records
+        .iter()
+        .copied()
+        .filter(|record| record.configuration_hash.is_some())
+    {
         let candidate_id = catalogue_record.strategy_id.as_str();
         let configuration: strategy::core::StrategyConfiguration =
             serde_json::from_value(catalogue_record.definition.clone())?;
-        let source_hash = catalogue_record.configuration_hash.as_deref().ok_or_else(|| anyhow::anyhow!("canonical QEPR configuration hash missing"))?;
+        let source_hash = catalogue_record
+            .configuration_hash
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("canonical QEPR configuration hash missing"))?;
         anyhow::ensure!(
             configuration.candidate_id == candidate_id,
             "canonical QEPR identity mismatch"
@@ -1553,6 +1564,36 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             .values()
             .filter(|value| value["candidateConfigurationIdentity"]["candidateId"] == candidate_id)
             .collect::<Vec<_>>();
+        let mut execution_evaluations_for_candidate = execution_evaluation_values
+            .values()
+            .filter(|value| {
+                value["candidateConfigurationIdentity"]["candidateId"] == candidate_id
+                    && value["candidateConfigurationIdentity"]["contentHash"] == source_hash
+                    && value["portfolioRevisionId"].as_str() == portfolio_revision_id
+            })
+            .collect::<Vec<_>>();
+        execution_evaluations_for_candidate
+            .sort_by_key(|value| value["evaluatedAtMs"].as_u64().unwrap_or_default());
+        let latest_execution_evaluation = execution_evaluations_for_candidate.last().copied();
+        let execution_window_start_ms = now_ms.saturating_sub(24 * 60 * 60 * 1_000);
+        let execution_evaluations_24h = execution_evaluations_for_candidate
+            .iter()
+            .filter(|value| {
+                value["evaluatedAtMs"]
+                    .as_u64()
+                    .is_some_and(|timestamp| timestamp >= execution_window_start_ms)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        let eligible_signals_24h = execution_evaluations_24h
+            .iter()
+            .filter(|value| value["eligibleSignalEmitted"] == true)
+            .count();
+        let last_eligible_signal_at_ms = execution_evaluations_for_candidate
+            .iter()
+            .rev()
+            .find(|value| value["eligibleSignalEmitted"] == true)
+            .and_then(|value| value["evaluatedAtMs"].as_u64());
         let qepr_last_evaluation_ms = qepr_observation_records_for_candidate
             .iter()
             .filter_map(|value| value["evaluatedAtMs"].as_u64())
@@ -1605,7 +1646,7 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         let observation_ready = runtime_registrations
             .iter()
             .any(|registration| registration["observationReady"] == true);
-        let last_decision = latest_observation.map(|value| {
+        let observation_last_decision = latest_observation.map(|value| {
             serde_json::json!({
                 "entryConditionsMet": value["entryConditionsMet"],
                 "regimeConditionsMet": value["regimeConditionsMet"],
@@ -1613,6 +1654,19 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 "symbol": value["symbol"],
                 "timeframe": value["timeframe"],
                 "sourceCandleIdentity": value["sourceCandleIdentity"]
+            })
+        });
+        let last_execution_decision = latest_execution_evaluation.map(|value| {
+            serde_json::json!({
+                "entryConditionsMet": value["entryConditionsMet"],
+                "regimeConditionsMet": value["regimeConditionsMet"],
+                "eligible": value["eligible"],
+                "eligibleSignalEmitted": value["eligibleSignalEmitted"],
+                "predicateEvidence": value["predicateEvidence"],
+                "symbol": value["symbol"],
+                "timeframe": value["timeframe"],
+                "sourceCandleIdentity": value["sourceCandleIdentity"],
+                "portfolioRevisionId": value["portfolioRevisionId"]
             })
         });
         let execution_state = serde_json::json!({
@@ -1638,8 +1692,14 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             "orderRealizedPnl": if orders_available { Value::from(candidate_order_realized_pnl) } else { Value::Null },
             "positionRealizedPnl": if positions_available || strategy_positions_available { Value::from(candidate_position_realized_pnl) } else { Value::Null },
             "attributedActivityStatus": if orders_available && (positions_available || strategy_positions_available) { "exact candidate identity joins available" } else if !orders_available { "order history exceeds the bounded UI read or is unavailable; order activity is unknown" } else { "candidate-linked position source unavailable" },
-            "lastEvaluationAtMs": latest_observation.and_then(|value| value["evaluatedAtMs"].as_u64()),
-            "lastDecision": last_decision,
+            "lastEvaluationAtMs": latest_execution_evaluation.and_then(|value| value["evaluatedAtMs"].as_u64()),
+            "lastDecision": last_execution_decision,
+            "evaluationCount24h": if execution_evaluations_available { Value::from(execution_evaluations_24h.len()) } else { Value::Null },
+            "eligibleSignalCount24h": if execution_evaluations_available { Value::from(eligible_signals_24h) } else { Value::Null },
+            "lastEligibleSignalAtMs": if execution_evaluations_available { last_eligible_signal_at_ms.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
+            "evaluationEvidenceStatus": if execution_evaluations_available { "bounded retained AutoTrader execution evaluations; not observation-only evaluations" } else { "AutoTrader execution evaluation evidence unavailable" },
+            "observationLastEvaluationAtMs": latest_observation.and_then(|value| value["evaluatedAtMs"].as_u64()),
+            "observationLastDecision": observation_last_decision,
         });
         candidates.push(serde_json::json!({
             "candidateId": candidate_id,
@@ -1681,7 +1741,11 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             "blockedReason": qepr_blocked_reason
         }));
     }
-    for catalogue_record in qepr_records.iter().copied().filter(|record| record.configuration_hash.is_none()) {
+    for catalogue_record in qepr_records
+        .iter()
+        .copied()
+        .filter(|record| record.configuration_hash.is_none())
+    {
         let candidate_id = catalogue_record.strategy_id.as_str();
         let research_descriptor = catalogue_record.definition["descriptor"]
             .as_str()
@@ -2371,10 +2435,7 @@ fn app(state: AppState) -> Router {
             .route("/api/ui/v1/autotrader/audit", get(audit))
             .route("/api/ui/v1/autotrader/decisions", get(decision_explorer))
             .route("/api/ui/v1/autotrader/funnel", get(funnel))
-            .route(
-                "/api/ui/v1/strategy-catalogue",
-                get(strategy_catalogue),
-            )
+            .route("/api/ui/v1/strategy-catalogue", get(strategy_catalogue))
             .route(
                 "/api/ui/v1/autotrader/qepr-observations",
                 get(qepr_observations),
@@ -2510,7 +2571,9 @@ mod tests {
         let task_state = state.clone();
         let request = tokio::spawn(async move {
             run_read_blocking(&task_state, "test.cancelled", move || {
-                started_tx.send(()).expect("test receiver remains available");
+                started_tx
+                    .send(())
+                    .expect("test receiver remains available");
                 release_rx.recv().expect("test releases blocked read");
                 Ok(7usize)
             })
@@ -2532,7 +2595,9 @@ mod tests {
         // owns admission capacity and must prevent a replacement read from
         // being submitted beyond the configured bound.
         assert_eq!(state.blocking_tasks.available_permits(), 0);
-        release_tx.send(()).expect("blocking read still owns receiver");
+        release_tx
+            .send(())
+            .expect("blocking read still owns receiver");
         tokio::time::timeout(Duration::from_secs(1), async {
             while state.blocking_tasks.available_permits() == 0 {
                 tokio::task::yield_now().await;
@@ -3789,6 +3854,7 @@ mod tests {
             "approved_candidate_loaded_at_ms",
             "candidate_paper_parity_gates",
             "configured_candidate_observations",
+            "configured_candidate_execution_evaluations",
             "qepr_observation_registry",
             "qepr_observation_records",
             "qepr_observation_evaluation_counts",
@@ -3835,7 +3901,11 @@ mod tests {
             .iter()
             .filter_map(|candidate| candidate["candidateId"].as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(identities.len(), 44, "canonical projection has duplicate identities");
+        assert_eq!(
+            identities.len(),
+            44,
+            "canonical projection has duplicate identities"
+        );
         let day001 = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "DAY001")
@@ -3857,6 +3927,13 @@ mod tests {
         assert_eq!(day001["execution"]["entriesPaused"], false);
         assert_eq!(day001["execution"]["portfolioRevisionId"], Value::Null);
         assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
+        assert_eq!(day001["execution"]["evaluationCount24h"], 0);
+        assert_eq!(day001["execution"]["eligibleSignalCount24h"], 0);
+        assert_eq!(day001["execution"]["lastEvaluationAtMs"], Value::Null);
+        assert_eq!(
+            day001["execution"]["evaluationEvidenceStatus"],
+            "bounded retained AutoTrader execution evaluations; not observation-only evaluations"
+        );
         let native = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "QEPR00270")
@@ -3886,6 +3963,7 @@ mod tests {
             .unwrap();
         assert_eq!(day001["registrationStatus"], "unknown");
         assert_eq!(day001["registrations"], serde_json::json!([]));
+        assert_eq!(day001["execution"]["evaluationCount24h"], Value::Null);
         std::fs::remove_file(path).unwrap();
     }
 

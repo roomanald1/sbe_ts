@@ -510,17 +510,23 @@ async fn get_configured_candidate_paper_approvals(
 struct QeprObservationSnapshot {
     configured_candidate_count: usize,
     configured_candidate_observation_count: usize,
+    configured_candidate_execution_evaluation_count: usize,
     qepr_observation_record_count: usize,
     configured_candidate_observations_truncated: bool,
+    configured_candidate_execution_evaluations_truncated: bool,
     qepr_observation_records_truncated: bool,
     configured_candidate_observations: Vec<ConfiguredCandidateObservation>,
+    configured_candidate_execution_evaluations: Vec<ConfiguredCandidateExecutionEvaluation>,
     qepr_observation_records: Vec<QeprObservationRecord>,
 }
 
 async fn get_configured_candidate_observations(
     State(state): State<AutoTraderState>,
 ) -> Json<QeprObservationSnapshot> {
-    const MAX_OBSERVATIONS_PER_COLLECTION: usize = 256;
+    // Execution history is bounded at the producer to 8,192 source/revision
+    // records. Return the full retained window so callers can distinguish a
+    // genuinely empty period from a response truncated by this projection.
+    const MAX_OBSERVATIONS_PER_COLLECTION: usize = 8_192;
     let settings = state.settings.lock().await;
     let mut configured_candidate_observations = settings
         .configured_candidate_observations
@@ -539,6 +545,18 @@ async fn get_configured_candidate_observations(
         .values()
         .cloned()
         .collect::<Vec<_>>();
+    let mut configured_candidate_execution_evaluations = settings
+        .configured_candidate_execution_evaluations
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    configured_candidate_execution_evaluations.sort_by(|a, b| {
+        a.candidate_configuration_identity
+            .candidate_id
+            .cmp(&b.candidate_configuration_identity.candidate_id)
+            .then_with(|| a.symbol.cmp(&b.symbol))
+            .then_with(|| a.timeframe.cmp(&b.timeframe))
+    });
     qepr_observation_records.sort_by(|a, b| {
         a.candidate_configuration_identity
             .candidate_id
@@ -547,20 +565,28 @@ async fn get_configured_candidate_observations(
             .then_with(|| a.timeframe.cmp(&b.timeframe))
     });
     let configured_candidate_observation_count = configured_candidate_observations.len();
+    let configured_candidate_execution_evaluation_count =
+        configured_candidate_execution_evaluations.len();
     let qepr_observation_record_count = qepr_observation_records.len();
     let configured_candidate_observations_truncated =
         configured_candidate_observation_count > MAX_OBSERVATIONS_PER_COLLECTION;
+    let configured_candidate_execution_evaluations_truncated =
+        configured_candidate_execution_evaluation_count > MAX_OBSERVATIONS_PER_COLLECTION;
     let qepr_observation_records_truncated =
         qepr_observation_record_count > MAX_OBSERVATIONS_PER_COLLECTION;
     configured_candidate_observations.truncate(MAX_OBSERVATIONS_PER_COLLECTION);
+    configured_candidate_execution_evaluations.truncate(MAX_OBSERVATIONS_PER_COLLECTION);
     qepr_observation_records.truncate(MAX_OBSERVATIONS_PER_COLLECTION);
     Json(QeprObservationSnapshot {
         configured_candidate_count: settings.qepr_observation_registry.len(),
         configured_candidate_observation_count,
+        configured_candidate_execution_evaluation_count,
         qepr_observation_record_count,
         configured_candidate_observations_truncated,
+        configured_candidate_execution_evaluations_truncated,
         qepr_observation_records_truncated,
         configured_candidate_observations,
+        configured_candidate_execution_evaluations,
         qepr_observation_records,
     })
 }

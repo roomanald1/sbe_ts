@@ -218,6 +218,12 @@ struct Settings {
     /// symbol and timeframe so reconnects cannot duplicate a closed candle.
     #[serde(default)]
     configured_candidate_observations: BTreeMap<String, ConfiguredCandidateObservation>,
+    /// Latest source-identified evaluation performed by AutoTrader's strict
+    /// execution cycle. Kept separate from order-free observation records so
+    /// operators can distinguish a strategy observer from an execution path.
+    #[serde(default)]
+    configured_candidate_execution_evaluations:
+        BTreeMap<String, ConfiguredCandidateExecutionEvaluation>,
     /// Independently registered, order-free QEPR observation candidates. This
     /// registry is never consulted by the order-selection path.
     #[serde(default)]
@@ -408,6 +414,24 @@ struct ConfiguredCandidateObservation {
     source_candle_identity: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ConfiguredCandidateExecutionEvaluation {
+    candidate_configuration_identity: strategy::CandidateConfigurationIdentity,
+    portfolio_revision_id: String,
+    symbol: String,
+    timeframe: String,
+    evaluated_at_ms: u64,
+    signal_close_time_ms: u64,
+    entry_conditions_met: bool,
+    regime_conditions_met: bool,
+    eligible: bool,
+    eligible_signal_emitted: bool,
+    #[serde(default)]
+    predicate_evidence: serde_json::Value,
+    source_candle_identity: String,
+}
+
 fn approved_candidate_identity(
     candidate: &strategy::ConfiguredCandidate,
 ) -> Result<strategy::CandidateConfigurationIdentity, String> {
@@ -521,21 +545,16 @@ fn candidate_paper_parity_gate_enabled_at(
     receipt.candidate_configuration_identity.as_ref() == Some(identity)
         && receipt.enabled
         && receipt.enabled_at_ms > 0
-        && receipt
-            .approval
-            .as_ref()
-            .is_some_and(|approval| {
-                validate_qepr_paper_approval(approval, identity, now_ms).is_ok()
-                    && receipt.approved_by == approval.approver_id
-                    && receipt.paper_evidence_id
-                        == approval.paper_execution_evidence.evidence_id
-                    && receipt.paper_evidence_hash
-                        == approval.paper_execution_evidence.content_hash
-                    && receipt.parity_evidence_id
-                        == approval.research_runtime_parity_evidence.evidence_id
-                    && receipt.parity_evidence_hash
-                        == approval.research_runtime_parity_evidence.content_hash
-            })
+        && receipt.approval.as_ref().is_some_and(|approval| {
+            validate_qepr_paper_approval(approval, identity, now_ms).is_ok()
+                && receipt.approved_by == approval.approver_id
+                && receipt.paper_evidence_id == approval.paper_execution_evidence.evidence_id
+                && receipt.paper_evidence_hash == approval.paper_execution_evidence.content_hash
+                && receipt.parity_evidence_id
+                    == approval.research_runtime_parity_evidence.evidence_id
+                && receipt.parity_evidence_hash
+                    == approval.research_runtime_parity_evidence.content_hash
+        })
         && settings
             .approved_candidate_configurations
             .get(&key)
@@ -543,6 +562,39 @@ fn candidate_paper_parity_gate_enabled_at(
                 loaded_candidate_identity(candidate).as_ref() == Ok(identity)
                     || approved_candidate_identity(candidate).as_ref() == Ok(identity)
             })
+}
+
+/// True only when a QEPR configuration in the active portfolio is exactly
+/// loaded, registered, and covered by a current paper approval. This drives
+/// the execution-cycle scheduler; observations alone never start it.
+fn has_enabled_qepr_execution_candidate(settings: &Settings, now_ms: u64) -> bool {
+    let Some(revision) = settings.active_portfolio_revision.as_ref() else {
+        return false;
+    };
+    settings
+        .approved_candidate_configurations
+        .values()
+        .filter_map(|candidate| {
+            loaded_candidate_identity(candidate)
+                .ok()
+                .map(|identity| (identity, candidate))
+        })
+        .any(|(identity, candidate)| {
+            candidate.configuration.source == strategy::CandidateSource::QeprFrozen
+                && frozen_qepr_candidate_is_registered(settings, &identity)
+                && qepr_identity_enabled_in_active_portfolio(settings, &identity)
+                && revision
+                    .entries
+                    .get(&identity.candidate_id)
+                    .is_some_and(|entry| {
+                        entry.configuration_hash.as_deref() == Some(identity.content_hash.as_str())
+                            && entry.implementation_version
+                                == identity.configuration_version.to_string()
+                            && entry.execution_mode == strategy::PortfolioExecutionMode::Paper
+                            && entry.execution_destination.as_deref() == Some("paper_exchange")
+                    })
+                && candidate_paper_parity_gate_enabled_at(settings, &identity, now_ms)
+        })
 }
 
 #[cfg(test)]
@@ -607,10 +659,7 @@ fn active_portfolio_entry<'a>(
         .get(strategy_id)
 }
 
-pub(super) fn strategy_enabled_in_active_portfolio(
-    settings: &Settings,
-    strategy_id: &str,
-) -> bool {
+pub(super) fn strategy_enabled_in_active_portfolio(settings: &Settings, strategy_id: &str) -> bool {
     active_portfolio_entry(settings, strategy_id)
         .is_some_and(|entry| entry.status == strategy::PortfolioEntryStatus::Enabled)
 }
@@ -686,10 +735,12 @@ fn validate_portfolio_runtime_readiness(
                 entry.strategy_id
             ));
         }
-        let configuration_version = entry
-            .implementation_version
-            .parse::<u64>()
-            .map_err(|_| format!("{} has an invalid implementation version", entry.strategy_id))?;
+        let configuration_version = entry.implementation_version.parse::<u64>().map_err(|_| {
+            format!(
+                "{} has an invalid implementation version",
+                entry.strategy_id
+            )
+        })?;
         let identity = strategy::CandidateConfigurationIdentity {
             candidate_id: entry.strategy_id.clone(),
             configuration_version,
@@ -702,7 +753,9 @@ fn validate_portfolio_runtime_readiness(
         let registered = settings
             .approved_candidate_configurations
             .get(&registration_key)
-            .is_some_and(|candidate| loaded_candidate_identity(candidate).as_ref() == Ok(&identity));
+            .is_some_and(|candidate| {
+                loaded_candidate_identity(candidate).as_ref() == Ok(&identity)
+            });
         if !registered {
             return Err(format!(
                 "{} exact executable configuration is not registered",
@@ -765,8 +818,11 @@ fn synchronize_legacy_selection_mirror(settings: &mut Settings) {
         .flat_map(|revision| revision.entries.values())
         .filter(|entry| {
             entry.status == strategy::PortfolioEntryStatus::Enabled
-                && Strategy::from_name(&entry.strategy_id)
-                    .is_some_and(|strategy| strategy.is_live_insight() || strategy.is_dated_carry() || strategy.is_legacy_composite())
+                && Strategy::from_name(&entry.strategy_id).is_some_and(|strategy| {
+                    strategy.is_live_insight()
+                        || strategy.is_dated_carry()
+                        || strategy.is_legacy_composite()
+                })
         })
         .filter_map(|entry| Strategy::from_name(&entry.strategy_id))
         .collect();
@@ -823,9 +879,9 @@ pub(super) fn initialize_active_portfolio_revision(
                     })
             });
         let exact_qepr_approval = !historical
-            && identity
-                .as_ref()
-                .is_some_and(|identity| candidate_paper_parity_gate_enabled_at(settings, identity, now_ms));
+            && identity.as_ref().is_some_and(|identity| {
+                candidate_paper_parity_gate_enabled_at(settings, identity, now_ms)
+            });
 
         let status = if metadata_only {
             strategy::PortfolioEntryStatus::Blocked
@@ -911,6 +967,21 @@ fn configured_candidate_observation_key(
         identity.content_hash,
         symbol,
         timeframe
+    )
+}
+
+fn configured_candidate_execution_evaluation_key(
+    identity: &strategy::CandidateConfigurationIdentity,
+    symbol: &str,
+    timeframe: &str,
+    portfolio_revision_id: &str,
+    source_candle_identity: &str,
+) -> String {
+    format!(
+        "{}:portfolio:{}:source:{}",
+        configured_candidate_observation_key(identity, symbol, timeframe),
+        portfolio_revision_id,
+        source_candle_identity
     )
 }
 
@@ -1605,6 +1676,7 @@ impl Default for Settings {
             approved_candidate_loaded_at_ms: BTreeMap::new(),
             candidate_paper_parity_gates: BTreeMap::new(),
             configured_candidate_observations: BTreeMap::new(),
+            configured_candidate_execution_evaluations: BTreeMap::new(),
             qepr_observation_registry: BTreeMap::new(),
             qepr_observation_records: BTreeMap::new(),
             qepr_observation_evaluation_counts: BTreeMap::new(),
@@ -1761,6 +1833,107 @@ fn prune_canonical_lifecycle_links(settings: &mut Settings) {
 #[cfg(test)]
 mod canonical_lifecycle_identity_tests {
     use super::*;
+
+    #[test]
+    fn executable_evaluation_identity_is_revision_and_source_candle_scoped() {
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: "DAY001".into(),
+            configuration_version: 1,
+            content_hash: format!("sha256:{}", "a".repeat(64)),
+        };
+        let first = configured_candidate_execution_evaluation_key(
+            &identity,
+            "BTCUSDT",
+            "1d",
+            "portfolio-r3",
+            "epoch:source-1",
+        );
+        assert_ne!(
+            first,
+            configured_candidate_execution_evaluation_key(
+                &identity,
+                "BTCUSDT",
+                "1d",
+                "portfolio-r4",
+                "epoch:source-1",
+            )
+        );
+        assert_ne!(
+            first,
+            configured_candidate_execution_evaluation_key(
+                &identity,
+                "BTCUSDT",
+                "1d",
+                "portfolio-r3",
+                "epoch:source-2",
+            )
+        );
+    }
+
+    #[test]
+    fn qepr_cycle_requires_exact_loaded_candidate_active_paper_entry_and_approval() {
+        let configuration: strategy::StrategyConfiguration = serde_json::from_str(include_str!(
+            "../../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"
+        ))
+        .unwrap();
+        let mut candidate = strategy::ConfiguredCandidate::new(configuration.clone()).unwrap();
+        candidate.validation_state = strategy::ConfigurationValidationState::SchemaValid;
+        candidate.promotion_state = strategy::PromotionState::Approved;
+        candidate.approval = Some(strategy::ConfigurationApproval {
+            approver_id: "unit-test-approver".into(),
+            approved_content_hash: candidate.content_hash.clone(),
+            approved_at_ms: 1,
+        });
+        let identity = candidate.identity();
+        let registry_key = candidate_configuration_registry_key(&identity);
+        let qepr_approval = test_qepr_paper_approval(&identity, 1, 1_000);
+        let mut settings = Settings::default();
+        settings
+            .approved_candidate_configurations
+            .insert(registry_key.clone(), candidate);
+        settings.qepr_observation_registry.insert(
+            registry_key.clone(),
+            QeprObservationRegistration {
+                candidate_configuration_identity: identity.clone(),
+                configuration,
+                registered_at_ms: 1,
+                research_source: "test fixture".into(),
+                research_reference_trade_sha256: format!("sha256:{}", "a".repeat(64)),
+            },
+        );
+        settings.candidate_paper_parity_gates.insert(
+            registry_key,
+            CandidatePaperParityGateReceipt {
+                candidate_configuration_identity: Some(identity.clone()),
+                enabled: true,
+                approved_by: qepr_approval.approver_id.clone(),
+                paper_evidence_id: qepr_approval.paper_execution_evidence.evidence_id.clone(),
+                paper_evidence_hash: qepr_approval.paper_execution_evidence.content_hash.clone(),
+                parity_evidence_id: qepr_approval
+                    .research_runtime_parity_evidence
+                    .evidence_id
+                    .clone(),
+                parity_evidence_hash: qepr_approval
+                    .research_runtime_parity_evidence
+                    .content_hash
+                    .clone(),
+                enabled_at_ms: 1,
+                approval: Some(qepr_approval),
+            },
+        );
+
+        initialize_active_portfolio_revision(&mut settings, 10).unwrap();
+        assert!(has_enabled_qepr_execution_candidate(&settings, 100));
+        settings
+            .active_portfolio_revision
+            .as_mut()
+            .unwrap()
+            .entries
+            .get_mut("DAY001")
+            .unwrap()
+            .status = strategy::PortfolioEntryStatus::Disabled;
+        assert!(!has_enabled_qepr_execution_candidate(&settings, 100));
+    }
 
     #[test]
     fn captured_structure_lineage_is_immutable_and_restores_with_reservation() {
@@ -2063,8 +2236,7 @@ mod strategy_settings_migration_tests {
                     return value.clone();
                 };
                 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-                if number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER
-                {
+                if number.is_finite() && number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER {
                     serde_json::json!(number as i64)
                 } else {
                     serde_json::json!(number)
@@ -2101,14 +2273,20 @@ mod strategy_settings_migration_tests {
         assert_eq!(settings.portfolio_revision_history.len(), 1);
         assert!(!settings.learning_portfolio_promotion_enabled);
         let revision_id = revision.revision_id.clone();
-        for entry in revision.entries.values().filter(|entry| {
-            entry.strategy_id.starts_with("QEPR")
-        }) {
+        for entry in revision
+            .entries
+            .values()
+            .filter(|entry| entry.strategy_id.starts_with("QEPR"))
+        {
             assert_ne!(entry.status, strategy::PortfolioEntryStatus::Enabled);
         }
         assert!(!initialize_active_portfolio_revision(&mut settings, 456).unwrap());
         assert_eq!(
-            settings.active_portfolio_revision.as_ref().unwrap().revision_id,
+            settings
+                .active_portfolio_revision
+                .as_ref()
+                .unwrap()
+                .revision_id,
             revision_id
         );
     }
@@ -2137,7 +2315,10 @@ mod strategy_settings_migration_tests {
         let de001_hash = previous.entries["DE001"].configuration_hash.clone();
         let serialized = serde_json::to_value(&transport_round_tripped).unwrap();
         transport_round_tripped = serde_json::from_value(serialized).unwrap();
-        assert_eq!(transport_round_tripped.entries["DE001"].configuration_hash, de001_hash);
+        assert_eq!(
+            transport_round_tripped.entries["DE001"].configuration_hash,
+            de001_hash
+        );
         let first_id = activate_validated_portfolio_revision(
             &mut settings,
             transport_round_tripped.clone(),
@@ -2149,7 +2330,10 @@ mod strategy_settings_migration_tests {
         let active = settings.active_portfolio_revision.as_ref().unwrap();
         assert_eq!(active.revision, previous.revision + 1);
         assert_eq!(active.revision_id, first_id);
-        assert_eq!(settings.portfolio_revision_history[&previous.revision_id], previous);
+        assert_eq!(
+            settings.portfolio_revision_history[&previous.revision_id],
+            previous
+        );
         assert_eq!(active.entries, transport_round_tripped.entries);
         assert!(!settings.learning_portfolio_promotion_enabled);
 
@@ -2166,7 +2350,10 @@ mod strategy_settings_migration_tests {
         assert_eq!(rolled_back.revision_id, rollback_id);
         assert_ne!(rolled_back.revision_id, target.revision_id);
         assert_eq!(rolled_back.entries, target.entries);
-        assert_eq!(settings.portfolio_revision_history[&target.revision_id], target);
+        assert_eq!(
+            settings.portfolio_revision_history[&target.revision_id],
+            target
+        );
     }
 
     #[test]
@@ -2181,9 +2368,11 @@ mod strategy_settings_migration_tests {
         historical.status = strategy::PortfolioEntryStatus::Enabled;
         historical.execution_mode = strategy::PortfolioExecutionMode::Paper;
         historical.execution_destination = Some("paper_exchange".into());
-        assert!(validate_portfolio_runtime_readiness(&settings, &proposed, 456)
-            .unwrap_err()
-            .contains("historical strategy"));
+        assert!(
+            validate_portfolio_runtime_readiness(&settings, &proposed, 456)
+                .unwrap_err()
+                .contains("historical strategy")
+        );
     }
 
     #[test]

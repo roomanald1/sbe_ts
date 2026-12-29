@@ -3269,6 +3269,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     start_learning_feedback_worker(&state);
     start_post_exit_observation_worker(&state);
     start_qepr_observation_worker(&state);
+    start_qepr_execution_cycle_worker(&state);
     let carry_sync_book = state.dated_carry.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
@@ -3388,21 +3389,28 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
 
                 if let Some((kind, dashboard)) = pending {
                     prefer_daily = kind == PendingSignalKind::Live;
-                    let enabled = {
-                        let settings = signal_worker_state.settings.lock().await;
-                        signal_worker_state.enabled.load(Ordering::Relaxed)
-                            && settings.active_portfolio_revision.as_ref().is_some_and(|revision| {
-                                revision.entries.values().any(|entry| {
-                                    entry.status == strategy::PortfolioEntryStatus::Enabled
-                                        && Strategy::from_name(&entry.strategy_id).is_some_and(|strategy| {
-                                            match kind {
-                                                PendingSignalKind::Daily => !strategy.is_live_insight() && !strategy.is_dated_carry(),
-                                                PendingSignalKind::Live => strategy.is_live_insight(),
-                                            }
+                    let enabled =
+                        {
+                            let settings = signal_worker_state.settings.lock().await;
+                            signal_worker_state.enabled.load(Ordering::Relaxed)
+                                && settings.active_portfolio_revision.as_ref().is_some_and(
+                                    |revision| {
+                                        revision.entries.values().any(|entry| {
+                                            entry.status == strategy::PortfolioEntryStatus::Enabled
+                                                && Strategy::from_name(&entry.strategy_id)
+                                                    .is_some_and(|strategy| match kind {
+                                                        PendingSignalKind::Daily => {
+                                                            !strategy.is_live_insight()
+                                                                && !strategy.is_dated_carry()
+                                                        }
+                                                        PendingSignalKind::Live => {
+                                                            strategy.is_live_insight()
+                                                        }
+                                                    })
                                         })
-                                })
-                            })
-                    };
+                                    },
+                                )
+                        };
                     if enabled {
                         let worker = match kind {
                             PendingSignalKind::Daily => "Daily strategy",

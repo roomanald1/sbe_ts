@@ -76,10 +76,21 @@ type QeprCandidate = {
       entryConditionsMet?: boolean;
       regimeConditionsMet?: boolean;
       eligible?: boolean;
+      eligibleSignalEmitted?: boolean;
       symbol?: string;
       timeframe?: string;
       sourceCandleIdentity?: string;
+      predicateEvidence?: Array<{
+        predicateId?: string;
+        outcome?: string;
+        observedValue?: boolean | null;
+      }>;
     } | null;
+    evaluationCount24h?: number | null;
+    eligibleSignalCount24h?: number | null;
+    lastEligibleSignalAtMs?: number | null;
+    evaluationEvidenceStatus?: string;
+    observationLastEvaluationAtMs?: number | null;
     currentPositionCount?: number | null;
     openOrderCount?: number | null;
     orderRealizedPnl?: number | null;
@@ -240,7 +251,20 @@ const configMarket = (candidate: QeprCandidate) => {
 const decisionSummary = (candidate: QeprCandidate) => {
   const decision = candidate.execution?.lastDecision;
   if (!decision) return 'No persisted candidate decision';
-  return `entry ${decision.entryConditionsMet === true ? 'pass' : decision.entryConditionsMet === false ? 'fail' : 'unknown'} · regime ${decision.regimeConditionsMet === true ? 'pass' : decision.regimeConditionsMet === false ? 'fail' : 'unknown'} · ${decision.eligible === true ? 'eligible' : decision.eligible === false ? 'not eligible' : 'unknown'}`;
+  const failedPredicates = (decision.predicateEvidence ?? [])
+    .filter((predicate) => predicate.outcome === 'fail')
+    .map((predicate) => predicate.predicateId)
+    .filter((predicateId): predicateId is string => Boolean(predicateId));
+  const predicateReason = failedPredicates.length
+    ? ` · failed: ${failedPredicates.join(', ')}`
+    : '';
+  const signal =
+    decision.eligibleSignalEmitted === true
+      ? 'qualifying signal emitted; downstream admission/order evidence is shown separately'
+      : decision.eligible === false
+        ? 'no qualifying signal emitted'
+        : 'signal outcome unknown';
+  return `entry ${decision.entryConditionsMet === true ? 'pass' : decision.entryConditionsMet === false ? 'fail' : 'unknown'} · regime ${decision.regimeConditionsMet === true ? 'pass' : decision.regimeConditionsMet === false ? 'fail' : 'unknown'} · ${signal}${predicateReason}`;
 };
 
 const readiness = (candidate: QeprCandidate) => {
@@ -455,7 +479,8 @@ export function QeprCandidateCatalogPanel() {
               <th>Registered config hash</th>
               <th>Execution status</th>
               <th>Entry permitted</th>
-              <th>Last evaluation · decision</th>
+              <th>Last executable evaluation · decision</th>
+              <th>Observation-only evaluation</th>
               <th>Attributed activity</th>
             </tr>
           </thead>
@@ -463,9 +488,7 @@ export function QeprCandidateCatalogPanel() {
             {knownCandidates.map((candidate) => {
               const execution = candidate.execution;
               const status = qeprExecutionStatus(candidate);
-              const evaluatedAt =
-                execution?.lastEvaluationAtMs ??
-                candidate.observationLastEvaluationAtMs;
+              const evaluatedAt = execution?.lastEvaluationAtMs;
               return (
                 <tr key={`execution-${candidate.candidateId}`}>
                   <th scope="row">
@@ -499,9 +522,33 @@ export function QeprCandidateCatalogPanel() {
                   <td>
                     {evaluatedAt
                       ? new Date(evaluatedAt).toLocaleString()
-                      : 'None recorded'}
+                      : execution?.evaluationEvidenceStatus
+                        ? 'No executable evaluation recorded'
+                        : 'Executable evaluation evidence unavailable'}
                     <br />
                     {decisionSummary(candidate)}
+                    <br />
+                    <small>
+                      24h retained evaluations:{' '}
+                      {execution?.evaluationCount24h ?? 'unknown'} · qualifying
+                      signals: {execution?.eligibleSignalCount24h ?? 'unknown'}
+                    </small>
+                    <br />
+                    <small>
+                      {execution?.evaluationEvidenceStatus ??
+                        'Execution evidence unavailable'}
+                    </small>
+                  </td>
+                  <td>
+                    {candidate.observationLastEvaluationAtMs
+                      ? new Date(
+                          candidate.observationLastEvaluationAtMs,
+                        ).toLocaleString()
+                      : 'No observation evaluation recorded'}
+                    <br />
+                    <small>
+                      Observation-only; not an AutoTrader executable evaluation.
+                    </small>
                   </td>
                   <td>
                     {execution?.currentPositionCount == null

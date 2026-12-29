@@ -120,10 +120,9 @@ fn seed_qepr_observation_registry(
             content_hash: configuration.content_hash()?,
         };
         let key = qepr_observation_identity_key(&identity);
-        let conflicting_id_exists = settings
-            .qepr_observation_registry
-            .values()
-            .any(|existing| existing.candidate_configuration_identity.candidate_id == record.strategy_id);
+        let conflicting_id_exists = settings.qepr_observation_registry.values().any(|existing| {
+            existing.candidate_configuration_identity.candidate_id == record.strategy_id
+        });
         if conflicting_id_exists || settings.qepr_observation_registry.contains_key(&key) {
             continue;
         }
@@ -153,6 +152,36 @@ fn start_qepr_observation_worker(state: &AutoTraderState) {
                 crate::service_log!(
                     "WARN",
                     "QEPR observation-only evaluation pass did not complete: {error:#}"
+                );
+            }
+        }
+    });
+}
+
+/// Run the strict executable QEPR cycle independently of historical Strategy
+/// signals. The observation worker is deliberately read-only; this worker is
+/// scheduled only when an exact loaded candidate is enabled in the active
+/// paper portfolio and has a current approval receipt.
+fn start_qepr_execution_cycle_worker(state: &AutoTraderState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let executable = {
+                let settings = state.settings.lock().await;
+                state.enabled.load(Ordering::Relaxed)
+                    && has_enabled_qepr_execution_candidate(&settings, state.now_ms())
+            };
+            if !executable {
+                continue;
+            }
+            if let Err(error) = run_cycle(&state, Dashboard::default()).await {
+                crate::service_log!(
+                    "ERROR",
+                    "QEPR executable candidate cycle failed: {}",
+                    error.1
                 );
             }
         }
@@ -606,14 +635,16 @@ mod qepr_observation_registry_tests {
     fn observation_registry_identity_hashes_match_embedded_fixtures() {
         let mut settings = Settings::default();
         seed_qepr_observation_registry(&mut settings, 123).unwrap();
-        assert!(settings
-            .qepr_observation_registry
-            .values()
-            .all(|registration| {
-                registration.configuration.content_hash().is_ok_and(|hash| {
-                    hash == registration.candidate_configuration_identity.content_hash
+        assert!(
+            settings
+                .qepr_observation_registry
+                .values()
+                .all(|registration| {
+                    registration.configuration.content_hash().is_ok_and(|hash| {
+                        hash == registration.candidate_configuration_identity.content_hash
+                    })
                 })
-            }));
+        );
         let selected = settings
             .qepr_observation_registry
             .values()

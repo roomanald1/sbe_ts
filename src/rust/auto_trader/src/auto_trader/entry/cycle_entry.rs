@@ -123,8 +123,7 @@ async fn evaluate_loaded_configured_candidates(
                     }
                     _ => strategy::canonical_autotrader_symbol(symbol),
                 };
-                canonical
-                    .map(|canonical| (canonical.to_owned(), symbol.clone()))
+                canonical.map(|canonical| (canonical.to_owned(), symbol.clone()))
             })
             .collect::<Vec<_>>();
         let mut required_timeframes =
@@ -196,7 +195,12 @@ async fn evaluate_loaded_configured_candidates(
         source_series_by_timeframe.insert(timeframe.clone(), configured_series);
     }
 
-    let (gate_snapshot, previous_observations) = {
+    let (
+        gate_snapshot,
+        previous_observations,
+        previous_execution_evaluations,
+        portfolio_revision_id,
+    ) = {
         let settings = state.settings.lock().await;
         let gates = candidates
             .iter()
@@ -210,9 +214,19 @@ async fn evaluate_loaded_configured_candidates(
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        (gates, settings.configured_candidate_observations.clone())
+        (
+            gates,
+            settings.configured_candidate_observations.clone(),
+            settings.configured_candidate_execution_evaluations.clone(),
+            settings
+                .active_portfolio_revision
+                .as_ref()
+                .map(|revision| revision.revision_id.clone())
+                .unwrap_or_default(),
+        )
     };
     let mut observations = Vec::new();
+    let mut execution_evaluations = Vec::new();
     let mut signals = Vec::new();
     for (identity, configuration) in candidates {
         let Some(series) = source_series_by_timeframe.get(&configuration.market.signal_timeframe)
@@ -257,6 +271,27 @@ async fn evaluate_loaded_configured_candidates(
                 continue;
             };
             let source_identity = format!("{}:{latest_record_id}", source_series.source_epoch);
+            let execution_key = configured_candidate_execution_evaluation_key(
+                &identity,
+                symbol,
+                &configuration.market.signal_timeframe,
+                &portfolio_revision_id,
+                &source_identity,
+            );
+            if gate_snapshot
+                .get(&candidate_configuration_registry_key(&identity))
+                .copied()
+                .unwrap_or(false)
+                && previous_execution_evaluations
+                    .get(&execution_key)
+                    .is_some_and(|previous| {
+                        previous.candidate_configuration_identity == identity
+                            && previous.portfolio_revision_id == portfolio_revision_id
+                            && previous.source_candle_identity == source_identity
+                    })
+            {
+                continue;
+            }
             let evaluation = match strategy::evaluate_candidate_entry(
                 &configuration,
                 symbol,
@@ -352,16 +387,51 @@ async fn evaluate_loaded_configured_candidates(
             if !observation_already_recorded {
                 observations.push((observation_key, observation));
             }
-            if gate_enabled {
-                if let Ok(Some(signal)) =
-                    configured_candidate_entry_signal(&evaluation, &source_identity, gate_enabled)
+            let executable_signal = if gate_enabled {
+                match configured_candidate_entry_signal(&evaluation, &source_identity, gate_enabled)
                 {
-                    signals.push(signal);
+                    Ok(signal) => signal,
+                    Err(error) => {
+                        crate::service_log!(
+                            "WARN",
+                            "Configured candidate executable signal rejected candidate={} timeframe={} symbol={} reason={}",
+                            identity.candidate_id,
+                            configuration.market.signal_timeframe,
+                            symbol,
+                            error
+                        );
+                        None
+                    }
                 }
+            } else {
+                None
+            };
+            if gate_enabled {
+                execution_evaluations.push((
+                    execution_key,
+                    ConfiguredCandidateExecutionEvaluation {
+                        candidate_configuration_identity: identity.clone(),
+                        portfolio_revision_id: portfolio_revision_id.clone(),
+                        symbol: symbol.clone(),
+                        timeframe: configuration.market.signal_timeframe.clone(),
+                        evaluated_at_ms: evaluation.evaluated_at_ms,
+                        signal_close_time_ms: evaluation.signal_close_time_ms,
+                        entry_conditions_met: evaluation.entry_conditions_met,
+                        regime_conditions_met: evaluation.regime_conditions_met,
+                        eligible: evaluation.eligible,
+                        eligible_signal_emitted: executable_signal.is_some(),
+                        predicate_evidence: serde_json::to_value(&evaluation.predicate_evidence)
+                            .unwrap_or(serde_json::Value::Null),
+                        source_candle_identity: source_identity,
+                    },
+                ));
+            }
+            if let Some(signal) = executable_signal {
+                signals.push(signal);
             }
         }
     }
-    if observations.is_empty() {
+    if observations.is_empty() && execution_evaluations.is_empty() {
         return signals;
     }
     let mut settings = state.settings.lock().await;
@@ -391,6 +461,32 @@ async fn evaluate_loaded_configured_candidates(
             .insert(key, observation);
         changed = true;
     }
+    for (key, evaluation) in execution_evaluations {
+        let still_loaded = resolve_loaded_candidate_configuration(
+            &settings,
+            &evaluation.candidate_configuration_identity,
+        )
+        .is_some();
+        if !still_loaded {
+            continue;
+        }
+        if settings
+            .configured_candidate_execution_evaluations
+            .get(&key)
+            .is_some_and(|previous| {
+                previous.candidate_configuration_identity
+                    == evaluation.candidate_configuration_identity
+                    && previous.portfolio_revision_id == evaluation.portfolio_revision_id
+                    && previous.source_candle_identity == evaluation.source_candle_identity
+            })
+        {
+            continue;
+        }
+        settings
+            .configured_candidate_execution_evaluations
+            .insert(key, evaluation);
+        changed = true;
+    }
     if changed {
         while settings.configured_candidate_observations.len()
             > MAX_CONFIGURED_CANDIDATE_OBSERVATIONS
@@ -405,6 +501,21 @@ async fn evaluate_loaded_configured_candidates(
             };
             settings
                 .configured_candidate_observations
+                .remove(&oldest_key);
+        }
+        while settings.configured_candidate_execution_evaluations.len()
+            > MAX_CONFIGURED_CANDIDATE_OBSERVATIONS
+        {
+            let Some(oldest_key) = settings
+                .configured_candidate_execution_evaluations
+                .iter()
+                .min_by_key(|(_, evaluation)| evaluation.evaluated_at_ms)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            settings
+                .configured_candidate_execution_evaluations
                 .remove(&oldest_key);
         }
         if request_settings_persist(state).is_ok() {

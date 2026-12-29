@@ -1,6 +1,6 @@
 use strategy::{SignalComponents, StrategyMarketSignal as Signal};
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Dashboard {
     best: Vec<Signal>,
@@ -200,14 +200,16 @@ mod deep_book_assessment_tests {
         let too_small = assess_deep_book(&market, "BTC-USDT", true, 1.0, 10.0).unwrap();
         assert!(too_small.impact_bps.is_infinite());
         assert!(assess_deep_book(&market, "BTC-EUR", true, 10.0, 1.0).is_none());
-        assert!(assess_deep_book(
-            &serde_json::json!({"bids":[],"asks":[]}),
-            "BTC-USDT",
-            true,
-            10.0,
-            1.0
-        )
-        .is_none());
+        assert!(
+            assess_deep_book(
+                &serde_json::json!({"bids":[],"asks":[]}),
+                "BTC-USDT",
+                true,
+                10.0,
+                1.0
+            )
+            .is_none()
+        );
         let crossed = serde_json::json!({"bids":[{"price":101.0,"size":1.0}],"asks":[{"price":100.0,"size":1.0}]});
         assert!(assess_deep_book(&crossed, "BTC-USDT", true, 10.0, 1.0).is_none());
     }
