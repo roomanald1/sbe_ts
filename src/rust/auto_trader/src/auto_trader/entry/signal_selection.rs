@@ -301,6 +301,9 @@ fn qepr_strict_entry_evidence_is_valid(
     let source_candle_identity = evidence
         .get("source_candle_identity")
         .and_then(serde_json::Value::as_str);
+    let portfolio_revision_id = evidence
+        .get("portfolio_revision_id")
+        .and_then(serde_json::Value::as_str);
     evidence
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
@@ -310,6 +313,9 @@ fn qepr_strict_entry_evidence_is_valid(
             .and_then(serde_json::Value::as_str)
             == Some("strict_paper")
         && evidence_identity.as_ref() == Some(identity)
+        && portfolio_revision_id.is_some_and(|value| {
+            !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+        })
         && evidence
             .get("paper_parity_gate_enabled")
             .and_then(serde_json::Value::as_bool)
@@ -974,6 +980,7 @@ mod signal_selection_behavior_tests {
             "qepr_strict_entry_evidence": {
                 "schema_version":1,
                 "selection_mode":"strict_paper",
+                "portfolio_revision_id":"portfolio-r3-test",
                 "candidate_configuration_identity": {
                     "candidateId":"DAY001",
                     "configurationVersion":1,
@@ -996,6 +1003,17 @@ mod signal_selection_behavior_tests {
         });
         assert!(!selected.exploratory);
         assert_eq!(selected.signal.strategy.as_deref(), Some("qepr_candidate"));
+
+        let mut missing_revision = configured.clone();
+        missing_revision.strategy_decision.as_mut().unwrap()
+            ["qepr_strict_entry_evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("portfolio_revision_id");
+        assert_eq!(
+            strict_strategy_entry_rejection(&missing_revision, 100).as_deref(),
+            Some("qepr_strict_entry_evidence_missing_or_invalid")
+        );
 
         let mut observation_only = configured.clone();
         observation_only.strategy_decision.as_mut().unwrap()["qepr_strict_entry_evidence"]

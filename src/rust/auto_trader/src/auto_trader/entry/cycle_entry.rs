@@ -388,7 +388,12 @@ async fn evaluate_loaded_configured_candidates(
                 observations.push((observation_key, observation));
             }
             let executable_signal = if gate_enabled {
-                match configured_candidate_entry_signal(&evaluation, &source_identity, gate_enabled)
+                match configured_candidate_entry_signal(
+                    &evaluation,
+                    &source_identity,
+                    &portfolio_revision_id,
+                    gate_enabled,
+                )
                 {
                     Ok(signal) => signal,
                     Err(error) => {
@@ -801,6 +806,7 @@ fn candidate_attributed_strategy_key(
 fn configured_candidate_entry_signal(
     evaluation: &strategy::CandidateEntryEvaluation,
     source_candle_identity: &str,
+    portfolio_revision_id: &str,
     paper_parity_gate_enabled: bool,
 ) -> Result<Option<Signal>, &'static str> {
     if evaluation.symbol.trim().is_empty()
@@ -812,6 +818,9 @@ fn configured_candidate_entry_signal(
         || source_candle_identity.trim().is_empty()
         || source_candle_identity.len() > 512
         || source_candle_identity.chars().any(char::is_control)
+        || portfolio_revision_id.trim().is_empty()
+        || portfolio_revision_id.len() > 256
+        || portfolio_revision_id.chars().any(char::is_control)
         || !paper_parity_gate_enabled
         || evaluation.eligible
             != (evaluation.entry_conditions_met && evaluation.regime_conditions_met)
@@ -853,6 +862,7 @@ fn configured_candidate_entry_signal(
                 "schema_version": 1,
                 "selection_mode": "strict_paper",
                 "candidate_configuration_identity": evaluation.identity,
+                "portfolio_revision_id": portfolio_revision_id,
                 "source_candle_identity": source_candle_identity,
                 "paper_parity_gate_enabled": paper_parity_gate_enabled,
                 "completed_candle": true
@@ -3557,7 +3567,12 @@ mod parallel_daily_cycle_tests {
         assert_eq!(evaluation.identity.candidate_id, "DAY001");
         assert_eq!(evaluation.timeframe, "1d");
         let mut signal =
-            configured_candidate_entry_signal(&evaluation, "epoch:source-record", true)
+            configured_candidate_entry_signal(
+                &evaluation,
+                "epoch:source-record",
+                "portfolio-r3-test",
+                true,
+            )
                 .unwrap()
                 .unwrap();
         assert_eq!(signal.symbol, "BTC-USDT");
@@ -3576,6 +3591,26 @@ mod parallel_daily_cycle_tests {
             source_bound_decision_id,
             "same frozen candidate and source candle retain one idempotent decision across cycles"
         );
+        let mut refreshed_source_record = signal.clone();
+        refreshed_source_record.strategy_decision.as_mut().unwrap()
+            ["qepr_strict_entry_evidence"]["source_candle_identity"] =
+            serde_json::json!("epoch:refreshed-record-for-same-completed-candle");
+        assert_eq!(
+            signal_decision_id(&refreshed_source_record),
+            source_bound_decision_id,
+            "a refreshed source record for the same completed candle must not create a second order identity"
+        );
+        let mut next_candle = signal.clone();
+        next_candle.timestamp += bar_ms;
+        next_candle.strategy_decision.as_mut().unwrap()
+            ["configured_candidate_evaluation"]["signal_close_time_ms"] =
+            serde_json::json!(next_candle.timestamp);
+        assert_ne!(signal_decision_id(&next_candle), source_bound_decision_id);
+        let mut next_revision = signal.clone();
+        next_revision.strategy_decision.as_mut().unwrap()
+            ["qepr_strict_entry_evidence"]["portfolio_revision_id"] =
+            serde_json::json!("portfolio-r4-test");
+        assert_ne!(signal_decision_id(&next_revision), source_bound_decision_id);
         assert_eq!(
             signal.strategy_decision.as_ref().unwrap()["candidate_configuration_identity"]["candidateId"],
             "DAY001"
@@ -3656,7 +3691,12 @@ mod parallel_daily_cycle_tests {
             predicate_evidence: Vec::new(),
         };
         assert_eq!(
-            configured_candidate_entry_signal(&evaluation, "epoch:source-record", true),
+            configured_candidate_entry_signal(
+                &evaluation,
+                "epoch:source-record",
+                "portfolio-r3-test",
+                true,
+            ),
             Err("invalid_configured_candidate_evaluation")
         );
     }
