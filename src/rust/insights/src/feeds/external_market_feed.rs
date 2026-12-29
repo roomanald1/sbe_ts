@@ -1,4 +1,6 @@
 async fn poll_news_feed(news: watch::Sender<Arc<NewsFeedSnapshot>>) {
+    const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+    const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
     let mut snapshot = NewsFeedSnapshot { source: "CoinDesk RSS".to_owned(), stale: true, ..NewsFeedSnapshot::default() };
     let client = reqwest::Client::builder()
         .user_agent("sbe-ts-news-ticker/1.0 (RSS reader)")
@@ -15,16 +17,23 @@ async fn poll_news_feed(news: watch::Sender<Arc<NewsFeedSnapshot>>) {
             response.text().await
         }
         .await;
-        let refreshed = match result {
+        let rate_limited = match result {
             Ok(xml) => {
                 let timestamp = now_ms();
                 let mut articles = parse_news_rss(&xml, timestamp);
                 classify_headlines_with_model(&mut articles).await;
-                Some((timestamp, articles, None))
+                Some((timestamp, articles, None, false))
             }
-            Err(error) => Some((now_ms(), Vec::new(), Some(format!("Could not refresh CoinDesk RSS: {error}")))),
+            Err(error) => {
+                let rate_limited = error.status() == Some(reqwest::StatusCode::TOO_MANY_REQUESTS);
+                Some((now_ms(), Vec::new(), Some(format!("Could not refresh CoinDesk RSS: {error}")), rate_limited))
+            }
         };
-        if let Some((timestamp, articles, error)) = refreshed {
+        let mut delay = POLL_INTERVAL;
+        if let Some((timestamp, articles, error, rate_limited)) = rate_limited {
+            if rate_limited {
+                delay = RATE_LIMIT_COOLDOWN;
+            }
             if let Some(error) = error {
                 snapshot.error = Some(error);
                 snapshot.stale = true;
@@ -40,7 +49,7 @@ async fn poll_news_feed(news: watch::Sender<Arc<NewsFeedSnapshot>>) {
             }
         }
         news.send_replace(Arc::new(snapshot.clone()));
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
