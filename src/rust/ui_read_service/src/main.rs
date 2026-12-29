@@ -215,26 +215,51 @@ where
 {
     let request_started = Instant::now();
     let scheduled_at = Instant::now();
+    eprintln!("ui_read_stage route={route} stage=admission_wait_started");
     let task_permit = tokio::time::timeout(
         Duration::from_secs(10),
         state.blocking_tasks.clone().acquire_owned(),
     )
     .await
-    .map_err(|_| capacity_timeout_error(10))?
-    .map_err(|_| capacity_closed_error())?;
+    .map_err(|_| {
+        eprintln!(
+            "ui_read_stage route={route} stage=admission_wait_timed_out wait_ms={}",
+            scheduled_at.elapsed().as_millis()
+        );
+        capacity_timeout_error(10)
+    })?
+    .map_err(|_| {
+        eprintln!("ui_read_stage route={route} stage=admission_closed");
+        capacity_closed_error()
+    })?;
     let scheduled_wait_ms = scheduled_at.elapsed().as_millis();
     let slots = state.read_slots.clone();
     let submitted_at = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
+        // Keep admission capacity owned by the blocking task itself. The HTTP
+        // future may be cancelled while this closure is still running.
+        let _task_permit = task_permit;
         let pool_queue_ms = submitted_at.elapsed().as_millis();
         let permit_wait_started = Instant::now();
+        eprintln!(
+            "ui_read_stage route={route} stage=read_slot_wait_started admission_wait_ms={scheduled_wait_ms} pool_queue_ms={pool_queue_ms}"
+        );
         let permit_result = tokio::runtime::Handle::current().block_on(async move {
             tokio::time::timeout(Duration::from_secs(10), slots.acquire_owned()).await
         });
         let permit = match permit_result {
             Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => return Err(capacity_closed_error()),
-            Err(_) => return Err(capacity_timeout_error(10)),
+            Ok(Err(_)) => {
+                eprintln!("ui_read_stage route={route} stage=read_slot_closed");
+                return Err(capacity_closed_error());
+            }
+            Err(_) => {
+                eprintln!(
+                    "ui_read_stage route={route} stage=read_slot_timed_out wait_ms={}",
+                    permit_wait_started.elapsed().as_millis()
+                );
+                return Err(capacity_timeout_error(10));
+            }
         };
         let permit_wait_ms = permit_wait_started.elapsed().as_millis();
         let hold_started = Instant::now();
@@ -288,7 +313,6 @@ where
             Json(serde_json::json!({"status":"unavailable","reason":"query_task_failed","detail":error.to_string()})),
         )
     });
-    drop(task_permit);
     result?
 }
 
@@ -2474,6 +2498,49 @@ mod tests {
 
         state.blocking_tasks.add_permits(1);
         assert_eq!(task.await.unwrap().unwrap(), 7);
+        assert_eq!(state.read_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_keeps_blocking_admission_until_read_finishes() {
+        let mut state = slot_test_state(1);
+        state.blocking_tasks = Arc::new(Semaphore::new(1));
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let task_state = state.clone();
+        let request = tokio::spawn(async move {
+            run_read_blocking(&task_state, "test.cancelled", move || {
+                started_tx.send(()).expect("test receiver remains available");
+                release_rx.recv().expect("test releases blocked read");
+                Ok(7usize)
+            })
+            .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            started_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("blocking read should start");
+        })
+        .await
+        .expect("start observer should complete");
+        assert_eq!(state.blocking_tasks.available_permits(), 0);
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        // The HTTP/request task is gone, but the detached blocking read still
+        // owns admission capacity and must prevent a replacement read from
+        // being submitted beyond the configured bound.
+        assert_eq!(state.blocking_tasks.available_permits(), 0);
+        release_tx.send(()).expect("blocking read still owns receiver");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.blocking_tasks.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("blocking read releases admission after it finishes");
+        assert_eq!(state.blocking_tasks.available_permits(), 1);
         assert_eq!(state.read_slots.available_permits(), 1);
     }
 
