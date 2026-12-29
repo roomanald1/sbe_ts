@@ -133,6 +133,22 @@
   margin-top: 0.65rem;
 }
 
+.qepr-catalog__performance-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.65rem;
+  align-items: start;
+  margin-top: 0.65rem;
+}
+
+.qepr-catalog__performance-layout.has-selection {
+  grid-template-columns: minmax(0, 1fr) minmax(19rem, 0.42fr);
+}
+
+.qepr-catalog__performance-layout .qepr-catalog__execution-table-wrap {
+  margin-top: 0;
+}
+
 .qepr-catalog__control-note {
   margin: 0.5rem 0 0;
   color: var(--muted-ink, var(--ink));
@@ -140,7 +156,74 @@
 }
 
 .qepr-catalog__execution-table-wrap table {
-  min-width: 64rem;
+  min-width: 48rem;
+}
+
+.qepr-catalog__execution-table-wrap td > strong,
+.qepr-catalog__execution-table-wrap td > small {
+  display: block;
+}
+
+.qepr-catalog__execution-table-wrap td > small {
+  margin-top: 0.12rem;
+  color: var(--muted-ink, var(--ink));
+  font-size: 0.64rem;
+}
+
+.qepr-catalog__execution-table-wrap .is-positive strong,
+.qepr-catalog__status--pass {
+  color: var(--success, #5fc58c);
+}
+
+.qepr-catalog__execution-table-wrap .is-negative strong,
+.qepr-catalog__status--fail {
+  color: var(--danger, #ee7777);
+}
+
+.qepr-catalog__execution-table-wrap .is-unavailable {
+  color: var(--muted-ink, var(--ink));
+}
+
+.qepr-catalog__status {
+  display: inline-block;
+  padding: 0.12rem 0.35rem;
+  border-radius: 99px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 0.68rem;
+  font-weight: 650;
+}
+
+.qepr-catalog__status--unknown {
+  color: var(--muted-ink, var(--ink));
+}
+
+.qepr-catalog__performance-layout .qepr-catalog__inspector {
+  position: sticky;
+  top: 0.5rem;
+  max-height: min(70vh, 52rem);
+  margin-top: 0;
+  overflow: auto;
+}
+
+.qepr-catalog__performance-layout .qepr-catalog__inspector dl {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.qepr-catalog__performance-layout .qepr-catalog__inspector dl > div {
+  padding-top: 0.4rem;
+  border-top: 1px solid var(--muted);
+}
+
+.qepr-catalog__performance-layout .qepr-catalog__inspector code {
+  font-size: 0.66rem;
+  overflow-wrap: anywhere;
+}
+
+.qepr-catalog__execution-table-wrap .qepr-catalog__candidate-link small {
+  color: var(--muted-ink, var(--ink));
+  font-size: 0.65rem;
+  font-weight: 400;
+  text-align: left;
 }
 
 .qepr-catalog__hash {
@@ -277,6 +360,15 @@
 @media (max-width: 900px) {
   .qepr-catalog__summary {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .qepr-catalog__performance-layout.has-selection {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .qepr-catalog__performance-layout .qepr-catalog__inspector {
+    position: static;
+    max-height: 55vh;
   }
 }
 

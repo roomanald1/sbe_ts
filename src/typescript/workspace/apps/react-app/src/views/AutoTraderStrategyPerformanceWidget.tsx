@@ -1485,100 +1485,101 @@ export function AutoTraderStrategyPerformanceWidget({
             if (id === 'performance') model.returnToCatalogue();
           }}
           tabs={[
-            { id: 'performance', label: 'Strategy catalogue' },
+            { id: 'performance', label: 'Performance overview' },
             { id: 'heatmap', label: 'Coverage' },
             { id: 'history', label: 'Recent history' },
           ]}
         />
       )}
-      {viewState.sourceView === 'autotrader' && (
-        <div
-          className="v35-strategy-performance__controls"
-          role="group"
-          aria-label="Strategy performance filters"
-        >
-          <label>
-            Period
-            <select
-              aria-label="Strategy performance period"
-              value={viewState.performanceTimeRange}
-              onChange={(event) =>
-                model.setPerformanceTimeRange(
-                  event.target.value as typeof viewState.performanceTimeRange,
-                )
-              }
-            >
-              <option value="7d">Last 7 days</option>
-              <option value="30d">Last 30 days</option>
-              <option value="90d">Last 90 days</option>
-              <option value="ytd">Year to date (UTC)</option>
-              <option value="custom">Custom dates (UTC)</option>
-              <option value="all">All returned rows</option>
-            </select>
-          </label>
-          {viewState.performanceTimeRange === 'custom' && (
-            <>
-              <label>
-                From (UTC)
-                <input
-                  type="date"
-                  aria-label="Strategy performance custom start date UTC"
-                  value={viewState.performanceCustomRange.from}
-                  onChange={(event) =>
-                    model.setPerformanceCustomRange({
-                      ...viewState.performanceCustomRange,
-                      from: event.target.value,
-                    })
-                  }
-                />
-              </label>
-              <label>
-                Through (UTC)
-                <input
-                  type="date"
-                  aria-label="Strategy performance custom end date UTC"
-                  value={viewState.performanceCustomRange.through}
-                  onChange={(event) =>
-                    model.setPerformanceCustomRange({
-                      ...viewState.performanceCustomRange,
-                      through: event.target.value,
-                    })
-                  }
-                />
-              </label>
-              {(!viewState.performanceCustomRange.from ||
-                !viewState.performanceCustomRange.through) && (
-                <span className="muted" role="status">
-                  Choose both UTC dates; no rows are included until the range is
-                  complete.
-                </span>
-              )}
-              {viewState.performanceCustomRange.from &&
-                viewState.performanceCustomRange.through &&
-                viewState.performanceCustomRange.from >
-                  viewState.performanceCustomRange.through && (
-                  <span className="warning" role="alert">
-                    Start date must not be after the end date.
+      {viewState.view !== 'performance' &&
+        viewState.sourceView === 'autotrader' && (
+          <div
+            className="v35-strategy-performance__controls"
+            role="group"
+            aria-label="Strategy performance filters"
+          >
+            <label>
+              Period
+              <select
+                aria-label="Strategy performance period"
+                value={viewState.performanceTimeRange}
+                onChange={(event) =>
+                  model.setPerformanceTimeRange(
+                    event.target.value as typeof viewState.performanceTimeRange,
+                  )
+                }
+              >
+                <option value="7d">Last 7 days</option>
+                <option value="30d">Last 30 days</option>
+                <option value="90d">Last 90 days</option>
+                <option value="ytd">Year to date (UTC)</option>
+                <option value="custom">Custom dates (UTC)</option>
+                <option value="all">All returned rows</option>
+              </select>
+            </label>
+            {viewState.performanceTimeRange === 'custom' && (
+              <>
+                <label>
+                  From (UTC)
+                  <input
+                    type="date"
+                    aria-label="Strategy performance custom start date UTC"
+                    value={viewState.performanceCustomRange.from}
+                    onChange={(event) =>
+                      model.setPerformanceCustomRange({
+                        ...viewState.performanceCustomRange,
+                        from: event.target.value,
+                      })
+                    }
+                  />
+                </label>
+                <label>
+                  Through (UTC)
+                  <input
+                    type="date"
+                    aria-label="Strategy performance custom end date UTC"
+                    value={viewState.performanceCustomRange.through}
+                    onChange={(event) =>
+                      model.setPerformanceCustomRange({
+                        ...viewState.performanceCustomRange,
+                        through: event.target.value,
+                      })
+                    }
+                  />
+                </label>
+                {(!viewState.performanceCustomRange.from ||
+                  !viewState.performanceCustomRange.through) && (
+                  <span className="muted" role="status">
+                    Choose both UTC dates; no rows are included until the range
+                    is complete.
                   </span>
                 )}
-            </>
-          )}
-        </div>
-      )}
-      {!hasSelectedStrategyPage && (
+                {viewState.performanceCustomRange.from &&
+                  viewState.performanceCustomRange.through &&
+                  viewState.performanceCustomRange.from >
+                    viewState.performanceCustomRange.through && (
+                    <span className="warning" role="alert">
+                      Start date must not be after the end date.
+                    </span>
+                  )}
+              </>
+            )}
+          </div>
+        )}
+      {!hasSelectedStrategyPage && viewState.view !== 'performance' && (
         <OperatorTabBar
-          label="Performance evidence source"
+          label="Historical evidence source"
           selectedId={viewState.sourceView}
           onSelect={(id) =>
             model.setSourceView(id as typeof viewState.sourceView)
           }
           tabs={[
-            { id: 'autotrader', label: 'AutoTrader' },
-            { id: 'scouts', label: 'Scouts' },
+            { id: 'autotrader', label: 'Closed trades' },
+            { id: 'scouts', label: 'Scout observations' },
           ]}
         />
       )}
-      {!hasSelectedStrategyPage && (
+      {!hasSelectedStrategyPage && viewState.view !== 'performance' && (
         <OperatorMetricStrip
           label="Strategy performance summary"
           metrics={
@@ -1646,56 +1647,6 @@ export function AutoTraderStrategyPerformanceWidget({
           }
         />
       )}
-      {viewState.view === 'performance' &&
-        (viewState.sourceView === 'scouts' ? (
-          <>
-            <CompactTable label="Raw Scout outcome counts by strategy">
-              <thead>
-                <tr>
-                  <th scope="col">Strategy</th>
-                  <th scope="col">Raw outcomes</th>
-                  <th scope="col">Positive outcomes</th>
-                  <th scope="col">Net P&amp;L</th>
-                  <th scope="col">Effective N</th>
-                </tr>
-              </thead>
-              <tbody>
-                {scoutEvidenceRows.map((row) => (
-                  <tr key={row.strategy}>
-                    <th scope="row">
-                      {strategyLabel(row.strategy as Strategy)}
-                    </th>
-                    <td>{row.outcomes}</td>
-                    <td>{row.positiveOutcomes}</td>
-                    <td>Unavailable · Scout evidence</td>
-                    <td>Unavailable</td>
-                  </tr>
-                ))}
-                {scoutEvidenceRows.length === 0 && (
-                  <tr>
-                    <td colSpan={5}>No Scout outcome rows returned.</td>
-                  </tr>
-                )}
-              </tbody>
-            </CompactTable>
-            <p className="auto-trader-strategy-winrate-note">
-              Scout observations are separate research evidence, not executed
-              AutoTrader trades. Raw counts do not represent accepted
-              independent gains, effective sample size or promotion eligibility.
-              The Learning summary has no event-time filter, so these counts
-              remain aggregate.
-            </p>
-          </>
-        ) : (
-          <div className="v36-strategy-catalogue__coverage">
-            <h2>Strategy performance history</h2>
-            <p>
-              Strategy identity and execution state are shown in the canonical
-              catalogue above. This panel is reserved for historical
-              closed-ledger evidence.
-            </p>
-          </div>
-        ))}
       {viewState.view === 'heatmap' &&
         (viewState.sourceView === 'scouts' ? (
           <p className="auto-trader-strategy-winrate-note">

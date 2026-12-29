@@ -43,7 +43,7 @@ export const DASHBOARD_SCREEN_DEFINITIONS: {
   },
   {
     theme: 'strategies',
-    label: 'Strategies & QEPR',
+    label: 'Strategies',
     description: 'Strategy catalog and performance evidence.',
     widgets: ['auto-trader-strategy-performance'],
   },
