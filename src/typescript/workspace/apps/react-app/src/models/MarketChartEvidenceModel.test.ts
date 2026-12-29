@@ -5,7 +5,10 @@ import type {
   PersistedQeprCompletedCandleActivity,
 } from './AutoTraderDiagnosticsModel';
 import type { PaperExchangeFillEvidence } from './OrdersPositionsWidgetModel';
-import { projectMarketChartEvidence } from './MarketChartEvidenceModel';
+import {
+  limitMarketChartMarkersForDisplay,
+  projectMarketChartEvidence,
+} from './MarketChartEvidenceModel';
 
 const emptyDecisions = (): DecisionExplorerState => ({
   status: 'available',
@@ -166,6 +169,70 @@ describe('Market chart source evidence projection', () => {
       status: 'known',
       value: 44,
     });
+  });
+
+  it('keeps fills visible when a high-volume decision kind reaches the display cap', () => {
+    const rejection = projectMarketChartEvidence({
+      decisions: {
+        ...emptyDecisions(),
+        items: [
+          {
+            rowId: 'decision-seed',
+            timestampMs: 1,
+            event: { stage: 'strategy_rejection', symbol: 'BTC-USDT' },
+          },
+        ],
+      },
+      observations: { status: 'unavailable', detail: 'not queried' },
+      fills: { status: 'available', data: emptyFills() },
+    }).markers[0]!;
+    const fills = emptyFills();
+    fills.items = [
+      {
+        sourceCursor: 1,
+        executionId: 'fill-seed',
+        orderId: 'order-seed',
+        symbol: 'BTC-USDT',
+        side: 'buy',
+        quantity: 1,
+        price: 100,
+        timestampMs: 2,
+        quoteEvidence: null,
+        executionOrigin: 'paper_exchange',
+      },
+    ];
+    const fill = projectMarketChartEvidence({
+      decisions: emptyDecisions(),
+      observations: { status: 'unavailable', detail: 'not queried' },
+      fills: { status: 'available', data: fills },
+    }).markers[0]!;
+    const projected = limitMarketChartMarkersForDisplay(
+      [
+        ...Array.from({ length: 130 }, (_, index) => ({
+          ...rejection,
+          id: `rejection-${index}`,
+          timestampMs: index,
+        })),
+        ...Array.from({ length: 99 }, (_, index) => ({
+          ...fill,
+          id: `fill-${index}`,
+          timestampMs: 200 + index,
+        })),
+      ],
+      120,
+    );
+    assert.equal(
+      projected.markers.filter((marker) => marker.kind === 'actual-fill')
+        .length,
+      99,
+    );
+    assert.equal(
+      projected.markers.filter(
+        (marker) => marker.kind === 'admission-rejection',
+      ).length,
+      120,
+    );
+    assert.equal(projected.omittedCount, 10);
   });
 
   it('keeps persisted completed-candle evaluation identity and does not call it executable', () => {

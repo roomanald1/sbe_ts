@@ -31,6 +31,8 @@ import {
   type PaperExchangeFillEvidence,
 } from '../models/OrdersPositionsWidgetModel';
 import {
+  limitMarketChartMarkersForDisplay,
+  MARKET_CHART_DISPLAY_LIMIT_PER_KIND,
   projectMarketChartEvidence,
   type MarketChartEvidenceMarker,
   type MarketChartEvidenceQuery,
@@ -1347,9 +1349,9 @@ export function CandlestickChartWidget({
   const normalizedChartSymbol = state.instrument
     .replace(/[^a-z0-9]/gi, '')
     .toUpperCase();
-  const visibleTradingMarkers = state.tradingEvidenceVisible
-    ? tradingEvidence.markers
-        .filter(
+  const visibleTradingMarkerWindow = state.tradingEvidenceVisible
+    ? limitMarketChartMarkersForDisplay(
+        tradingEvidence.markers.filter(
           (marker) =>
             marker.symbol.status === 'known' &&
             marker.symbol.value.replace(/[^a-z0-9]/gi, '').toUpperCase() ===
@@ -1360,9 +1362,10 @@ export function CandlestickChartWidget({
               (state.replayEnabled && state.replayCursorMs !== undefined
                 ? state.replayCursorMs
                 : (viewport?.endTimeMs ?? state.rangeEndMs)),
-        )
-        .slice(-96)
-    : [];
+        ),
+      )
+    : { markers: [], omittedCount: 0 };
+  const visibleTradingMarkers = visibleTradingMarkerWindow.markers;
   const currentPositionLevels = state.replayEnabled
     ? []
     : outcomesState.rows.flatMap((position) => {
@@ -3282,6 +3285,14 @@ export function CandlestickChartWidget({
             ? ` · ${tradingEvidence.coverage.fills.detail}`
             : ''}
         </span>
+        {visibleTradingMarkerWindow.omittedCount > 0 && (
+          <span role="status">
+            Chart marker display is capped at{' '}
+            {MARKET_CHART_DISPLAY_LIMIT_PER_KIND} per evidence type;{' '}
+            {visibleTradingMarkerWindow.omittedCount} older marker(s) are hidden
+            from the chart only. Source records are unchanged.
+          </span>
+        )}
         <span>
           Current positions:{' '}
           {state.replayEnabled

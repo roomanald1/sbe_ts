@@ -397,3 +397,36 @@ export function projectMarketChartEvidence(input: {
     },
   };
 }
+
+/**
+ * Keep the chart responsive without letting a high-volume evidence class hide
+ * other source types (for example, rejected decisions must not push fills
+ * completely out of the visible marker window).
+ */
+export const MARKET_CHART_DISPLAY_LIMIT_PER_KIND = 120;
+
+export function limitMarketChartMarkersForDisplay(
+  markers: readonly MarketChartEvidenceMarker[],
+  maxPerKind = MARKET_CHART_DISPLAY_LIMIT_PER_KIND,
+): { markers: MarketChartEvidenceMarker[]; omittedCount: number } {
+  const boundedMax = Math.max(0, Math.floor(maxPerKind));
+  const groups = new Map<string, MarketChartEvidenceMarker[]>();
+  for (const marker of markers) {
+    const group = groups.get(marker.kind) ?? [];
+    group.push(marker);
+    groups.set(marker.kind, group);
+  }
+  const visible: MarketChartEvidenceMarker[] = [];
+  for (const group of groups.values()) {
+    group.sort(
+      (left, right) =>
+        right.timestampMs - left.timestampMs || left.id.localeCompare(right.id),
+    );
+    visible.push(...group.slice(0, boundedMax));
+  }
+  visible.sort(
+    (left, right) =>
+      left.timestampMs - right.timestampMs || left.id.localeCompare(right.id),
+  );
+  return { markers: visible, omittedCount: markers.length - visible.length };
+}
