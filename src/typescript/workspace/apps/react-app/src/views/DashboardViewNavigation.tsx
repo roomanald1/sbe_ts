@@ -7,13 +7,6 @@ import {
   preloadDashboardScreen,
   preloadDashboardWidget,
 } from '../dashboard/preload';
-import { UI_READ_CACHE_EVENT } from '../ui_read_api';
-
-type CachedReadState = {
-  path: string;
-  cachedAt: number;
-  refreshFailed: boolean;
-};
 
 type Props = {
   selectedTheme: DashboardScreenTheme;
@@ -22,7 +15,6 @@ type Props = {
 
 /** Full navigation on roomier layouts; compact selector avoids a multi-row menu. */
 export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
-  const [cachedReads, setCachedReads] = useState<CachedReadState[]>([]);
   const [expanded, setExpanded] = useState(false);
 
   const icons: Record<DashboardScreenTheme, string> = {
@@ -51,37 +43,6 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
     learning: 'Learn',
     scouts: 'Scouts',
   };
-
-  useEffect(() => {
-    const onCacheState = (event: Event) => {
-      const detail = (
-        event as CustomEvent<{
-          path: string;
-          state: 'stale' | 'fresh' | 'refresh-failed';
-          cachedAt?: number;
-        }>
-      ).detail;
-      if (detail.state === 'fresh') {
-        setCachedReads((current) =>
-          current.filter((read) => read.path !== detail.path),
-        );
-        return;
-      }
-      setCachedReads((current) => {
-        const existing = current.find((read) => read.path === detail.path);
-        const next = {
-          path: detail.path,
-          cachedAt: detail.cachedAt ?? existing?.cachedAt ?? Date.now(),
-          refreshFailed: detail.state === 'refresh-failed',
-        };
-        return existing
-          ? current.map((read) => (read.path === detail.path ? next : read))
-          : [...current, next];
-      });
-    };
-    window.addEventListener(UI_READ_CACHE_EVENT, onCacheState);
-    return () => window.removeEventListener(UI_READ_CACHE_EVENT, onCacheState);
-  }, []);
 
   useEffect(() => {
     const commonScreens: DashboardScreenTheme[] = [
@@ -173,17 +134,6 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
           );
         })}
       </nav>
-      {cachedReads.length > 0 && (
-        <p className="dashboard-cache-notice" role="status">
-          Cached analytical data as of{' '}
-          {new Date(
-            Math.min(...cachedReads.map((read) => read.cachedAt)),
-          ).toLocaleTimeString()}
-          {cachedReads.some((read) => read.refreshFailed)
-            ? ' · refresh unavailable'
-            : ' · refreshing'}
-        </p>
-      )}
       <label className="dashboard-view-select-wrap">
         <span>View</span>
         <select
