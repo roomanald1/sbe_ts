@@ -165,6 +165,13 @@ pub async fn configured_candidate_candle_series(
     // response, so compare that timestamp with receive-time rather than the
     // earlier request anchor (which would reject every ordinary network delay
     // as a future-dated response).
+    // Production validates against the wall-clock receive time. Unit and
+    // lifecycle tests use a deterministic virtual execution clock; in those
+    // builds the FeedHandlers fixture stamps its response at that same virtual
+    // time, so validate freshness against the simulated receive-time anchor.
+    #[cfg(test)]
+    let response_received_at_ms = now_ms;
+    #[cfg(not(test))]
     let response_received_at_ms = unix_now_ms();
     validate_configured_candle_envelope(
         envelope,

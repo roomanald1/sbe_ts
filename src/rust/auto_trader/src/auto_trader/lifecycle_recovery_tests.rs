@@ -346,13 +346,10 @@ impl RSocket for DeterministicBookFeed {
             .as_u64()
             .unwrap_or_default();
         let end_time_ms = command.payload["end_time_ms"].as_u64().unwrap_or_default();
-        // The configured-candle request identifies its latest completed source
-        // interval via `end_time_ms`. Use that interval's close boundary as the
-        // deterministic fetch time instead of sampling the concurrently
-        // advancing virtual clock after fixture serialization. Stream tasks may
-        // advance that clock while this route is being handled, which can make
-        // a response appear to have been fetched after AutoTrader's evaluation
-        // snapshot even though the requested candle range was already closed.
+        // The virtual FeedHandlers response is received exactly at the next
+        // completed interval boundary. The production validator remains
+        // unchanged; test builds compare this metadata against the injected
+        // virtual receive-time anchor.
         let fetched_at_ms = end_time_ms.saturating_add(qepr_fixture_timeframe_ms(interval));
         let requested_symbols = command.payload["symbols"]
             .as_array()
@@ -3718,6 +3715,9 @@ async fn run_real_frozen_candidate_lifecycle(
 
     // Rebase only the timestamp axis to the real test clock. Candle values
     // remain the exact deterministic profile accepted by Strategy above.
+    // The lifecycle uses a deterministic virtual clock at the next interval
+    // boundary, so the production admission path sees a freshly completed
+    // candle rather than a stale signal from hours/days earlier.
     let entry_boundary_ms = (paper_clock.load(Ordering::Acquire) / timeframe_ms + 1) * timeframe_ms;
     let last_entry_open_ms = entry_boundary_ms.saturating_sub(timeframe_ms);
     let generated_last_open = market_data.series[&key].last().unwrap().open_time_ms;

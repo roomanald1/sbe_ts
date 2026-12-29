@@ -1871,6 +1871,80 @@ mod canonical_lifecycle_identity_tests {
     }
 
     #[test]
+    fn executable_evaluation_deduplication_survives_settings_restart() {
+        let identity = strategy::CandidateConfigurationIdentity {
+            candidate_id: "DAY004".into(),
+            configuration_version: 1,
+            content_hash: format!("sha256:{}", "b".repeat(64)),
+        };
+        let source_candle_identity = "binance:ETHUSDT:1d:2026-12-28";
+        let key = configured_candidate_execution_evaluation_key(
+            &identity,
+            "ETHUSDT",
+            "1d",
+            "portfolio-r3-1798547175253",
+            source_candle_identity,
+        );
+        let evaluation = ConfiguredCandidateExecutionEvaluation {
+            candidate_configuration_identity: identity.clone(),
+            portfolio_revision_id: "portfolio-r3-1798547175253".into(),
+            symbol: "ETHUSDT".into(),
+            timeframe: "1d".into(),
+            evaluated_at_ms: 1_798_473_600_000,
+            signal_close_time_ms: 1_798_473_599_999,
+            entry_conditions_met: false,
+            regime_conditions_met: false,
+            eligible: false,
+            eligible_signal_emitted: false,
+            predicate_evidence: serde_json::json!({"price_above": false}),
+            source_candle_identity: source_candle_identity.into(),
+        };
+        let mut before_restart = Settings::default();
+        before_restart
+            .configured_candidate_execution_evaluations
+            .insert(key.clone(), evaluation);
+
+        // Settings is the durable AutoTrader snapshot loaded on process start.
+        let snapshot = serde_json::to_vec(&before_restart).unwrap();
+        let mut after_restart: Settings = serde_json::from_slice(&snapshot).unwrap();
+        assert!(after_restart
+            .configured_candidate_execution_evaluations
+            .contains_key(&key));
+
+        let duplicate_source_key = configured_candidate_execution_evaluation_key(
+            &identity,
+            "ETHUSDT",
+            "1d",
+            "portfolio-r3-1798547175253",
+            source_candle_identity,
+        );
+        assert_eq!(duplicate_source_key, key);
+
+        let next_source_key = configured_candidate_execution_evaluation_key(
+            &identity,
+            "ETHUSDT",
+            "1d",
+            "portfolio-r3-1798547175253",
+            "binance:ETHUSDT:1d:2026-12-29",
+        );
+        assert_ne!(next_source_key, key);
+        assert!(!after_restart
+            .configured_candidate_execution_evaluations
+            .contains_key(&next_source_key));
+        let next_evaluation = after_restart
+            .configured_candidate_execution_evaluations
+            .get(&key)
+            .unwrap()
+            .clone();
+        after_restart
+            .configured_candidate_execution_evaluations
+            .insert(next_source_key.clone(), next_evaluation);
+        assert!(after_restart
+            .configured_candidate_execution_evaluations
+            .contains_key(&next_source_key));
+    }
+
+    #[test]
     fn qepr_cycle_requires_exact_loaded_candidate_active_paper_entry_and_approval() {
         let configuration: strategy::StrategyConfiguration = serde_json::from_str(include_str!(
             "../../../strategy/tests/fixtures/qepr_v1/configurations/day001.json"
