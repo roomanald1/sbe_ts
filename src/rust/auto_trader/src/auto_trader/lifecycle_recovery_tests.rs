@@ -296,20 +296,23 @@ impl RSocket for DeterministicBookFeed {
             .iter()
             .filter_map(serde_json::Value::as_str)
             .collect::<Vec<_>>();
+        let fixture_for = |symbol: &str| {
+            configured.iter().find(|(key, _)| {
+                key.timeframe == interval
+                    && (key.symbol == symbol
+                        || strategy::canonical_qepr_candle_symbol(&key.symbol)
+                            == strategy::canonical_qepr_candle_symbol(symbol))
+            })
+        };
         let configured_fixtures_available = !configured_symbols.is_empty()
-            && configured_symbols.iter().all(|symbol| {
-                configured.contains_key(&strategy::MarketSeriesKey {
-                    symbol: (*symbol).to_owned(),
-                    timeframe: interval.to_owned(),
-                })
-            });
+            && configured_symbols
+                .iter()
+                .all(|symbol| fixture_for(symbol).is_some());
         if configured_fixtures_available {
             let mut candles_by_symbol = serde_json::Map::new();
             for symbol in configured_symbols {
-                let fixture = &configured[&strategy::MarketSeriesKey {
-                    symbol: symbol.to_owned(),
-                    timeframe: interval.to_owned(),
-                }];
+                let (_, fixture) = fixture_for(symbol)
+                    .expect("every requested canonical symbol has a candidate fixture");
                 let rows = fixture
                     .iter()
                     .filter(|candle| {
@@ -3312,6 +3315,21 @@ async fn run_real_frozen_candidate_lifecycle(
     let mut accepted = None;
     for scenario in 0..192_u64 {
         let market_data = qepr_evaluator_market_data(&configuration, scenario);
+        let required_symbols = configuration
+            .market
+            .symbols
+            .iter()
+            .chain(configuration.market.reference_markets.iter())
+            .collect::<std::collections::BTreeSet<_>>();
+        let supplied_symbols = market_data
+            .series
+            .keys()
+            .map(|key| &key.symbol)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            required_symbols.is_subset(&supplied_symbols),
+            "{candidate_id} lifecycle fixture carries every symbol required by the frozen portfolio configuration"
+        );
         let evaluation_time_ms = market_data
             .series
             .values()
@@ -4000,6 +4018,11 @@ fn qepr_day001_paper_lifecycle_runs_with_learning_service_stopped() {
 #[test]
 fn qepr_day004_paper_lifecycle_runs_with_learning_service_stopped() {
     qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped("DAY004");
+}
+
+#[test]
+fn qepr_day010_paper_lifecycle_runs_with_learning_service_stopped() {
+    qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped("DAY010");
 }
 
 fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped(candidate_id: &'static str) {

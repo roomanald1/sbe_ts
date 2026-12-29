@@ -104,10 +104,11 @@ async fn evaluate_loaded_configured_candidates(
         return Vec::new();
     }
     // Research configurations retain their exact source spelling (for example
-    // BTCUSDT), while service routes use the canonical AutoTrader symbol
-    // (BTC-USDT). Group requests by canonical symbol, then alias the returned
-    // evidence back to the exact configured spelling for evaluation and
-    // identity-linked observations.
+    // BTCUSDT). QEPR candle data has its own frozen 16-symbol market-data
+    // contract, which must not be narrowed to the generic 11-symbol execution
+    // allowlist. Historical candidates continue to use that existing runtime
+    // allowlist. Alias returned evidence back to the exact configured spelling
+    // for evaluation and identity-linked observations.
     let mut symbols_by_timeframe = BTreeMap::<String, BTreeMap<String, BTreeSet<String>>>::new();
     for (_, configuration) in &candidates {
         let configured_symbols = configuration
@@ -116,7 +117,13 @@ async fn evaluate_loaded_configured_candidates(
             .iter()
             .chain(configuration.market.reference_markets.iter())
             .filter_map(|symbol| {
-                strategy::canonical_autotrader_symbol(symbol)
+                let canonical = match configuration.source {
+                    strategy::CandidateSource::QeprFrozen => {
+                        strategy::canonical_qepr_candle_symbol(symbol)
+                    }
+                    _ => strategy::canonical_autotrader_symbol(symbol),
+                };
+                canonical
                     .map(|canonical| (canonical.to_owned(), symbol.clone()))
             })
             .collect::<Vec<_>>();
