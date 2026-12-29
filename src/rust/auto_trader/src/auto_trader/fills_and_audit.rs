@@ -1520,11 +1520,12 @@ fn signal_decision_id(signal: &Signal) -> String {
     if let Some(assignment) = scout_assignment_for_signal(signal) {
         return format!("scout-arm:v1:{}", assignment.request_id);
     }
-    // QEPR observations can be seen before their next-open execution boundary
-    // and reevaluated on later AutoTrader cycles. Their decision identity must
-    // remain tied to the exact frozen config and source candle, not the cycle
-    // that happened to observe them, so reservation/order retries are
-    // idempotent across refreshes and process restarts.
+    // QEPR source record IDs are provenance for a market-data read and can
+    // advance while the same completed candle remains current. Keep them in
+    // evidence, but derive the immutable opportunity/order identity from the
+    // frozen config, active portfolio revision and completed-candle boundary.
+    // This keeps polling refreshes and process restarts idempotent without
+    // collapsing a later candle or a later portfolio revision.
     if signal.strategy.as_deref() == Some("qepr_candidate") {
         let decision = signal.strategy_decision.as_ref();
         let identity = decision
@@ -1538,14 +1539,50 @@ fn signal_decision_id(signal: &Signal) -> String {
             .and_then(|value| value.get("source_candle_identity"))
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.trim().is_empty() && value.len() <= 512);
-        if let (Some(identity), Some(source_candle_identity)) = (identity, source_candle_identity) {
-            return format!(
-                "qepr-decision:v1:{}:v{}:{}:{}",
+        let evaluation = decision.and_then(|value| value.get("configured_candidate_evaluation"));
+        let portfolio_revision_id = decision
+            .and_then(|value| value.get("qepr_strict_entry_evidence"))
+            .and_then(|value| value.get("portfolio_revision_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 256);
+        let configured_symbol = evaluation
+            .and_then(|value| value.get("configured_symbol"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 64);
+        let timeframe = evaluation
+            .and_then(|value| value.get("timeframe"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 16);
+        let signal_close_time_ms = evaluation
+            .and_then(|value| value.get("signal_close_time_ms"))
+            .and_then(serde_json::Value::as_u64);
+        if let (
+            Some(identity),
+            Some(_source_candle_identity),
+            Some(portfolio_revision_id),
+            Some(configured_symbol),
+            Some(timeframe),
+            Some(signal_close_time_ms),
+        ) = (
+            identity,
+            source_candle_identity,
+            portfolio_revision_id,
+            configured_symbol,
+            timeframe,
+            signal_close_time_ms,
+        ) {
+            let opportunity = serde_json::json!([
                 identity.candidate_id,
                 identity.configuration_version,
                 identity.content_hash,
-                source_candle_identity,
-            );
+                portfolio_revision_id,
+                configured_symbol,
+                timeframe,
+                signal_close_time_ms,
+            ]);
+            let encoded = serde_json::to_vec(&opportunity).unwrap_or_default();
+            use sha2::Digest;
+            return format!("qepr-opportunity:v2:{:x}", sha2::Sha256::digest(encoded));
         }
     }
     let worker_event_id = signal
