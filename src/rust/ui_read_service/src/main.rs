@@ -1218,8 +1218,11 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     let (loaded_at, _) = catalog_runtime_field(&connection, "approved_candidate_loaded_at_ms")?;
     let (paper_gates, paper_gates_available) =
         catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
-    let (observations, observations_available) =
-        catalog_runtime_field(&connection, "configured_candidate_observations")?;
+    let (observations, observations_available) = catalog_bounded_runtime_value_field(
+        &connection,
+        "configured_candidate_observations",
+        SETTINGS_FIELD_MAX_BYTES,
+    )?;
     // Retained execution observations can grow past the UI's per-field read
     // budget. Keep candidate definitions and other runtime state available;
     // the execution summary below reports unknown when this evidence is too
@@ -1248,8 +1251,11 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_field(&connection, "strategy_positions")?;
     let (qepr_observation_registry, qepr_registry_available) =
         catalog_runtime_field(&connection, "qepr_observation_registry")?;
-    let (qepr_observation_records, qepr_records_available) =
-        catalog_runtime_field(&connection, "qepr_observation_records")?;
+    let (qepr_observation_records, qepr_records_available) = catalog_bounded_runtime_value_field(
+        &connection,
+        "qepr_observation_records",
+        SETTINGS_FIELD_MAX_BYTES,
+    )?;
     let (qepr_observation_evaluation_counts, qepr_counts_available) =
         catalog_runtime_field(&connection, "qepr_observation_evaluation_counts")?;
     let (qepr_observation_blockers, qepr_blockers_available) =
@@ -1258,7 +1264,11 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     let registration_values = registrations.as_object().cloned().unwrap_or_default();
     let loaded_values = loaded_at.as_object().cloned().unwrap_or_default();
     let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
-    let observation_values = observations.as_object().cloned().unwrap_or_default();
+    let observation_values = observations
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let execution_evaluation_values = execution_evaluations
         .as_ref()
         .and_then(Value::as_object)
@@ -1291,7 +1301,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         .cloned()
         .unwrap_or_default();
     let qepr_record_values = qepr_observation_records
-        .as_object()
+        .as_ref()
+        .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     let qepr_count_values = qepr_observation_evaluation_counts
@@ -3680,7 +3691,7 @@ mod tests {
         );
         let execution_plan = plan_connection
             .prepare(
-                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_stage_time
+                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
                  WHERE stage IN ('entry','entry_fill','entry_status','dated_carry_entry','dated_carry_exit') OR stage LIKE 'exit%'
                  ORDER BY timestamp_ms DESC LIMIT ?1",
             )
@@ -3692,8 +3703,12 @@ mod tests {
         assert!(
             execution_plan
                 .iter()
-                .any(|line| line.contains("auto_trader_audit_events_stage_time")),
-            "execution audit pages must use the composite stage/time index: {execution_plan:?}"
+                .any(|line| line.contains("auto_trader_audit_events_time")),
+            "execution audit pages must stream in timestamp order: {execution_plan:?}"
+        );
+        assert!(
+            !execution_plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            "execution audit pages must not sort the full history: {execution_plan:?}"
         );
         drop(plan_connection);
         let (status, funnel) = get(path.clone(), "/api/ui/v1/autotrader/funnel?window=1h").await;
@@ -4026,6 +4041,16 @@ mod tests {
                 [r#"{"BTC-USDT":{"live-momentum":{"quantity":1.25,"realized_pnl":3.5}}}"#],
             )
             .unwrap();
+        let oversized_runtime_history =
+            format!("{{\"history\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
+        for field in ["configured_candidate_observations", "qepr_observation_records"] {
+            connection
+                .execute(
+                    &format!("UPDATE setting_{field} SET value=?1"),
+                    [&oversized_runtime_history],
+                )
+                .unwrap();
+        }
         for (field, value) in [
             ("entries_paused", "false"),
             ("enabled", "true"),
@@ -4070,7 +4095,8 @@ mod tests {
         assert_eq!(day001["registrationStatus"], "available");
         assert_eq!(day001["inActivePortfolio"], false);
         assert_eq!(day001["registrations"], serde_json::json!([]));
-        assert_eq!(day001["evaluating"], false);
+        assert_eq!(day001["evaluating"], Value::Null);
+        assert_eq!(day001["observationStatus"], "unknown");
         assert_eq!(catalog["observationReadyCandidateCount"], 0);
         assert_eq!(day001["blockedStage"], "observation_registration");
         assert_eq!(day001["observationRegistered"], false);
@@ -4570,12 +4596,14 @@ fn load_auto_trader_audit_page(
         );
     }
     parameters.push(rusqlite::types::Value::Integer((limit + 1) as i64));
-    // Execution audit pages have no explicit stage filter. Using the timestamp
-    // index makes SQLite inspect the entire multi-gigabyte audit history when
-    // execution events are sparse or absent. The composite stage/time index
-    // lets SQLite reject non-execution stages before payload lookups; it may
-    // use a bounded temporary sort for the matching set.
-    let index = if stage.is_some() || execution_only {
+    // Stage-filtered pages can use the composite index without sorting. For
+    // execution pages, however, the multi-stage predicate cannot preserve a
+    // single global timestamp order through that index; SQLite then sorts all
+    // matching history before applying LIMIT. On a multi-gigabyte audit table
+    // that temporary sort can monopolize every read worker. Walk the timestamp
+    // index instead so LIMIT can stop the scan as soon as a page is assembled,
+    // and fetch payloads only for matching rows.
+    let index = if stage.is_some() {
         "auto_trader_audit_events_stage_time"
     } else {
         "auto_trader_audit_events_time"
