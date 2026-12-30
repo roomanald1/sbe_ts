@@ -43,74 +43,74 @@ fn diagnostic_strategy_blocker(diagnostic: &StrategyDiagnostic) -> Option<Strate
             )
         } else {
             let failed = diagnostic.symbols.iter().find_map(|item| {
-            if !item.evaluated || item.signal_active {
-                return None;
-            }
-            if diagnostic.strategy == "relative-strength-90-sma200"
-                && item.secondary_passed == Some(false)
-            {
-                let rule = item.secondary_rule.as_deref().unwrap_or("Own SMA200 gate");
-                let threshold = item
-                    .secondary_level
-                    .map(|value| format!("{value:.8}"))
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                let distance = item
-                    .secondary_distance_percent
-                    .map(|value| format!("{value:.2}%"))
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                return Some((
-                    item.symbol.clone(),
-                    format!(
+                if !item.evaluated || item.signal_active {
+                    return None;
+                }
+                if diagnostic.strategy == "relative-strength-90-sma200"
+                    && item.secondary_passed == Some(false)
+                {
+                    let rule = item.secondary_rule.as_deref().unwrap_or("Own SMA200 gate");
+                    let threshold = item
+                        .secondary_level
+                        .map(|value| format!("{value:.8}"))
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    let distance = item
+                        .secondary_distance_percent
+                        .map(|value| format!("{value:.2}%"))
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    return Some((
+                        item.symbol.clone(),
+                        format!(
                         "{rule} not met: close {:.8}, threshold {threshold}; distance {distance}",
                         item.close
                     ),
-                ));
-            }
-            if !item.eligible {
-                return Some((
-                    item.symbol.clone(),
-                    "not eligible for this strategy".to_owned(),
-                ));
-            }
-            if !item.primary_passed {
-                let unit = item.primary_metric_unit.as_deref().unwrap_or("");
-                let observed = item
-                    .primary_metric_value
-                    .map(|value| format!("{value:.2} {unit}"))
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                let threshold = item
-                    .primary_level
-                    .map(|value| format!("{value:.2} {unit}"))
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                let distance = item
-                    .primary_distance_percent
-                    .map(|value| {
+                    ));
+                }
+                if !item.eligible {
+                    return Some((
+                        item.symbol.clone(),
+                        "not eligible for this strategy".to_owned(),
+                    ));
+                }
+                if !item.primary_passed {
+                    let unit = item.primary_metric_unit.as_deref().unwrap_or("");
+                    let observed = item
+                        .primary_metric_value
+                        .map(|value| format!("{value:.2} {unit}"))
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    let threshold = item
+                        .primary_level
+                        .map(|value| format!("{value:.2} {unit}"))
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    let distance = item
+                        .primary_distance_percent
+                        .map(|value| {
+                            format!(
+                                "{value:.2} {}",
+                                item.primary_distance_unit.as_deref().unwrap_or("%")
+                            )
+                        })
+                        .unwrap_or_else(|| "unavailable".to_owned());
+                    return Some((
+                        item.symbol.clone(),
                         format!(
-                            "{value:.2} {}",
-                            item.primary_distance_unit.as_deref().unwrap_or("%")
-                        )
-                    })
-                    .unwrap_or_else(|| "unavailable".to_owned());
-                return Some((
-                    item.symbol.clone(),
-                    format!(
-                        "{} not met: observed {}, threshold {}; distance {}",
-                        item.primary_rule, observed, threshold, distance,
-                    ),
-                ));
-            }
-            if item.secondary_passed == Some(false) {
-                return Some((
-                    item.symbol.clone(),
-                    format!(
-                        "{} not met (distance {:.2}%)",
-                        item.secondary_rule.as_deref().unwrap_or("secondary rule"),
-                        item.secondary_distance_percent.unwrap_or_default()
-                    ),
-                ));
-            }
-            None
-        })?;
+                            "{} not met: observed {}, threshold {}; distance {}",
+                            item.primary_rule, observed, threshold, distance,
+                        ),
+                    ));
+                }
+                if item.secondary_passed == Some(false) {
+                    return Some((
+                        item.symbol.clone(),
+                        format!(
+                            "{} not met (distance {:.2}%)",
+                            item.secondary_rule.as_deref().unwrap_or("secondary rule"),
+                            item.secondary_distance_percent.unwrap_or_default()
+                        ),
+                    ));
+                }
+                None
+            })?;
             failed
         };
     Some(StrategyBlocker {
@@ -202,9 +202,10 @@ fn capital_allocation_status(
         .try_lock()
         .map(|snapshot| snapshot.clone())
         .unwrap_or_default();
-    let candidates = if now_ms.saturating_sub(snapshot.as_of_ms) <= SNAPSHOT_MAX_AGE_MS
-        && (snapshot.pool_limit - settings.daily_notional_limit).abs() <= 1e-9
-    {
+    let allocation_telemetry_current = now_ms.saturating_sub(snapshot.as_of_ms)
+        <= SNAPSHOT_MAX_AGE_MS
+        && (snapshot.pool_limit - settings.daily_notional_limit).abs() <= 1e-9;
+    let candidates = if allocation_telemetry_current {
         snapshot.candidates
     } else {
         BTreeMap::new()
@@ -212,7 +213,10 @@ fn capital_allocation_status(
     let portfolio_strategies = strategies_represented_in_portfolio_or_exposure(settings);
     let mut rows = Vec::with_capacity(candidates.len() + portfolio_strategies.len());
     for ((strategy, symbol, horizon), candidate) in &candidates {
-        if !strategy_enabled_in_active_portfolio(settings, strategy) {
+        let Some(entry) = allocation_portfolio_entry(settings, strategy) else {
+            continue;
+        };
+        if entry.status != strategy::PortfolioEntryStatus::Enabled {
             continue;
         }
         let used = candidate_used_notional(settings, strategy, symbol);
@@ -220,6 +224,12 @@ fn capital_allocation_status(
         let effective_allocation = candidate.effective_allocation.max(used + reserved);
         rows.push(CapitalAllocationRow {
             strategy: strategy.clone(),
+            portfolio_status: Some(format!("{:?}", entry.status).to_ascii_lowercase()),
+            configuration_hash: entry.configuration_hash.clone(),
+            portfolio_revision_id: settings
+                .active_portfolio_revision
+                .as_ref()
+                .map(|r| r.revision_id.clone()),
             symbol: symbol.clone(),
             horizon: horizon.clone(),
             // A current candidate budget must never understate capital already
@@ -279,6 +289,11 @@ fn capital_allocation_status(
             }
             rows.push(CapitalAllocationRow {
                 strategy: name.to_owned(),
+                portfolio_status: active_portfolio_entry(settings, name)
+                    .map(|entry| format!("{:?}", entry.status).to_ascii_lowercase()),
+                configuration_hash: active_portfolio_entry(settings, name)
+                    .and_then(|entry| entry.configuration_hash.clone()),
+                portfolio_revision_id: settings.active_portfolio_revision.as_ref().map(|r| r.revision_id.clone()),
                 symbol,
                 horizon: horizon.to_owned(),
                 effective_allocation: committed,
@@ -297,6 +312,11 @@ fn capital_allocation_status(
             let committed = settings.dated_carry_reserved_usd;
             rows.push(CapitalAllocationRow {
                 strategy: name.to_owned(),
+                portfolio_status: active_portfolio_entry(settings, name)
+                    .map(|entry| format!("{:?}", entry.status).to_ascii_lowercase()),
+                configuration_hash: active_portfolio_entry(settings, name)
+                    .and_then(|entry| entry.configuration_hash.clone()),
+                portfolio_revision_id: settings.active_portfolio_revision.as_ref().map(|r| r.revision_id.clone()),
                 symbol: "*".to_owned(),
                 horizon: "daily".to_owned(),
                 effective_allocation: committed,
@@ -314,6 +334,14 @@ fn capital_allocation_status(
         }
         rows.push(CapitalAllocationRow {
             strategy: name.to_owned(),
+            portfolio_status: active_portfolio_entry(settings, name)
+                .map(|entry| format!("{:?}", entry.status).to_ascii_lowercase()),
+            configuration_hash: active_portfolio_entry(settings, name)
+                .and_then(|entry| entry.configuration_hash.clone()),
+            portfolio_revision_id: settings
+                .active_portfolio_revision
+                .as_ref()
+                .map(|r| r.revision_id.clone()),
             symbol: "*".to_owned(),
             horizon: horizon.to_owned(),
             effective_allocation: 0.0,
@@ -326,6 +354,56 @@ fn capital_allocation_status(
                 .to_owned(),
         });
     }
+    // QEPR entries are catalogue identities, not Strategy enum variants. Project
+    // them directly from the active revision and use the exact id/version/hash
+    // allocation key used by the allocator; never join on a display label.
+    if let Some(revision) = settings.active_portfolio_revision.as_ref() {
+        for entry in revision.entries.values().filter(|entry| {
+            entry.configuration_hash.as_ref().is_some_and(|hash| {
+                settings
+                    .qepr_observation_registry
+                    .values()
+                    .any(|registration| {
+                        let identity = &registration.candidate_configuration_identity;
+                        identity.candidate_id == entry.strategy_id
+                            && identity.configuration_version.to_string()
+                                == entry.implementation_version
+                            && identity.content_hash == *hash
+                    })
+            })
+        }) {
+            let Some(configuration_hash) = entry.configuration_hash.as_deref() else {
+                continue;
+            };
+            let allocation_identity = format!(
+                "qepr_candidate::qepr:{}:v{}:{}",
+                entry.strategy_id, entry.implementation_version, configuration_hash
+            );
+            let matching_rows = rows
+                .iter_mut()
+                .filter(|row| row.strategy == allocation_identity);
+            let mut found = false;
+            for row in matching_rows {
+                found = true;
+                row.portfolio_status = Some(format!("{:?}", entry.status).to_ascii_lowercase());
+                row.configuration_hash = Some(configuration_hash.to_owned());
+                row.portfolio_revision_id = Some(revision.revision_id.clone());
+            }
+            if found {
+                continue;
+            }
+            let (used, reserved, symbol) = qepr_committed_exposure(settings, &allocation_identity);
+            rows.push(qepr_portfolio_row(
+                entry,
+                &revision.revision_id,
+                &allocation_identity,
+                used,
+                reserved,
+                symbol,
+                allocation_telemetry_current,
+            ));
+        }
+    }
     if settings.dated_carry_reserved_usd > 0.0
         && !rows
             .iter()
@@ -334,6 +412,14 @@ fn capital_allocation_status(
         let committed = settings.dated_carry_reserved_usd;
         rows.push(CapitalAllocationRow {
             strategy: Strategy::DatedCarry.as_str().to_owned(),
+            portfolio_status: active_portfolio_entry(settings, Strategy::DatedCarry.as_str())
+                .map(|entry| format!("{:?}", entry.status).to_ascii_lowercase()),
+            configuration_hash: active_portfolio_entry(settings, Strategy::DatedCarry.as_str())
+                .and_then(|entry| entry.configuration_hash.clone()),
+            portfolio_revision_id: settings
+                .active_portfolio_revision
+                .as_ref()
+                .map(|revision| revision.revision_id.clone()),
             symbol: "*".to_owned(),
             horizon: "daily".to_owned(),
             effective_allocation: committed,
@@ -376,6 +462,14 @@ fn capital_allocation_status(
     CapitalAllocationStatus {
         version: "v1".to_owned(),
         model: "shared_pool".to_owned(),
+        portfolio_revision_id: settings
+            .active_portfolio_revision
+            .as_ref()
+            .map(|r| r.revision_id.clone()),
+        portfolio_revision: settings
+            .active_portfolio_revision
+            .as_ref()
+            .map(|r| r.revision),
         pool_limit: settings.daily_notional_limit,
         available: (settings.daily_notional_limit - allocated).max(0.0),
         reserved,
@@ -384,21 +478,231 @@ fn capital_allocation_status(
     }
 }
 
+fn qepr_portfolio_row(
+    entry: &strategy::PortfolioEntry,
+    revision_id: &str,
+    allocation_identity: &str,
+    used: f64,
+    reserved: f64,
+    symbol: String,
+    allocation_telemetry_current: bool,
+) -> CapitalAllocationRow {
+    let status = format!("{:?}", entry.status).to_ascii_lowercase();
+    let enabled = entry.status == strategy::PortfolioEntryStatus::Enabled;
+    CapitalAllocationRow {
+        strategy: allocation_identity.to_owned(),
+        portfolio_status: Some(status.clone()),
+        configuration_hash: entry.configuration_hash.clone(),
+        portfolio_revision_id: Some(revision_id.to_owned()),
+        symbol,
+        horizon: entry
+            .timeframe
+            .as_deref()
+            .unwrap_or("daily")
+            .to_ascii_lowercase(),
+        effective_allocation: used + reserved,
+        reserved,
+        used,
+        utilization: (used + reserved > 0.0).then_some(1.0),
+        evidence_eligible: None,
+        state: if enabled && !allocation_telemetry_current {
+            "telemetry_unavailable"
+        } else if enabled {
+            "signal_ineligible"
+        } else {
+            "portfolio_inactive"
+        }
+        .to_owned(),
+        reason: if enabled && !allocation_telemetry_current {
+            "Allocation telemetry is missing or stale; authoritative deployed/reserved exposure is shown, but no per-strategy candidate budget is inferred and remaining capital belongs to the shared pool".to_owned()
+        } else if enabled {
+            "No current allocation for this enabled QEPR candidate; deployed/reserved reflect authoritative exposure only, and remaining capital stays in the shared pool".to_owned()
+        } else {
+            format!("Candidate is {status}; any displayed deployed/reserved amount remains sourced from authoritative exposure records")
+        },
+    }
+}
+
+fn allocation_portfolio_entry<'a>(
+    settings: &'a Settings,
+    allocation_strategy: &str,
+) -> Option<&'a strategy::PortfolioEntry> {
+    if let Some(entry) = active_portfolio_entry(settings, allocation_strategy) {
+        return Some(entry);
+    }
+    let revision = settings.active_portfolio_revision.as_ref()?;
+    revision.entries.values().find(|entry| {
+        let Some(hash) = entry.configuration_hash.as_deref() else {
+            return false;
+        };
+        let registered = settings
+            .qepr_observation_registry
+            .values()
+            .any(|registration| {
+                let identity = &registration.candidate_configuration_identity;
+                identity.candidate_id == entry.strategy_id
+                    && identity.configuration_version.to_string() == entry.implementation_version
+                    && identity.content_hash == hash
+            });
+        registered
+            && allocation_strategy
+                == format!(
+                    "qepr_candidate::qepr:{}:v{}:{}",
+                    entry.strategy_id, entry.implementation_version, hash
+                )
+    })
+}
+
+fn qepr_committed_exposure(settings: &Settings, strategy: &str) -> (f64, f64, String) {
+    let mut symbols = std::collections::BTreeSet::new();
+    for (symbol, positions) in &settings.strategy_positions {
+        if positions.contains_key(strategy) {
+            symbols.insert(symbol.clone());
+        }
+    }
+    for (symbol, position) in &settings.positions {
+        if position.strategy.as_deref() == Some(strategy) {
+            symbols.insert(symbol.clone());
+        }
+    }
+    for order in &settings.orders {
+        if order.strategy.as_deref() == Some(strategy)
+            && order.purpose == "signal"
+            && matches!(
+                order.status.as_str(),
+                "submitting" | "accepted" | "resting" | "partially_filled"
+            )
+            && order.quantity > order.filled_quantity + 1e-12
+        {
+            symbols.insert(order.symbol.clone());
+        }
+    }
+    let mut used = 0.0;
+    let mut reserved = 0.0;
+    let mut labels = Vec::new();
+    for symbol in symbols {
+        used += candidate_used_notional(settings, strategy, &symbol);
+        reserved += candidate_reserved_notional(settings, strategy, &symbol);
+        labels.push(symbol);
+    }
+    (
+        used,
+        reserved,
+        if labels.is_empty() {
+            "*".to_owned()
+        } else {
+            labels.join(", ")
+        },
+    )
+}
+
 #[cfg(test)]
 mod capital_allocation_contract_tests {
     use super::*;
+
+    #[test]
+    fn qepr_zero_allocation_rows_retain_revision_identity_and_portfolio_status() {
+        let mut enabled = strategy::PortfolioEntry {
+            strategy_id: "DAY001".to_owned(),
+            implementation_version: "3".to_owned(),
+            status: strategy::PortfolioEntryStatus::Enabled,
+            configuration_hash: Some("sha256:canonical".to_owned()),
+            parameters: serde_json::Value::Null,
+            symbols: vec![],
+            timeframe: Some("1d".to_owned()),
+            market_universe: None,
+            execution_mode: strategy::PortfolioExecutionMode::Paper,
+            execution_destination: Some("paper_exchange".to_owned()),
+            allocation_pool_id: Some("qepr_shared".to_owned()),
+        };
+        let strategy = "qepr_candidate::qepr:DAY001:v3:sha256:canonical";
+        let row = qepr_portfolio_row(
+            &enabled,
+            "portfolio-r7",
+            strategy,
+            0.0,
+            0.0,
+            "*".to_owned(),
+            true,
+        );
+        assert_eq!(row.strategy, strategy);
+        assert_eq!(row.portfolio_status.as_deref(), Some("enabled"));
+        assert_eq!(row.configuration_hash.as_deref(), Some("sha256:canonical"));
+        assert_eq!(row.portfolio_revision_id.as_deref(), Some("portfolio-r7"));
+        assert_eq!(
+            (row.effective_allocation, row.used, row.reserved),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(row.state, "signal_ineligible");
+        assert!(row.reason.contains("capital stays in the shared pool"));
+
+        enabled.status = strategy::PortfolioEntryStatus::Disabled;
+        let disabled = qepr_portfolio_row(
+            &enabled,
+            "portfolio-r8",
+            strategy,
+            12.0,
+            8.0,
+            "BTC-USDT".to_owned(),
+            true,
+        );
+        assert_eq!(disabled.portfolio_status.as_deref(), Some("disabled"));
+        assert_eq!(
+            (
+                disabled.effective_allocation,
+                disabled.used,
+                disabled.reserved
+            ),
+            (20.0, 12.0, 8.0)
+        );
+        assert!(disabled.reason.contains("Candidate is disabled"));
+
+        enabled.status = strategy::PortfolioEntryStatus::Blocked;
+        let blocked = qepr_portfolio_row(
+            &enabled,
+            "portfolio-r9",
+            strategy,
+            0.0,
+            0.0,
+            "*".to_owned(),
+            false,
+        );
+        assert_eq!(blocked.portfolio_status.as_deref(), Some("blocked"));
+        assert_ne!(blocked.portfolio_status, row.portfolio_status);
+        assert_eq!(blocked.state, "portfolio_inactive");
+
+        enabled.status = strategy::PortfolioEntryStatus::Enabled;
+        let missing = qepr_portfolio_row(
+            &enabled,
+            "portfolio-r9",
+            strategy,
+            0.0,
+            0.0,
+            "*".to_owned(),
+            false,
+        );
+        assert_eq!(missing.state, "telemetry_unavailable");
+        assert!(missing
+            .reason
+            .contains("no per-strategy candidate budget is inferred"));
+    }
 
     #[test]
     fn status_contract_uses_camel_case_and_reports_committed_carry_exposure() {
         let status = CapitalAllocationStatus {
             version: "v1".to_owned(),
             model: "shared_pool".to_owned(),
+            portfolio_revision_id: Some("portfolio-r7".to_owned()),
+            portfolio_revision: Some(7),
             pool_limit: 1_000.0,
             available: 300.0,
             reserved: 100.0,
             used: 600.0,
             rows: vec![CapitalAllocationRow {
                 strategy: "dated-futures-carry".to_owned(),
+                portfolio_status: None,
+                configuration_hash: None,
+                portfolio_revision_id: None,
                 symbol: "*".to_owned(),
                 horizon: "daily".to_owned(),
                 effective_allocation: 600.0,
@@ -414,6 +718,8 @@ mod capital_allocation_contract_tests {
         assert_eq!(value["version"], "v1");
         assert_eq!(value["model"], "shared_pool");
         assert_eq!(value["poolLimit"], 1_000.0);
+        assert_eq!(value["portfolioRevisionId"], "portfolio-r7");
+        assert_eq!(value["portfolioRevision"], 7);
         assert_eq!(value["available"], 300.0);
         assert_eq!(value["rows"][0]["effectiveAllocation"], 600.0);
         assert_eq!(
@@ -677,10 +983,7 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                     decisions
                         .values()
                         .filter(|report| {
-                            strategy_enabled_in_active_portfolio(
-                                settings,
-                                report.strategy.as_str(),
-                            )
+                            strategy_enabled_in_active_portfolio(settings, report.strategy.as_str())
                         })
                         .map(|report| {
                             (

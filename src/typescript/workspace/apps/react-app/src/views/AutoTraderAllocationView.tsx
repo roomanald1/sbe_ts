@@ -75,6 +75,15 @@ export function CapitalAllocationView({
     >
       {allocation ? (
         <>
+          {allocation.portfolioRevisionId && (
+            <p className="capital-allocation-pool-context" role="status">
+              Active portfolio {allocation.portfolioRevisionId}
+              {allocation.portfolioRevision !== null &&
+              allocation.portfolioRevision !== undefined
+                ? ` · revision ${allocation.portfolioRevision}`
+                : ''}
+            </p>
+          )}
           <OperatorMetricStrip
             label="Shared capital summary"
             metrics={metrics}
@@ -194,6 +203,7 @@ export function CapitalAllocationView({
                   <th>Pool share</th>
                   <th>Utilisation</th>
                   <th>Eligibility</th>
+                  <th>Portfolio status</th>
                   <th>State</th>
                   <th>Binding reason</th>
                 </tr>
@@ -211,6 +221,10 @@ export function CapitalAllocationView({
                     <td>{percent(row.sharePercent)}</td>
                     <td>{percent(row.utilizationPercent)}</td>
                     <td>{eligibility(row.evidenceEligible)}</td>
+                    <td>
+                      {row.portfolioStatuses.join(' · ') ||
+                        'Not in active revision'}
+                    </td>
                     <td>{row.states.join(' · ') || 'Unknown'}</td>
                     <td
                       title={rowReason(row.reasons)}

@@ -37,6 +37,7 @@ export type CapitalAllocationDisplayRow = {
   sharePercent: number | null;
   utilizationPercent: number | null;
   evidenceEligible: boolean | null;
+  portfolioStatuses: string[];
   states: string[];
   reasons: string[];
 };
@@ -188,6 +189,13 @@ export function groupCapitalAllocationRows(
         utilizationPercent:
           effectiveAllocation > 0 ? (used / effectiveAllocation) * 100 : null,
         evidenceEligible,
+        portfolioStatuses: [
+          ...new Set(
+            rows
+              .map((row) => row.portfolioStatus)
+              .filter((value): value is string => Boolean(value)),
+          ),
+        ],
         states: [...new Set(rows.map((row) => row.state).filter(Boolean))],
         reasons: [...new Set(rows.map((row) => row.reason).filter(Boolean))],
       };

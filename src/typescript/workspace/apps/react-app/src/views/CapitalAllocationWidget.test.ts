@@ -234,6 +234,49 @@ describe('Capital Allocation dashboard widget', () => {
     assert.doesNotMatch(markup, /-0\.00/);
   });
 
+  it('shows active portfolio revision and QEPR status without treating missing signal telemetry as disabled', () => {
+    const markup = renderToStaticMarkup(
+      panel(
+        state({
+          capitalAllocation: {
+            version: 'v1',
+            model: 'shared_pool',
+            portfolioRevisionId: 'portfolio-r16',
+            portfolioRevision: 16,
+            poolLimit: 1_000,
+            used: 0,
+            reserved: 0,
+            available: 1_000,
+            rows: [
+              {
+                strategy: 'qepr_candidate::qepr:DAY001:v3:sha256:canonical',
+                portfolioStatus: 'enabled',
+                configurationHash: 'sha256:canonical',
+                portfolioRevisionId: 'portfolio-r16',
+                symbol: '*',
+                horizon: '1d',
+                effectiveAllocation: 0,
+                used: 0,
+                reserved: 0,
+                utilization: null,
+                evidenceEligible: null,
+                state: 'telemetry_unavailable',
+                reason:
+                  'Allocation telemetry missing; deployed/reserved are zero and capital remains in the shared pool',
+              },
+            ],
+          },
+        }),
+      ),
+    );
+    assert.match(markup, /portfolio-r16/);
+    assert.match(markup, /revision 16/);
+    assert.match(markup, /enabled/);
+    assert.match(markup, /telemetry_unavailable/);
+    assert.match(markup, /shared pool/);
+    assert.doesNotMatch(markup, /disabled/);
+  });
+
   it('flags pool composition discrepancies without rewriting sourced amounts', () => {
     const mismatch = {
       ...carryAllocation,

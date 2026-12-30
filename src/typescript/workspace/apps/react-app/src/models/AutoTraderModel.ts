@@ -273,6 +273,9 @@ export type Strategy =
   | 'dated-futures-carry';
 export type CapitalAllocationRow = {
   strategy: string;
+  portfolioStatus?: string | null;
+  configurationHash?: string | null;
+  portfolioRevisionId?: string | null;
   symbol: string;
   horizon: string;
   effectiveAllocation: number;
@@ -286,6 +289,8 @@ export type CapitalAllocationRow = {
 export type CapitalAllocation = {
   version: 'v1';
   model: 'shared_pool';
+  portfolioRevisionId?: string | null;
+  portfolioRevision?: number | null;
   poolLimit: number;
   used: number;
   reserved: number;

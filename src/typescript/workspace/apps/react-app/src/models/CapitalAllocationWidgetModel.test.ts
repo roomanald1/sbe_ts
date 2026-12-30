@@ -54,6 +54,110 @@ const allocationFixture: NonNullable<AutoTraderState['capitalAllocation']> = {
 };
 
 describe('CapitalAllocationWidgetModel', () => {
+  it('keeps historical and QEPR identities, zero rows, status and shared-pool totals', () => {
+    const allocation: NonNullable<AutoTraderState['capitalAllocation']> = {
+      version: 'v1',
+      model: 'shared_pool',
+      portfolioRevisionId: 'portfolio-r16',
+      portfolioRevision: 16,
+      poolLimit: 1_000,
+      used: 250,
+      reserved: 50,
+      available: 700,
+      rows: [
+        {
+          strategy: 'donchian-20-sma200',
+          symbol: 'BTC-USDT',
+          horizon: 'daily',
+          effectiveAllocation: 300,
+          used: 250,
+          reserved: 50,
+          utilization: 1,
+          evidenceEligible: true,
+          state: 'committed',
+          reason: 'Existing position',
+        },
+        {
+          strategy: 'qepr_candidate::qepr:DAY001:v3:sha256:canonical',
+          portfolioStatus: 'enabled',
+          configurationHash: 'sha256:canonical',
+          portfolioRevisionId: 'portfolio-r16',
+          symbol: '*',
+          horizon: '1d',
+          effectiveAllocation: 0,
+          used: 0,
+          reserved: 0,
+          utilization: null,
+          evidenceEligible: null,
+          state: 'signal_ineligible',
+          reason: 'No current allocation; capital remains in the shared pool',
+        },
+        {
+          strategy: 'qepr_candidate::qepr:DAY002:v1:sha256:disabled',
+          portfolioStatus: 'disabled',
+          configurationHash: 'sha256:disabled',
+          portfolioRevisionId: 'portfolio-r16',
+          symbol: '*',
+          horizon: '1d',
+          effectiveAllocation: 0,
+          used: 0,
+          reserved: 0,
+          utilization: null,
+          evidenceEligible: null,
+          state: 'portfolio_inactive',
+          reason: 'Candidate is disabled',
+        },
+        {
+          strategy: 'qepr_candidate::qepr:DAY003:v2:sha256:missing',
+          portfolioStatus: 'enabled',
+          configurationHash: 'sha256:missing',
+          portfolioRevisionId: 'portfolio-r16',
+          symbol: '*',
+          horizon: '1d',
+          effectiveAllocation: 0,
+          used: 0,
+          reserved: 0,
+          utilization: null,
+          evidenceEligible: null,
+          state: 'telemetry_unavailable',
+          reason:
+            'Allocation telemetry missing; no per-strategy candidate budget is inferred',
+        },
+      ],
+    };
+    const source = new AutoTraderModel();
+    source.state$.next({
+      ...source.state$.value,
+      loading: false,
+      capitalAllocation: allocation,
+    });
+    const model = new CapitalAllocationWidgetModel('mixed-portfolio', source);
+    const state = model.state$.value;
+    assert.equal(state.poolReconciles, true);
+    assert.equal(state.displayedRows.length, 4);
+    const enabled = state.displayedRows.find((row) =>
+      row.label.includes('DAY001'),
+    );
+    assert.ok(enabled);
+    assert.equal(enabled.effectiveAllocation, 0);
+    assert.deepEqual(enabled.portfolioStatuses, ['enabled']);
+    assert.match(enabled.reasons[0], /shared pool/);
+    const disabled = state.displayedRows.find((row) =>
+      row.label.includes('DAY002'),
+    );
+    assert.deepEqual(disabled?.portfolioStatuses, ['disabled']);
+    const missingTelemetry = state.displayedRows.find((row) =>
+      row.label.includes('DAY003'),
+    );
+    assert.deepEqual(missingTelemetry?.portfolioStatuses, ['enabled']);
+    assert.equal(missingTelemetry?.effectiveAllocation, 0);
+    assert.match(missingTelemetry?.reasons[0] ?? '', /budget is inferred/);
+    assert.equal(allocation.poolLimit, 1_000);
+    assert.equal(
+      allocation.used + allocation.reserved + allocation.available,
+      1_000,
+    );
+  });
   it('subscribes to authoritative allocation fields and balances source lifecycle', () => {
     const source = new AutoTraderModel();
     let starts = 0;

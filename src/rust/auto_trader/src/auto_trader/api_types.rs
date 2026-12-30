@@ -103,6 +103,8 @@ struct SymbolEntryResult {
 struct CapitalAllocationStatus {
     version: String,
     model: String,
+    portfolio_revision_id: Option<String>,
+    portfolio_revision: Option<u64>,
     pool_limit: f64,
     available: f64,
     reserved: f64,
@@ -114,6 +116,9 @@ struct CapitalAllocationStatus {
 #[serde(rename_all = "camelCase")]
 struct CapitalAllocationRow {
     strategy: String,
+    portfolio_status: Option<String>,
+    configuration_hash: Option<String>,
+    portfolio_revision_id: Option<String>,
     symbol: String,
     horizon: String,
     effective_allocation: f64,
