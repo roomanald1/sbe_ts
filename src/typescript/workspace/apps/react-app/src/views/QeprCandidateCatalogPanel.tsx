@@ -19,9 +19,18 @@ type QeprCandidate = {
   sourceKind: 'historical' | 'configuration_fixture' | 'native_metadata_only';
   selectedInResearch: boolean;
   executableConfigurationAvailable: boolean;
-  parityValidated: boolean;
+  parityValidated: boolean | null;
   parityStatus: string;
   parityEvidence: string;
+  executionContract?: {
+    kind?: string;
+    entry?: unknown;
+    exit?: unknown;
+    symbolPolicy?: string;
+    timeframePolicy?: string;
+    directionPolicy?: string;
+    shortOpenCapabilityRequired?: boolean;
+  };
   configurationHash: string | null;
   configuration?: Record<string, unknown>;
   researchDescriptor?: string;
@@ -149,7 +158,30 @@ export const qeprResearchCandidate = (candidateId: string) =>
     (candidate) => candidate.candidateId === candidateId,
   );
 
+const researchForRow = (candidate: QeprCandidate) =>
+  candidate.sourceKind === 'historical'
+    ? undefined
+    : qeprResearchCandidate(candidate.candidateId);
+
+export const strategyResearchLabel = (candidate: QeprCandidate) =>
+  candidate.sourceKind === 'historical'
+    ? 'Historical evaluator; QEPR final-selection evidence is not applicable'
+    : qeprResearchCandidate(candidate.candidateId)
+      ? 'QEPR final-selection evidence available'
+      : 'No matching QEPR final-selection record';
+
 const researchIdentity = (candidate: QeprCandidate) => {
+  if (candidate.sourceKind === 'historical') {
+    const contract = candidate.executionContract;
+    return [
+      contract?.symbolPolicy ??
+        'Historical evaluator market scope not declared',
+      contract?.timeframePolicy ??
+        'Historical evaluator timeframe not declared',
+      contract?.directionPolicy ??
+        'Historical evaluator direction not declared',
+    ].join(' · ');
+  }
   const market = record(candidate.configuration?.market);
   const symbols = Array.isArray(market?.symbols)
     ? market.symbols.filter(
@@ -266,12 +298,27 @@ export const strategyActivationBlocker = (candidate: QeprCandidate) => {
     return 'Paper Exchange-only routing is not confirmed.';
   if (execution.activationBlockers?.length)
     return execution.activationBlockers.join('; ');
+  if (
+    candidate.sourceKind === 'historical' &&
+    execution.activationEligible !== true
+  )
+    return 'Historical execution eligibility is not present in the authoritative Read Service projection.';
+  if (
+    execution.activationEligible === true &&
+    execution.portfolioStatus !== 'enabled' &&
+    execution.entryPermitted === false
+  )
+    return 'Eligible to enable; new entries remain disabled until portfolio activation.';
   if (execution.entryPermitted === false)
     return 'Strict execution admission is blocked; inspect approval and runtime gates.';
   return candidate.blockedReason || 'No activation blocker reported.';
 };
 
-const configMarket = (candidate: QeprCandidate) => {
+export const configMarket = (candidate: QeprCandidate) => {
+  if (candidate.sourceKind === 'historical') {
+    const contract = candidate.executionContract;
+    return `${contract?.symbolPolicy ?? 'Historical evaluator market scope not declared'} · ${contract?.timeframePolicy ?? 'timeframe not declared'}`;
+  }
   const market = record(candidate.configuration?.market);
   const symbols = Array.isArray(market?.symbols)
     ? market.symbols.filter(
@@ -533,7 +580,7 @@ export function QeprCandidateCatalogPanel() {
     (candidate) => candidate.candidateId === selectedCandidateId,
   );
   const selectedResearch = selectedCandidate
-    ? qeprResearchCandidate(selectedCandidate.candidateId)
+    ? researchForRow(selectedCandidate)
     : undefined;
 
   useEffect(() => {
@@ -644,7 +691,7 @@ export function QeprCandidateCatalogPanel() {
                     : blockers.length
                       ? blockers.join('; ')
                       : strategyActivationBlocker(candidate);
-                const research = qeprResearchCandidate(candidate.candidateId);
+                const research = researchForRow(candidate);
                 const realizedPnl = execution?.orderRealizedPnl;
                 const inspected = selectedCandidateId === candidate.candidateId;
                 return (
@@ -692,20 +739,27 @@ export function QeprCandidateCatalogPanel() {
                     </td>
                     <td
                       className={
-                        research
-                          ? (Number.parseFloat(
-                              research.meanNetReturnPerTradePct,
-                            ) || 0) >= 0
-                            ? 'is-positive'
-                            : 'is-negative'
-                          : 'is-unavailable'
+                        candidate.sourceKind === 'historical'
+                          ? 'is-unavailable'
+                          : research
+                            ? (Number.parseFloat(
+                                research.meanNetReturnPerTradePct,
+                              ) || 0) >= 0
+                              ? 'is-positive'
+                              : 'is-negative'
+                            : 'is-unavailable'
                       }
                     >
                       <strong>
-                        {research?.meanNetReturnPerTradePct ?? 'No backtest'}
+                        {candidate.sourceKind === 'historical'
+                          ? 'Not applicable'
+                          : (research?.meanNetReturnPerTradePct ??
+                            'No backtest')}
                       </strong>
                       <small>
-                        {research ? (
+                        {candidate.sourceKind === 'historical' ? (
+                          strategyResearchLabel(candidate)
+                        ) : research ? (
                           <>
                             <span
                               className={
@@ -726,11 +780,15 @@ export function QeprCandidateCatalogPanel() {
                     </td>
                     <td>
                       <span
-                        className={`qepr-catalog__status qepr-catalog__status--${candidate.parityValidated ? 'pass' : 'unknown'}`}
+                        className={`qepr-catalog__status qepr-catalog__status--${candidate.parityValidated === true ? 'pass' : candidate.parityValidated === false ? 'fail' : 'unknown'}`}
                       >
-                        {candidate.parityValidated
-                          ? 'Parity passed'
-                          : 'Not validated'}
+                        {candidate.sourceKind === 'historical'
+                          ? 'Historical contract'
+                          : candidate.parityValidated === true
+                            ? 'Parity passed'
+                            : candidate.parityValidated === false
+                              ? 'Not validated'
+                              : 'Unknown'}
                       </span>
                     </td>
                     <td>
@@ -766,7 +824,7 @@ export function QeprCandidateCatalogPanel() {
                             ? 'Disable new entries'
                             : execution?.activationEligible === true
                               ? 'Enable paper entries'
-                              : 'Not eligible'}
+                              : 'Blocked'}
                       </button>
                     </td>
                   </tr>
@@ -840,6 +898,33 @@ export function QeprCandidateCatalogPanel() {
                       : 'entry blocked'}
                 </dd>
               </div>
+              {selectedCandidate.sourceKind === 'historical' && (
+                <div>
+                  <dt>Historical execution contract</dt>
+                  <dd>
+                    {selectedCandidate.executionContract?.directionPolicy ??
+                      'Direction policy unavailable'}
+                    {' · '}
+                    {selectedCandidate.executionContract
+                      ?.shortOpenCapabilityRequired
+                      ? 'short-open capability required'
+                      : 'no short-open capability requirement recorded'}
+                    <details>
+                      <summary>Entry and exit semantics</summary>
+                      <pre>
+                        {JSON.stringify(
+                          {
+                            entry: selectedCandidate.executionContract?.entry,
+                            exit: selectedCandidate.executionContract?.exit,
+                          },
+                          null,
+                          2,
+                        )}
+                      </pre>
+                    </details>
+                  </dd>
+                </div>
+              )}
               <div>
                 <dt>Latest evaluation</dt>
                 <dd>

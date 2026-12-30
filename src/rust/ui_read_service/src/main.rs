@@ -1855,15 +1855,22 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         let strategy_id = record.strategy_id.as_str();
         let portfolio_entry = portfolio_entries.get(strategy_id);
         let selected = portfolio_entry.is_some_and(|entry| entry["status"] == "enabled");
-        let supported_live_contract = strategy::Strategy::from_name(strategy_id)
-            .is_some_and(strategy::Strategy::is_live_insight);
+        let historical_strategy = strategy::Strategy::from_name(strategy_id);
+        let supported_live_contract = historical_strategy
+            .is_some_and(strategy::Strategy::has_production_entry_signal_contract);
+        let daily_worker_contract = historical_strategy
+            .is_some_and(strategy::Strategy::has_daily_worker_signal_contract);
         let mut activation_blockers = Vec::new();
         if !active_portfolio_available {
             activation_blockers.push("authoritative active portfolio revision is unavailable".to_owned());
         }
         if !supported_live_contract {
             activation_blockers.push(
-                "historical evaluator has no supported live AutoTrader signal execution contract".to_owned(),
+                "dated-carry uses a separate futures/settlement contract and has no supported strict Paper Exchange entry adapter".to_owned(),
+            );
+        } else if historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries) {
+            activation_blockers.push(
+                "evaluator accepts bearish entries; authenticated short-open Paper Exchange capability is unavailable (current account contract is spot/long-only)".to_owned(),
             );
         }
         if exploratory_execution_enabled != Some(false) {
@@ -1879,6 +1886,67 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             exploratory_execution_enabled,
             paper_exchange_only,
         );
+        let historical_positions = if strategy_positions_available {
+            strategy_position_values
+                .iter()
+                .filter_map(|(symbol, keyed_positions)| {
+                    keyed_positions
+                        .as_object()
+                        .and_then(|values| values.get(strategy_id))
+                        .map(|position| (symbol, position))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let historical_position_count = strategy_positions_available.then(|| {
+            historical_positions
+                .iter()
+                .filter(|(_, position)| {
+                    position["quantity"].as_f64().unwrap_or_default().abs() > 1e-12
+                })
+                .count()
+        });
+        let historical_position_realized_pnl = strategy_positions_available.then(|| {
+            historical_positions
+                .iter()
+                .map(|(_, position)| position["realized_pnl"].as_f64().unwrap_or_default())
+                .sum::<f64>()
+        });
+        let (historical_symbol_policy, historical_timeframe_policy, historical_direction_policy) =
+            if daily_worker_contract {
+                match strategy_id {
+                    "risk-adjusted-trend-portfolio" => (
+                        "Insights daily worker universe: BTC-USDT, ETH-USDT, BNB-USDT, XRP-USDT, ADA-USDT, SOL-USDT, DOGE-USDT, LTC-USDT, TRX-USDT, LINK-USDT, BCH-USDT, XLM-USDT, ETC-USDT, FIL-USDT, AVAX-USDT, DOT-USDT",
+                        "completed daily source candles",
+                        "bullish / long entries only",
+                    ),
+                    "trend-sleeves-btc200" => (
+                        "Insights daily worker universe: BTC-USDT, ETH-USDT, BNB-USDT",
+                        "completed daily source candles",
+                        "bullish / long entries only",
+                    ),
+                    _ => (
+                        "Insights daily worker universe: BTC-USDT, ETH-USDT, BNB-USDT, XRP-USDT, SOL-USDT, ADA-USDT, DOGE-USDT",
+                        "completed daily source candles",
+                        "bullish / long entries only",
+                    ),
+                }
+            } else if historical_strategy
+                .is_some_and(strategy::Strategy::accepts_live_short_entries)
+            {
+                (
+                    "source-identified live signal symbol; no fixed catalogue symbol",
+                    "event-driven live signal; no fixed candle timeframe",
+                    "bullish and bearish entries",
+                )
+            } else {
+                (
+                    "not declared as a supported Paper Exchange entry input",
+                    "not declared as a supported Paper Exchange entry timeframe",
+                    "no supported production entry direction",
+                )
+            };
         candidates.push(serde_json::json!({
             "candidateId": strategy_id,
             "sourceKind": "historical",
@@ -1891,7 +1959,16 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             "timeframe": record.timeframe,
             "parityValidated": null,
             "parityStatus": "not_applicable",
-            "parityEvidence": "Historical strategy definition is maintained by its evaluator implementation.",
+            "parityEvidence": "QEPR research/runtime parity is not applicable to the historical evaluator; its canonical entry/exit contract is supplied below.",
+            "executionContract": {
+                "kind": if daily_worker_contract { "insights_daily_worker_signal" } else if supported_live_contract { "live_insight_signal" } else { "dated_carry_contract_unavailable" },
+                "entry": record.definition["entry"],
+                "exit": record.definition["exit"],
+                "symbolPolicy": historical_symbol_policy,
+                "timeframePolicy": historical_timeframe_policy,
+                "directionPolicy": historical_direction_policy,
+                "shortOpenCapabilityRequired": historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries),
+            },
             "registrations": [],
             "registered": true,
             "registrationStatus": "available",
@@ -1923,20 +2000,20 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 "exactHashMatchesFrozen": true,
                 "approvalStatus": "not_applicable",
                 "approvalEnabled": false,
-                "strictExecutionEligible": selected,
+                "strictExecutionEligible": selected && activation_blockers.is_empty(),
                 "activationEligible": activation_blockers.is_empty(),
                 "activationBlockers": activation_blockers,
                 "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some(),
                 "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
                 "entriesPaused": entries_paused,
                 "autoTraderEnabled": autotrader_enabled,
-                "entryPermitted": if active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some() { entry_permitted.map(Value::from).unwrap_or(Value::Null) } else { Value::Null },
+                "entryPermitted": if active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some() { Value::from(entry_permitted == Some(true) && activation_blockers.is_empty()) } else { Value::Null },
                 "exploratoryExecutionEnabled": exploratory_execution_enabled,
-                "currentPositionCount": Value::Null,
+                "currentPositionCount": historical_position_count,
                 "openOrderCount": Value::Null,
                 "orderRealizedPnl": Value::Null,
-                "positionRealizedPnl": Value::Null,
-                "attributedActivityStatus": "historical strategy ledger attribution is not joined into this catalogue projection"
+                "positionRealizedPnl": historical_position_realized_pnl,
+                "attributedActivityStatus": if historical_position_count.is_some() { "current positions joined by canonical historical strategy identity; closed-order history remains unavailable in this projection" } else { "historical position attribution source unavailable" }
             }
         }));
     }
@@ -3923,6 +4000,7 @@ mod tests {
             "orders",
             "positions",
             "strategy_positions",
+            "active_portfolio_revision",
         ] {
             connection
                 .execute_batch(&format!(
@@ -3936,6 +4014,18 @@ mod tests {
                 )
                 .unwrap();
         }
+        connection
+            .execute(
+                "UPDATE setting_active_portfolio_revision SET value=?1",
+                [r#"{"revisionId":"portfolio-test-r1","entries":{}}"#],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE setting_strategy_positions SET value=?1",
+                [r#"{"BTC-USDT":{"live-momentum":{"quantity":1.25,"realized_pnl":3.5}}}"#],
+            )
+            .unwrap();
         for (field, value) in [
             ("entries_paused", "false"),
             ("enabled", "true"),
@@ -3986,7 +4076,7 @@ mod tests {
         assert_eq!(day001["observationRegistered"], false);
         assert_eq!(day001["execution"]["entryPermitted"], Value::Null);
         assert_eq!(day001["execution"]["entriesPaused"], false);
-        assert_eq!(day001["execution"]["portfolioRevisionId"], Value::Null);
+        assert_eq!(day001["execution"]["portfolioRevisionId"], "portfolio-test-r1");
         assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
         assert_eq!(day001["execution"]["activationEligible"], false);
         assert!(day001["execution"]["activationBlockers"]
@@ -4016,13 +4106,43 @@ mod tests {
         assert_eq!(native["execution"]["portfolioStatus"], Value::Null);
         let unsupported_historical = candidates
             .iter()
-            .find(|candidate| candidate["candidateId"] == "donchian-20-btc200")
+            .find(|candidate| candidate["candidateId"] == "dated-futures-carry")
             .unwrap();
         assert!(unsupported_historical["execution"]["activationBlockers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|blocker| blocker.as_str().unwrap().contains("no supported live AutoTrader signal execution contract")));
+            .any(|blocker| blocker.as_str().unwrap().contains("dated-carry uses a separate futures/settlement contract")));
+        assert_eq!(unsupported_historical["parityStatus"], "not_applicable");
+        assert_eq!(unsupported_historical["execution"]["strictExecutionEligible"], false);
+        let daily = candidates
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "donchian-20-btc200")
+            .unwrap();
+        assert_eq!(daily["executionContract"]["kind"], "insights_daily_worker_signal");
+        assert_eq!(daily["executionContract"]["timeframePolicy"], "completed daily source candles");
+        assert_eq!(daily["executionContract"]["directionPolicy"], "bullish / long entries only");
+        assert_eq!(daily["execution"]["activationEligible"], false);
+        assert!(daily["execution"]["activationBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker.as_str().unwrap().contains("Paper Exchange-only destination is not confirmed")));
+        assert_eq!(daily["execution"]["entryPermitted"], Value::Null);
+        assert_eq!(daily["execution"]["currentPositionCount"], 0);
+        let live_momentum = candidates
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "live-momentum")
+            .unwrap();
+        assert_eq!(live_momentum["executionContract"]["kind"], "live_insight_signal");
+        assert_eq!(live_momentum["execution"]["activationEligible"], false);
+        assert_eq!(live_momentum["execution"]["currentPositionCount"], 1);
+        assert_eq!(live_momentum["execution"]["positionRealizedPnl"], 3.5);
+        assert!(live_momentum["execution"]["activationBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker.as_str().unwrap().contains("authenticated short-open")));
         std::fs::remove_file(path).unwrap();
     }
 

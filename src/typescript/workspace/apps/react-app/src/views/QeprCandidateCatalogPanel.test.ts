@@ -17,6 +17,8 @@ let qeprResearchCandidate: (id: string) =>
       annualResults: readonly { year: number; trades: number }[];
     }
   | undefined;
+let strategyResearchLabel: (candidate: unknown) => string;
+let configMarket: (candidate: unknown) => string;
 
 before(async () => {
   viteServer = await createServer({
@@ -37,6 +39,9 @@ before(async () => {
     module.qeprJsonOrUnavailable as typeof qeprJsonOrUnavailable;
   qeprResearchCandidate =
     module.qeprResearchCandidate as typeof qeprResearchCandidate;
+  strategyResearchLabel =
+    module.strategyResearchLabel as typeof strategyResearchLabel;
+  configMarket = module.configMarket as typeof configMarket;
 });
 
 after(async () => {
@@ -112,6 +117,112 @@ describe('strategy performance inspector formatting', () => {
         },
       }),
       /no live signal contract/,
+    );
+  });
+
+  it('does not apply QEPR research, symbol, timeframe, or parity requirements to historical strategies', () => {
+    const historical = {
+      candidateId: 'live-momentum',
+      sourceKind: 'historical',
+      selectedInResearch: false,
+      parityValidated: null,
+      configuration: { kind: 'historical' },
+      executionContract: {
+        kind: 'live_insight_signal',
+        symbolPolicy:
+          'source-identified live signal symbol; no fixed catalogue symbol',
+        timeframePolicy: 'event-driven live signal; no fixed candle timeframe',
+        directionPolicy: 'bullish and bearish entries',
+        shortOpenCapabilityRequired: true,
+      },
+    };
+    assert.equal(
+      strategyResearchLabel(historical),
+      'Historical evaluator; QEPR final-selection evidence is not applicable',
+    );
+    assert.match(
+      configMarket(historical),
+      /source-identified live signal symbol/,
+    );
+    assert.match(configMarket(historical), /no fixed candle timeframe/);
+    assert.doesNotMatch(
+      configMarket(historical),
+      /Market unavailable|timeframe unavailable/,
+    );
+    const daily = {
+      ...historical,
+      candidateId: 'donchian-20-btc200',
+      executionContract: {
+        kind: 'insights_daily_worker_signal',
+        symbolPolicy:
+          'Insights daily worker universe: BTC-USDT, ETH-USDT, BNB-USDT, XRP-USDT, SOL-USDT, ADA-USDT, DOGE-USDT',
+        timeframePolicy: 'completed daily source candles',
+        directionPolicy: 'bullish / long entries only',
+        shortOpenCapabilityRequired: false,
+      },
+      execution: {
+        stateAvailable: true,
+        activationEligible: true,
+        activationBlockers: [],
+        entriesPaused: false,
+        autoTraderEnabled: true,
+        exploratoryExecutionEnabled: false,
+        executionDestination: 'Paper Exchange',
+        entryPermitted: false,
+      },
+    };
+    assert.equal(
+      strategyActivationBlocker(daily),
+      'Eligible to enable; new entries remain disabled until portfolio activation.',
+    );
+    assert.match(configMarket(daily), /completed daily source candles/);
+    const blockedDirectionalHistorical = {
+      ...historical,
+      execution: {
+        stateAvailable: true,
+        activationEligible: false,
+        activationBlockers: [
+          'evaluator accepts bearish entries; authenticated short-open Paper Exchange capability is unavailable',
+        ],
+        entriesPaused: false,
+        autoTraderEnabled: true,
+        exploratoryExecutionEnabled: false,
+        executionDestination: 'Paper Exchange',
+        entryPermitted: false,
+      },
+    };
+    assert.match(
+      strategyActivationBlocker(blockedDirectionalHistorical),
+      /authenticated short-open/,
+    );
+  });
+
+  it('preserves QEPR research lookup and exact runtime blockers for configured candidates', () => {
+    const blockedQepr = {
+      candidateId: 'DAY001',
+      sourceKind: 'configuration_fixture',
+      selectedInResearch: true,
+      parityValidated: false,
+      configuration: {
+        market: { symbols: ['BTCUSDT'], signalTimeframe: '1d' },
+      },
+      execution: {
+        stateAvailable: true,
+        entriesPaused: false,
+        autoTraderEnabled: true,
+        exploratoryExecutionEnabled: false,
+        executionDestination: 'Paper Exchange',
+        activationEligible: false,
+        activationBlockers: ['exact-hash paper approval is absent'],
+      },
+    };
+    assert.equal(
+      strategyResearchLabel(blockedQepr),
+      'QEPR final-selection evidence available',
+    );
+    assert.equal(
+      strategyActivationBlocker(blockedQepr),
+      'exact-hash paper approval is absent',
     );
   });
 

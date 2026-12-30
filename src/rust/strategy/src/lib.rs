@@ -841,6 +841,29 @@ impl Strategy {
     pub fn is_live_insight(self) -> bool {
         self.definition().live_insight
     }
+    /// Historical daily evaluators have a distinct production route: Insights
+    /// publishes completed-candle decisions and AutoTrader consumes them via
+    /// the daily worker contract. Dated carry uses its own non-spot contract.
+    pub fn has_daily_worker_signal_contract(self) -> bool {
+        !self.is_live_insight() && !self.is_dated_carry()
+    }
+    pub fn has_production_entry_signal_contract(self) -> bool {
+        self.is_live_insight() || self.has_daily_worker_signal_contract()
+    }
+    /// Live insight evaluators consume an explicit signal direction and use
+    /// direction-aware predicates. This does not imply that the active paper
+    /// account is authorised to open a short position.
+    pub fn accepts_live_short_entries(self) -> bool {
+        matches!(
+            self,
+            Self::LiveMomentum
+                | Self::LiveTradeFlow
+                | Self::LiveOrderBook
+                | Self::LiveVwapDislocation
+                | Self::LiveAbsorptionPressure
+                | Self::LiveRangeMeanReversion
+        )
+    }
     pub fn receives_live_insight(self, signal: &Signal) -> bool {
         self.definition()
             .live_insight_fields
@@ -1333,6 +1356,30 @@ mod registered_strategy_contract_tests {
             );
             assert_eq!(definition.strategy.as_str(), definition.name);
         }
+    }
+
+    #[test]
+    fn live_insight_contracts_distinguish_short_capability_from_adapter_presence() {
+        let directional = [
+            Strategy::LiveMomentum,
+            Strategy::LiveTradeFlow,
+            Strategy::LiveOrderBook,
+            Strategy::LiveVwapDislocation,
+            Strategy::LiveAbsorptionPressure,
+            Strategy::LiveRangeMeanReversion,
+        ];
+        for strategy in directional {
+            assert!(strategy.is_live_insight());
+            assert!(strategy.accepts_live_short_entries(), "{}", strategy.as_str());
+        }
+        assert!(!Strategy::Donchian20Btc200.accepts_live_short_entries());
+        assert!(!Strategy::DatedCarry.accepts_live_short_entries());
+        let daily_workers = Strategy::all()
+            .filter(|strategy| strategy.has_daily_worker_signal_contract())
+            .count();
+        assert_eq!(daily_workers, 11);
+        assert!(Strategy::Donchian20Btc200.has_production_entry_signal_contract());
+        assert!(!Strategy::DatedCarry.has_production_entry_signal_contract());
     }
 
     #[test]

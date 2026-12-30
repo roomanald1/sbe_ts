@@ -764,9 +764,15 @@ fn validate_portfolio_runtime_readiness(
             // presence alone is not an execution contract; dated carry and
             // offline/composite evaluators remain blocked until their own
             // production order contracts are represented here.
-            if !historical_strategy.is_live_insight() {
+            if !historical_strategy.has_production_entry_signal_contract() {
                 return Err(format!(
-                    "historical strategy {} has no supported live AutoTrader signal execution contract",
+                    "historical strategy {} has no supported AutoTrader signal execution contract (dated carry requires its separate futures execution contract)",
+                    entry.strategy_id
+                ));
+            }
+            if historical_strategy.accepts_live_short_entries() {
+                return Err(format!(
+                    "historical strategy {} accepts bearish entries and requires authenticated short-open Paper Exchange capability; the active spot execution contract is long-only",
                     entry.strategy_id
                 ));
             }
@@ -2468,7 +2474,7 @@ mod strategy_settings_migration_tests {
     }
 
     #[test]
-    fn active_portfolio_runtime_readiness_allows_only_supported_historical_live_signals() {
+    fn active_portfolio_runtime_readiness_accepts_daily_worker_and_rejects_short_insight() {
         let mut settings = Settings::default();
         initialize_active_portfolio_revision(&mut settings, 123).unwrap();
         let mut proposed = settings.active_portfolio_revision.clone().unwrap();
@@ -2479,20 +2485,35 @@ mod strategy_settings_migration_tests {
         supported.status = strategy::PortfolioEntryStatus::Enabled;
         supported.execution_mode = strategy::PortfolioExecutionMode::Paper;
         supported.execution_destination = Some("paper_exchange".into());
-        validate_portfolio_runtime_readiness(&settings, &proposed, 456)
-            .expect("live insight evaluator has a production signal execution contract");
-
-        let unsupported = proposed
-            .entries
-            .get_mut(Strategy::Donchian20Btc200.as_str())
-            .unwrap();
-        unsupported.status = strategy::PortfolioEntryStatus::Enabled;
-        unsupported.execution_mode = strategy::PortfolioExecutionMode::Paper;
-        unsupported.execution_destination = Some("paper_exchange".into());
         assert!(
             validate_portfolio_runtime_readiness(&settings, &proposed, 456)
                 .unwrap_err()
-                .contains("no supported live AutoTrader signal execution contract")
+                .contains("accepts bearish entries and requires authenticated short-open")
+        );
+
+        let mut daily = settings.active_portfolio_revision.clone().unwrap();
+        let daily_strategy = daily
+            .entries
+            .get_mut(Strategy::Donchian20Btc200.as_str())
+            .unwrap();
+        daily_strategy.status = strategy::PortfolioEntryStatus::Enabled;
+        daily_strategy.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        daily_strategy.execution_destination = Some("paper_exchange".into());
+        validate_portfolio_runtime_readiness(&settings, &daily, 456)
+            .expect("Insights daily-worker signal has a strict spot execution contract");
+
+        let mut unsupported = settings.active_portfolio_revision.clone().unwrap();
+        let dated_carry = unsupported
+            .entries
+            .get_mut(Strategy::DatedCarry.as_str())
+            .unwrap();
+        dated_carry.status = strategy::PortfolioEntryStatus::Enabled;
+        dated_carry.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        dated_carry.execution_destination = Some("paper_exchange".into());
+        assert!(
+            validate_portfolio_runtime_readiness(&settings, &unsupported, 456)
+                .unwrap_err()
+                .contains("dated carry requires its separate futures execution contract")
         );
     }
 
