@@ -41,7 +41,7 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
   };
   const compactLabels: Record<DashboardScreenTheme, string> = {
     overview: 'Home',
-    decisions: 'Decide',
+    decisions: 'Pipeline',
     market: 'Market',
     strategies: 'Strat',
     portfolio: 'Trade',
@@ -139,7 +139,7 @@ export function DashboardViewNavigation({ selectedTheme, onChoose }: Props) {
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d={expanded ? 'm15 18-6-6 6-6' : 'm9 18 6-6-6-6'} />
           </svg>
-          <span>{expanded ? 'Collapse' : 'Menu'}</span>
+          {expanded && <span>Collapse</span>}
         </button>
         {DASHBOARD_SCREEN_DEFINITIONS.map((screen) => {
           return (
