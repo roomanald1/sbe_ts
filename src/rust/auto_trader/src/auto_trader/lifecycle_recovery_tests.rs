@@ -3433,6 +3433,7 @@ async fn run_real_frozen_candidate_lifecycle(
     exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
     paper_market: Arc<paper_exchange::market_data::MarketData>,
     artifact_cleanup: &mut LifecycleArtifactCleanup,
+    drop_first_pm_submission_ack: bool,
 ) {
     let registration = frozen_registry
         .qepr_observation_registry
@@ -3749,6 +3750,31 @@ async fn run_real_frozen_candidate_lifecycle(
     let pm_address = pm_listener.local_addr().unwrap();
     let pm_endpoint = format!("ws://{pm_address}");
     drop(pm_listener);
+    let (pm_client_endpoint, proxy_server, proxy) = if drop_first_pm_submission_ack {
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|error| panic!("{candidate_id} ack-loss proxy binds: {error}"));
+        let proxy_address = proxy_listener.local_addr().unwrap();
+        drop(proxy_listener);
+        let proxy = DropFirstPositionAckProxy {
+            position_management_endpoint: pm_endpoint.clone(),
+            drop_next_submission_response: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dropped_submission_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let proxy_for_acceptor = proxy.clone();
+        let server = tokio::spawn(async move {
+            RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(proxy_address.to_string()))
+                .acceptor(Box::new(move |_, _| Ok(Box::new(proxy_for_acceptor.clone()))))
+                .serve()
+                .await
+                .expect("test ack-loss proxy remains available");
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        (format!("ws://{proxy_address}"), Some(server), Some(proxy))
+    } else {
+        (pm_endpoint.clone(), None, None)
+    };
     let pm_db_path =
         unique_path(&format!("qepr-{candidate_id}-pm-ledger")).with_extension("sqlite");
     let state_path = unique_path(&format!("qepr-{candidate_id}-autotrader"));
@@ -3808,7 +3834,7 @@ async fn run_real_frozen_candidate_lifecycle(
     let _pm_abort = AbortOnDrop(pm_server.abort_handle());
     let _barrier_abort = AbortOnDrop(barrier_worker.abort_handle());
     let _market_mark_abort = AbortOnDrop(market_mark_poller.abort_handle());
-    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pm_endpoint) };
+    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pm_client_endpoint) };
 
     let mut candidate =
         strategy::ConfiguredCandidate::new(configuration.clone()).unwrap_or_else(|error| {
@@ -3822,11 +3848,11 @@ async fn run_real_frozen_candidate_lifecycle(
         approved_at_ms: entry_boundary_ms,
     });
     let mut state = strategy_cleanup_integration_tests::test_state(Settings::default());
-    state.settings_path = state_path;
-    state.dated_carry_path = carry_path;
+    state.settings_path = state_path.clone();
+    state.dated_carry_path = carry_path.clone();
     let state_clock = Arc::clone(&paper_clock);
     state.benchmark_clock = Some(Arc::new(move || state_clock.load(Ordering::Acquire)));
-    state.set_position_management_endpoint_for_test(pm_endpoint.clone());
+    state.set_position_management_endpoint_for_test(pm_client_endpoint.clone());
     let mut source_fx_ready = false;
     for _ in 0..100 {
         if let Ok(rates) = state.position_management_get("/positions/usd-rates").await {
@@ -3980,7 +4006,20 @@ async fn run_real_frozen_candidate_lifecycle(
     tokio::time::sleep(Duration::from_millis(30)).await;
     let empty_dashboard: Dashboard =
         serde_json::from_value(serde_json::json!({"best": [], "markets": {}})).unwrap();
-    let cycle = run_cycle_inner(&state, empty_dashboard).await;
+    let cycle = if drop_first_pm_submission_ack {
+        // Two concurrent evaluations of the same immutable candidate/candle
+        // exercise the real durable reservation boundary while the original
+        // request is in flight. At most one of them may dispatch to PM.
+        let (first, second) = tokio::join!(
+            run_cycle_inner(&state, empty_dashboard.clone()),
+            run_cycle_inner(&state, empty_dashboard),
+        );
+        assert!(first.is_ok(), "first concurrent QEPR cycle completes");
+        assert!(second.is_ok(), "second concurrent QEPR cycle completes");
+        first
+    } else {
+        run_cycle_inner(&state, empty_dashboard).await
+    };
     assert!(
         cycle.is_ok(),
         "{candidate_id} exact entry cycle succeeds at its real boundary: {:?}",
@@ -4065,6 +4104,120 @@ async fn run_real_frozen_candidate_lifecycle(
             );
         }
     };
+    let state = if let (Some(proxy), Some(_proxy_server)) = (proxy.as_ref(), proxy_server.as_ref()) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending = state
+                    .settings
+                    .lock()
+                    .await
+                    .orders
+                    .iter()
+                    .find(|order| order.timestamp == resting_order.timestamp)
+                    .is_some_and(|order| {
+                        order.status == "submitting"
+                            && order.failure_reason.as_deref().is_some_and(|reason| {
+                                reason.starts_with("submission_pending_recovery:")
+                            })
+                    });
+                if pending
+                    && proxy
+                        .dropped_submission_responses
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the real PM commits the QEPR submission before its first ack is dropped");
+        let matching_local_reservations = state
+            .settings
+            .lock()
+            .await
+            .orders
+            .iter()
+            .filter(|order| {
+                order.purpose == "signal"
+                    && order
+                        .revalidation_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.submission_request.as_ref())
+                        .is_some_and(|request| {
+                            request.body["lifecycle"]["candidate_configuration_identity"]["candidateId"]
+                                == candidate_id
+                        })
+            })
+            .count();
+        assert_eq!(
+            matching_local_reservations, 1,
+            "concurrent same-candle QEPR cycles share one durable submission reservation"
+        );
+        let pm_open = crate::service_rpc::position_request_at(
+            &pm_endpoint,
+            "GET",
+            "/positions/orders/open",
+            None,
+        )
+        .await
+        .expect("real Position Management exposes the committed order after lost ack");
+        assert_eq!(pm_open.status, 200);
+        assert_eq!(pm_open.body["complete"], true);
+        assert_eq!(
+            pm_open.body["restingOrders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|order| order["client_order_id"] == resting_order
+                    .revalidation_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.submission_request.as_ref())
+                    .and_then(|request| request.body["client_order_id"].as_str())
+                    .unwrap_or_default())
+                .count(),
+            1,
+            "the real PM ledger contains exactly one committed copy of the stable client order"
+        );
+        let restored = read_settings_database(&state_path)
+            .expect("durable AutoTrader state reads after lost ack")
+            .expect("submitting QEPR reservation was persisted before dispatch");
+        let restored_order = restored
+            .orders
+            .iter()
+            .find(|order| order.timestamp == resting_order.timestamp)
+            .expect("restarted state retains the exact candidate reservation");
+        assert_eq!(restored_order.status, "submitting");
+        assert_eq!(restored_order.decision_id, resting_order.decision_id);
+        drop(state);
+
+        let mut restarted = strategy_cleanup_integration_tests::test_state(Settings::default());
+        restarted.settings_path = state_path.clone();
+        restarted.dated_carry_path = carry_path.clone();
+        let restarted_clock = Arc::clone(&paper_clock);
+        restarted.benchmark_clock = Some(Arc::new(move || restarted_clock.load(Ordering::Acquire)));
+        restarted.set_position_management_endpoint_for_test(pm_endpoint.clone());
+        *restarted.settings.lock().await = restored;
+        unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pm_endpoint) };
+        recover_submitting_entry_orders(&restarted).await;
+        recover_submitting_entry_orders(&restarted).await;
+        let recovered = restarted
+            .settings
+            .lock()
+            .await
+            .orders
+            .iter()
+            .find(|order| order.timestamp == resting_order.timestamp)
+            .cloned()
+            .expect("restart recovery preserves the original QEPR order");
+        assert_ne!(recovered.status, "submitting");
+        assert_eq!(recovered.decision_id, resting_order.decision_id);
+        restarted
+    } else {
+        state
+    };
+    let _proxy_server = proxy_server;
     assert_eq!(resting_order.strategy.as_deref(), Some("qepr_candidate"));
     assert_eq!(
         resting_order
@@ -4711,10 +4864,10 @@ async fn run_real_frozen_candidate_lifecycle(
         strategy::TradeDirection::Long => "sell",
         strategy::TradeDirection::Short => "buy",
     };
-    let expected_candidate_decision_prefix = format!(
-        "qepr-decision:v1:{candidate_id}:v{}:{}:",
-        identity.configuration_version, identity.content_hash
-    );
+    let expected_candidate_decision_id = entry_order
+        .decision_id
+        .as_deref()
+        .expect("accepted QEPR entry persists its stable decision identity");
     let exit_order_result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let _ = run_position_maintenance(&state).await;
@@ -4731,12 +4884,7 @@ async fn run_real_frozen_candidate_lifecycle(
                         && order.side == close_side
                         && order.purpose == "research-regime-exit"
                         && order.status == "filled"
-                        && order
-                            .decision_id
-                            .as_deref()
-                            .is_some_and(|decision_id| {
-                                decision_id.starts_with(&expected_candidate_decision_prefix)
-                            })
+                        && order.decision_id.as_deref() == Some(expected_candidate_decision_id)
                 })
                 .cloned()
             {
@@ -5005,6 +5153,13 @@ fn qepr_mt007_paper_lifecycle_uses_its_fixed_holding_exit() {
 }
 
 fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped(candidate_id: &'static str) {
+    qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss(candidate_id, false);
+}
+
+fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss(
+    candidate_id: &'static str,
+    drop_first_pm_submission_ack: bool,
+) {
     std::thread::Builder::new()
         .name(format!("qepr-{candidate_id}-learning-stopped-lifecycle"))
         .stack_size(8 * 1024 * 1024)
@@ -5016,6 +5171,7 @@ fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped(candidate_i
                 .block_on(
                     qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_inner(
                         candidate_id,
+                        drop_first_pm_submission_ack,
                     ),
                 )
         })
@@ -5026,6 +5182,7 @@ fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped(candidate_i
 
 async fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_inner(
     candidate_id: &str,
+    drop_first_pm_submission_ack: bool,
 ) {
     let _environment = super::service_endpoint_environment_lock();
     crate::service_rpc::clear_rpc_client_pool_for_tests();
@@ -5187,6 +5344,7 @@ async fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_inner
         exit_quote,
         paper_market,
         &mut artifact_cleanup,
+        drop_first_pm_submission_ack,
     )
     .await;
 }
@@ -13223,6 +13381,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         Arc::clone(&exit_quote),
         Arc::clone(&paper_market),
         &mut artifact_cleanup,
+        false,
     )
     .await;
     if let Some(server) = pm_server.take() {
@@ -15732,298 +15891,7 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     let _ = std::fs::remove_file(paper_ledger_path.with_extension("sqlite-shm"));
 }
 
-#[tokio::test]
-async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restart() {
-    let _environment = super::service_endpoint_environment_lock();
-    crate::service_rpc::clear_rpc_client_pool_for_tests();
-
-    let exchange_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let exchange_address = exchange_listener.local_addr().unwrap();
-    let exchange_endpoint = format!("ws://{exchange_address}");
-    let pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pm_address = pm_listener.local_addr().unwrap();
-    let pm_endpoint = format!("ws://{pm_address}");
-    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_address = proxy_listener.local_addr().unwrap();
-    let proxy_endpoint = format!("ws://{proxy_address}");
-    drop((exchange_listener, pm_listener, proxy_listener));
-
-    let pm_db_path = unique_path("lost-ack-pm-ledger").with_extension("sqlite");
-    let learning_db_path = unique_path("lost-ack-learning").with_extension("sqlite");
-    let settings_path = unique_path("lost-ack-auto-trader").with_extension("sqlite");
-    let carry_path = unique_path("lost-ack-carry").with_extension("sqlite");
-    let learning_router = learning::router(learning_db_path.clone()).unwrap();
-    let responder = LifecycleResponder {
-        learning_router: Arc::new(StdMutex::new(learning_router)),
-        ..LifecycleResponder::default()
-    };
-    let service = responder.clone();
-    let exchange_and_learning_server = tokio::spawn(async move {
-        RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(exchange_address.to_string()))
-            .acceptor(Box::new(move |_, _| Ok(Box::new(service.clone()))))
-            .serve()
-            .await
-            .expect("test Paper Exchange and Learning services remain available");
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let previous_position_endpoint = std::env::var_os("POSITION_MANAGEMENT_RSOCKET_URL");
-    let previous_learning_endpoint = std::env::var_os("LEARNING_RSOCKET_URL");
-    let previous_paper_exchange_endpoint = std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL");
-    let _restore_endpoints = EndpointEnvironmentRestore {
-        position: previous_position_endpoint,
-        learning: previous_learning_endpoint,
-        paper_exchange: previous_paper_exchange_endpoint,
-    };
-    // SAFETY: endpoint changes are serialized by the fixture lock and target
-    // only local temporary services.
-    unsafe {
-        std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &proxy_endpoint);
-        std::env::set_var("LEARNING_RSOCKET_URL", &exchange_endpoint);
-        std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", &exchange_endpoint);
-    }
-    position_management::positions::set_test_usd_rates(BTreeMap::from([
-        ("USD".to_owned(), 1.0),
-        ("USDT".to_owned(), 1.0),
-    ]));
-    let pm_server = position_management::positions::start_test_rsocket_service(
-        pm_db_path.clone(),
-        pm_address.to_string(),
-    )
-    .await
-    .expect("real PM test service opens its temporary SQLite ledger");
-    let proxy = DropFirstPositionAckProxy {
-        position_management_endpoint: pm_endpoint.clone(),
-        drop_next_submission_response: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        dropped_submission_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    };
-    let proxy_for_acceptor = proxy.clone();
-    let proxy_server = tokio::spawn(async move {
-        RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(proxy_address.to_string()))
-            .acceptor(Box::new(move |_, _| {
-                Ok(Box::new(proxy_for_acceptor.clone()))
-            }))
-            .serve()
-            .await
-            .expect("ack-loss proxy RSocket service remains available");
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-
-    let fixture_index = 700_201;
-    let mut state = benchmark_precomputed_ingress_state("lost-pm-ack");
-    state.settings_path = settings_path.clone();
-    state.dated_carry_path = carry_path.clone();
-    // This scenario starts a local Learning service and uses an explicitly
-    // exploratory benchmark signal; authorize that path independently of
-    // Learning so the lost-ack lifecycle remains about persistence/recovery.
-    state.settings.lock().await.learning_enabled = true;
-    state.settings.lock().await.exploratory_execution_authorized = true;
-    let run_result = run_cycle_inner(
-        &state,
-        versioned_lifecycle_dashboard(fixture_index, "lost-ack-source-700201"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(run_result.status, "order_submitting");
-
-    let mut pending_order = None;
-    for _ in 0..500 {
-        pending_order = state
-            .settings
-            .lock()
-            .await
-            .orders
-            .iter()
-            .find(|order| order.purpose == "signal")
-            .cloned();
-        if pending_order.as_ref().is_some_and(|order| {
-            order
-                .failure_reason
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("submission_pending_recovery:"))
-        }) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let pending_order = pending_order.expect("durable entry reservation remains present");
-    assert_eq!(pending_order.status, "submitting");
-    assert!(
-        pending_order
-            .failure_reason
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("submission_pending_recovery:"))
-    );
-    assert_eq!(
-        proxy
-            .dropped_submission_responses
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "PM committed one request before the proxy discarded its acknowledgment"
-    );
-    let initial_pm_history =
-        crate::service_rpc::position_request_at(&pm_endpoint, "GET", "/positions/trades", None)
-            .await
-            .unwrap();
-    assert_eq!(initial_pm_history.status, 200);
-    assert_eq!(
-        initial_pm_history.body["trades"].as_array().unwrap().len(),
-        1
-    );
-
-    // Simulate process death by recovering the committed Settings snapshot in
-    // a new AutoTraderState after PM committed but before AutoTrader applied
-    // the response. No runtime database is used by this fixture.
-    let mut restored = read_settings_database(&settings_path)
-        .unwrap()
-        .expect("ambiguous submitting reservation was durably persisted");
-    let restored_order = restored
-        .orders
-        .iter()
-        .find(|order| order.timestamp == pending_order.timestamp)
-        .expect("restored Settings contains the same pending reservation");
-    assert_eq!(restored_order.status, "submitting");
-    assert!(
-        restored_order
-            .revalidation_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.submission_request.as_ref())
-            .is_some()
-    );
-    drop(state);
-
-    let mut restarted_state = benchmark_precomputed_ingress_state("lost-pm-ack-restarted");
-    restarted_state.settings_path = settings_path.clone();
-    restarted_state.dated_carry_path = carry_path.clone();
-    *restarted_state.settings.lock().await = std::mem::take(&mut restored);
-    unsafe {
-        std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pm_endpoint);
-    }
-    recover_submitting_entry_orders(&restarted_state).await;
-    // A repeated maintenance pass sees no pending reservation and performs no
-    // second request or local fill application.
-    recover_submitting_entry_orders(&restarted_state).await;
-
-    let (recovered_order, identity, position) = {
-        let settings = restarted_state.settings.lock().await;
-        let order = settings
-            .orders
-            .iter()
-            .find(|order| order.timestamp == pending_order.timestamp)
-            .cloned()
-            .expect("recovered order remains in AutoTrader history");
-        let decision_id = order.decision_id.as_deref().unwrap();
-        let identity = settings.canonical_lifecycle_links[decision_id].clone();
-        let strategy_key = order.strategy.as_deref().unwrap();
-        let position = settings.strategy_positions[&order.symbol][strategy_key].clone();
-        (order, identity, position)
-    };
-    assert_eq!(recovered_order.status, "filled");
-    assert!((position.quantity - recovered_order.filled_quantity).abs() <= 1e-12);
-    assert_eq!(
-        position.trade_id.as_deref(),
-        recovered_order.decision_id.as_deref(),
-        "AutoTrader position retains the durable reservation lookup key"
-    );
-    assert_eq!(position.entry_fill_links.len(), 1);
-    assert_eq!(
-        position.initial_risk_reference.as_ref().unwrap().status,
-        "complete"
-    );
-    let recovered_pm_history =
-        crate::service_rpc::position_request_at(&pm_endpoint, "GET", "/positions/trades", None)
-            .await
-            .unwrap();
-    let pm_trades = recovered_pm_history.body["trades"].as_array().unwrap();
-    assert_eq!(
-        pm_trades.len(),
-        1,
-        "idempotent replay must not create a second fill"
-    );
-    assert_eq!(
-        pm_trades[0]["lifecycle"]["trade_id"], identity.trade_id,
-        "the recovered fill retains its canonical lifecycle lineage"
-    );
-    let match_calls = responder
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|request| request.path == "/internal/orders/match")
-        .count();
-    assert_eq!(
-        match_calls, 1,
-        "retry is served by PM idempotency before rematching"
-    );
-
-    let exit_result = submit_position_exit_order(
-        &restarted_state,
-        recovered_order.symbol.clone(),
-        recovered_order.strategy.clone().unwrap(),
-        position,
-        100.99,
-        101.01,
-        "fixture-close",
-        0.01,
-        1.0,
-        2.0,
-        recovered_order.timestamp.saturating_add(1),
-        serde_json::json!({"fixture": "ack-loss-recovery"}),
-    )
-    .await
-    .unwrap();
-    assert!(exit_result.is_some());
-    {
-        let settings = restarted_state.settings.lock().await;
-        let outcomes = settings
-            .feedback_outbox
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    strategy::FeedbackEvent::TradeOutcome {
-                        trade_id: Some(trade_id),
-                        ..
-                    } if trade_id == &identity.trade_id
-                )
-            })
-            .count();
-        assert_eq!(outcomes, 1, "the recovered trade queues one outcome");
-    }
-    let completed_pm_history =
-        crate::service_rpc::position_request_at(&pm_endpoint, "GET", "/positions/trades", None)
-            .await
-            .unwrap();
-    let completed_trades = completed_pm_history.body["trades"].as_array().unwrap();
-    assert_eq!(completed_trades.len(), 2);
-    assert!(
-        completed_trades
-            .iter()
-            .all(|trade| trade["lifecycle"]["trade_id"] == identity.trade_id)
-    );
-    let fill_ids = completed_trades
-        .iter()
-        .filter_map(|trade| trade["fill_id"].as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        fill_ids.len(),
-        2,
-        "replayed entry and real exit have unique PM fills"
-    );
-
-    proxy_server.abort();
-    pm_server.abort();
-    exchange_and_learning_server.abort();
-    let _ = std::fs::remove_file(&settings_path);
-    let _ = std::fs::remove_file(settings_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(settings_path.with_extension("sqlite-shm"));
-    let _ = std::fs::remove_file(&carry_path);
-    let _ = std::fs::remove_file(&pm_db_path);
-    let _ = std::fs::remove_file(pm_db_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(pm_db_path.with_extension("sqlite-shm"));
-    let _ = std::fs::remove_file(&learning_db_path);
-    let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-shm"));
+#[test]
+fn qepr_day001_lost_pm_ack_recovers_real_candidate_entry_without_duplicate_submission() {
+    qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss("DAY001", true);
 }

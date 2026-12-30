@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { uiReadRpc } from '../ui_read_api';
 import { qeprFinalSelection } from './qepr-final-selection-v1';
 import '../styles/qepr_candidate_catalog.css';
@@ -114,9 +114,6 @@ type QeprCatalog = {
   candidates: QeprCandidate[];
 };
 
-type CandidateFilter = 'all' | 'blocked' | 'registered' | 'evaluating';
-type CandidateSort = 'id' | 'readiness' | 'last-evaluation';
-
 export const qeprCandidateFamily = (id: string) => {
   if (id.startsWith('DAY')) return 'Daily explicit';
   if (id.startsWith('DE')) return 'Dynamic exit';
@@ -137,14 +134,6 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : undefined;
-
-const decisionUrl = (candidateId: string) => {
-  const url = new URL(window.location.href);
-  url.searchParams.set('screen', 'decisions');
-  url.searchParams.set('source', 'qepr');
-  url.searchParams.set('strategy', candidateId);
-  return `${url.pathname}${url.search}${url.hash}`;
-};
 
 export const qeprResearchCandidate = (candidateId: string) =>
   qeprFinalSelection.candidates.find(
@@ -208,14 +197,6 @@ const annualResearchSummary = (candidateId: string) => {
 const registrationFor = (candidate: QeprCandidate) =>
   candidate.registrations.at(-1);
 
-const runtimeStatus = (candidate: QeprCandidate) => {
-  if (candidate.observationRegistered === null) return 'Unknown';
-  if (!candidate.observationRegistered) return 'Not observation-registered';
-  if ((candidate.observationEvaluationCount ?? 0) > 0)
-    return `Observation evaluating · ${candidate.observationEvaluationCount}`;
-  return 'Observation registered · awaiting evaluation';
-};
-
 export const qeprExecutionStatus = (candidate: QeprCandidate) => {
   const execution = candidate.execution;
   if (candidate.sourceKind === 'historical') {
@@ -251,7 +232,17 @@ const configMarket = (candidate: QeprCandidate) => {
         (symbol): symbol is string => typeof symbol === 'string',
       )
     : [];
-  return `${symbols.join(', ') || candidate.symbol || 'Symbol unavailable'} · ${typeof market?.signalTimeframe === 'string' ? market.signalTimeframe : (candidate.timeframe ?? 'timeframe unavailable')}`;
+  const timeframe =
+    typeof market?.signalTimeframe === 'string'
+      ? market.signalTimeframe
+      : (candidate.timeframe ?? 'timeframe unavailable');
+  const visibleSymbols = symbols.slice(0, 2).join(', ');
+  const remainingSymbols = symbols.length - 2;
+  const compactSymbols =
+    remainingSymbols > 0
+      ? `${visibleSymbols} +${remainingSymbols} more`
+      : visibleSymbols || candidate.symbol || 'Market unavailable';
+  return `${compactSymbols} · ${timeframe}`;
 };
 
 const decisionSummary = (candidate: QeprCandidate) => {
@@ -277,19 +268,6 @@ const decisionSummary = (candidate: QeprCandidate) => {
         ? 'no qualifying signal emitted'
         : 'signal outcome unknown';
   return `entry ${decision.entryConditionsMet === true ? 'pass' : decision.entryConditionsMet === false ? 'fail' : 'unknown'} · regime ${decision.regimeConditionsMet === true ? 'pass' : decision.regimeConditionsMet === false ? 'fail' : 'unknown'} · ${signal}${predicateReason}`;
-};
-
-const readiness = (candidate: QeprCandidate) => {
-  if (candidate.sourceKind === 'historical')
-    return qeprExecutionStatus(candidate);
-  if (candidate.observationRegistered === null) return 'Evidence unavailable';
-  if (!candidate.executableConfigurationAvailable)
-    return 'Native semantics missing';
-  if (!candidate.parityValidated) return 'Parity blocked';
-  if (!candidate.observationRegistered)
-    return 'Observation registration pending';
-  if ((candidate.observationEvaluationCount ?? 0) > 0) return 'Evaluating';
-  return 'Registered · evaluation not recorded';
 };
 
 const blockerLabel = (candidate: QeprCandidate) => {
@@ -318,9 +296,6 @@ const blockerLabel = (candidate: QeprCandidate) => {
 export function QeprCandidateCatalogPanel() {
   const [catalog, setCatalog] = useState<QeprCatalog | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<CandidateFilter>('all');
-  const [sort, setSort] = useState<CandidateSort>('id');
-  const [search, setSearch] = useState('');
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
     null,
   );
@@ -347,86 +322,13 @@ export function QeprCandidateCatalogPanel() {
   }, []);
 
   const displayCatalog = catalog ?? (error ? unavailableCatalog() : null);
-
-  const candidates = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    const rows = (displayCatalog?.candidates ?? []).filter((candidate) => {
-      if (
-        query &&
-        ![
-          candidate.candidateId,
-          strategyFamily(candidate),
-          researchIdentity(candidate),
-          configMarket(candidate),
-        ].some((value) => value.toLowerCase().includes(query))
-      )
-        return false;
-      if (filter === 'blocked')
-        return (
-          candidate.sourceKind === 'native_metadata_only' ||
-          readiness(candidate) !== 'Evaluating'
-        );
-      if (filter === 'registered')
-        return candidate.observationRegistered === true;
-      if (filter === 'evaluating')
-        return (candidate.observationEvaluationCount ?? 0) > 0;
-      return true;
-    });
-    return rows.toSorted((left, right) => {
-      if (sort === 'readiness')
-        return (
-          readiness(left).localeCompare(readiness(right)) ||
-          left.candidateId.localeCompare(right.candidateId)
-        );
-      if (sort === 'last-evaluation')
-        return (
-          (right.observationLastEvaluationAtMs ?? -1) -
-            (left.observationLastEvaluationAtMs ?? -1) ||
-          left.candidateId.localeCompare(right.candidateId)
-        );
-      return left.candidateId.localeCompare(right.candidateId);
-    });
-  }, [displayCatalog, filter, search, sort]);
-
-  const selectedCandidate =
-    candidates.find(
-      (candidate) => candidate.candidateId === selectedCandidateId,
-    ) ??
-    displayCatalog?.candidates.find(
-      (candidate) => candidate.candidateId === selectedCandidateId,
-    );
+  const knownCandidates = displayCatalog?.candidates ?? [];
+  const selectedCandidate = knownCandidates.find(
+    (candidate) => candidate.candidateId === selectedCandidateId,
+  );
   const selectedResearch = selectedCandidate
     ? qeprResearchCandidate(selectedCandidate.candidateId)
     : undefined;
-  const knownCandidates = displayCatalog?.candidates ?? [];
-  const registeredCount = knownCandidates.filter(
-    (candidate) => candidate.observationRegistered === true,
-  ).length;
-  const evaluatingCount = knownCandidates.filter(
-    (candidate) => (candidate.observationEvaluationCount ?? 0) > 0,
-  ).length;
-  const paperAuthorizedCount = knownCandidates.filter(
-    (candidate) => candidate.execution?.approvalStatus === 'paper_enabled',
-  ).length;
-  const controls = knownCandidates.find(
-    (candidate) => candidate.execution,
-  )?.execution;
-  const historicalCandidates = knownCandidates.filter(
-    (candidate) => candidate.sourceKind === 'historical',
-  );
-  const historicalEntriesStatus =
-    historicalCandidates.length > 0 &&
-    historicalCandidates.every(
-      (candidate) =>
-        candidate.execution?.portfolioStatus === 'disabled' &&
-        candidate.execution.entryPermitted === false,
-    )
-      ? 'Disabled'
-      : historicalCandidates.some(
-            (candidate) => candidate.execution?.entryPermitted === true,
-          )
-        ? 'Enabled'
-        : 'Unknown';
 
   useEffect(() => {
     if (!selectedCandidateId) return;
@@ -434,65 +336,36 @@ export function QeprCandidateCatalogPanel() {
   }, [selectedCandidateId]);
 
   return (
-    <section className="qepr-catalog" aria-label="Canonical strategy catalogue">
+    <section className="qepr-catalog" aria-label="Strategy performance">
       <header className="qepr-catalog__heading">
         <div>
           <h2>Strategy performance</h2>
-          <p>
-            One canonical catalogue; portfolio membership and execution state
-            are runtime controls, separate from strategy definitions.
-          </p>
+          <p>Realized paper P&amp;L beside retrospective backtest results.</p>
         </div>
         <span role="status">
           {catalog
-            ? `${catalog.strategyCount ?? catalog.candidates.length} strategies · ${catalog.selectedCandidateCount ?? 'Unknown'} selected · ${formatCount(registeredCount)} observation-registered · ${formatCount(evaluatingCount)} evaluating`
+            ? `${catalog.strategyCount ?? catalog.candidates.length} strategies · ${catalog.selectedCandidateCount ?? 'Unknown'} selected`
             : error
-              ? `Catalog unavailable · ${error}`
-              : 'Loading QEPR readiness…'}
+              ? `Data unavailable · ${error}`
+              : 'Loading strategies…'}
         </span>
       </header>
 
-      <p className="qepr-catalog__execution-note" role="note">
-        Compare realized paper-trading P&amp;L with retrospective backtest
-        results. Backtest returns are per-trade notional returns, not portfolio
-        returns; missing live attribution stays unavailable rather than being
-        estimated.
-      </p>
-      <p
-        className="qepr-catalog__control-note"
-        aria-label="QEPR execution controls"
-      >
-        Destination: {controls?.executionDestination ?? 'Unknown'} · AutoTrader:{' '}
-        {controls?.autoTraderEnabled == null
-          ? 'Unknown'
-          : controls.autoTraderEnabled
-            ? 'Enabled'
-            : 'Disabled'}{' '}
-        · Global entry pause:{' '}
-        {controls?.entriesPaused == null
-          ? 'Unknown'
-          : controls.entriesPaused
-            ? 'On'
-            : 'Off'}{' '}
-        · Strategy entries: {historicalEntriesStatus} · Exploratory execution:{' '}
-        {controls?.exploratoryExecutionEnabled == null
-          ? 'Unknown'
-          : controls.exploratoryExecutionEnabled
-            ? 'Enabled'
-            : 'Disabled'}
-      </p>
-
-      <div
-        className={`qepr-catalog__performance-layout${selectedCandidate ? ' has-selection' : ''}`}
-      >
+      <div className="qepr-catalog__performance-layout">
         <div className="qepr-catalog__table-wrap qepr-catalog__execution-table-wrap">
           <table aria-label="Strategy actual and backtested performance">
+            <colgroup>
+              <col className="qepr-catalog__column-strategy" />
+              <col className="qepr-catalog__column-actual" />
+              <col className="qepr-catalog__column-backtest" />
+              <col className="qepr-catalog__column-evidence" />
+              <col className="qepr-catalog__column-runtime" />
+            </colgroup>
             <thead>
               <tr>
                 <th>Strategy</th>
-                <th>Actual · realized P&amp;L*</th>
-                <th>Backtest · mean return / trade</th>
-                <th>Backtest · win rate</th>
+                <th>Actual · P&amp;L*</th>
+                <th>Backtest · mean / win rate</th>
                 <th>Evidence</th>
                 <th>Runtime</th>
               </tr>
@@ -521,10 +394,9 @@ export function QeprCandidateCatalogPanel() {
                         }
                       >
                         <span>{strategyFamily(candidate)}</span>
-                        <small>{configMarket(candidate)}</small>
-                        <span className="qepr-catalog__inspect-hint">
-                          {inspected ? 'Close details' : 'Details →'}
-                        </span>
+                        <small title={researchIdentity(candidate)}>
+                          {configMarket(candidate)}
+                        </small>
                       </button>
                     </th>
                     <td
@@ -562,23 +434,23 @@ export function QeprCandidateCatalogPanel() {
                         {research?.meanNetReturnPerTradePct ?? 'No backtest'}
                       </strong>
                       <small>
-                        {research
-                          ? `${research.tradeCount} historical trades · ${research.tradesPerYear}/year`
-                          : 'No matching final-selection record'}
-                      </small>
-                    </td>
-                    <td
-                      className={
-                        research
-                          ? (Number.parseFloat(research.winRatePct) || 0) >= 50
-                            ? 'is-positive'
-                            : 'is-negative'
-                          : 'is-unavailable'
-                      }
-                    >
-                      <strong>{research?.winRatePct ?? '—'}</strong>
-                      <small>
-                        {research ? 'retrospective selection' : 'unavailable'}
+                        {research ? (
+                          <>
+                            <span
+                              className={
+                                (Number.parseFloat(research.winRatePct) || 0) >=
+                                50
+                                  ? 'qepr-catalog__win-rate is-positive'
+                                  : 'qepr-catalog__win-rate is-negative'
+                              }
+                            >
+                              {research.winRatePct}
+                            </span>{' '}
+                            wins · {research.tradeCount} trades
+                          </>
+                        ) : (
+                          'No matching final-selection record'
+                        )}
                       </small>
                     </td>
                     <td>
@@ -600,6 +472,15 @@ export function QeprCandidateCatalogPanel() {
                   </tr>
                 );
               })}
+              {knownCandidates.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="qepr-catalog__empty-state">
+                    {error
+                      ? 'Strategy data is unavailable.'
+                      : 'Loading strategy performance…'}
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -608,6 +489,8 @@ export function QeprCandidateCatalogPanel() {
             ref={inspectorRef}
             tabIndex={-1}
             className="qepr-catalog__inspector"
+            role="dialog"
+            aria-modal="false"
             aria-label={`${selectedCandidate.candidateId} research and runtime details`}
           >
             <header>
@@ -772,198 +655,6 @@ export function QeprCandidateCatalogPanel() {
         source quote currency (not FX-normalized). Backtest metrics are
         retrospective trade-level evidence, not a forecast or portfolio return.
       </p>
-
-      <div className="qepr-catalog__summary" aria-label="QEPR portfolio counts">
-        <div>
-          <span>Selected</span>
-          <strong>{formatCount(displayCatalog?.selectedCandidateCount)}</strong>
-        </div>
-        <div>
-          <span>Config-backed</span>
-          <strong>
-            {formatCount(displayCatalog?.fixtureBackedCandidateCount)}
-          </strong>
-        </div>
-        <div>
-          <span>Parity validated</span>
-          <strong>
-            {formatCount(displayCatalog?.parityValidatedCandidateCount)}
-          </strong>
-        </div>
-        <div>
-          <span>Registered</span>
-          <strong>
-            {catalog &&
-            knownCandidates.every(
-              (candidate) => candidate.observationRegistered !== null,
-            )
-              ? formatCount(registeredCount)
-              : catalog
-                ? `${registeredCount} · ${knownCandidates.filter((candidate) => candidate.observationRegistered === null).length} unknown`
-                : 'Unknown'}
-          </strong>
-        </div>
-        <div>
-          <span>Evaluating</span>
-          <strong>
-            {catalog &&
-            knownCandidates.every(
-              (candidate) => candidate.observationEvaluationCount !== null,
-            )
-              ? formatCount(evaluatingCount)
-              : catalog
-                ? `${evaluatingCount} · ${knownCandidates.filter((candidate) => candidate.observationEvaluationCount === null).length} unknown`
-                : 'Unknown'}
-          </strong>
-        </div>
-        <div>
-          <span>Paper authorised</span>
-          <strong>
-            {catalog &&
-            knownCandidates.every(
-              (candidate) => candidate.paperGateStatus === 'available',
-            )
-              ? formatCount(paperAuthorizedCount)
-              : catalog
-                ? `${paperAuthorizedCount} · ${knownCandidates.filter((candidate) => candidate.paperGateStatus === 'unknown').length} unknown`
-                : 'Unknown'}
-          </strong>
-        </div>
-      </div>
-
-      {displayCatalog && (
-        <details className="qepr-catalog__candidates">
-          <summary>
-            Browse strategies &amp; inspect definitions{' '}
-            <span>{displayCatalog.candidates.length} catalogue entries</span>
-          </summary>
-          <div className="qepr-catalog__tools">
-            <label>
-              Search strategies{' '}
-              <input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Name, symbol, or ID"
-              />
-            </label>
-            <label>
-              Show{' '}
-              <select
-                value={filter}
-                disabled={displayCatalog.sourceStatus === 'unavailable'}
-                onChange={(event) =>
-                  setFilter(event.target.value as CandidateFilter)
-                }
-              >
-                <option value="all">All candidates</option>
-                <option value="blocked">
-                  Disabled / blocked / not evaluating
-                </option>
-                <option value="registered">Registered</option>
-                <option value="evaluating">Evaluating</option>
-              </select>
-            </label>
-            <label>
-              Sort by{' '}
-              <select
-                value={sort}
-                onChange={(event) =>
-                  setSort(event.target.value as CandidateSort)
-                }
-              >
-                <option value="id">Candidate ID</option>
-                <option value="readiness">Readiness</option>
-                <option value="last-evaluation">Latest evaluation</option>
-              </select>
-            </label>
-            <span role="status">{candidates.length} shown</span>
-          </div>
-          <div className="qepr-catalog__table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Strategy · definition</th>
-                  <th>Family · identity</th>
-                  <th>Research mean / frequency</th>
-                  <th>Readiness</th>
-                  <th>Runtime</th>
-                  <th>Latest activity</th>
-                </tr>
-              </thead>
-              <tbody>
-                {candidates.map((candidate) => (
-                  <tr
-                    key={candidate.candidateId}
-                    className={
-                      selectedCandidateId === candidate.candidateId
-                        ? 'is-selected'
-                        : undefined
-                    }
-                  >
-                    <th scope="row">
-                      <button
-                        type="button"
-                        className="qepr-catalog__candidate-link"
-                        aria-label={`Inspect ${strategyFamily(candidate)} rules and parameters`}
-                        onClick={() =>
-                          setSelectedCandidateId(candidate.candidateId)
-                        }
-                      >
-                        <span>{strategyFamily(candidate)}</span>
-                        <small>{configMarket(candidate)}</small>
-                        <span className="qepr-catalog__inspect-hint">
-                          Inspect rules →
-                        </span>
-                      </button>
-                      <a
-                        className="qepr-catalog__decision-link"
-                        href={decisionUrl(candidate.candidateId)}
-                        aria-label={`View ${strategyFamily(candidate)} persisted observation decisions`}
-                      >
-                        View decisions →
-                      </a>
-                    </th>
-                    <td>
-                      <strong>{strategyFamily(candidate)}</strong>
-                      <br />
-                      {researchIdentity(candidate)}
-                    </td>
-                    <td>
-                      {(() => {
-                        const research = qeprResearchCandidate(
-                          candidate.candidateId,
-                        );
-                        return research ? (
-                          <>
-                            <strong>{research.meanNetReturnPerTradePct}</strong>
-                            <br />
-                            {research.tradeCount} trades ·{' '}
-                            {research.tradesPerYear}
-                            /year
-                          </>
-                        ) : (
-                          'Unavailable'
-                        );
-                      })()}
-                    </td>
-                    <td>{readiness(candidate)}</td>
-                    <td>{runtimeStatus(candidate)}</td>
-                    <td>
-                      {candidate.observationLastEvaluationAtMs
-                        ? new Date(
-                            candidate.observationLastEvaluationAtMs,
-                          ).toLocaleString()
-                        : candidate.observationRegistered === null
-                          ? 'Unknown'
-                          : 'None recorded'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </details>
-      )}
     </section>
   );
 }

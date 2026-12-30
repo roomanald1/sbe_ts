@@ -4438,6 +4438,7 @@ mod signal_execution_budget_tests {
                 "qepr_strict_entry_evidence": {
                     "schema_version":1,
                     "selection_mode":"strict_paper",
+                    "portfolio_revision_id":"portfolio-r3-test",
                     "candidate_configuration_identity": {
                         "candidateId":"DAY001",
                         "configurationVersion":3,

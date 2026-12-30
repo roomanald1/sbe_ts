@@ -38,8 +38,12 @@ import {
   type MarketChartEvidenceQuery,
 } from '../models/MarketChartEvidenceModel';
 import {
+  bollingerBands,
   exponentialMovingAverage,
+  macdSeries,
+  relativeStrengthIndex,
   simpleMovingAverage,
+  utcSessionVwap,
 } from '../models/MarketChartIndicators';
 import type {
   DecisionExplorerPage,
@@ -470,6 +474,27 @@ function chartScales(
         (viewport.endTimeMs - viewport.startTimeMs),
     plot,
   };
+}
+
+function indicatorLinePath(
+  candles: readonly Candle[],
+  values: readonly (number | undefined)[],
+  viewport: CandleViewport,
+  scales: ReturnType<typeof chartScales>,
+): string {
+  return candles
+    .map((candle, index) => ({ candle, value: values[index] }))
+    .filter(
+      ({ candle, value }) =>
+        value !== undefined &&
+        candle.open_time_ms >= viewport.startTimeMs &&
+        candle.open_time_ms <= viewport.endTimeMs,
+    )
+    .map(
+      ({ candle, value }, index) =>
+        `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${scales.y(value!)}`,
+    )
+    .join(' ');
 }
 
 function drawingPoint(
@@ -1254,10 +1279,58 @@ export function CandlestickChartWidget({
     1,
     ...candles.map((item) => item.base_volume ?? 0),
   );
-  const atrValues = atrSeries(candles);
-  const volatilityValues = realizedVolatilitySeries(candles);
-  const sma20Values = simpleMovingAverage(candles, 20);
-  const ema50Values = exponentialMovingAverage(candles, 50);
+  const {
+    atrValues,
+    volatilityValues,
+    sma20Values,
+    ema50Values,
+    ema20Values,
+    sma200Values,
+    vwapValues,
+    bollingerValues,
+    rsiValues,
+    macdValues,
+  } = useMemo(
+    () => ({
+      atrValues: atrSeries(candles),
+      volatilityValues: realizedVolatilitySeries(candles),
+      sma20Values: simpleMovingAverage(candles, 20),
+      ema50Values: exponentialMovingAverage(candles, 50),
+      ema20Values: exponentialMovingAverage(candles, 20),
+      sma200Values: simpleMovingAverage(candles, 200),
+      vwapValues: utcSessionVwap(candles),
+      bollingerValues: bollingerBands(candles, 20, 2),
+      rsiValues: relativeStrengthIndex(candles, 14),
+      macdValues: macdSeries(candles, 12, 26, 9),
+    }),
+    [candles],
+  );
+  const indicatorWarmups = [
+    state.ema20Visible && candles.length > 0 && candles.length < 20
+      ? 'EMA 20 warming up'
+      : undefined,
+    state.ema50Visible && candles.length > 0 && candles.length < 50
+      ? 'EMA 50 warming up'
+      : undefined,
+    state.sma20Visible && candles.length > 0 && candles.length < 20
+      ? 'SMA 20 warming up'
+      : undefined,
+    state.sma200Visible && candles.length > 0 && candles.length < 200
+      ? 'SMA 200 warming up'
+      : undefined,
+    state.bollingerVisible && candles.length > 0 && candles.length < 20
+      ? 'Bollinger Bands warming up'
+      : undefined,
+    state.oscillatorMode === 'rsi' && candles.length > 0 && candles.length < 15
+      ? 'RSI (14) warming up'
+      : undefined,
+    state.oscillatorMode === 'macd' && candles.length > 0 && candles.length < 34
+      ? 'MACD (12,26,9) warming up'
+      : undefined,
+    state.vwapVisible && candles.length > 0 && vwapValues.at(-1) === undefined
+      ? 'Session VWAP unavailable: no positive volume or volume missing'
+      : undefined,
+  ].filter((notice): notice is string => notice !== undefined);
   const harmonicPatterns = state.patternsVisible
     ? detectHarmonicPatterns(candles)
     : [];
@@ -1877,6 +1950,15 @@ export function CandlestickChartWidget({
           />{' '}
           Keep drawing
         </label>
+        {indicatorWarmups.length > 0 && (
+          <span
+            className="candlestick-indicator-status"
+            role="status"
+            aria-label="Indicator availability"
+          >
+            {indicatorWarmups.join(' · ')}
+          </span>
+        )}
         <button
           type="button"
           aria-label="Undo drawing"
@@ -1992,6 +2074,69 @@ export function CandlestickChartWidget({
         >
           EMA 50
         </button>
+        <button
+          type="button"
+          aria-label="Toggle EMA 20"
+          aria-pressed={state.ema20Visible}
+          onClick={() =>
+            model.setChartIndicatorConfig({ ema20Visible: !state.ema20Visible })
+          }
+        >
+          EMA 20
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle SMA 200"
+          aria-pressed={state.sma200Visible}
+          onClick={() =>
+            model.setChartIndicatorConfig({
+              sma200Visible: !state.sma200Visible,
+            })
+          }
+        >
+          SMA 200
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle session VWAP"
+          aria-pressed={state.vwapVisible}
+          onClick={() =>
+            model.setChartIndicatorConfig({ vwapVisible: !state.vwapVisible })
+          }
+          title="Volume-weighted average price, reset at midnight UTC"
+        >
+          VWAP
+        </button>
+        <button
+          type="button"
+          aria-label="Toggle Bollinger Bands"
+          aria-pressed={state.bollingerVisible}
+          onClick={() =>
+            model.setChartIndicatorConfig({
+              bollingerVisible: !state.bollingerVisible,
+            })
+          }
+          title="Bollinger Bands: 20-period SMA ± 2 standard deviations"
+        >
+          BB 20,2
+        </button>
+        <label title="Optional lower-pane momentum indicator; display only">
+          Oscillator
+          <select
+            aria-label="Oscillator"
+            value={state.oscillatorMode}
+            onChange={(event) =>
+              model.setChartIndicatorConfig({
+                oscillatorMode: event.target
+                  .value as typeof state.oscillatorMode,
+              })
+            }
+          >
+            <option value="off">Off</option>
+            <option value="rsi">RSI (14)</option>
+            <option value="macd">MACD (12,26,9)</option>
+          </select>
+        </label>
         <button
           type="button"
           aria-label="Toggle harmonic patterns"
@@ -2429,6 +2574,113 @@ export function CandlestickChartWidget({
                     />
                   ) : null;
                 })()}
+              {state.ema20Visible &&
+                (() => {
+                  const path = indicatorLinePath(
+                    candles,
+                    ema20Values,
+                    viewport,
+                    scales,
+                  );
+                  return path ? (
+                    <path
+                      data-indicator="ema-20"
+                      d={path}
+                      fill="none"
+                      stroke="var(--green)"
+                      strokeWidth="1.5"
+                      pointerEvents="none"
+                    />
+                  ) : null;
+                })()}
+              {state.sma200Visible &&
+                (() => {
+                  const path = indicatorLinePath(
+                    candles,
+                    sma200Values,
+                    viewport,
+                    scales,
+                  );
+                  return path ? (
+                    <path
+                      data-indicator="sma-200"
+                      d={path}
+                      fill="none"
+                      stroke="var(--coral)"
+                      strokeWidth="1.8"
+                      pointerEvents="none"
+                    />
+                  ) : null;
+                })()}
+              {state.vwapVisible &&
+                (() => {
+                  const path = indicatorLinePath(
+                    candles,
+                    vwapValues,
+                    viewport,
+                    scales,
+                  );
+                  return path ? (
+                    <path
+                      data-indicator="session-vwap-utc"
+                      d={path}
+                      fill="none"
+                      stroke="var(--purple, #a78bfa)"
+                      strokeWidth="1.7"
+                      strokeDasharray="5 2"
+                      pointerEvents="none"
+                    />
+                  ) : null;
+                })()}
+              {state.bollingerVisible &&
+                (() => {
+                  const upper = bollingerValues.map((value) => value?.upper);
+                  const middle = bollingerValues.map((value) => value?.middle);
+                  const lower = bollingerValues.map((value) => value?.lower);
+                  const upperPath = indicatorLinePath(
+                    candles,
+                    upper,
+                    viewport,
+                    scales,
+                  );
+                  const middlePath = indicatorLinePath(
+                    candles,
+                    middle,
+                    viewport,
+                    scales,
+                  );
+                  const lowerPath = indicatorLinePath(
+                    candles,
+                    lower,
+                    viewport,
+                    scales,
+                  );
+                  if (!upperPath || !lowerPath) return null;
+                  return (
+                    <g data-indicator="bollinger-20-2" pointerEvents="none">
+                      <path
+                        d={upperPath}
+                        fill="none"
+                        stroke="var(--muted)"
+                        strokeWidth="1"
+                      />
+                      {middlePath && (
+                        <path
+                          d={middlePath}
+                          fill="none"
+                          stroke="var(--amber)"
+                          strokeWidth="1"
+                        />
+                      )}
+                      <path
+                        d={lowerPath}
+                        fill="none"
+                        stroke="var(--muted)"
+                        strokeWidth="1"
+                      />
+                    </g>
+                  );
+                })()}
               {currentPositionLevels.map((level) => {
                 if (
                   level.price < viewport.minPrice ||
@@ -2646,6 +2898,169 @@ export function CandlestickChartWidget({
                         fontSize="10"
                       >
                         Realized vol (20) {values.at(-1)?.toFixed(3)}%
+                      </text>
+                    </g>
+                  );
+                })()}
+              {state.oscillatorMode !== 'off' &&
+                (() => {
+                  const panelTop = height - 72;
+                  const panelHeight = 20;
+                  if (state.oscillatorMode === 'rsi') {
+                    const values = candles.flatMap((candle, index) => {
+                      const value = rsiValues[index];
+                      return value !== undefined &&
+                        candle.open_time_ms >= viewport.startTimeMs &&
+                        candle.open_time_ms <= viewport.endTimeMs
+                        ? [{ candle, value }]
+                        : [];
+                    });
+                    const path = values
+                      .map(({ candle, value }, index) => {
+                        const y =
+                          panelTop + panelHeight - (value! / 100) * panelHeight;
+                        return `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${y}`;
+                      })
+                      .join(' ');
+                    const current = values.at(-1)?.value;
+                    return (
+                      <g pointerEvents="none" data-indicator="rsi-14">
+                        <line
+                          x1={PLOT.left}
+                          x2={width - PLOT.right}
+                          y1={panelTop + panelHeight * 0.3}
+                          y2={panelTop + panelHeight * 0.3}
+                          stroke="var(--muted)"
+                          strokeDasharray="2 3"
+                          opacity=".4"
+                        />
+                        <line
+                          x1={PLOT.left}
+                          x2={width - PLOT.right}
+                          y1={panelTop + panelHeight * 0.7}
+                          y2={panelTop + panelHeight * 0.7}
+                          stroke="var(--muted)"
+                          strokeDasharray="2 3"
+                          opacity=".4"
+                        />
+                        {path && (
+                          <path
+                            d={path}
+                            fill="none"
+                            stroke="var(--purple, #a78bfa)"
+                            strokeWidth="1.5"
+                          />
+                        )}
+                        <text
+                          x={PLOT.left + 3}
+                          y={panelTop + 9}
+                          fill="var(--purple, #a78bfa)"
+                          fontSize="10"
+                        >
+                          RSI (14){' '}
+                          {current === undefined
+                            ? 'warming up'
+                            : current.toFixed(1)}
+                        </text>
+                      </g>
+                    );
+                  }
+                  const values = candles.flatMap((candle, index) => {
+                    const value = macdValues[index];
+                    return value !== undefined &&
+                      candle.open_time_ms >= viewport.startTimeMs &&
+                      candle.open_time_ms <= viewport.endTimeMs
+                      ? [{ candle, value }]
+                      : [];
+                  });
+                  if (!values.length)
+                    return (
+                      <text
+                        data-indicator="macd-12-26-9"
+                        x={PLOT.left + 3}
+                        y={panelTop + 12}
+                        fill="var(--blue-bright)"
+                        fontSize="10"
+                        pointerEvents="none"
+                      >
+                        MACD (12,26,9) warming up
+                      </text>
+                    );
+                  const rangeValues = values.flatMap(({ value }) => [
+                    value.macd,
+                    value.signal,
+                    value.histogram,
+                  ]);
+                  const min = Math.min(0, ...rangeValues);
+                  const max = Math.max(0, ...rangeValues);
+                  const span = Math.max(max - min, Number.EPSILON);
+                  const yFor = (value: number) =>
+                    panelTop +
+                    panelHeight -
+                    ((value - min) / span) * panelHeight;
+                  const macdPath = values
+                    .map(
+                      ({ candle, value }, index) =>
+                        `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${yFor(value.macd)}`,
+                    )
+                    .join(' ');
+                  const signalPath = values
+                    .map(
+                      ({ candle, value }, index) =>
+                        `${index ? 'L' : 'M'}${scales.x(candle.open_time_ms)},${yFor(value.signal)}`,
+                    )
+                    .join(' ');
+                  const latest = values.at(-1)?.value;
+                  return (
+                    <g pointerEvents="none" data-indicator="macd-12-26-9">
+                      <line
+                        x1={PLOT.left}
+                        x2={width - PLOT.right}
+                        y1={yFor(0)}
+                        y2={yFor(0)}
+                        stroke="var(--muted)"
+                        opacity=".45"
+                      />
+                      {values.map(({ candle, value }) => {
+                        const x = scales.x(candle.open_time_ms);
+                        const zero = yFor(0);
+                        const histY = yFor(value.histogram);
+                        return (
+                          <rect
+                            key={`macd:${candle.open_time_ms}`}
+                            x={x - Math.max(1, candleWidth / 3)}
+                            y={Math.min(zero, histY)}
+                            width={Math.max(1, candleWidth * 0.66)}
+                            height={Math.max(1, Math.abs(zero - histY))}
+                            fill={
+                              value.histogram >= 0
+                                ? 'var(--green)'
+                                : 'var(--coral)'
+                            }
+                            opacity=".5"
+                          />
+                        );
+                      })}
+                      <path
+                        d={macdPath}
+                        fill="none"
+                        stroke="var(--blue-bright)"
+                        strokeWidth="1.2"
+                      />
+                      <path
+                        d={signalPath}
+                        fill="none"
+                        stroke="var(--amber)"
+                        strokeWidth="1.2"
+                      />
+                      <text
+                        x={PLOT.left + 3}
+                        y={panelTop + 9}
+                        fill="var(--blue-bright)"
+                        fontSize="10"
+                      >
+                        MACD (12,26,9) {latest?.macd.toPrecision(3)} / signal{' '}
+                        {latest?.signal.toPrecision(3)}
                       </text>
                     </g>
                   );
