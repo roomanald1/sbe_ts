@@ -6,7 +6,8 @@ import { createServer, type ViteDevServer } from 'vite';
 
 let viteServer: ViteDevServer;
 let qeprCandidateFamily: (id: string) => string;
-let qeprExecutionStatus: (candidate: unknown) => string;
+let qeprExecutionStatus: (candidate: unknown, activeStatus?: string) => string;
+let strategyActivationBlocker: (candidate: unknown) => string;
 let qeprJsonOrUnavailable: (value: unknown, label: string) => string;
 let qeprResearchCandidate: (id: string) =>
   | {
@@ -30,6 +31,8 @@ before(async () => {
     module.qeprCandidateFamily as typeof qeprCandidateFamily;
   qeprExecutionStatus =
     module.qeprExecutionStatus as typeof qeprExecutionStatus;
+  strategyActivationBlocker =
+    module.strategyActivationBlocker as typeof strategyActivationBlocker;
   qeprJsonOrUnavailable =
     module.qeprJsonOrUnavailable as typeof qeprJsonOrUnavailable;
   qeprResearchCandidate =
@@ -61,6 +64,55 @@ describe('strategy performance inspector formatting', () => {
     assert.doesNotMatch(source, /Strategy performance views/);
     assert.doesNotMatch(source, /Recent history|Coverage|Browse strategies/);
     assert.match(source, /uiReadRpc\('\/strategy-catalogue'/);
+    assert.match(source, /window\.confirm\(/);
+    assert.match(source, /activatePortfolioEntry\(/);
+    assert.match(source, /rollbackPortfolioRevision/);
+    assert.match(source, /Existing positions will remain open and managed/);
+    assert.match(source, /setPortfolio\(result\)/);
+    assert.match(source, /strategy-catalogue\?refresh=\$\{Date\.now\(\)\}/);
+    assert.match(
+      source,
+      /setCatalog\(\(await response\.json\(\)\) as QeprCatalog\)/,
+    );
+  });
+
+  it('renders effective historical portfolio state and precise runtime blockers', () => {
+    const live = {
+      sourceKind: 'historical',
+      blockedReason: '',
+      execution: {
+        stateAvailable: true,
+        portfolioStatus: 'enabled',
+        activationEligible: true,
+        entriesPaused: false,
+        autoTraderEnabled: true,
+        exploratoryExecutionEnabled: false,
+        executionDestination: 'Paper Exchange',
+        entryPermitted: true,
+      },
+    };
+    assert.equal(qeprExecutionStatus(live), 'Enabled');
+    assert.equal(qeprExecutionStatus(live, 'disabled'), 'Disabled');
+    assert.match(
+      strategyActivationBlocker({
+        ...live,
+        execution: { ...live.execution, entriesPaused: true },
+      }),
+      /Global entry pause is active/,
+    );
+    assert.match(
+      strategyActivationBlocker({
+        ...live,
+        execution: {
+          ...live.execution,
+          activationEligible: false,
+          activationBlockers: [
+            'Historical evaluator has no live signal contract',
+          ],
+        },
+      }),
+      /no live signal contract/,
+    );
   });
 
   it('fails closed across unapproved, paused, observation-only and paper-enabled states', () => {
@@ -119,6 +171,25 @@ describe('strategy performance inspector formatting', () => {
         },
       }),
       'In open position',
+    );
+  });
+
+  it('shows native detector and exit blockers instead of treating catalogue presence as eligibility', () => {
+    assert.equal(
+      qeprExecutionStatus({
+        sourceKind: 'native_metadata_only',
+        blockedReason:
+          'Authoritative detector and causal exit semantics are missing',
+      }),
+      'Blocked',
+    );
+    assert.match(
+      strategyActivationBlocker({
+        sourceKind: 'native_metadata_only',
+        blockedReason:
+          'Authoritative detector and causal exit semantics are missing',
+      }),
+      /Authoritative detector and causal exit semantics are missing/,
     );
   });
 

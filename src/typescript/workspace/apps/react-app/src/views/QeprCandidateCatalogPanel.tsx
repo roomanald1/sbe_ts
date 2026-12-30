@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { uiReadRpc } from '../ui_read_api';
+import { autoTraderRpc } from '../auto_trader_rsocket';
+import {
+  activatePortfolioEntry,
+  loadPortfolioRuntimeState,
+  rollbackPortfolioRevision,
+  type PortfolioRuntimeState,
+} from '../portfolio_activation';
 import { qeprFinalSelection } from './qepr-final-selection-v1';
 import '../styles/qepr_candidate_catalog.css';
 
@@ -70,6 +77,8 @@ type QeprCandidate = {
     autoTraderEnabled?: boolean | null;
     entryPermitted?: boolean | null;
     portfolioStatus?: 'enabled' | 'disabled' | 'blocked' | 'paused' | string;
+    activationEligible?: boolean;
+    activationBlockers?: string[];
     exploratoryExecutionEnabled?: boolean | null;
     lastEvaluationAtMs?: number | null;
     lastDecision?: {
@@ -197,12 +206,22 @@ const annualResearchSummary = (candidateId: string) => {
 const registrationFor = (candidate: QeprCandidate) =>
   candidate.registrations.at(-1);
 
-export const qeprExecutionStatus = (candidate: QeprCandidate) => {
+export const qeprExecutionStatus = (
+  candidate: QeprCandidate,
+  activeStatus?: string,
+) => {
   const execution = candidate.execution;
   if (candidate.sourceKind === 'historical') {
     if (execution?.stateAvailable === false) return 'Unknown';
-    if (execution?.entriesPaused !== false) return 'Paused';
-    return execution?.entryPermitted === true ? 'Enabled' : 'Disabled';
+    const status = activeStatus ?? execution?.portfolioStatus;
+    if (status === 'blocked') return 'Blocked';
+    if (status !== 'enabled') return 'Disabled';
+    if (
+      execution?.entriesPaused !== false ||
+      execution?.autoTraderEnabled === false
+    )
+      return 'Paused';
+    return execution?.entryPermitted === true ? 'Enabled' : 'Blocked';
   }
   if (candidate.sourceKind === 'native_metadata_only') return 'Blocked';
   if (
@@ -211,6 +230,10 @@ export const qeprExecutionStatus = (candidate: QeprCandidate) => {
   )
     return 'Unknown';
   if ((execution?.currentPositionCount ?? 0) > 0) return 'In open position';
+  const status = activeStatus ?? execution?.portfolioStatus;
+  if (status === 'blocked') return 'Blocked';
+  if (status === 'disabled' && execution?.activationEligible === true)
+    return 'Disabled';
   if (!execution?.registered) {
     return candidate.observationRegistered === true
       ? 'Observation-only'
@@ -223,6 +246,29 @@ export const qeprExecutionStatus = (candidate: QeprCandidate) => {
   )
     return 'Paused';
   return execution.entryPermitted === true ? 'Paper-enabled' : 'Blocked';
+};
+
+export const strategyActivationBlocker = (candidate: QeprCandidate) => {
+  if (candidate.sourceKind === 'native_metadata_only')
+    return (
+      candidate.blockedReason ||
+      'Executable detector and exit semantics are unavailable.'
+    );
+  const execution = candidate.execution;
+  if (!execution || execution.stateAvailable === false)
+    return 'Authoritative runtime state is unavailable.';
+  if (execution.entriesPaused === true)
+    return 'Global entry pause is active; enabled strategies cannot open new positions.';
+  if (execution.autoTraderEnabled === false) return 'AutoTrader is disabled.';
+  if (execution.exploratoryExecutionEnabled !== false)
+    return 'Exploratory execution is not confirmed disabled.';
+  if (execution.executionDestination !== 'Paper Exchange')
+    return 'Paper Exchange-only routing is not confirmed.';
+  if (execution.activationBlockers?.length)
+    return execution.activationBlockers.join('; ');
+  if (execution.entryPermitted === false)
+    return 'Strict execution admission is blocked; inspect approval and runtime gates.';
+  return candidate.blockedReason || 'No activation blocker reported.';
 };
 
 const configMarket = (candidate: QeprCandidate) => {
@@ -299,15 +345,33 @@ export function QeprCandidateCatalogPanel() {
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(
     null,
   );
+  const [portfolio, setPortfolio] = useState<PortfolioRuntimeState | null>(
+    null,
+  );
+  const [portfolioError, setPortfolioError] = useState<string | null>(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null);
+  const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const inspectorRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     const controller = new AbortController();
-    void uiReadRpc('/strategy-catalogue', undefined, controller.signal)
-      .then(async (response) => {
+    void Promise.all([
+      uiReadRpc('/strategy-catalogue', undefined, controller.signal),
+      autoTraderRpc('GET', '/positions/auto-trader/portfolio'),
+    ])
+      .then(async ([response, portfolioResponse]) => {
         if (!response.ok)
           throw new Error(`Read Service returned ${response.status}`);
+        if (!portfolioResponse.ok) {
+          const detail = await portfolioResponse.text();
+          throw new Error(
+            detail || `AutoTrader returned ${portfolioResponse.status}`,
+          );
+        }
         setCatalog((await response.json()) as QeprCatalog);
+        setPortfolio((await portfolioResponse.json()) as PortfolioRuntimeState);
+        setPortfolioError(null);
         setError(null);
       })
       .catch((reason: unknown) => {
@@ -320,6 +384,148 @@ export function QeprCandidateCatalogPanel() {
       });
     return () => controller.abort();
   }, []);
+
+  const refreshPortfolioView = async () => {
+    setRefreshing(true);
+    try {
+      const [catalogueResponse, nextPortfolio] = await Promise.all([
+        uiReadRpc(`/strategy-catalogue?refresh=${Date.now()}`),
+        loadPortfolioRuntimeState(),
+      ]);
+      if (!catalogueResponse.ok)
+        throw new Error(
+          `Catalogue refresh returned ${catalogueResponse.status}`,
+        );
+      setCatalog((await catalogueResponse.json()) as QeprCatalog);
+      setPortfolio(nextPortfolio);
+      setError(null);
+      setPortfolioError(null);
+    } catch (reason) {
+      setPortfolioError(
+        reason instanceof Error ? reason.message : 'Portfolio refresh failed',
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const changePortfolioEntry = async (candidate: QeprCandidate) => {
+    const activeRevision = portfolio?.activeRevision;
+    const currentEntry = activeRevision?.entries[candidate.candidateId];
+    if (!activeRevision || !currentEntry) {
+      setPortfolioError(
+        'Authoritative active portfolio revision is unavailable.',
+      );
+      return;
+    }
+    const enabling = currentEntry.status !== 'enabled';
+    const blockers = candidate.execution?.activationBlockers ?? [];
+    if (enabling && candidate.execution?.activationEligible !== true) {
+      setPortfolioError(
+        blockers.length
+          ? blockers.join('; ')
+          : 'Strategy activation is not eligible.',
+      );
+      return;
+    }
+    const hash =
+      currentEntry.configurationHash ??
+      candidate.configurationHash ??
+      candidate.execution?.configurationHash ??
+      'unavailable hash';
+    const confirmed = window.confirm(
+      enabling
+        ? `Enable ${candidate.candidateId} (${hash}) for new Paper Exchange entries in a new immutable portfolio revision? Existing positions will not be changed.`
+        : `Disable ${candidate.candidateId} for new entries in a new immutable portfolio revision? Existing positions will remain open and managed.`,
+    );
+    if (!confirmed) return;
+
+    setBusyCandidateId(candidate.candidateId);
+    setPortfolioError(null);
+    setActionMessage(null);
+    try {
+      const result = await activatePortfolioEntry(
+        activeRevision,
+        candidate.candidateId,
+        enabling,
+        candidate.sourceKind,
+      );
+      setPortfolio(result);
+      setActionMessage(
+        `${candidate.candidateId} ${enabling ? 'enabled' : 'disabled'} in authoritative revision ${result.activeRevision?.revisionId ?? 'unknown'}. Existing positions were not closed or reconfigured.`,
+      );
+      // Fetch a fresh projection after the durable activation. The query key
+      // is unique so the browser does not reuse a pre-activation cache entry.
+      const response = await uiReadRpc(
+        `/strategy-catalogue?refresh=${Date.now()}`,
+      );
+      if (!response.ok)
+        throw new Error(`Catalogue refresh returned ${response.status}`);
+      setCatalog((await response.json()) as QeprCatalog);
+    } catch (reason) {
+      setPortfolioError(
+        reason instanceof Error
+          ? reason.message
+          : 'Portfolio activation failed',
+      );
+      // The durable API rejects stale edits before mutation. Refresh so the
+      // displayed revision and blockers are current after any failure.
+      try {
+        setPortfolio(await loadPortfolioRuntimeState());
+      } catch {
+        // Keep the original activation error visible; unavailable state stays
+        // fail-closed and can be refreshed explicitly.
+      }
+    } finally {
+      setBusyCandidateId(null);
+    }
+  };
+
+  const rollbackPortfolio = async (targetRevisionId: string) => {
+    const activeRevision = portfolio?.activeRevision;
+    if (!activeRevision) {
+      setPortfolioError(
+        'Authoritative active portfolio revision is unavailable.',
+      );
+      return;
+    }
+    if (
+      !window.confirm(
+        `Create a new immutable revision by rolling back to ${targetRevisionId}? Existing positions will retain their current configuration and exit management.`,
+      )
+    )
+      return;
+    setBusyCandidateId(`rollback:${targetRevisionId}`);
+    setPortfolioError(null);
+    setActionMessage(null);
+    try {
+      const result = await rollbackPortfolioRevision(
+        activeRevision,
+        targetRevisionId,
+      );
+      setPortfolio(result);
+      setActionMessage(
+        `Rollback activated as revision ${result.activeRevision?.revisionId ?? 'unknown'} (target ${targetRevisionId}).`,
+      );
+      const response = await uiReadRpc(
+        `/strategy-catalogue?refresh=${Date.now()}`,
+      );
+      if (!response.ok)
+        throw new Error(`Catalogue refresh returned ${response.status}`);
+      setCatalog((await response.json()) as QeprCatalog);
+    } catch (reason) {
+      setPortfolioError(
+        reason instanceof Error ? reason.message : 'Portfolio rollback failed',
+      );
+      try {
+        setPortfolio(await loadPortfolioRuntimeState());
+      } catch {
+        // Keep the original rollback error visible and leave controls fail-closed.
+      }
+    } finally {
+      setBusyCandidateId(null);
+    }
+  };
 
   const displayCatalog = catalog ?? (error ? unavailableCatalog() : null);
   const knownCandidates = displayCatalog?.candidates ?? [];
@@ -344,12 +550,66 @@ export function QeprCandidateCatalogPanel() {
         </div>
         <span role="status">
           {catalog
-            ? `${catalog.strategyCount ?? catalog.candidates.length} strategies · ${catalog.selectedCandidateCount ?? 'Unknown'} selected`
+            ? `${catalog.strategyCount ?? catalog.candidates.length} strategies · ${catalog.selectedCandidateCount ?? 'Unknown'} selected · active revision ${portfolio?.activeRevision?.revisionId ?? 'Unknown'}`
             : error
               ? `Data unavailable · ${error}`
               : 'Loading strategies…'}
         </span>
       </header>
+
+      <div className="qepr-catalog__portfolio-toolbar">
+        <span>
+          Active portfolio revision:{' '}
+          <strong>
+            {portfolio?.activeRevision?.revisionId ?? 'Unavailable'}
+          </strong>
+        </span>
+        <button
+          type="button"
+          onClick={() => void refreshPortfolioView()}
+          disabled={refreshing}
+        >
+          {refreshing ? 'Refreshing…' : 'Refresh portfolio state'}
+        </button>
+      </div>
+      {!!portfolio?.revisionHistory &&
+        Object.keys(portfolio.revisionHistory).length > 0 && (
+          <details className="qepr-catalog__revision-history">
+            <summary>Immutable revision history · rollback</summary>
+            <ul>
+              {Object.values(portfolio.revisionHistory)
+                .sort((left, right) => right.revision - left.revision)
+                .map((revision) => (
+                  <li key={revision.revisionId}>
+                    <code>{revision.revisionId}</code>
+                    <span>
+                      {revision.provenance} ·{' '}
+                      {new Date(revision.createdAtMs).toLocaleString()}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busyCandidateId !== null}
+                      onClick={() =>
+                        void rollbackPortfolio(revision.revisionId)
+                      }
+                    >
+                      Roll back to revision
+                    </button>
+                  </li>
+                ))}
+            </ul>
+          </details>
+        )}
+      {portfolioError && (
+        <p className="qepr-catalog__portfolio-message is-error" role="alert">
+          {portfolioError}
+        </p>
+      )}
+      {actionMessage && (
+        <p className="qepr-catalog__portfolio-message" role="status">
+          {actionMessage}
+        </p>
+      )}
 
       <div className="qepr-catalog__performance-layout">
         <div className="qepr-catalog__table-wrap qepr-catalog__execution-table-wrap">
@@ -367,12 +627,23 @@ export function QeprCandidateCatalogPanel() {
                 <th>Actual · P&amp;L*</th>
                 <th>Backtest · mean / win rate</th>
                 <th>Evidence</th>
-                <th>Runtime</th>
+                <th>Runtime · portfolio control</th>
               </tr>
             </thead>
             <tbody>
               {knownCandidates.map((candidate) => {
                 const execution = candidate.execution;
+                const activeEntry =
+                  portfolio?.activeRevision?.entries[candidate.candidateId];
+                const currentPortfolioStatus =
+                  activeEntry?.status ?? execution?.portfolioStatus;
+                const blockers = execution?.activationBlockers ?? [];
+                const activationTitle =
+                  execution?.activationEligible === true
+                    ? 'Eligible after explicit confirmation; activation creates a new immutable revision.'
+                    : blockers.length
+                      ? blockers.join('; ')
+                      : strategyActivationBlocker(candidate);
                 const research = qeprResearchCandidate(candidate.candidateId);
                 const realizedPnl = execution?.orderRealizedPnl;
                 const inspected = selectedCandidateId === candidate.candidateId;
@@ -466,8 +737,37 @@ export function QeprCandidateCatalogPanel() {
                       <span
                         className={`qepr-catalog__status qepr-catalog__status--${execution?.entryPermitted ? 'pass' : execution?.entryPermitted === false ? 'fail' : 'unknown'}`}
                       >
-                        {qeprExecutionStatus(candidate)}
+                        {qeprExecutionStatus(candidate, currentPortfolioStatus)}
                       </span>
+                      <small className="qepr-catalog__portfolio-blockers">
+                        {currentPortfolioStatus === 'enabled'
+                          ? execution?.entryPermitted === true
+                            ? 'New entries permitted'
+                            : strategyActivationBlocker(candidate)
+                          : execution?.activationEligible === true
+                            ? 'Eligible to enable; confirmation required'
+                            : strategyActivationBlocker(candidate)}
+                      </small>
+                      <button
+                        type="button"
+                        className="qepr-catalog__portfolio-action"
+                        disabled={
+                          busyCandidateId !== null ||
+                          !activeEntry ||
+                          (currentPortfolioStatus !== 'enabled' &&
+                            execution?.activationEligible !== true)
+                        }
+                        title={activationTitle}
+                        onClick={() => void changePortfolioEntry(candidate)}
+                      >
+                        {busyCandidateId === candidate.candidateId
+                          ? 'Saving…'
+                          : currentPortfolioStatus === 'enabled'
+                            ? 'Disable new entries'
+                            : execution?.activationEligible === true
+                              ? 'Enable paper entries'
+                              : 'Not eligible'}
+                      </button>
                     </td>
                   </tr>
                 );

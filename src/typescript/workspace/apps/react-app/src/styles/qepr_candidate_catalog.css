@@ -245,6 +245,71 @@
   margin-top: 0.45rem;
 }
 
+.qepr-catalog__portfolio-toolbar,
+.qepr-catalog__revision-history li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+  margin: 0.45rem 0;
+  font-size: 0.7rem;
+}
+
+.qepr-catalog__portfolio-toolbar button,
+.qepr-catalog__portfolio-action,
+.qepr-catalog__revision-history button {
+  min-height: 1.7rem;
+  padding: 0.25rem 0.5rem;
+  color: var(--ink);
+  background: var(--panel, transparent);
+  border: 1px solid var(--muted);
+  border-radius: 0.3rem;
+  cursor: pointer;
+  font-size: 0.66rem;
+}
+
+.qepr-catalog__portfolio-toolbar button:disabled,
+.qepr-catalog__portfolio-action:disabled,
+.qepr-catalog__revision-history button:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.qepr-catalog__portfolio-blockers {
+  display: block;
+  max-width: 30rem;
+  margin: 0.18rem 0;
+  color: var(--muted-ink, var(--ink));
+  white-space: normal;
+}
+
+.qepr-catalog__portfolio-message {
+  margin: 0.4rem 0;
+  padding: 0.4rem 0.55rem;
+  border: 1px solid var(--muted);
+  border-radius: 0.3rem;
+  font-size: 0.7rem;
+}
+
+.qepr-catalog__portfolio-message.is-error {
+  color: var(--negative, #ff6678);
+}
+
+.qepr-catalog__revision-history {
+  margin: 0.35rem 0 0.5rem;
+  font-size: 0.7rem;
+}
+
+.qepr-catalog__revision-history ul {
+  margin: 0.35rem 0;
+  padding-left: 1rem;
+}
+
+.qepr-catalog__revision-history li > span {
+  color: var(--muted-ink, var(--ink));
+}
+
 @media (max-width: 1050px) {
   .qepr-catalog__performance-layout .qepr-catalog__inspector {
     width: min(25rem, 62%);

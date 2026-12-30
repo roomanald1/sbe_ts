@@ -1557,6 +1557,37 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                     })
             });
         let approval_enabled = executable_gate.is_some_and(|gate| gate["enabled"] == true);
+        let configured_direction = configuration.market.direction;
+        let mut activation_blockers = Vec::new();
+        if !active_portfolio_available {
+            activation_blockers.push("authoritative active portfolio revision is unavailable".to_owned());
+        }
+        if !registrations_available {
+            activation_blockers.push("executable registration state is unavailable".to_owned());
+        } else if executable_registration.is_none() {
+            activation_blockers.push("exact frozen executable configuration is not loaded".to_owned());
+        }
+        if !frozen_identity_matches {
+            activation_blockers.push("observation registration does not match the exact frozen identity".to_owned());
+        }
+        if !approval_valid {
+            activation_blockers.push("exact-hash paper authorization is missing, expired, invalid, or revoked".to_owned());
+        }
+        if !approval_enabled {
+            activation_blockers.push("exact-hash paper approval gate is disabled".to_owned());
+        }
+        if configured_direction != strategy::core::TradeDirection::Long {
+            activation_blockers.push(
+                "authenticated derivative/short Paper Exchange capability is unavailable".to_owned(),
+            );
+        }
+        if exploratory_execution_enabled != Some(false) {
+            activation_blockers.push("exploratory execution is not confirmed disabled".to_owned());
+        }
+        if !paper_exchange_only {
+            activation_blockers.push("Paper Exchange-only destination is not confirmed".to_owned());
+        }
+        let activation_eligible = activation_blockers.is_empty();
         let strict_execution_eligible = portfolio_enabled_for_exact_hash
             && executable_registration.is_some()
             && frozen_identity_matches
@@ -1690,6 +1721,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             "approvalEnabled": approval_enabled,
             "approvalExpiresAtMs": approval_expires_at_ms,
             "strictExecutionEligible": strict_execution_eligible,
+            "activationEligible": activation_eligible,
+            "activationBlockers": activation_blockers,
             "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && registrations_available && qepr_registry_available && paper_gates_available && execution_destination.is_some(),
             "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
             "entriesPaused": entries_paused,
@@ -1822,6 +1855,23 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         let strategy_id = record.strategy_id.as_str();
         let portfolio_entry = portfolio_entries.get(strategy_id);
         let selected = portfolio_entry.is_some_and(|entry| entry["status"] == "enabled");
+        let supported_live_contract = strategy::Strategy::from_name(strategy_id)
+            .is_some_and(strategy::Strategy::is_live_insight);
+        let mut activation_blockers = Vec::new();
+        if !active_portfolio_available {
+            activation_blockers.push("authoritative active portfolio revision is unavailable".to_owned());
+        }
+        if !supported_live_contract {
+            activation_blockers.push(
+                "historical evaluator has no supported live AutoTrader signal execution contract".to_owned(),
+            );
+        }
+        if exploratory_execution_enabled != Some(false) {
+            activation_blockers.push("exploratory execution is not confirmed disabled".to_owned());
+        }
+        if !paper_exchange_only {
+            activation_blockers.push("Paper Exchange-only destination is not confirmed".to_owned());
+        }
         let entry_permitted = portfolio_entry_permitted(
             selected,
             autotrader_enabled,
@@ -1874,6 +1924,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 "approvalStatus": "not_applicable",
                 "approvalEnabled": false,
                 "strictExecutionEligible": selected,
+                "activationEligible": activation_blockers.is_empty(),
+                "activationBlockers": activation_blockers,
                 "stateAvailable": active_portfolio_available && entries_paused_available && autotrader_enabled_available && exploratory_available && execution_destination.is_some(),
                 "executionDestination": execution_destination.as_ref().map(|destination| if destination == "ws://paper-exchange:10006" { "Paper Exchange" } else { "Non-paper / unknown destination" }),
                 "entriesPaused": entries_paused,
@@ -3936,6 +3988,12 @@ mod tests {
         assert_eq!(day001["execution"]["entriesPaused"], false);
         assert_eq!(day001["execution"]["portfolioRevisionId"], Value::Null);
         assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
+        assert_eq!(day001["execution"]["activationEligible"], false);
+        assert!(day001["execution"]["activationBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker.as_str().unwrap().contains("exact frozen executable configuration")));
         assert_eq!(day001["execution"]["evaluationCount24h"], 0);
         assert_eq!(day001["execution"]["eligibleSignalCount24h"], 0);
         assert_eq!(day001["execution"]["lastEvaluationAtMs"], Value::Null);
@@ -3956,6 +4014,15 @@ mod tests {
         );
         assert_eq!(native["inActivePortfolio"], false);
         assert_eq!(native["execution"]["portfolioStatus"], Value::Null);
+        let unsupported_historical = candidates
+            .iter()
+            .find(|candidate| candidate["candidateId"] == "donchian-20-btc200")
+            .unwrap();
+        assert!(unsupported_historical["execution"]["activationBlockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker.as_str().unwrap().contains("no supported live AutoTrader signal execution contract")));
         std::fs::remove_file(path).unwrap();
     }
 

@@ -718,6 +718,29 @@ fn validate_portfolio_runtime_readiness(
 ) -> Result<(), String> {
     let catalogue = strategy::canonical_strategy_catalogue()
         .map_err(|error| format!("canonical strategy catalogue failed: {error}"))?;
+    // Report a missing production capability before general schema/readiness
+    // errors so callers get the concrete fail-closed execution blocker. This
+    // does not make an otherwise invalid portfolio acceptable: the canonical
+    // validation below still runs for long-side and supported entries.
+    for entry in revision.entries.values().filter(|entry| {
+        entry.status == strategy::PortfolioEntryStatus::Enabled
+            && catalogue.iter().any(|definition| {
+                definition.strategy_id == entry.strategy_id
+                    && definition.provenance != "historical"
+            })
+    }) {
+        let configured_direction = entry
+            .parameters
+            .get("market")
+            .and_then(|market| market.get("direction"))
+            .and_then(serde_json::Value::as_str);
+        if configured_direction != Some("long") {
+            return Err(format!(
+                "{} requires authenticated derivative/short Paper Exchange capability; the active spot execution contract is long-only",
+                entry.strategy_id
+            ));
+        }
+    }
     revision
         .validate_against_catalogue(&catalogue)
         .map_err(|error| format!("portfolio schema/readiness validation failed: {error:?}"))?;
@@ -730,10 +753,24 @@ fn validate_portfolio_runtime_readiness(
             .find(|definition| definition.strategy_id == entry.strategy_id)
             .ok_or_else(|| format!("{} is not in the canonical catalogue", entry.strategy_id))?;
         if definition.provenance == "historical" {
-            return Err(format!(
-                "historical strategy {} is disabled for new entries",
-                entry.strategy_id
-            ));
+            let Some(historical_strategy) = Strategy::from_name(&entry.strategy_id) else {
+                return Err(format!(
+                    "historical strategy {} has no registered AutoTrader evaluator",
+                    entry.strategy_id
+                ));
+            };
+            // Only strategies consumed by the production live-insight signal
+            // path can be activated from this UI. Historical catalogue
+            // presence alone is not an execution contract; dated carry and
+            // offline/composite evaluators remain blocked until their own
+            // production order contracts are represented here.
+            if !historical_strategy.is_live_insight() {
+                return Err(format!(
+                    "historical strategy {} has no supported live AutoTrader signal execution contract",
+                    entry.strategy_id
+                ));
+            }
+            continue;
         }
         let configuration_version = entry.implementation_version.parse::<u64>().map_err(|_| {
             format!(
@@ -2431,22 +2468,47 @@ mod strategy_settings_migration_tests {
     }
 
     #[test]
-    fn active_portfolio_runtime_readiness_rejects_historical_reenablement() {
+    fn active_portfolio_runtime_readiness_allows_only_supported_historical_live_signals() {
         let mut settings = Settings::default();
         initialize_active_portfolio_revision(&mut settings, 123).unwrap();
         let mut proposed = settings.active_portfolio_revision.clone().unwrap();
-        let historical = proposed
+        let supported = proposed
+            .entries
+            .get_mut(Strategy::LiveMomentum.as_str())
+            .unwrap();
+        supported.status = strategy::PortfolioEntryStatus::Enabled;
+        supported.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        supported.execution_destination = Some("paper_exchange".into());
+        validate_portfolio_runtime_readiness(&settings, &proposed, 456)
+            .expect("live insight evaluator has a production signal execution contract");
+
+        let unsupported = proposed
             .entries
             .get_mut(Strategy::Donchian20Btc200.as_str())
             .unwrap();
-        historical.status = strategy::PortfolioEntryStatus::Enabled;
-        historical.execution_mode = strategy::PortfolioExecutionMode::Paper;
-        historical.execution_destination = Some("paper_exchange".into());
+        unsupported.status = strategy::PortfolioEntryStatus::Enabled;
+        unsupported.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        unsupported.execution_destination = Some("paper_exchange".into());
         assert!(
             validate_portfolio_runtime_readiness(&settings, &proposed, 456)
                 .unwrap_err()
-                .contains("historical strategy")
+                .contains("no supported live AutoTrader signal execution contract")
         );
+    }
+
+    #[test]
+    fn portfolio_activation_rejects_short_qepr_without_authenticated_derivative_capability() {
+        let mut settings = Settings::default();
+        initialize_active_portfolio_revision(&mut settings, 123).unwrap();
+        let mut proposed = settings.active_portfolio_revision.clone().unwrap();
+        let short = proposed.entries.get_mut("MR012").unwrap();
+        short.status = strategy::PortfolioEntryStatus::Enabled;
+        short.execution_mode = strategy::PortfolioExecutionMode::Paper;
+        short.execution_destination = Some("paper_exchange".into());
+
+        let error = validate_portfolio_runtime_readiness(&settings, &proposed, 456)
+            .expect_err("spot-only runtime must fail closed for short entries");
+        assert!(error.contains("authenticated derivative/short Paper Exchange capability"));
     }
 
     #[test]
