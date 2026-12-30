@@ -1220,8 +1220,16 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         catalog_runtime_field(&connection, "candidate_paper_parity_gates")?;
     let (observations, observations_available) =
         catalog_runtime_field(&connection, "configured_candidate_observations")?;
+    // Retained execution observations can grow past the UI's per-field read
+    // budget. Keep candidate definitions and other runtime state available;
+    // the execution summary below reports unknown when this evidence is too
+    // large to read safely.
     let (execution_evaluations, execution_evaluations_available) =
-        catalog_runtime_field(&connection, "configured_candidate_execution_evaluations")?;
+        catalog_bounded_runtime_value_field(
+            &connection,
+            "configured_candidate_execution_evaluations",
+            SETTINGS_FIELD_MAX_BYTES,
+        )?;
     let (entries_paused_value, entries_paused_available) =
         catalog_runtime_value_field(&connection, "entries_paused")?;
     let (autotrader_enabled_value, autotrader_enabled_available) =
@@ -1252,7 +1260,8 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     let gate_values = paper_gates.as_object().cloned().unwrap_or_default();
     let observation_values = observations.as_object().cloned().unwrap_or_default();
     let execution_evaluation_values = execution_evaluations
-        .as_object()
+        .as_ref()
+        .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     let entries_paused = entries_paused_value.as_ref().and_then(Value::as_bool);
