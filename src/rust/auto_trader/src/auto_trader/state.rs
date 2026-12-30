@@ -151,7 +151,7 @@ fn notify_live_profile_updates(state: &AutoTraderState) {
 }
 
 const LATEST_STRATEGY_SIGNAL_MAX_AGE_MS: u64 = 10_000;
-const SIGNAL_BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(100);
+const SIGNAL_BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(10);
 const MAX_SIGNAL_DASHBOARDS_PER_CYCLE: usize = 16;
 const MAX_CONCURRENT_SIGNAL_CYCLES: usize = 2;
 
