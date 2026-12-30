@@ -335,7 +335,13 @@ mod endpoint_tests {
     fn display_reads_have_shorter_deadlines_than_execution_requests() {
         assert!(PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT < PAPER_EXCHANGE_CONNECT_TIMEOUT);
         assert!(PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT < PAPER_EXCHANGE_REQUEST_TIMEOUT);
-        assert_eq!(PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT, Duration::from_millis(500));
-        assert_eq!(PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT, Duration::from_millis(1_000));
+        assert_eq!(
+            PAPER_EXCHANGE_DISPLAY_CONNECT_TIMEOUT,
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            PAPER_EXCHANGE_DISPLAY_REQUEST_TIMEOUT,
+            Duration::from_millis(1_000)
+        );
     }
 }

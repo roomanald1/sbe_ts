@@ -75,13 +75,14 @@ fn qepr_observation_record_key(
     identity: &strategy::CandidateConfigurationIdentity,
     symbol: &str,
     timeframe: &str,
+    source_candle_identity: &str,
 ) -> String {
     format!(
         "{}|{}|{}|{}",
         qepr_observation_identity_key(identity),
         symbol,
         timeframe,
-        "latest"
+        source_candle_identity
     )
 }
 
@@ -429,7 +430,12 @@ async fn evaluate_qepr_observation_candidates(
                 continue;
             }
             new_records.push((
-                qepr_observation_record_key(&identity, symbol, &timeframe),
+                qepr_observation_record_key(
+                    &identity,
+                    symbol,
+                    &timeframe,
+                    &source_candle_identity,
+                ),
                 identity.clone(),
                 QeprObservationRecord {
                     candidate_configuration_identity: identity.clone(),

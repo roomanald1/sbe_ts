@@ -165,7 +165,11 @@ fn qepr_lifecycle_execution_symbol(configuration: &strategy::StrategyConfigurati
     // and matching book to that selected, source-filtered instrument instead
     // of assuming the first research-universe symbol is the admitted order.
     if configuration.candidate_id == "DAY010"
-        && configuration.market.symbols.iter().any(|symbol| symbol == "BNBUSDT")
+        && configuration
+            .market
+            .symbols
+            .iter()
+            .any(|symbol| symbol == "BNBUSDT")
     {
         return "BNBUSDT";
     }
@@ -576,7 +580,10 @@ impl RSocket for DeterministicBookFeed {
                     bytes[2..4].copy_from_slice(&3_u16.to_le_bytes());
                     let symbol_bytes = symbol.as_bytes();
                     if symbol_bytes.len() > 32 {
-                        return Some((Err(anyhow::anyhow!("trade symbol exceeds SBE fixed field")), sequence + 1));
+                        return Some((
+                            Err(anyhow::anyhow!("trade symbol exceeds SBE fixed field")),
+                            sequence + 1,
+                        ));
                     }
                     bytes[8..40].fill(b' ');
                     bytes[8..8 + symbol_bytes.len()].copy_from_slice(symbol_bytes);
@@ -630,9 +637,7 @@ impl RSocket for DeterministicBookFeed {
                 // timestamp on a precomputed sequence makes the source stream
                 // lag behind an entry/exit boundary jump by several seconds,
                 // which Position Management correctly rejects as stale.
-                let sequence_time_ms = clock
-                    .load(Ordering::Acquire)
-                    .saturating_add(interval_ms);
+                let sequence_time_ms = clock.load(Ordering::Acquire).saturating_add(interval_ms);
                 // Slow async lifecycle steps must not let the controlled
                 // exchange clock fall behind PM's five-second source-freshness
                 // contract. Keep it monotonic and within one second of wall
@@ -4285,11 +4290,14 @@ async fn run_real_frozen_candidate_lifecycle(
                     None,
                 )
                 .await
-                .unwrap_or_else(|error| panic!("{candidate_id} reads its durable PM VWAP run: {error}"));
+                .unwrap_or_else(|error| {
+                    panic!("{candidate_id} reads its durable PM VWAP run: {error}")
+                });
                 assert_eq!(response.status, 200);
-                if let Some(run) = response.body["runs"].as_array().and_then(|runs| {
-                    runs.iter().find(|run| run["id"] == client_order_id)
-                }) {
+                if let Some(run) = response.body["runs"]
+                    .as_array()
+                    .and_then(|runs| runs.iter().find(|run| run["id"] == client_order_id))
+                {
                     assert_eq!(
                         run["lifecycle"]["candidate_configuration_identity"]["candidateId"],
                         candidate_id
@@ -4376,8 +4384,14 @@ async fn run_real_frozen_candidate_lifecycle(
         assert_eq!(accepted_order["symbol"], exchange_symbol.as_str());
         assert_eq!(accepted_order["limit_price"], limit.unwrap());
         let (crossing_bid, crossing_ask) = match configuration.market.direction {
-            strategy::TradeDirection::Long => (limit.unwrap() - tick_size_value * 2.0, limit.unwrap() - tick_size_value),
-            strategy::TradeDirection::Short => (limit.unwrap() + tick_size_value, limit.unwrap() + tick_size_value * 2.0),
+            strategy::TradeDirection::Long => (
+                limit.unwrap() - tick_size_value * 2.0,
+                limit.unwrap() - tick_size_value,
+            ),
+            strategy::TradeDirection::Short => (
+                limit.unwrap() + tick_size_value,
+                limit.unwrap() + tick_size_value * 2.0,
+            ),
         };
         *exit_quote
             .lock()
@@ -4614,13 +4628,16 @@ async fn run_real_frozen_candidate_lifecycle(
                     .series
                     .get(series_key)
                     .and_then(|base| base.last());
-                let scenario_changed = scenario_tail.zip(base_tail).is_some_and(|(scenario, base)| {
-                    (scenario.open - base.open).abs() > f64::EPSILON
-                        || (scenario.high - base.high).abs() > f64::EPSILON
-                        || (scenario.low - base.low).abs() > f64::EPSILON
-                        || (scenario.close - base.close).abs() > f64::EPSILON
-                        || (scenario.volume - base.volume).abs() > f64::EPSILON
-                });
+                let scenario_changed =
+                    scenario_tail
+                        .zip(base_tail)
+                        .is_some_and(|(scenario, base)| {
+                            (scenario.open - base.open).abs() > f64::EPSILON
+                                || (scenario.high - base.high).abs() > f64::EPSILON
+                                || (scenario.low - base.low).abs() > f64::EPSILON
+                                || (scenario.close - base.close).abs() > f64::EPSILON
+                                || (scenario.volume - base.volume).abs() > f64::EPSILON
+                        });
                 let next = if series_key == &exit_key {
                     candidate_exit_candle.clone()
                 } else if scenario_changed {
@@ -4678,14 +4695,17 @@ async fn run_real_frozen_candidate_lifecycle(
         },
         exit_evaluation_time_ms,
     )
-    .unwrap_or_else(|error| panic!(
-        "{candidate_id} exact rebased configured exit inputs evaluate: {error:?}"
-    ));
+    .unwrap_or_else(|error| {
+        panic!("{candidate_id} exact rebased configured exit inputs evaluate: {error:?}")
+    });
     let runtime_exit_decision = runtime_exit_decision.unwrap_or_else(|| {
         panic!("{candidate_id} exact rebased configured exit inputs trigger its first ordered rule")
     });
     assert_eq!(runtime_exit_decision.identity, identity);
-    assert_eq!(runtime_exit_decision.component, configuration.exits.ordered_rules[0].component);
+    assert_eq!(
+        runtime_exit_decision.component,
+        configuration.exits.ordered_rules[0].component
+    );
     assert_eq!(runtime_exit_decision.rule_index, 0);
     // Price the Paper Exchange book from the production-input exit decision,
     // not the earlier evaluator-fixture timestamp. Timestamp rebasing can
@@ -4732,9 +4752,7 @@ async fn run_real_frozen_candidate_lifecycle(
     let exit_market_mark_result = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let paper_mark = state
-                .paper_exchange_get(&format!(
-                    "/internal/market-mark?symbol={exchange_symbol}"
-                ))
+                .paper_exchange_get(&format!("/internal/market-mark?symbol={exchange_symbol}"))
                 .await
                 .unwrap_or(serde_json::Value::Null);
             let mark = crate::service_rpc::position_get(&format!(
@@ -4751,14 +4769,10 @@ async fn run_real_frozen_candidate_lifecycle(
                     .as_u64()
                     .zip(mark["source_cursor"].as_u64())
                     .is_some_and(|(paper_cursor, pm_cursor)| pm_cursor >= paper_cursor);
-            if mark["updated_at_ms"]
-                .as_u64()
-                .is_some_and(|updated_at_ms| {
-                    updated_at_ms <= virtual_now_ms
-                        && virtual_now_ms.saturating_sub(updated_at_ms)
-                            <= 5_000
-                })
-                && same_current_source
+            if mark["updated_at_ms"].as_u64().is_some_and(|updated_at_ms| {
+                updated_at_ms <= virtual_now_ms
+                    && virtual_now_ms.saturating_sub(updated_at_ms) <= 5_000
+            }) && same_current_source
             {
                 break mark;
             }
@@ -4775,14 +4789,12 @@ async fn run_real_frozen_candidate_lifecycle(
             .await
             .unwrap_or(serde_json::Value::Null);
             let current_paper_mark = state
-                .paper_exchange_get(&format!(
-                    "/internal/market-mark?symbol={exchange_symbol}"
-                ))
+                .paper_exchange_get(&format!("/internal/market-mark?symbol={exchange_symbol}"))
                 .await
                 .unwrap_or(serde_json::Value::Null);
             panic!(
-            "{candidate_id} PM did not ingest the current post-clock-jump Paper Exchange mark before configured exit management: {error}; virtual_now_ms={}; paper_mark={}; pm_mark={}",
-            paper_clock.load(Ordering::Acquire),
+                "{candidate_id} PM did not ingest the current post-clock-jump Paper Exchange mark before configured exit management: {error}; virtual_now_ms={}; paper_mark={}; pm_mark={}",
+                paper_clock.load(Ordering::Acquire),
                 current_paper_mark,
                 current_pm_mark,
             );
@@ -4810,7 +4822,9 @@ async fn run_real_frozen_candidate_lifecycle(
         paper_clock.load(Ordering::Acquire),
     )
     .await
-    .unwrap_or_else(|error| panic!("{candidate_id} obtains the production completed-candle exit inputs: {error:#}"));
+    .unwrap_or_else(|error| {
+        panic!("{candidate_id} obtains the production completed-candle exit inputs: {error:#}")
+    });
     let mut observed_exit_market = strategy::CandidateMarketData::default();
     for item in &exit_source_series {
         observed_exit_market.insert(
@@ -4849,7 +4863,9 @@ async fn run_real_frozen_candidate_lifecycle(
         },
         paper_clock.load(Ordering::Acquire),
     )
-    .unwrap_or_else(|error| panic!("{candidate_id} actual exit inputs satisfy the frozen evaluator contract: {error:?}"));
+    .unwrap_or_else(|error| {
+        panic!("{candidate_id} actual exit inputs satisfy the frozen evaluator contract: {error:?}")
+    });
     assert_eq!(
         observed_exit.as_ref(),
         Some(&runtime_exit_decision),

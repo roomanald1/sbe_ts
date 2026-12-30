@@ -439,6 +439,8 @@ export type PersistedQeprCompletedCandleActivity = {
   workerPollIntervalMs: number | null;
   timeWindowCountsStatus: string;
   retention?: string;
+  retentionLimit?: number;
+  retentionLimitReached?: boolean;
   sourceFetchTimestampRetained?: boolean;
   freshnessValidation?: string;
   reason?: string;
@@ -860,6 +862,13 @@ export function parsePersistedAutoTraderFunnelSnapshot(
       timeWindowCountsStatus: activity.timeWindowCountsStatus,
       retention:
         typeof activity.retention === 'string' ? activity.retention : undefined,
+      retentionLimit: funnelSafeNumber(activity.retentionLimit)
+        ? activity.retentionLimit
+        : undefined,
+      retentionLimitReached:
+        typeof activity.retentionLimitReached === 'boolean'
+          ? activity.retentionLimitReached
+          : undefined,
       sourceFetchTimestampRetained:
         typeof activity.sourceFetchTimestampRetained === 'boolean'
           ? activity.sourceFetchTimestampRetained
@@ -2759,20 +2768,6 @@ export class AutoTraderDiagnosticsModel {
     this.state$.next(
       this.project(this.source.state$.value, this.scoutSource.state$.value),
     );
-    if (rowId) {
-      const row = this.decisionExplorer.items.find(
-        (item) => item.rowId === rowId,
-      );
-      if (row) {
-        const decisionId = row.event.decision_id ?? row.event.decisionId;
-        const opportunityId =
-          row.event.opportunity_id ?? row.event.opportunityId;
-        if (typeof decisionId === 'string' && decisionId)
-          void this.refreshDecisionExplorer({ decision_id: decisionId });
-        else if (typeof opportunityId === 'string' && opportunityId)
-          void this.refreshDecisionExplorer({ opportunity_id: opportunityId });
-      }
-    }
   }
 
   private decisionRange() {

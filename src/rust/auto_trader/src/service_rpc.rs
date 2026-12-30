@@ -1114,22 +1114,20 @@ mod tests {
         // future-dated; a truly future response is still rejected.
         let envelope = candle_envelope(vec![candle(0, "record-0")], 900_100);
         let canonical = [("BTC-USDT".to_owned(), "BTCUSDT".to_owned())];
-        assert!(validate_configured_candle_envelope(
-            envelope.clone(),
-            &canonical,
-            "15m",
-            900_000,
-            901_200,
-        )
-        .is_ok());
-        assert!(validate_configured_candle_envelope(
-            envelope,
-            &canonical,
-            "15m",
-            900_000,
-            900_000,
-        )
-        .is_err());
+        assert!(
+            validate_configured_candle_envelope(
+                envelope.clone(),
+                &canonical,
+                "15m",
+                900_000,
+                901_200,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_configured_candle_envelope(envelope, &canonical, "15m", 900_000, 900_000,)
+                .is_err()
+        );
     }
 
     #[test]

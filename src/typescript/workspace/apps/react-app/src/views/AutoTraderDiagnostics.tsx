@@ -1230,10 +1230,14 @@ function PersistedDecisionAuditLossWatermarkPanel({
 function PersistedAutoTraderFunnelContent({
   state,
   windowName,
+  selectedStrategy,
+  showAuditSummary,
   onRefresh,
 }: {
   state: PersistedAutoTraderFunnelState;
   windowName: DecisionFunnelViewState['timeRange'];
+  selectedStrategy: string;
+  showAuditSummary: boolean;
   onRefresh: () => void;
 }) {
   const qeprActivity = state.data?.qeprCompletedCandleActivity;
@@ -1242,10 +1246,52 @@ function PersistedAutoTraderFunnelContent({
   );
   const qeprDetailCloseButtonRef = useRef<HTMLButtonElement>(null);
   const qeprRowTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const window =
+    windowName === 'latest' || windowName === 'last_cycle'
+      ? undefined
+      : state.data?.windows.find((row) => row.window === windowName);
+  const historyWindowMs: Partial<
+    Record<DecisionFunnelViewState['timeRange'], number>
+  > = {
+    '5m': 5 * 60_000,
+    '15m': 15 * 60_000,
+    '30m': 30 * 60_000,
+    '1h': 60 * 60_000,
+    '3h': 3 * 60 * 60_000,
+    '6h': 6 * 60 * 60_000,
+    '12h': 12 * 60 * 60_000,
+    '24h': 24 * 60 * 60_000,
+    '7d': 7 * 24 * 60 * 60_000,
+  };
+  const rangeEndMs = qeprActivity?.asOfMs ?? state.data?.asOfMs ?? null;
+  const rangeStartMs =
+    rangeEndMs !== null && historyWindowMs[windowName] !== undefined
+      ? rangeEndMs - historyWindowMs[windowName]!
+      : null;
+  const selectedCandidateId = selectedStrategy.startsWith('qepr:')
+    ? selectedStrategy.slice('qepr:'.length)
+    : null;
+  const visibleQeprItems = (qeprActivity?.items ?? []).filter((item) => {
+    if (selectedStrategy !== '' && selectedCandidateId === null) return false;
+    if (
+      selectedCandidateId !== null &&
+      item.candidateId !== selectedCandidateId
+    )
+      return false;
+    if (
+      item.evaluatedAtMs === null ||
+      rangeStartMs === null ||
+      rangeEndMs === null
+    )
+      return false;
+    return (
+      item.evaluatedAtMs >= rangeStartMs && item.evaluatedAtMs <= rangeEndMs
+    );
+  });
   const qeprItemKey = (
     item: NonNullable<typeof qeprActivity>['items'][number],
   ) =>
-    `${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}`;
+    `${item.candidateId}-${item.symbol ?? 'none'}-${item.timeframe ?? 'none'}-${item.observationId ?? item.sourceCandleIdentity ?? item.evaluatedAtMs ?? 'none'}`;
   const selectedQeprItem = qeprActivity?.items.find(
     (item) => qeprItemKey(item) === selectedQeprItemKey,
   );
@@ -1269,10 +1315,6 @@ function PersistedAutoTraderFunnelContent({
       qeprRowTriggerRef.current?.focus();
     };
   }, [selectedQeprItemKey]);
-  const window =
-    windowName === 'latest' || windowName === 'last_cycle'
-      ? undefined
-      : state.data?.windows.find((row) => row.window === windowName);
   const populations = [
     ['Unique opportunities', window?.metrics.uniqueOpportunities],
     ['Evaluated decisions', window?.metrics.evaluatedDecisions],
@@ -1299,304 +1341,322 @@ function PersistedAutoTraderFunnelContent({
       : null;
 
   return (
-    <section
-      className="decision-overview"
-      aria-label={`${windowName} AutoTrader decision populations`}
-    >
-      <header className="decision-overview-heading">
-        <div>
-          <h2>Recorded decision populations</h2>
-          <p>
-            {windowName === 'last_cycle'
-              ? 'Last Cycle requires authoritative cycle boundaries.'
-              : `${windowName} · separate source populations; counts are not converted into a linear funnel.`}
-          </p>
-        </div>
-        <span
-          className={`decision-funnel-coverage-badge is-${state.status === 'stale' ? 'partial' : (window?.completeness.status ?? 'unknown')}`}
-          role="status"
+    <>
+      {showAuditSummary && (
+        <section
+          className="decision-overview"
+          aria-label={`${windowName} AutoTrader decision populations`}
         >
-          {state.status === 'loading' && window
-            ? 'Refreshing summary'
-            : state.status === 'stale'
-              ? 'Stale summary'
-              : window?.completeness.status === 'complete'
-                ? 'Complete coverage'
-                : window?.completeness.status === 'partial'
-                  ? 'Reporting incomplete'
-                  : window?.completeness.status === 'unknown'
-                    ? 'Reporting status unknown'
-                    : state.status === 'loading'
-                      ? 'Loading summary'
-                      : 'Summary unavailable'}
-        </span>
-      </header>
-      {!window && (
-        <div
-          className="decision-visual-summary decision-visual-summary-is-empty"
-          aria-label="Recorded decision populations unavailable"
-        >
-          <section
-            className="decision-visual-funnel"
-            aria-label="Decision funnel"
-          >
-            <h3>Decision funnel · {windowName}</h3>
-            <div className="decision-visual-funnel-stages">
-              {populations.map(([label], index) => (
-                <article
-                  className="decision-visual-funnel-stage"
-                  data-stage-index={index}
-                  key={label}
-                >
-                  <span aria-hidden="true">
-                    {['◉', '◇', '⬡', '➤', '✓'][index]}
-                  </span>
-                  <div>
-                    <strong>{label}</strong>
-                    <b>Unknown</b>
-                  </div>
-                </article>
-              ))}
+          <header className="decision-overview-heading">
+            <div>
+              <h2>Recorded decision populations</h2>
+              <p>
+                {windowName === 'last_cycle'
+                  ? 'Last Cycle requires authoritative cycle boundaries.'
+                  : `${windowName} · separate source populations; counts are not converted into a linear funnel.`}
+              </p>
             </div>
-            <p>
-              Unknown source counts · no populations or transitions inferred
-            </p>
-          </section>
-          <section
-            className="decision-visual-flow"
-            aria-label="Decision flow unavailable"
-          >
-            <h3>Decision flow ({windowName})</h3>
-            {populations.map(([label], index) => (
-              <div className="decision-visual-flow-row" key={label}>
-                <span>{label}</span>
-                <div className="decision-visual-flow-track" aria-hidden="true">
-                  <span data-stage-index={index} />
+            <span
+              className={`decision-funnel-coverage-badge is-${state.status === 'stale' ? 'partial' : (window?.completeness.status ?? 'unknown')}`}
+              role="status"
+            >
+              {state.status === 'loading' && window
+                ? 'Refreshing summary'
+                : state.status === 'stale'
+                  ? 'Stale summary'
+                  : window?.completeness.status === 'complete'
+                    ? 'Complete coverage'
+                    : window?.completeness.status === 'partial'
+                      ? 'Reporting incomplete'
+                      : window?.completeness.status === 'unknown'
+                        ? 'Reporting status unknown'
+                        : state.status === 'loading'
+                          ? 'Loading summary'
+                          : 'Summary unavailable'}
+            </span>
+          </header>
+          {!window && (
+            <div
+              className="decision-visual-summary decision-visual-summary-is-empty"
+              aria-label="Recorded decision populations unavailable"
+            >
+              <section
+                className="decision-visual-funnel"
+                aria-label="Decision funnel"
+              >
+                <h3>Decision funnel · {windowName}</h3>
+                <div className="decision-visual-funnel-stages">
+                  {populations.map(([label], index) => (
+                    <article
+                      className="decision-visual-funnel-stage"
+                      data-stage-index={index}
+                      key={label}
+                    >
+                      <span aria-hidden="true">
+                        {['◉', '◇', '⬡', '➤', '✓'][index]}
+                      </span>
+                      <div>
+                        <strong>{label}</strong>
+                        <b>Unknown</b>
+                      </div>
+                    </article>
+                  ))}
                 </div>
-                <b>Unknown</b>
-              </div>
-            ))}
-            <p>Population comparison unavailable until the source responds.</p>
-          </section>
-          <section
-            className="decision-visual-outcomes"
-            aria-label="Decision outcomes unavailable"
-          >
-            <h3>Outcomes</h3>
-            <div className="decision-visual-outcome-total">
-              <span>Evaluated decisions</span>
-              <b>Unknown</b>
-            </div>
-            <dl>
-              <div>
-                <dt>
-                  <i data-tone="rejected" />
-                  Passed
-                </dt>
-                <dd>Unknown</dd>
-              </div>
-              <div>
-                <dt>
-                  <i data-tone="order-rejected" />
-                  Rejected
-                </dt>
-                <dd>Unknown</dd>
-              </div>
-              <div>
-                <dt>
-                  <i data-tone="unknown" />
-                  Deferred / skipped
-                </dt>
-                <dd>Unknown</dd>
-              </div>
-            </dl>
-            <p>Outcome distribution unavailable</p>
-          </section>
-        </div>
-      )}
-      {window ? (
-        <>
-          <div className="decision-visual-summary">
-            <section
-              className="decision-visual-funnel"
-              aria-label="Recorded decision populations"
-            >
-              <h3>Recorded populations</h3>
-              <div className="decision-visual-funnel-stages">
-                {populations.map(([label, value], index) => (
-                  <article
-                    className="decision-visual-funnel-stage"
-                    data-stage-index={index}
-                    key={label}
-                    title="Independent population count; no transition or conversion is implied."
-                  >
-                    <span aria-hidden="true">
-                      {['◉', '◇', '⬡', '➤', '✓'][index]}
-                    </span>
-                    <div>
-                      <strong>{label}</strong>
-                      <b>{formatCount(value)}</b>
-                    </div>
-                  </article>
-                ))}
-              </div>
-              <p>Separate populations · no verified end-to-end cohort</p>
-            </section>
-            <section
-              className="decision-visual-flow"
-              aria-label="Decision population comparison"
-            >
-              <h3>Decision flow · {windowName}</h3>
-              {populations.map(([label, value], index) => {
-                const width =
-                  typeof value === 'number' && populationScale > 0
-                    ? Math.max(
-                        0,
-                        Math.min(100, (value / populationScale) * 100),
-                      )
-                    : 0;
-                return (
+                <p>
+                  Unknown source counts · no populations or transitions inferred
+                </p>
+              </section>
+              <section
+                className="decision-visual-flow"
+                aria-label="Decision flow unavailable"
+              >
+                <h3>Decision flow ({windowName})</h3>
+                {populations.map(([label], index) => (
                   <div className="decision-visual-flow-row" key={label}>
                     <span>{label}</span>
                     <div
                       className="decision-visual-flow-track"
                       aria-hidden="true"
                     >
-                      <span
-                        data-stage-index={index}
-                        style={{ width: `${width}%` }}
-                      />
+                      <span data-stage-index={index} />
                     </div>
-                    <strong>{formatCount(value)}</strong>
+                    <b>Unknown</b>
                   </div>
-                );
-              })}
-              <p>
-                Bar lengths compare recorded counts only; they are not
-                transition rates or linked-cohort conversion.
-              </p>
-            </section>
-            <section
-              className="decision-visual-outcomes"
-              aria-label="Recorded outcomes"
-            >
-              <h3>Outcomes · evaluated decisions</h3>
-              <div className="decision-visual-outcome-total">
-                <span>Evaluated decisions</span>
-                <strong>
-                  {formatCount(window.metrics.evaluatedDecisions)}
-                </strong>
+                ))}
+                <p>
+                  Population comparison unavailable until the source responds.
+                </p>
+              </section>
+              <section
+                className="decision-visual-outcomes"
+                aria-label="Decision outcomes unavailable"
+              >
+                <h3>Outcomes</h3>
+                <div className="decision-visual-outcome-total">
+                  <span>Evaluated decisions</span>
+                  <b>Unknown</b>
+                </div>
+                <dl>
+                  <div>
+                    <dt>
+                      <i data-tone="rejected" />
+                      Passed
+                    </dt>
+                    <dd>Unknown</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      <i data-tone="order-rejected" />
+                      Rejected
+                    </dt>
+                    <dd>Unknown</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      <i data-tone="unknown" />
+                      Deferred / skipped
+                    </dt>
+                    <dd>Unknown</dd>
+                  </div>
+                </dl>
+                <p>Outcome distribution unavailable</p>
+              </section>
+            </div>
+          )}
+          {window ? (
+            <>
+              <div className="decision-visual-summary">
+                <section
+                  className="decision-visual-funnel"
+                  aria-label="Recorded decision populations"
+                >
+                  <h3>Recorded populations</h3>
+                  <div className="decision-visual-funnel-stages">
+                    {populations.map(([label, value], index) => (
+                      <article
+                        className="decision-visual-funnel-stage"
+                        data-stage-index={index}
+                        key={label}
+                        title="Independent population count; no transition or conversion is implied."
+                      >
+                        <span aria-hidden="true">
+                          {['◉', '◇', '⬡', '➤', '✓'][index]}
+                        </span>
+                        <div>
+                          <strong>{label}</strong>
+                          <b>{formatCount(value)}</b>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                  <p>Separate populations · no verified end-to-end cohort</p>
+                </section>
+                <section
+                  className="decision-visual-flow"
+                  aria-label="Decision population comparison"
+                >
+                  <h3>Decision flow · {windowName}</h3>
+                  {populations.map(([label, value], index) => {
+                    const width =
+                      typeof value === 'number' && populationScale > 0
+                        ? Math.max(
+                            0,
+                            Math.min(100, (value / populationScale) * 100),
+                          )
+                        : 0;
+                    return (
+                      <div className="decision-visual-flow-row" key={label}>
+                        <span>{label}</span>
+                        <div
+                          className="decision-visual-flow-track"
+                          aria-hidden="true"
+                        >
+                          <span
+                            data-stage-index={index}
+                            style={{ width: `${width}%` }}
+                          />
+                        </div>
+                        <strong>{formatCount(value)}</strong>
+                      </div>
+                    );
+                  })}
+                  <p>
+                    Bar lengths compare recorded counts only; they are not
+                    transition rates or linked-cohort conversion.
+                  </p>
+                </section>
+                <section
+                  className="decision-visual-outcomes"
+                  aria-label="Recorded outcomes"
+                >
+                  <h3>Outcomes · evaluated decisions</h3>
+                  <div className="decision-visual-outcome-total">
+                    <span>Evaluated decisions</span>
+                    <strong>
+                      {formatCount(window.metrics.evaluatedDecisions)}
+                    </strong>
+                  </div>
+                  <dl>
+                    <div>
+                      <dt>
+                        <i data-tone="rejected" />
+                        Strategy rejections
+                      </dt>
+                      <dd>{formatCount(window.metrics.strategyRejections)}</dd>
+                    </div>
+                    <div>
+                      <dt>
+                        <i data-tone="order-rejected" />
+                        Order rejections
+                      </dt>
+                      <dd>{formatCount(window.metrics.orderRejections)}</dd>
+                    </div>
+                    <div>
+                      <dt>
+                        <i data-tone="unknown" />
+                        Passed / deferred split
+                      </dt>
+                      <dd>Unknown</dd>
+                    </div>
+                  </dl>
+                  <p>
+                    Outcome categories and percentages are shown only when the
+                    source records them with a verified cohort.
+                  </p>
+                </section>
               </div>
-              <dl>
-                <div>
-                  <dt>
-                    <i data-tone="rejected" />
-                    Strategy rejections
-                  </dt>
-                  <dd>{formatCount(window.metrics.strategyRejections)}</dd>
-                </div>
-                <div>
-                  <dt>
-                    <i data-tone="order-rejected" />
-                    Order rejections
-                  </dt>
-                  <dd>{formatCount(window.metrics.orderRejections)}</dd>
-                </div>
-                <div>
-                  <dt>
-                    <i data-tone="unknown" />
-                    Passed / deferred split
-                  </dt>
-                  <dd>Unknown</dd>
-                </div>
-              </dl>
-              <p>
-                Outcome categories and percentages are shown only when the
-                source records them with a verified cohort.
+              {window.metrics.evaluatedDecisions === 0 && (
+                <p className="decision-overview-coverage" role="alert">
+                  No evaluated decisions were recorded in this window. This is
+                  not a healthy or successful funnel state.
+                </p>
+              )}
+              <p className="decision-overview-footnote">
+                Strategy rejection share:{' '}
+                {strategyRejectionRate === null
+                  ? 'unavailable until reporting is complete'
+                  : `${strategyRejectionRate.toFixed(1)}% of evaluated strategy decisions`}
+                . Order-stage conversion is unavailable because order identities
+                are not one verified cohort. These totals use AutoTrader audit
+                events; QEPR retained completed-candle decisions above are
+                separate and are not added here.
               </p>
-            </section>
-          </div>
-          {window.metrics.evaluatedDecisions === 0 && (
-            <p className="decision-overview-coverage" role="alert">
-              No evaluated decisions were recorded in this window. This is not a
-              healthy or successful funnel state.
-            </p>
+              {window.completeness.status !== 'complete' && (
+                <p className="decision-overview-coverage" role="status">
+                  {window.completeness.status === 'partial'
+                    ? `Counts are lower bounds. ${window.completeness.sourceRecordLimitReached ? 'The source record cap was reached. ' : ''}${window.completeness.queueLossCount === null ? 'Queue-loss evidence is unknown.' : window.completeness.queueLossCount > 0 ? `${formatCount(window.completeness.queueLossCount)} queued audit events were lost or coalesced.` : 'Some source identities or records are missing.'}`
+                    : 'Source completeness is unknown; unknown counts are not zero.'}
+                </p>
+              )}
+              {state.status === 'stale' && (
+                <p className="decision-overview-coverage" role="alert">
+                  Showing the last retained summary; the latest Read Service
+                  refresh failed.
+                </p>
+              )}
+              <details className="decision-overview-advanced">
+                <summary>Reporting and identity detail</summary>
+                <p>
+                  Window (UTC): {new Date(window.windowStartMs).toISOString()} →{' '}
+                  {new Date(window.windowEndMs).toISOString()}
+                </p>
+                <p>
+                  Source record limit:{' '}
+                  {window.completeness.sourceRecordLimitReached === undefined
+                    ? 'not reported'
+                    : window.completeness.sourceRecordLimitReached
+                      ? 'reached'
+                      : 'not reached'}{' '}
+                  · queue loss:{' '}
+                  {formatCount(window.completeness.queueLossCount)} · missing
+                  opportunity IDs:{' '}
+                  {formatCount(
+                    window.completeness.missingOpportunityIdentityCount,
+                  )}{' '}
+                  · missing decision IDs:{' '}
+                  {formatCount(
+                    window.completeness.missingDecisionIdentityCount,
+                  )}
+                </p>
+                <p>
+                  Opportunities, decisions, orders and fills remain separate
+                  identities. No cross-population conversion is inferred.
+                </p>
+              </details>
+            </>
+          ) : (
+            <div
+              className="decision-overview-empty"
+              role={
+                state.status === 'loading' && supportedWindow
+                  ? 'status'
+                  : 'note'
+              }
+            >
+              <strong>
+                {state.status === 'loading' && supportedWindow
+                  ? 'Loading persisted AutoTrader summary…'
+                  : windowName === 'last_cycle'
+                    ? 'Cycle-scoped totals unavailable'
+                    : supportedWindow
+                      ? 'Persisted summary unavailable'
+                      : 'Population totals unavailable for this interval'}
+              </strong>
+              <p>
+                {windowName === 'last_cycle'
+                  ? 'The source does not provide authoritative cycle boundaries. No rolling duration is substituted.'
+                  : supportedWindow
+                    ? `${state.error ? `Read Service error: ${state.error}. ` : ''}Summary counts are unknown, not zero.`
+                    : 'This summary endpoint provides only rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
+              </p>
+              {supportedWindow && state.status !== 'loading' && (
+                <button type="button" onClick={onRefresh}>
+                  Retry summary
+                </button>
+              )}
+            </div>
           )}
-          <p className="decision-overview-footnote">
-            Strategy rejection share:{' '}
-            {strategyRejectionRate === null
-              ? 'unavailable until reporting is complete'
-              : `${strategyRejectionRate.toFixed(1)}% of evaluated strategy decisions`}
-            . Order-stage conversion is unavailable because order identities are
-            not one verified cohort.
-          </p>
-          {window.completeness.status !== 'complete' && (
-            <p className="decision-overview-coverage" role="status">
-              {window.completeness.status === 'partial'
-                ? `Counts are lower bounds. ${window.completeness.sourceRecordLimitReached ? 'The source record cap was reached. ' : ''}${window.completeness.queueLossCount === null ? 'Queue-loss evidence is unknown.' : window.completeness.queueLossCount > 0 ? `${formatCount(window.completeness.queueLossCount)} queued audit events were lost or coalesced.` : 'Some source identities or records are missing.'}`
-                : 'Source completeness is unknown; unknown counts are not zero.'}
-            </p>
-          )}
-          {state.status === 'stale' && (
-            <p className="decision-overview-coverage" role="alert">
-              Showing the last retained summary; the latest Read Service refresh
-              failed.
-            </p>
-          )}
-          <details className="decision-overview-advanced">
-            <summary>Reporting and identity detail</summary>
-            <p>
-              Window (UTC): {new Date(window.windowStartMs).toISOString()} →{' '}
-              {new Date(window.windowEndMs).toISOString()}
-            </p>
-            <p>
-              Source record limit:{' '}
-              {window.completeness.sourceRecordLimitReached === undefined
-                ? 'not reported'
-                : window.completeness.sourceRecordLimitReached
-                  ? 'reached'
-                  : 'not reached'}{' '}
-              · queue loss: {formatCount(window.completeness.queueLossCount)} ·
-              missing opportunity IDs:{' '}
-              {formatCount(window.completeness.missingOpportunityIdentityCount)}{' '}
-              · missing decision IDs:{' '}
-              {formatCount(window.completeness.missingDecisionIdentityCount)}
-            </p>
-            <p>
-              Opportunities, decisions, orders and fills remain separate
-              identities. No cross-population conversion is inferred.
-            </p>
-          </details>
-        </>
-      ) : (
-        <div
-          className="decision-overview-empty"
-          role={
-            state.status === 'loading' && supportedWindow ? 'status' : 'note'
-          }
-        >
-          <strong>
-            {state.status === 'loading' && supportedWindow
-              ? 'Loading persisted AutoTrader summary…'
-              : windowName === 'last_cycle'
-                ? 'Cycle-scoped totals unavailable'
-                : supportedWindow
-                  ? 'Persisted summary unavailable'
-                  : 'Population totals unavailable for this interval'}
-          </strong>
-          <p>
-            {windowName === 'last_cycle'
-              ? 'The source does not provide authoritative cycle boundaries. No rolling duration is substituted.'
-              : supportedWindow
-                ? `${state.error ? `Read Service error: ${state.error}. ` : ''}Summary counts are unknown, not zero.`
-                : 'This summary endpoint provides only rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
-          </p>
-          {supportedWindow && state.status !== 'loading' && (
-            <button type="button" onClick={onRefresh}>
-              Retry summary
-            </button>
-          )}
-        </div>
+        </section>
       )}
       <section
         className="decision-overview"
@@ -1634,15 +1694,28 @@ function PersistedAutoTraderFunnelContent({
               {' · '}1h/24h evaluation counts: unavailable (retained records are
               latest snapshots, not rolling counts).
             </p>
-            {qeprActivity.items.length === 0 ? (
+            {rangeStartMs === null || rangeEndMs === null ? (
               <p role="status">
-                No enabled portfolio candidate has a retained QEPR observation
-                record.
+                QEPR history cannot be scoped to this interval because its
+                time-window bounds are unavailable.
+              </p>
+            ) : visibleQeprItems.length === 0 ? (
+              <p role="status">
+                No retained QEPR evaluations match this strategy and time
+                interval.
               </p>
             ) : (
               <div className="decision-qepr-workspace">
                 <div className="decision-qepr-table-scroll">
                   <table className="decision-qepr-table">
+                    <caption>
+                      {visibleQeprItems.length} retained QEPR evaluations in{' '}
+                      {windowName}
+                      {selectedCandidateId ? ` · ${selectedCandidateId}` : ''}
+                      {qeprActivity.retentionLimitReached
+                        ? ' · retention cap reached; older records may be missing'
+                        : ''}
+                    </caption>
                     <thead>
                       <tr>
                         <th scope="col">Candidate</th>
@@ -1653,7 +1726,7 @@ function PersistedAutoTraderFunnelContent({
                       </tr>
                     </thead>
                     <tbody>
-                      {qeprActivity.items.map((item) => {
+                      {visibleQeprItems.map((item) => {
                         const key = qeprItemKey(item);
                         const failedPredicates = (item.gateEvidence ?? [])
                           .flatMap((rawGate) => {
@@ -1744,6 +1817,46 @@ function PersistedAutoTraderFunnelContent({
                 {selectedQeprItem &&
                   (() => {
                     const item = selectedQeprItem;
+                    const humanize = (value: string) =>
+                      value
+                        .replace(/[_-]+/g, ' ')
+                        .replace(/\b\w/g, (letter) => letter.toUpperCase());
+                    const parameterSummary = (value: unknown) => {
+                      if (
+                        typeof value !== 'object' ||
+                        value === null ||
+                        Array.isArray(value)
+                      )
+                        return '';
+                      return Object.entries(value as Record<string, unknown>)
+                        .map(([key, raw]) => {
+                          const parameter =
+                            typeof raw === 'object' &&
+                            raw !== null &&
+                            !Array.isArray(raw) &&
+                            'value' in raw
+                              ? (raw as Record<string, unknown>).value
+                              : raw;
+                          const label = key.replace(/[_-]+/g, ' ');
+                          if (parameter === undefined || parameter === null)
+                            return null;
+                          if (
+                            key === 'lookback' &&
+                            typeof parameter === 'number'
+                          )
+                            return `${parameter}-bar lookback`;
+                          if (
+                            key === 'baseline_lookback' &&
+                            typeof parameter === 'number'
+                          )
+                            return `${parameter}-bar baseline`;
+                          if (key === 'threshold_bps')
+                            return `${String(parameter)} bps threshold`;
+                          return `${label}: ${typeof parameter === 'boolean' ? (parameter ? 'yes' : 'no') : String(parameter)}`;
+                        })
+                        .filter((part): part is string => part !== null)
+                        .join(' · ');
+                    };
                     const evaluatedAt =
                       item.evaluatedAtMs === null
                         ? 'No persisted completed-candle evaluation'
@@ -1784,6 +1897,10 @@ function PersistedAutoTraderFunnelContent({
                             typeof result.predicate === 'string'
                               ? result.predicate
                               : 'predicate';
+                          const component =
+                            typeof result.component === 'string'
+                              ? humanize(result.component)
+                              : null;
                           const resultOutcome =
                             typeof result.outcome === 'string'
                               ? result.outcome
@@ -1792,41 +1909,22 @@ function PersistedAutoTraderFunnelContent({
                             result.observedValue === undefined
                               ? 'not recorded'
                               : String(result.observedValue);
-                          const params =
-                            typeof result.configuredParameters === 'object' &&
-                            result.configuredParameters !== null
-                              ? JSON.stringify(result.configuredParameters)
-                              : null;
-                          return [{ name, resultOutcome, observed, params }];
+                          const params = parameterSummary(
+                            result.configuredParameters,
+                          );
+                          return [
+                            {
+                              name,
+                              component,
+                              resultOutcome,
+                              observed,
+                              params,
+                            },
+                          ];
                         });
                         return [{ gateId, outcome, predicates }];
                       },
                     );
-                    const flowSteps = [
-                      [
-                        'Candle',
-                        item.state === 'no_completed_candle_record'
-                          ? 'unknown'
-                          : 'pass',
-                      ],
-                      [
-                        'Entry',
-                        item.entryConditionsMet === undefined
-                          ? 'unknown'
-                          : item.entryConditionsMet
-                            ? 'pass'
-                            : 'fail',
-                      ],
-                      [
-                        'Regime',
-                        item.regimeConditionsMet === undefined
-                          ? 'unknown'
-                          : item.regimeConditionsMet
-                            ? 'pass'
-                            : 'fail',
-                      ],
-                      ['Eligible', item.eligible ? 'pass' : 'fail'],
-                    ];
                     return (
                       <div
                         className="decision-qepr-backdrop"
@@ -1849,7 +1947,8 @@ function PersistedAutoTraderFunnelContent({
                             <div>
                               <span>Selected candidate</span>
                               <h3 id="decision-qepr-detail-title">
-                                {item.candidateId}
+                                {item.symbol ?? 'Candidate'} ·{' '}
+                                {item.timeframe ?? 'Unknown'}
                               </h3>
                             </div>
                             <div className="decision-qepr-detail-actions">
@@ -1870,117 +1969,180 @@ function PersistedAutoTraderFunnelContent({
                               </button>
                             </div>
                           </header>
-                          <p className="decision-qepr-market">
-                            {item.symbol ?? 'Unknown'} ·{' '}
-                            {item.timeframe ?? 'Unknown'}
-                          </p>
-                          <ol
-                            className="decision-qepr-flow"
-                            aria-label="Candle to eligibility evidence flow"
+                          <section
+                            className="decision-qepr-conditions"
+                            aria-labelledby="decision-qepr-conditions-title"
                           >
-                            {flowSteps.map(([label, outcome]) => (
-                              <li key={label} data-outcome={outcome}>
-                                <span>{label}</span>
-                                <strong>{outcome}</strong>
-                              </li>
-                            ))}
-                          </ol>
-                          <dl className="decision-qepr-identities">
-                            <div>
-                              <dt>Portfolio revision</dt>
-                              <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
-                            </div>
-                            <div>
-                              <dt>Configuration hash</dt>
-                              <dd>
-                                <code>{item.configurationHash}</code>
-                              </dd>
-                            </div>
-                            <div>
-                              <dt>Last persisted evaluation</dt>
-                              <dd>{evaluatedAt}</dd>
-                            </div>
-                            {item.signalCloseTimeMs !== undefined && (
+                            <h4 id="decision-qepr-conditions-title">
+                              Strategy conditions
+                            </h4>
+                            {evidence.length === 0 ? (
+                              <p className="decision-qepr-no-evidence">
+                                No predicate details were retained for this
+                                observation.
+                              </p>
+                            ) : (
+                              <ul>
+                                {evidence.map((gate) => {
+                                  const gateLabel = humanize(gate.gateId);
+                                  return (
+                                    <li key={gate.gateId}>
+                                      <div className="decision-qepr-condition-heading">
+                                        <strong>{gateLabel}</strong>
+                                        <span data-outcome={gate.outcome}>
+                                          {gate.outcome}
+                                        </span>
+                                      </div>
+                                      {gate.predicates.length > 0 && (
+                                        <ul>
+                                          {gate.predicates.map(
+                                            (predicate, index) => {
+                                              const predicateLabel = humanize(
+                                                predicate.name,
+                                              );
+                                              return (
+                                                <li
+                                                  key={`${predicate.name}-${index}`}
+                                                >
+                                                  <span>
+                                                    {predicate.component && (
+                                                      <>
+                                                        <b>
+                                                          {predicate.component}
+                                                        </b>
+                                                        {' · '}
+                                                      </>
+                                                    )}
+                                                    {predicateLabel}
+                                                    {predicate.params && (
+                                                      <small>
+                                                        {' · '}
+                                                        {predicate.params}
+                                                      </small>
+                                                    )}
+                                                  </span>
+                                                  <strong
+                                                    data-outcome={
+                                                      predicate.resultOutcome
+                                                    }
+                                                  >
+                                                    {predicate.resultOutcome}
+                                                  </strong>
+                                                </li>
+                                              );
+                                            },
+                                          )}
+                                        </ul>
+                                      )}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </section>
+                          <details className="decision-qepr-more">
+                            <summary>More…</summary>
+                            <dl className="decision-qepr-identities">
                               <div>
-                                <dt>Completed signal candle close</dt>
+                                <dt>Candidate ID</dt>
+                                <dd>{item.candidateId}</dd>
+                              </div>
+                              <div>
+                                <dt>Portfolio revision</dt>
+                                <dd>{item.portfolioRevisionId ?? 'Unknown'}</dd>
+                              </div>
+                              <div>
+                                <dt>Configuration hash</dt>
                                 <dd>
-                                  {new Date(
-                                    item.signalCloseTimeMs,
-                                  ).toISOString()}
+                                  <code>{item.configurationHash}</code>
                                 </dd>
                               </div>
-                            )}
-                            {item.signalCloseTimeMs !== undefined &&
-                              item.timeframe === '1d' && (
+                              <div>
+                                <dt>Last persisted evaluation</dt>
+                                <dd>{evaluatedAt}</dd>
+                              </div>
+                              {item.signalCloseTimeMs !== undefined && (
                                 <div>
-                                  <dt>Next expected daily candle boundary</dt>
+                                  <dt>Completed signal candle close</dt>
                                   <dd>
                                     {new Date(
-                                      item.signalCloseTimeMs + 86_400_000,
-                                    ).toISOString()}{' '}
-                                    UTC; evaluated only after a new validated
-                                    completed candle
+                                      item.signalCloseTimeMs,
+                                    ).toISOString()}
                                   </dd>
                                 </div>
                               )}
-                            {item.sourceCandleIdentity && (
-                              <div>
-                                <dt>Source candle identity</dt>
-                                <dd>
-                                  <code>{item.sourceCandleIdentity}</code>
-                                </dd>
-                              </div>
+                              {item.signalCloseTimeMs !== undefined &&
+                                item.timeframe === '1d' && (
+                                  <div>
+                                    <dt>Next expected daily candle boundary</dt>
+                                    <dd>
+                                      {new Date(
+                                        item.signalCloseTimeMs + 86_400_000,
+                                      ).toISOString()}{' '}
+                                      UTC; evaluated only after a new validated
+                                      completed candle
+                                    </dd>
+                                  </div>
+                                )}
+                              {item.sourceCandleIdentity && (
+                                <div>
+                                  <dt>Source candle identity</dt>
+                                  <dd>
+                                    <code>{item.sourceCandleIdentity}</code>
+                                  </dd>
+                                </div>
+                              )}
+                            </dl>
+                            <h4>Recorded predicate evidence</h4>
+                            {evidence.length === 0 ? (
+                              <p className="decision-qepr-no-evidence">
+                                No predicate details were retained for this
+                                observation.
+                              </p>
+                            ) : (
+                              <ul className="decision-qepr-predicates">
+                                {evidence.map((gate) => (
+                                  <li key={gate.gateId}>
+                                    <strong>
+                                      {gate.gateId}: {gate.outcome}
+                                    </strong>
+                                    {gate.predicates.length > 0 && (
+                                      <ul>
+                                        {gate.predicates.map(
+                                          (predicate, index) => (
+                                            <li
+                                              key={`${predicate.name}-${index}`}
+                                            >
+                                              <code>
+                                                {predicate.name}:{' '}
+                                                {predicate.resultOutcome}
+                                              </code>{' '}
+                                              <span>
+                                                (observed {predicate.observed}
+                                                {predicate.params
+                                                  ? ` · parameters ${predicate.params}`
+                                                  : ''}
+                                                )
+                                              </span>
+                                            </li>
+                                          ),
+                                        )}
+                                      </ul>
+                                    )}
+                                  </li>
+                                ))}
+                              </ul>
                             )}
-                          </dl>
-                          <QeprCandleInspector
-                            observation={{
-                              rowId: qeprItemKey(item),
-                              symbol: item.symbol ?? '',
-                              timeframe: item.timeframe,
-                              decisionAt: item.signalCloseTimeMs,
-                              gateEvidence: item.gateEvidence,
-                            }}
-                          />
-                          <h4>Recorded predicate evidence</h4>
-                          {evidence.length === 0 ? (
-                            <p className="decision-qepr-no-evidence">
-                              No predicate details were retained for this
-                              observation.
-                            </p>
-                          ) : (
-                            <ul className="decision-qepr-predicates">
-                              {evidence.map((gate) => (
-                                <li key={gate.gateId}>
-                                  <strong>
-                                    {gate.gateId}: {gate.outcome}
-                                  </strong>
-                                  {gate.predicates.length > 0 && (
-                                    <ul>
-                                      {gate.predicates.map(
-                                        (predicate, index) => (
-                                          <li
-                                            key={`${predicate.name}-${index}`}
-                                          >
-                                            <code>
-                                              {predicate.name}:{' '}
-                                              {predicate.resultOutcome}
-                                            </code>{' '}
-                                            <span>
-                                              (observed {predicate.observed}
-                                              {predicate.params
-                                                ? ` · parameters ${predicate.params}`
-                                                : ''}
-                                              )
-                                            </span>
-                                          </li>
-                                        ),
-                                      )}
-                                    </ul>
-                                  )}
-                                </li>
-                              ))}
-                            </ul>
-                          )}
+                            <QeprCandleInspector
+                              observation={{
+                                rowId: qeprItemKey(item),
+                                symbol: item.symbol ?? '',
+                                timeframe: item.timeframe,
+                                decisionAt: item.signalCloseTimeMs,
+                                gateEvidence: item.gateEvidence,
+                              }}
+                            />
+                          </details>
                         </aside>
                       </div>
                     );
@@ -2002,7 +2164,7 @@ function PersistedAutoTraderFunnelContent({
           </p>
         )}
       </section>
-    </section>
+    </>
   );
 }
 
@@ -2132,6 +2294,11 @@ function DecisionFunnelPanelContent({
   });
   const [strategySearch, setStrategySearch] = useState('');
   const [qeprStrategyIds, setQeprStrategyIds] = useState<string[]>([]);
+  const [disabledHistoricalStrategyIds, setDisabledHistoricalStrategyIds] =
+    useState<string[]>([]);
+  const [strategyRegistryStatus, setStrategyRegistryStatus] = useState<
+    'loading' | 'available' | 'unavailable'
+  >('loading');
   const [qeprBlockers, setQeprBlockers] = useState<Record<string, string>>({});
   const [explorerFilters, setExplorerFilters] =
     useState<DecisionExplorerFilters>({
@@ -2234,12 +2401,11 @@ function DecisionFunnelPanelContent({
       timeRange === '1h' ||
       timeRange === '24h' ||
       timeRange === '7d');
-  const selectedPersistedWindow =
-    timeRange !== 'last_cycle' && timeRange !== 'latest'
-      ? (persistedAutoTraderFunnel.data?.windows.find(
-          (window) => window.window === timeRange,
-        ) ?? null)
-      : null;
+  const selectedPersistedWindow = persistedMode
+    ? (persistedAutoTraderFunnel.data?.windows.find(
+        (window) => window.window === timeRange,
+      ) ?? null)
+    : null;
   const selectedDecisionEvent =
     decisionExplorer.items.find(
       (row) => row.rowId === decisionExplorer.selectedRowId,
@@ -2270,13 +2436,36 @@ function DecisionFunnelPanelContent({
       .then(
         (
           catalog: {
-            candidates?: { candidateId?: unknown; blockedReason?: unknown }[];
+            sourceStatus?: unknown;
+            candidates?: {
+              candidateId?: unknown;
+              sourceKind?: unknown;
+              blockedReason?: unknown;
+            }[];
           } | null,
         ) => {
           if (!active) return;
           const candidates = catalog?.candidates ?? [];
+          const registryAvailable =
+            catalog?.sourceStatus === 'available' &&
+            Array.isArray(catalog.candidates);
+          setStrategyRegistryStatus(
+            registryAvailable ? 'available' : 'unavailable',
+          );
           setQeprStrategyIds(
             candidates
+              .filter(
+                (candidate) =>
+                  candidate.sourceKind === 'configuration_fixture' ||
+                  candidate.sourceKind === 'native_metadata_only',
+              )
+              .map((candidate) => candidate.candidateId)
+              .filter((id): id is string => typeof id === 'string')
+              .sort(),
+          );
+          setDisabledHistoricalStrategyIds(
+            candidates
+              .filter((candidate) => candidate.sourceKind === 'historical')
               .map((candidate) => candidate.candidateId)
               .filter((id): id is string => typeof id === 'string')
               .sort(),
@@ -2298,7 +2487,11 @@ function DecisionFunnelPanelContent({
         },
       )
       .catch(() => {
-        if (active) setQeprStrategyIds([]);
+        if (active) {
+          setStrategyRegistryStatus('unavailable');
+          setQeprStrategyIds([]);
+          setDisabledHistoricalStrategyIds([]);
+        }
       });
     return () => {
       active = false;
@@ -2329,21 +2522,50 @@ function DecisionFunnelPanelContent({
     window.addEventListener('popstate', applyLocation);
     return () => window.removeEventListener('popstate', applyLocation);
   }, []);
-  const liveStrategyIds = useMemo(
-    () =>
-      decisionExplorer.strategyIdentities ??
-      Array.from(
-        new Set(
-          decisionExplorer.items
-            .map((row) => row.event.strategy_id ?? row.event.strategy)
-            .filter(
-              (value): value is string =>
-                typeof value === 'string' && value.length > 0,
-            ),
-        ),
-      ).sort(),
-    [decisionExplorer.items, decisionExplorer.strategyIdentities],
+  const liveStrategyIds = disabledHistoricalStrategyIds;
+  const qeprActivity =
+    persistedAutoTraderFunnel.data?.qeprCompletedCandleActivity ?? null;
+  const qeprWindowDurationMs: Partial<
+    Record<DecisionFunnelViewState['timeRange'], number>
+  > = {
+    '5m': 5 * 60_000,
+    '15m': 15 * 60_000,
+    '30m': 30 * 60_000,
+    '1h': 60 * 60_000,
+    '3h': 3 * 60 * 60_000,
+    '6h': 6 * 60 * 60_000,
+    '12h': 12 * 60 * 60_000,
+    '24h': 24 * 60 * 60_000,
+    '7d': 7 * 24 * 60 * 60_000,
+  };
+  const qeprSelectedWindowMs = qeprWindowDurationMs[timeRange];
+  const qeprWindowEndMs = qeprActivity?.asOfMs ?? Date.now();
+  const qeprWindowStartMs =
+    qeprSelectedWindowMs === undefined
+      ? null
+      : qeprWindowEndMs - qeprSelectedWindowMs;
+  const selectedQeprCandidateId = strategySelection.startsWith('qepr:')
+    ? strategySelection.slice('qepr:'.length)
+    : null;
+  const qeprSnapshotItems = (qeprActivity?.items ?? []).filter(
+    (item) =>
+      qeprStrategyIds.includes(item.candidateId) &&
+      (strategySelection === '' || selectedQeprCandidateId !== null) &&
+      (selectedQeprCandidateId === null ||
+        item.candidateId === selectedQeprCandidateId) &&
+      qeprWindowStartMs !== null &&
+      item.evaluatedAtMs !== null &&
+      item.evaluatedAtMs >= qeprWindowStartMs &&
+      item.evaluatedAtMs <= qeprWindowEndMs,
   );
+  const qeprSnapshotEligible = qeprSnapshotItems.filter(
+    (item) => item.eligible === true,
+  ).length;
+  const qeprSnapshotNotEligible = qeprSnapshotItems.filter(
+    (item) => item.eligible === false,
+  ).length;
+  const qeprSnapshotUnknown =
+    qeprSnapshotItems.length - qeprSnapshotEligible - qeprSnapshotNotEligible;
   const setStrategyRoute = (value: string) => {
     setStrategySelection(value);
     const url = decisionStrategyUrl(window.location.href, value);
@@ -2967,11 +3189,11 @@ function DecisionFunnelPanelContent({
           onChange={(event) => setStrategyRoute(event.target.value)}
         >
           <option value="">All recorded strategy populations</option>
-          <option value="live:*">All live strategies</option>
-          <optgroup label="Live strategies">
+          <option value="live:*">All retained AutoTrader audit records</option>
+          <optgroup label="Disabled non-QEPR strategies (historical audit only)">
             {visibleStrategies(liveStrategyIds).map((strategy) => (
               <option key={`live:${strategy}`} value={`live:${strategy}`}>
-                {strategy}
+                {strategy} · disabled
               </option>
             ))}
           </optgroup>
@@ -2984,12 +3206,12 @@ function DecisionFunnelPanelContent({
           </optgroup>
         </select>
         {strategySelection === 'live:*' ? (
-          <strong>All live strategies · execution evidence only</strong>
+          <strong>All retained AutoTrader audit records</strong>
         ) : strategySelection ? (
           <strong>
             {strategySelection.startsWith('qepr:')
               ? 'QEPR observation'
-              : 'Live strategy'}{' '}
+              : 'Disabled non-QEPR strategy · historical audit records'}{' '}
             · {strategySelection.slice(strategySelection.indexOf(':') + 1)}
           </strong>
         ) : (
@@ -3006,12 +3228,83 @@ function DecisionFunnelPanelContent({
         </small>
         {strategySelection.startsWith('qepr:') && (
           <small>
-            QEPR observation records are separate from live AutoTrader events
-            and paper execution. Retention is the latest recorded snapshot per
-            candidate, symbol and timeframe—not a full evaluation history.
+            QEPR retained completed-candle evaluations are separate from live
+            AutoTrader events and paper execution. Select a QEPR identity to
+            filter its decision evidence to the selected time interval.
           </small>
         )}
       </section>
+      {sourceMode === 'auto_trader' && (
+        <section
+          className="decision-qepr-snapshot"
+          aria-label="QEPR retained evaluations in selected interval"
+        >
+          <div className="decision-qepr-snapshot__heading">
+            <div>
+              <h3>QEPR · Retained evaluations in selected interval</h3>
+              <p>
+                Completed-candle decisions from the shared QEPR registry,
+                filtered by the selected strategy and time range.
+              </p>
+            </div>
+            <strong>
+              {strategyRegistryStatus !== 'available'
+                ? strategyRegistryStatus === 'loading'
+                  ? 'Loading strategy registry'
+                  : 'Strategy registry unavailable'
+                : qeprActivity?.status === 'available'
+                  ? 'History available'
+                  : qeprActivity?.status === 'incomplete'
+                    ? 'History incomplete'
+                    : persistedAutoTraderFunnel.status === 'loading'
+                      ? 'Loading history'
+                      : 'History unavailable'}
+            </strong>
+          </div>
+          {qeprActivity?.status === 'available' &&
+          strategyRegistryStatus === 'available' ? (
+            <>
+              <dl>
+                <div>
+                  <dt>Evaluations in interval</dt>
+                  <dd>
+                    {metricValue(
+                      qeprWindowStartMs === null
+                        ? null
+                        : qeprSnapshotItems.length,
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Eligible</dt>
+                  <dd>{metricValue(qeprSnapshotEligible)}</dd>
+                </div>
+                <div>
+                  <dt>Not eligible</dt>
+                  <dd>{metricValue(qeprSnapshotNotEligible)}</dd>
+                </div>
+                <div>
+                  <dt>Eligibility unknown</dt>
+                  <dd>{metricValue(qeprSnapshotUnknown)}</dd>
+                </div>
+              </dl>
+              <p>
+                {qeprActivity.retention ?? 'Retention semantics not reported'}.{' '}
+                {qeprActivity.retentionLimitReached
+                  ? 'The retention cap has been reached; older decisions may be missing.'
+                  : 'Select a QEPR candidate to inspect each retained decision in this interval.'}
+              </p>
+            </>
+          ) : (
+            <p role="status">
+              {qeprActivity?.reason ??
+                (strategyRegistryStatus !== 'available'
+                  ? 'The canonical strategy registry is unavailable; QEPR rows cannot be classified safely.'
+                  : 'QEPR snapshot data is unavailable; unavailable is not zero.')}
+            </p>
+          )}
+        </section>
+      )}
       <OperatorPanel
         bodyScrollable={false}
         status={
@@ -3100,15 +3393,16 @@ function DecisionFunnelPanelContent({
             metrics={metrics}
             label={
               sourceMode === 'auto_trader'
-                ? 'Cumulative retained cycle totals'
+                ? 'AutoTrader cycle report totals'
                 : 'Scout source populations'
             }
           />
         )}
         {sourceMode === 'auto_trader' && !persistedMode && (
           <p className="decision-funnel-caveat">
-            Stage totals sum {cumulativeCycles.length} retained cycle reports;
-            the same activity may appear more than once.
+            Not QEPR decision totals. Values sum {cumulativeCycles.length}{' '}
+            retained AutoTrader cycle reports; the same activity may appear more
+            than once.
           </p>
         )}
         <div
@@ -3357,6 +3651,8 @@ function DecisionFunnelPanelContent({
               <PersistedAutoTraderFunnelContent
                 state={persistedAutoTraderFunnel}
                 windowName={timeRange}
+                selectedStrategy={strategySelection}
+                showAuditSummary={true}
                 onRefresh={() => onRefreshPersistedAutoTraderFunnel?.()}
               />
             ) : (
@@ -3988,6 +4284,20 @@ function DecisionFunnelPanelContent({
             )}
           </div>
         )}
+
+        {tab === 'funnel' &&
+          sourceMode === 'auto_trader' &&
+          !persistedMode &&
+          timeRange !== 'latest' &&
+          timeRange !== 'last_cycle' && (
+            <PersistedAutoTraderFunnelContent
+              state={persistedAutoTraderFunnel}
+              windowName={timeRange}
+              selectedStrategy={strategySelection}
+              showAuditSummary={false}
+              onRefresh={() => onRefreshPersistedAutoTraderFunnel?.()}
+            />
+          )}
 
         {tab === 'funnel' && sourceMode === 'auto_trader' && (
           <details className="decision-funnel-details decision-funnel-technical-details">

@@ -13,7 +13,7 @@ export function Header(props: {
           <span className="brand-mark" aria-hidden="true">
             S
           </span>
-          <span>SBE Trading System</span>
+          <span>Trading System</span>
         </div>
         <div className="topbar-actions">
           <a className="grafana-link" href="http://localhost:8080">

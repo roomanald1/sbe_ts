@@ -27,6 +27,52 @@
   overflow: visible;
 }
 
+/* Trade History and Scouts render operator panels directly inside the screen
+   panel. Their reusable widget styles are viewport-filling and clipped for
+   resizable dashboard cards; in single-screen mode the page owns scrolling,
+   so restore intrinsic panel and operator-panel heights. */
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='history'])
+  .dashboard-screen-panel,
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='scouts'])
+  .dashboard-screen-panel {
+  min-height: max-content;
+  overflow: visible;
+}
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='allocation'])
+  .dashboard-screen-panel {
+  min-height: max-content;
+  overflow: visible;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='history'])
+  .dashboard-screen-panel > .operator-panel,
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='scouts'])
+  .dashboard-screen-panel > .operator-panel {
+  height: auto;
+  min-height: max-content;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='allocation'])
+  .dashboard-screen-panel > .operator-panel {
+  height: auto;
+  min-height: max-content;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='history'])
+  .dashboard-screen-panel > .operator-panel > .operator-panel__body,
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='scouts'])
+  .dashboard-screen-panel > .operator-panel > .operator-panel__body,
+.terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='allocation'])
+  .dashboard-screen-panel > .operator-panel > .operator-panel__body {
+  height: auto;
+  min-height: max-content;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
 /* Diagnostics has its own flex scroll region in the resizable dashboard. In
    single-screen mode its contents join the page scroll just like other views. */
 .terminal:has(.market-dashboard.dashboard-single-view[data-screen-theme='decisions'])

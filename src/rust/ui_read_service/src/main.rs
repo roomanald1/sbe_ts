@@ -920,7 +920,7 @@ fn load_qepr_observation_page(
         "items": records,
         "page":{"pageSize":page_size,"hasMore":has_more,"nextCursor":if has_more { Some(offset.saturating_add(limit).to_string()) } else { None },"totalMatching":total,"totalStatus":"known"},
         "sourceStatus":"available",
-        "retention":"latest_retained_record_per_candidate_symbol_timeframe",
+        "retention":"latest_5000_completed_candle_evaluations",
         "partial": total > 5_000,
         "sourceCap":5_000
     }))
@@ -4020,7 +4020,7 @@ mod tests {
         );
         assert_eq!(
             page["retention"],
-            "latest_retained_record_per_candidate_symbol_timeframe"
+            "latest_5000_completed_candle_evaluations"
         );
         let next = load_qepr_observation_page(&path, "DAY001", 1, 1).unwrap();
         assert_eq!(next["items"][0]["event"]["symbol"], "ETHUSDT");
@@ -5230,11 +5230,10 @@ fn load_auto_trader_funnel_snapshot_timed(
     })
 }
 
-/// Return the latest durable completed-candle evidence for enabled QEPR
+/// Return durable completed-candle evaluation history for enabled QEPR
 /// entries, separately from AutoTrader audit populations. Observation rows
 /// are not decision/order audit events and must never be counted as funnel
-/// stages. This projection is deliberately read-only and bounded to one
-/// latest row per active candidate/symbol/timeframe.
+/// stages. The producer bounds retained history to 5,000 records.
 fn load_qepr_completed_candle_activity(
     connection: &rusqlite::Connection,
     now_ms: i64,
@@ -5339,8 +5338,10 @@ fn load_qepr_completed_candle_activity(
         "activePortfolioRevisionId":revision_id,
         "asOfMs":now_ms.max(0),
         "workerPollIntervalMs":60_000,
-        "timeWindowCountsStatus":"unavailable_latest_retained_rows_are_not_rolling_counts",
-        "retention":"latest_retained_record_per_candidate_symbol_timeframe",
+        "timeWindowCountsStatus":"bounded_retained_evaluation_history",
+        "retention":"latest_5000_completed_candle_evaluations",
+        "retentionLimit":5000,
+        "retentionLimitReached":records.len() >= 5000,
         "sourceFetchTimestampRetained":false,
         "freshnessValidation":"Insights/FeedHandlers freshness and completed-candle validation occurred at evaluation; fetched_at is not persisted in this record",
         "items":items

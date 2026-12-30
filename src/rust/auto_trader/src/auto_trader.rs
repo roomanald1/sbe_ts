@@ -874,10 +874,7 @@ mod strategy_cleanup_integration_tests {
             .await
             .unwrap();
         assert_eq!(status, axum::http::StatusCode::ACCEPTED.as_u16());
-        let replay_status = socket_api
-            .report_decision(first_report)
-            .await
-            .unwrap();
+        let replay_status = socket_api.report_decision(first_report).await.unwrap();
         assert_eq!(replay_status, axum::http::StatusCode::ACCEPTED.as_u16());
         assert_eq!(state.latest_worker_decisions.lock().await.len(), 1);
         let mut second_signal = strategy::StrategyMarketSignal::default();
@@ -910,10 +907,7 @@ mod strategy_cleanup_integration_tests {
             dated_carry_candidate: None,
             dated_carry_settlement: None,
         };
-        let second_status = socket_api
-            .report_decision(second_report)
-            .await
-            .unwrap();
+        let second_status = socket_api.report_decision(second_report).await.unwrap();
         assert_eq!(second_status, axum::http::StatusCode::ACCEPTED.as_u16());
         let decisions = state.latest_worker_decisions.lock().await;
         assert_eq!(decisions.len(), 2);
