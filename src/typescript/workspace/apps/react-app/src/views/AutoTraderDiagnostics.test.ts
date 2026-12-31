@@ -713,7 +713,10 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(persistedMarkup, /Showing the last retained summary/);
     assert.match(persistedMarkup, /Stale summary/);
-    assert.match(persistedMarkup, /<strong>Accepted orders<\/strong><b>0<\/b>/);
+    assert.match(
+      persistedMarkup,
+      /<span>Accepted orders<\/span><strong>0<\/strong>/,
+    );
     assert.doesNotMatch(persistedMarkup, /\d+ observed · incomplete/);
 
     const scout = scoutFunnelState();
@@ -926,14 +929,17 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /price_above: fail/);
     assert.match(markup, /portfolio-r7/);
     assert.match(markup, /1h\/24h evaluation counts: unavailable/);
-    assert.match(markup, /<strong>Unique opportunities<\/strong><b>2<\/b>/);
+    assert.match(
+      markup,
+      /<span>Unique opportunities<\/span><strong>2<\/strong>/,
+    );
     assert.match(
       markup,
       /<span>Evaluated decisions<\/span><strong>4<\/strong>/,
     );
-    assert.match(markup, /<strong>Order attempts<\/strong><b>3<\/b>/);
-    assert.match(markup, /<strong>Accepted orders<\/strong><b>2<\/b>/);
-    assert.match(markup, /<strong>Actual fills<\/strong><b>1<\/b>/);
+    assert.match(markup, /<span>Order attempts<\/span><strong>3<\/strong>/);
+    assert.match(markup, /<span>Accepted orders<\/span><strong>2<\/strong>/);
+    assert.match(markup, /<span>Actual fills<\/span><strong>1<\/strong>/);
     assert.match(
       markup,
       /Strategy rejection share: unavailable until reporting is complete/,
@@ -948,7 +954,7 @@ describe('DecisionFunnelPanel', () => {
     assert.doesNotMatch(timelineMarkup, /Recorded timeline evidence/);
   });
 
-  it('renders unknown metrics as unknown and known complete zero distinctly', () => {
+  it('renders unreported metrics as dashes and known complete zero distinctly', () => {
     const state = persistedFunnelState();
     const window = state.data!.windows.find((row) => row.window === '24h')!;
     window.completeness.status = 'unknown';
@@ -977,13 +983,13 @@ describe('DecisionFunnelPanel', () => {
         persistedAutoTraderFunnel: state,
       }),
     );
-    assert.match(markup, /Reporting status unknown/);
+    assert.doesNotMatch(markup, /Reporting status unknown/);
     assert.match(
       markup,
-      /<strong>Unique opportunities<\/strong><b>Unknown<\/b>/,
+      /<span>Unique opportunities<\/span><strong>—<\/strong>/,
     );
-    assert.match(markup, /<strong>Order attempts<\/strong><b>Unknown<\/b>/);
-    assert.match(markup, /<strong>Accepted orders<\/strong><b>0<\/b>/);
+    assert.match(markup, /<span>Order attempts<\/span><strong>—<\/strong>/);
+    assert.match(markup, /<span>Accepted orders<\/span><strong>0<\/strong>/);
     assert.match(markup, /No evaluated decisions were recorded in this window/);
     assert.match(markup, /not a healthy or successful funnel state/);
     assert.match(markup, /Persisted omission counts are unavailable, not zero/);
@@ -2516,6 +2522,7 @@ describe('DecisionFunnelPanel', () => {
         canonical_gate_evaluations: [
           {
             schemaVersion: 1,
+            strategyId: 'momentum',
             gateId: 'range_probability_floor',
             gateLabel: 'Range probability floor',
             outcome: 'failed',
@@ -2525,6 +2532,7 @@ describe('DecisionFunnelPanel', () => {
           },
           {
             schemaVersion: 1,
+            strategyId: 'order-book',
             gateId: 'other_gate',
             outcome: 'passed',
           },
@@ -2535,6 +2543,11 @@ describe('DecisionFunnelPanel', () => {
     assert.equal(matches.length, 1);
     assert.equal(matches[0]?.row.rowId, 'row-17');
     assert.equal(matches[0]?.evaluation.reasonCode, 'below_threshold');
+    assert.equal(
+      recordedGateMatches([row], 'range_probability_floor', 'order-book')
+        .length,
+      0,
+    );
     assert.deepEqual(recordedGateMatches([row], 'unrecorded_gate'), []);
     assert.deepEqual(
       decisionGateFilter(
@@ -2554,6 +2567,14 @@ describe('DecisionFunnelPanel', () => {
         outcome: 'rejected',
         reason: '',
       },
+    );
+    assert.equal(
+      decisionGateFilter(
+        { strategy: '', symbol: '', gate: '', outcome: '', reason: '' },
+        'range_probability_floor',
+        'momentum',
+      ).strategy,
+      'momentum',
     );
     assert.deepEqual(
       decisionGateReasonFilter(
@@ -2729,6 +2750,7 @@ describe('BtcRegimeSourceLabel', () => {
         records: [
           {
             parentStage: 'strategy_evaluation',
+            strategyId: 'momentum',
             gateId: 'range_probability_floor',
             label: 'Range probability floor',
             evaluated: 4,

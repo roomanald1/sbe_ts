@@ -156,6 +156,7 @@ export type DecisionExplorerFilters = {
 export function recordedGateMatches(
   items: readonly DecisionExplorerRow[],
   gateId: string | null,
+  strategyId?: string | null,
 ): { row: DecisionExplorerRow; evaluation: Record<string, unknown> }[] {
   if (!gateId) return [];
   return items.flatMap((row) => {
@@ -168,7 +169,8 @@ export function recordedGateMatches(
           typeof record === 'object' &&
           !Array.isArray(record) &&
           record.schemaVersion === 1 &&
-          record.gateId === gateId,
+          record.gateId === gateId &&
+          (!strategyId || record.strategyId === strategyId),
       )
       .map((evaluation) => ({ row, evaluation }));
   });
@@ -185,8 +187,14 @@ export function decisionGateReasonFilter(
 export function decisionGateFilter(
   filters: DecisionExplorerFilters,
   gateId: string,
+  strategyId?: string,
 ): DecisionExplorerFilters {
-  return { ...filters, gate: gateId, reason: '' };
+  return {
+    ...filters,
+    gate: gateId,
+    ...(strategyId ? { strategy: strategyId } : {}),
+    reason: '',
+  };
 }
 export type DecisionExplorerPage = {
   pageSize: number;
@@ -197,6 +205,7 @@ export type DecisionExplorerPage = {
 };
 export type DecisionGateEvidenceRecord = {
   parentStage: string;
+  strategyId: string;
   gateId: string;
   label: string;
   evaluated: number;
@@ -421,6 +430,16 @@ export type PersistedAutoTraderFunnelWindow = {
     partiallyFilledOrders: CanonicalFunnelMetric;
     strategyRejections: CanonicalFunnelMetric;
     orderRejections: CanonicalFunnelMetric;
+  };
+  linkedLifecycle?: {
+    identity: string;
+    sourceSignalEvents: number;
+    strategyEvaluations: number;
+    strategyGateBlockedEvaluations: number;
+    executionPreflightBlockedEvaluations: number;
+    positionsOpened: number;
+    positionsClosed: number;
+    blockerCountsMayOverlap: true;
   };
 };
 export type PersistedAutoTraderFunnelSnapshot = {
@@ -896,6 +915,7 @@ export function parsePersistedAutoTraderFunnelSnapshot(
     const window = funnelRecord(raw);
     const completeness = funnelRecord(window?.completeness);
     const metrics = funnelRecord(window?.metrics);
+    const linkedLifecycle = funnelRecord(window?.linkedLifecycle);
     if (
       !window ||
       (window.window !== '1h' &&
@@ -934,7 +954,18 @@ export function parsePersistedAutoTraderFunnelSnapshot(
       !metrics ||
       metricNames.some(
         (name) => !(metrics[name] === null || funnelSafeNumber(metrics[name])),
-      )
+      ) ||
+      (linkedLifecycle !== null &&
+        (typeof linkedLifecycle.identity !== 'string' ||
+          linkedLifecycle.blockerCountsMayOverlap !== true ||
+          [
+            'sourceSignalEvents',
+            'strategyEvaluations',
+            'strategyGateBlockedEvaluations',
+            'executionPreflightBlockedEvaluations',
+            'positionsOpened',
+            'positionsClosed',
+          ].some((name) => !funnelSafeNumber(linkedLifecycle[name]))))
     )
       return null;
     windows.push({
@@ -970,6 +1001,20 @@ export function parsePersistedAutoTraderFunnelSnapshot(
       metrics: Object.fromEntries(
         metricNames.map((name) => [name, metrics[name]]),
       ) as PersistedAutoTraderFunnelWindow['metrics'],
+      linkedLifecycle: linkedLifecycle
+        ? {
+            identity: linkedLifecycle.identity as string,
+            sourceSignalEvents: linkedLifecycle.sourceSignalEvents as number,
+            strategyEvaluations: linkedLifecycle.strategyEvaluations as number,
+            strategyGateBlockedEvaluations:
+              linkedLifecycle.strategyGateBlockedEvaluations as number,
+            executionPreflightBlockedEvaluations:
+              linkedLifecycle.executionPreflightBlockedEvaluations as number,
+            positionsOpened: linkedLifecycle.positionsOpened as number,
+            positionsClosed: linkedLifecycle.positionsClosed as number,
+            blockerCountsMayOverlap: true,
+          }
+        : undefined,
     });
   }
   if (

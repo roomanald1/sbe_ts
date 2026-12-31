@@ -686,6 +686,20 @@ function persistedFunnelPayload() {
       strategyRejections: 1,
       orderRejections: 1,
     },
+    linkedLifecycle:
+      name === '24h'
+        ? {
+            identity:
+              'canonical_decision_id:v1 + strategy; trade_id:v1 for position lifecycle',
+            sourceSignalEvents: 8,
+            strategyEvaluations: 12,
+            strategyGateBlockedEvaluations: 7,
+            executionPreflightBlockedEvaluations: 2,
+            positionsOpened: 2,
+            positionsClosed: 1,
+            blockerCountsMayOverlap: true,
+          }
+        : undefined,
   });
   const routine = (name: '1h' | '24h' | '7d') => ({
     window: name,
@@ -1005,6 +1019,9 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(day?.completeness.sourceRecordLimitReached, true);
     assert.equal(day?.metrics.orderAttempts, null);
     assert.equal(day?.metrics.actualFills, 1);
+    assert.equal(day?.linkedLifecycle?.sourceSignalEvents, 8);
+    assert.equal(day?.linkedLifecycle?.strategyGateBlockedEvaluations, 7);
+    assert.equal(day?.linkedLifecycle?.blockerCountsMayOverlap, true);
     const week = parsed.windows.find((row) => row.window === '7d');
     assert.equal(week?.completeness.status, 'complete');
     assert.equal(week?.metrics.orderAttempts, 2);

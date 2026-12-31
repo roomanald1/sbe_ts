@@ -1322,12 +1322,8 @@ function PersistedAutoTraderFunnelContent({
     ['Accepted orders', window?.metrics.acceptedOrders],
     ['Actual fills', window?.metrics.actualFills],
   ] as const;
-  const numericPopulationValues = populations.flatMap(([, value]) =>
-    typeof value === 'number' && Number.isFinite(value) ? [value] : [],
-  );
-  const populationScale = Math.max(0, ...numericPopulationValues);
   const formatCount = (value: number | null | undefined) =>
-    value === null || value === undefined ? 'Unknown' : value.toLocaleString();
+    value === null || value === undefined ? '—' : value.toLocaleString();
   const supportedWindow =
     windowName === '1h' || windowName === '24h' || windowName === '7d';
   const strategyRejectionRate =
@@ -1356,215 +1352,166 @@ function PersistedAutoTraderFunnelContent({
                   : `${windowName} · separate source populations; counts are not converted into a linear funnel.`}
               </p>
             </div>
-            <span
-              className={`decision-funnel-coverage-badge is-${state.status === 'stale' ? 'partial' : (window?.completeness.status ?? 'unknown')}`}
-              role="status"
-            >
-              {state.status === 'loading' && window
-                ? 'Refreshing summary'
-                : state.status === 'stale'
-                  ? 'Stale summary'
-                  : window?.completeness.status === 'complete'
-                    ? 'Complete coverage'
-                    : window?.completeness.status === 'partial'
-                      ? 'Reporting incomplete'
-                      : window?.completeness.status === 'unknown'
-                        ? 'Reporting status unknown'
-                        : state.status === 'loading'
-                          ? 'Loading summary'
-                          : 'Summary unavailable'}
-            </span>
+            {(state.status === 'loading' ||
+              state.status === 'stale' ||
+              window?.completeness.status === 'complete' ||
+              window?.completeness.status === 'partial') && (
+              <span
+                className={`decision-funnel-coverage-badge is-${state.status === 'stale' ? 'partial' : (window?.completeness.status ?? 'partial')}`}
+                role="status"
+              >
+                {state.status === 'loading' && window
+                  ? 'Refreshing summary'
+                  : state.status === 'stale'
+                    ? 'Stale summary'
+                    : window?.completeness.status === 'complete'
+                      ? 'Complete coverage'
+                      : window?.completeness.status === 'partial'
+                        ? 'Reporting incomplete'
+                        : 'Loading summary'}
+              </span>
+            )}
           </header>
           {!window && (
-            <div
-              className="decision-visual-summary decision-visual-summary-is-empty"
-              aria-label="Recorded decision populations unavailable"
+            <section
+              className="decision-blocker-summary"
+              aria-label="Decision counts unavailable"
             >
-              <section
-                className="decision-visual-funnel"
-                aria-label="Decision funnel"
-              >
-                <h3>Decision funnel · {windowName}</h3>
-                <div className="decision-visual-funnel-stages">
-                  {populations.map(([label], index) => (
-                    <article
-                      className="decision-visual-funnel-stage"
-                      data-stage-index={index}
-                      key={label}
-                    >
-                      <span aria-hidden="true">
-                        {['◉', '◇', '⬡', '➤', '✓'][index]}
-                      </span>
-                      <div>
-                        <strong>{label}</strong>
-                        <b>Unknown</b>
-                      </div>
-                    </article>
-                  ))}
-                </div>
-                <p>
-                  Unknown source counts · no populations or transitions inferred
-                </p>
-              </section>
-              <section
-                className="decision-visual-flow"
-                aria-label="Decision flow unavailable"
-              >
-                <h3>Decision flow ({windowName})</h3>
-                {populations.map(([label], index) => (
-                  <div className="decision-visual-flow-row" key={label}>
-                    <span>{label}</span>
-                    <div
-                      className="decision-visual-flow-track"
-                      aria-hidden="true"
-                    >
-                      <span data-stage-index={index} />
-                    </div>
-                    <b>Unknown</b>
-                  </div>
-                ))}
-                <p>
-                  Population comparison unavailable until the source responds.
-                </p>
-              </section>
-              <section
-                className="decision-visual-outcomes"
-                aria-label="Decision outcomes unavailable"
-              >
-                <h3>Outcomes</h3>
-                <div className="decision-visual-outcome-total">
-                  <span>Evaluated decisions</span>
-                  <b>Unknown</b>
-                </div>
-                <dl>
-                  <div>
-                    <dt>
-                      <i data-tone="rejected" />
-                      Passed
-                    </dt>
-                    <dd>Unknown</dd>
-                  </div>
-                  <div>
-                    <dt>
-                      <i data-tone="order-rejected" />
-                      Rejected
-                    </dt>
-                    <dd>Unknown</dd>
-                  </div>
-                  <div>
-                    <dt>
-                      <i data-tone="unknown" />
-                      Deferred / skipped
-                    </dt>
-                    <dd>Unknown</dd>
-                  </div>
-                </dl>
-                <p>Outcome distribution unavailable</p>
-              </section>
-            </div>
+              <h3>Recorded blockers and decisions</h3>
+              <p>
+                There is no population summary for this interval. Select a
+                supported time window to view recorded rejection counts and
+                inspect gate-level decision evidence below.
+              </p>
+            </section>
           )}
           {window ? (
             <>
-              <div className="decision-visual-summary">
+              <div
+                className="decision-blocker-summary"
+                aria-label="Recorded pipeline counts and blockers"
+              >
                 <section
-                  className="decision-visual-funnel"
-                  aria-label="Recorded decision populations"
+                  className="decision-flow-counts"
+                  aria-label="Recorded populations"
                 >
-                  <h3>Recorded populations</h3>
-                  <div className="decision-visual-funnel-stages">
-                    {populations.map(([label, value], index) => (
-                      <article
-                        className="decision-visual-funnel-stage"
-                        data-stage-index={index}
-                        key={label}
-                        title="Independent population count; no transition or conversion is implied."
-                      >
-                        <span aria-hidden="true">
-                          {['◉', '◇', '⬡', '➤', '✓'][index]}
-                        </span>
-                        <div>
-                          <strong>{label}</strong>
-                          <b>{formatCount(value)}</b>
-                        </div>
+                  <h3>Recorded decision populations</h3>
+                  <div className="decision-count-grid">
+                    {populations.map(([label, value]) => (
+                      <article key={label}>
+                        <span>{label}</span>
+                        <strong>{formatCount(value)}</strong>
                       </article>
                     ))}
                   </div>
-                  <p>Separate populations · no verified end-to-end cohort</p>
-                </section>
-                <section
-                  className="decision-visual-flow"
-                  aria-label="Decision population comparison"
-                >
-                  <h3>Decision flow · {windowName}</h3>
-                  {populations.map(([label, value], index) => {
-                    const width =
-                      typeof value === 'number' && populationScale > 0
-                        ? Math.max(
-                            0,
-                            Math.min(100, (value / populationScale) * 100),
-                          )
-                        : 0;
-                    return (
-                      <div className="decision-visual-flow-row" key={label}>
-                        <span>{label}</span>
-                        <div
-                          className="decision-visual-flow-track"
-                          aria-hidden="true"
-                        >
-                          <span
-                            data-stage-index={index}
-                            style={{ width: `${width}%` }}
-                          />
-                        </div>
-                        <strong>{formatCount(value)}</strong>
-                      </div>
-                    );
-                  })}
                   <p>
-                    Bar lengths compare recorded counts only; they are not
-                    transition rates or linked-cohort conversion.
+                    These are separate source populations; counts are not linked
+                    into one end-to-end cohort.
                   </p>
                 </section>
                 <section
-                  className="decision-visual-outcomes"
-                  aria-label="Recorded outcomes"
+                  className="decision-blocker-counts"
+                  aria-label="Recorded rejection counts"
                 >
-                  <h3>Outcomes · evaluated decisions</h3>
-                  <div className="decision-visual-outcome-total">
-                    <span>Evaluated decisions</span>
-                    <strong>
-                      {formatCount(window.metrics.evaluatedDecisions)}
-                    </strong>
+                  <h3>Recorded blockers · {windowName}</h3>
+                  <div className="decision-blocker-grid">
+                    <article>
+                      <span>Strategy rejections</span>
+                      <strong>
+                        {formatCount(window.metrics.strategyRejections)}
+                      </strong>
+                      {strategyRejectionRate !== null && (
+                        <small>
+                          {strategyRejectionRate.toFixed(1)}% of evaluated
+                          decisions
+                        </small>
+                      )}
+                    </article>
+                    <article>
+                      <span>Order rejections</span>
+                      <strong>
+                        {formatCount(window.metrics.orderRejections)}
+                      </strong>
+                      <small>
+                        Order-stage rejections · not a conversion rate
+                      </small>
+                    </article>
+                    <article>
+                      <span>Actual fills</span>
+                      <strong>{formatCount(window.metrics.actualFills)}</strong>
+                      <small>
+                        Fills are not equivalent to opened positions
+                      </small>
+                    </article>
                   </div>
-                  <dl>
-                    <div>
-                      <dt>
-                        <i data-tone="rejected" />
-                        Strategy rejections
-                      </dt>
-                      <dd>{formatCount(window.metrics.strategyRejections)}</dd>
-                    </div>
-                    <div>
-                      <dt>
-                        <i data-tone="order-rejected" />
-                        Order rejections
-                      </dt>
-                      <dd>{formatCount(window.metrics.orderRejections)}</dd>
-                    </div>
-                    <div>
-                      <dt>
-                        <i data-tone="unknown" />
-                        Passed / deferred split
-                      </dt>
-                      <dd>Unknown</dd>
-                    </div>
-                  </dl>
                   <p>
-                    Outcome categories and percentages are shown only when the
-                    source records them with a verified cohort.
+                    For gate-level reasons and matching decision records, use
+                    the Gate breakdown below.
                   </p>
                 </section>
               </div>
+              {window.linkedLifecycle && (
+                <section
+                  className="decision-linked-lifecycle"
+                  aria-label="Identity-backed decision lifecycle"
+                >
+                  <h3>Identity-backed lifecycle counts</h3>
+                  <p>
+                    Counts use versioned decision or trade identities. Stage
+                    totals are not a reconciled cohort; blocker counts may
+                    overlap and are not summed into an exclusive funnel.
+                  </p>
+                  <div className="decision-linked-grid">
+                    <article>
+                      <span>Unique strategy signals</span>
+                      <strong>
+                        {window.linkedLifecycle.sourceSignalEvents.toLocaleString()}
+                      </strong>
+                    </article>
+                    <article>
+                      <span>Strategy evaluations</span>
+                      <strong>
+                        {window.linkedLifecycle.strategyEvaluations.toLocaleString()}
+                      </strong>
+                    </article>
+                    <article className="is-blocker">
+                      <span>Blocked by strategy gates</span>
+                      <strong>
+                        {window.linkedLifecycle.strategyGateBlockedEvaluations.toLocaleString()}
+                      </strong>
+                    </article>
+                    <article className="is-blocker">
+                      <span>Blocked at execution preflight</span>
+                      <strong>
+                        {window.linkedLifecycle.executionPreflightBlockedEvaluations.toLocaleString()}
+                      </strong>
+                    </article>
+                    <article>
+                      <span>Positions opened</span>
+                      <strong>
+                        {window.linkedLifecycle.positionsOpened.toLocaleString()}
+                      </strong>
+                    </article>
+                    <article>
+                      <span>Positions closed</span>
+                      <strong>
+                        {window.linkedLifecycle.positionsClosed.toLocaleString()}
+                      </strong>
+                    </article>
+                  </div>
+                  <small>
+                    Raw market-data event totals, allocation blockers, and the
+                    complete configured Entry/Exit gate map are not in this
+                    source.
+                  </small>
+                  {window.completeness.sourceRecordLimitReached && (
+                    <small role="status">
+                      The source scan reached its record limit; these identity
+                      counts are lower bounds for this window.
+                    </small>
+                  )}
+                </section>
+              )}
               {window.metrics.evaluatedDecisions === 0 && (
                 <p className="decision-overview-coverage" role="alert">
                   No evaluated decisions were recorded in this window. This is
@@ -1581,11 +1528,9 @@ function PersistedAutoTraderFunnelContent({
                 events; QEPR retained completed-candle decisions above are
                 separate and are not added here.
               </p>
-              {window.completeness.status !== 'complete' && (
+              {window.completeness.status === 'partial' && (
                 <p className="decision-overview-coverage" role="status">
-                  {window.completeness.status === 'partial'
-                    ? `Counts are lower bounds. ${window.completeness.sourceRecordLimitReached ? 'The source record cap was reached. ' : ''}${window.completeness.queueLossCount === null ? 'Queue-loss evidence is unknown.' : window.completeness.queueLossCount > 0 ? `${formatCount(window.completeness.queueLossCount)} queued audit events were lost or coalesced.` : 'Some source identities or records are missing.'}`
-                    : 'Source completeness is unknown; unknown counts are not zero.'}
+                  {`Counts are lower bounds. ${window.completeness.sourceRecordLimitReached ? 'The source record cap was reached. ' : ''}${window.completeness.queueLossCount === null ? 'Queue-loss count was not returned.' : window.completeness.queueLossCount > 0 ? `${formatCount(window.completeness.queueLossCount)} queued audit events were lost or coalesced.` : 'Some source identities or records are missing.'}`}
                 </p>
               )}
               {state.status === 'stale' && (
@@ -1646,7 +1591,7 @@ function PersistedAutoTraderFunnelContent({
                 {windowName === 'last_cycle'
                   ? 'The source does not provide authoritative cycle boundaries. No rolling duration is substituted.'
                   : supportedWindow
-                    ? `${state.error ? `Read Service error: ${state.error}. ` : ''}Summary counts are unknown, not zero.`
+                    ? `${state.error ? `Read Service error: ${state.error}. ` : ''}No persisted population summary is available for this interval. Use the recorded gate breakdown below to inspect observed blockers.`
                     : 'This summary endpoint provides only rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
               </p>
               {supportedWindow && state.status !== 'loading' && (
@@ -2286,6 +2231,12 @@ function DecisionFunnelPanelContent({
     'breakdown',
   );
   const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
+  const [selectedGateStrategyId, setSelectedGateStrategyId] = useState<
+    string | null
+  >(null);
+  const [blockerSymbolFilter, setBlockerSymbolFilter] = useState('');
+  const [blockerOutcomeFilter, setBlockerOutcomeFilter] = useState('failed');
+  const [blockerReasonFilter, setBlockerReasonFilter] = useState('');
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
   const [strategySelection, setStrategySelection] = useState(() => {
@@ -2332,8 +2283,10 @@ function DecisionFunnelPanelContent({
     return (decisionExplorer.gateEvidence?.records ?? []).map(
       (record) =>
         [
-          record.gateId,
+          `${record.strategyId}:${record.parentStage}:${record.gateId}`,
           {
+            gateId: record.gateId,
+            strategyId: record.strategyId,
             passed: record.passed,
             rejected: record.failed,
             deferred: record.deferred + record.skipped,
@@ -2354,17 +2307,38 @@ function DecisionFunnelPanelContent({
     return [...stages.entries()];
   }, [recordedGateCounts]);
   const selectedGate =
-    recordedGateCounts.find(([gate]) => gate === selectedGateId)?.[1] ?? null;
+    recordedGateCounts.find(
+      ([, counts]) =>
+        counts.gateId === selectedGateId &&
+        counts.strategyId === selectedGateStrategyId,
+    )?.[1] ?? null;
+  useEffect(() => {
+    if (!selectedGate) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedGateId(null);
+        setSelectedGateStrategyId(null);
+      }
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [selectedGate]);
   const selectedGateDecisions = useMemo(() => {
-    return recordedGateMatches(decisionExplorer.items, selectedGateId);
-  }, [decisionExplorer.items, selectedGateId]);
+    return recordedGateMatches(
+      decisionExplorer.items,
+      selectedGateId,
+      selectedGateStrategyId,
+    );
+  }, [decisionExplorer.items, selectedGateId, selectedGateStrategyId]);
   const recordedDecisionReasons = useMemo(() => {
     return (
       decisionExplorer.gateEvidence?.records.find(
-        (record) => record.gateId === selectedGateId,
+        (record) =>
+          record.gateId === selectedGateId &&
+          record.strategyId === selectedGateStrategyId,
       )?.reasonCounts ?? []
     );
-  }, [decisionExplorer.gateEvidence, selectedGateId]);
+  }, [decisionExplorer.gateEvidence, selectedGateId, selectedGateStrategyId]);
   const controls: DecisionFunnelViewState = viewState ?? {
     tab: initialTab,
     dimension: 'strategy',
@@ -2588,7 +2562,11 @@ function DecisionFunnelPanelContent({
     else
       onRefreshDecisionExplorer?.({
         ...filters,
-        ...(identity ? { strategy: identity } : {}),
+        ...(filters.strategy
+          ? { strategy: filters.strategy }
+          : identity
+            ? { strategy: identity }
+            : {}),
       });
   };
   const identityLinkedInspector = Boolean(
@@ -4560,21 +4538,31 @@ function DecisionFunnelPanelContent({
                     {gates.map(([gate, counts]) => (
                       <button
                         type="button"
-                        key={`${counts.parentStage}:${gate}`}
-                        aria-pressed={selectedGateId === gate}
+                        key={gate}
+                        aria-pressed={
+                          selectedGateId === counts.gateId &&
+                          selectedGateStrategyId === counts.strategyId
+                        }
                         onClick={() => {
                           const filters = decisionGateFilter(
                             explorerFilters,
-                            gate,
+                            counts.gateId,
+                            counts.strategyId,
                           );
                           setExplorerFilters(filters);
-                          setSelectedGateId(gate);
-                          refreshSelectedStrategy(filters);
+                          setSelectedGateId(counts.gateId);
+                          setSelectedGateStrategyId(counts.strategyId);
+                          setBlockerOutcomeFilter('failed');
+                          setBlockerReasonFilter('');
+                          refreshSelectedStrategy({
+                            ...filters,
+                            outcome: 'failed',
+                          });
                         }}
                       >
                         <span className="decision-gate-name">
                           <strong>{counts.label}</strong>
-                          <small>{gate}</small>
+                          <small>{counts.strategyId}</small>
                         </span>
                         <span className="decision-gate-stat">
                           <b>{counts.evaluated.toLocaleString()}</b>
@@ -4604,120 +4592,252 @@ function DecisionFunnelPanelContent({
                   </div>
                 </details>
               ))}
-              {decisionExplorer.gateEvidence?.coverage !== 'complete' && (
-                <p role="status">
-                  Gate evidence coverage is{' '}
-                  {decisionExplorer.gateEvidence?.coverage ?? 'unknown'};{' '}
-                  {decisionExplorer.gateEvidence?.missingEvidenceEventCount ??
-                    'unknown'}{' '}
-                  scanned events lack canonical gate records
-                  {decisionExplorer.gateEvidence?.queryTruncated
-                    ? ' and the source scan reached its bound'
-                    : ''}
-                  .
-                </p>
-              )}
             </div>
           ) : gateView === 'breakdown' ? (
             <div className="decision-gate-unknown" role="status">
               <strong>
-                Per-gate entered / passed / failed / deferred counts:
-                unavailable for this interval.
+                No gate blocker records were returned for this interval.
               </strong>
               <span>
-                Only versioned records emitted at observed evaluation boundaries
-                count as gates. Historical records without canonical gate
-                evidence remain incomplete; rejection phase and reason are not
-                treated as gates.
+                Try a wider interval or clear the strategy filter to see the
+                recorded entry and exit checks.
               </span>
             </div>
           ) : null}
           {gateView === 'breakdown' && selectedGate && (
+            <button
+              type="button"
+              className="decision-blocker-backdrop"
+              aria-label="Close blocker details"
+              onClick={() => {
+                setSelectedGateId(null);
+                setSelectedGateStrategyId(null);
+              }}
+            />
+          )}
+          {gateView === 'breakdown' && selectedGate && (
             <aside
               className="decision-gate-inspector"
               aria-label={`${selectedGate.label} gate summary`}
+              role="dialog"
+              aria-modal="false"
             >
               <div>
                 <span className="decision-gate-inspector-kicker">
-                  Selected gate ·{' '}
+                  Blocker detail · {selectedGate.strategyId} ·{' '}
                   {selectedGate.parentStage.replaceAll('_', ' ')}
                 </span>
                 <h3>{selectedGate.label}</h3>
-                <code>{selectedGateId}</code>
+                <p>
+                  {selectedGate.rejected.toLocaleString()} decisions failed this
+                  gate in the selected interval.
+                </p>
+              </div>
+              <div className="decision-blocker-filters">
+                <label>
+                  Strategy
+                  <select
+                    aria-label="Filter blocker decisions by strategy"
+                    value={selectedGate.strategyId}
+                    onChange={(event) => {
+                      const strategyId = event.target.value;
+                      setSelectedGateStrategyId(strategyId);
+                      setBlockerReasonFilter('');
+                      const filters = decisionGateFilter(
+                        explorerFilters,
+                        selectedGate.gateId,
+                        strategyId,
+                      );
+                      setExplorerFilters(filters);
+                      refreshSelectedStrategy({
+                        ...filters,
+                        symbol: blockerSymbolFilter,
+                        outcome: blockerOutcomeFilter,
+                        reason: blockerReasonFilter,
+                      });
+                    }}
+                  >
+                    {(decisionExplorer.gateEvidence?.records ?? [])
+                      .filter((record) => record.gateId === selectedGate.gateId)
+                      .map((record) => record.strategyId)
+                      .filter(
+                        (strategyId, index, strategies) =>
+                          strategies.indexOf(strategyId) === index,
+                      )
+                      .sort()
+                      .map((strategyId) => (
+                        <option key={strategyId} value={strategyId}>
+                          {strategyId}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label>
+                  Symbol
+                  <input
+                    aria-label="Filter blocker decisions by symbol"
+                    placeholder="All symbols"
+                    value={blockerSymbolFilter}
+                    onChange={(event) => {
+                      const symbol = event.target.value.toUpperCase();
+                      setBlockerSymbolFilter(symbol);
+                      refreshSelectedStrategy({
+                        ...explorerFilters,
+                        strategy: selectedGate.strategyId,
+                        gate: selectedGate.gateId,
+                        symbol,
+                        outcome: blockerOutcomeFilter,
+                        reason: blockerReasonFilter,
+                      });
+                    }}
+                  />
+                </label>
+                <label>
+                  Result
+                  <select
+                    aria-label="Filter blocker decisions by result"
+                    value={blockerOutcomeFilter}
+                    onChange={(event) => {
+                      const outcome = event.target.value;
+                      setBlockerOutcomeFilter(outcome);
+                      refreshSelectedStrategy({
+                        ...explorerFilters,
+                        strategy: selectedGate.strategyId,
+                        gate: selectedGate.gateId,
+                        symbol: blockerSymbolFilter,
+                        outcome,
+                        reason: blockerReasonFilter,
+                      });
+                    }}
+                  >
+                    <option value="">All results</option>
+                    <option value="failed">Failed</option>
+                    <option value="passed">Passed</option>
+                    <option value="deferred">Deferred</option>
+                    <option value="skipped">Skipped</option>
+                  </select>
+                </label>
+                <label>
+                  Reason
+                  <select
+                    aria-label="Filter blocker decisions by reason"
+                    value={blockerReasonFilter}
+                    onChange={(event) => {
+                      const reason = event.target.value;
+                      setBlockerReasonFilter(reason);
+                      refreshSelectedStrategy({
+                        ...explorerFilters,
+                        strategy: selectedGate.strategyId,
+                        gate: selectedGate.gateId,
+                        symbol: blockerSymbolFilter,
+                        outcome: blockerOutcomeFilter,
+                        reason,
+                      });
+                    }}
+                  >
+                    <option value="">All reasons</option>
+                    {recordedDecisionReasons.map((item) => (
+                      <option
+                        key={`${item.reasonCode}:${item.reason ?? ''}`}
+                        value={item.reasonCode}
+                      >
+                        {item.reason || item.reasonCode.replaceAll('_', ' ')} ·{' '}
+                        {item.count.toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               <div className="decision-gate-recorded-matches">
-                <strong>Individual recorded evaluations · loaded page</strong>
+                <strong>
+                  Matching decisions · {selectedGateDecisions.length} shown
+                  {decisionExplorer.page?.hasMore ? ' · more available' : ''}
+                </strong>
                 {selectedGateDecisions.length ? (
-                  <ul>
-                    {selectedGateDecisions.map(({ row, evaluation }, index) => {
-                      const eventReason =
-                        row.event.reason ?? row.event.rejection_reason;
-                      const identity =
-                        row.event.decision_id ??
-                        row.event.decisionId ??
-                        row.event.opportunity_id ??
-                        row.event.opportunityId ??
-                        'Identity unavailable';
-                      return (
-                        <li key={`${row.rowId}:${index}`}>
-                          <button
-                            type="button"
-                            className="decision-gate-recorded-decision"
-                            aria-label={`Open recorded decision ${String(identity)}`}
-                            onClick={() =>
-                              onSelectDecisionExplorerRow?.(row.rowId)
-                            }
-                          >
-                            <time
-                              dateTime={new Date(row.timestampMs).toISOString()}
-                            >
-                              {new Date(row.timestampMs).toLocaleString()}
-                            </time>
-                            <code>{String(identity)}</code>
-                            <span>
-                              {String(evaluation.outcome ?? 'Outcome missing')}
-                              {evaluation.terminal === true
-                                ? ' · terminal'
-                                : ''}
-                            </span>
-                            <small>
-                              {typeof eventReason === 'string' && eventReason
-                                ? eventReason
-                                : typeof evaluation.reasonCode === 'string'
-                                  ? `Gate reason code: ${evaluation.reasonCode}`
-                                  : 'Rejection reason unavailable on this record'}
-                            </small>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  <table className="decision-blocker-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Time</th>
+                        <th scope="col">Symbol</th>
+                        <th scope="col">Result</th>
+                        <th scope="col">Why</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedGateDecisions.map(
+                        ({ row, evaluation }, index) => {
+                          const eventReason =
+                            row.event.reason ?? row.event.rejection_reason;
+                          return (
+                            <tr key={`${row.rowId}:${index}`}>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="decision-blocker-row-open"
+                                  aria-label="Open decision details"
+                                  onClick={() =>
+                                    onSelectDecisionExplorerRow?.(row.rowId)
+                                  }
+                                >
+                                  <time
+                                    dateTime={new Date(
+                                      row.timestampMs,
+                                    ).toISOString()}
+                                  >
+                                    {new Date(row.timestampMs).toLocaleString()}
+                                  </time>
+                                  <span className="sr-only">Open details</span>
+                                </button>
+                              </td>
+                              <td>{String(row.event.symbol ?? '—')}</td>
+                              <td>
+                                {String(evaluation.outcome ?? 'Not recorded')}
+                              </td>
+                              <td>
+                                {typeof evaluation.reason === 'string' &&
+                                evaluation.reason
+                                  ? evaluation.reason
+                                  : typeof evaluation.reasonCode === 'string'
+                                    ? evaluation.reasonCode.replaceAll('_', ' ')
+                                    : typeof eventReason === 'string' &&
+                                        eventReason
+                                      ? eventReason
+                                      : 'No reason recorded'}
+                              </td>
+                            </tr>
+                          );
+                        },
+                      )}
+                    </tbody>
+                  </table>
                 ) : (
                   <p role="status">
-                    No matching individual gate records are present on the
-                    loaded event page. The selected gate totals do not identify
-                    individual decisions.
+                    {decisionExplorer.status === 'loading'
+                      ? 'Searching recorded decisions…'
+                      : decisionExplorer.status === 'unavailable'
+                        ? 'Decision records could not be loaded. Try refreshing this interval.'
+                        : 'No decisions match these filters. Change the strategy, symbol, or result filter to broaden the search.'}
                   </p>
                 )}
                 {decisionExplorer.page?.hasMore && (
-                  <p role="status">
-                    More matching decisions may be available on later pages.
-                  </p>
+                  <button
+                    type="button"
+                    className="decision-blocker-load-more"
+                    onClick={() => onLoadMoreDecisionExplorer?.()}
+                  >
+                    Load more matching decisions
+                  </button>
                 )}
               </div>
               <button
                 type="button"
+                className="decision-blocker-close"
                 onClick={() => {
-                  if (!selectedGateId) return;
-                  const filters = decisionGateFilter(
-                    explorerFilters,
-                    selectedGateId,
-                  );
-                  setExplorerFilters(filters);
-                  refreshSelectedStrategy(filters);
+                  setSelectedGateId(null);
+                  setSelectedGateStrategyId(null);
                 }}
               >
-                View matching decisions →
+                Close
               </button>
             </aside>
           )}
