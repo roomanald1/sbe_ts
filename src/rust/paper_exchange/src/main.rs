@@ -93,7 +93,10 @@ struct PositionManagementResponse {
     status: u16,
     body: serde_json::Value,
 }
-#[tokio::main]
+// The default Tokio worker count follows the host's reported CPU count. In
+// Docker Desktop/WSL that can be hundreds even though this service has a
+// 256 MiB memory limit, so keep the async scheduler explicitly bounded.
+#[tokio::main(worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     let market = paper_exchange::market_data::MarketData::new();
     let gateway_state = GatewayState {
@@ -229,10 +232,10 @@ mod tests {
             "/positions/orders",
             get(|| async { axum::Json(serde_json::json!({ "orders": [] })) }),
         );
-        let responder = PaperExchangeRSocketResponder {
+        let responder = PaperExchangeRSocketResponder::new(
             router,
-            market: paper_exchange::market_data::MarketData::new(),
-        };
+            paper_exchange::market_data::MarketData::new(),
+        );
         let request = Payload::builder()
             .set_data(
                 serde_json::to_vec(&PositionManagementRequest {
@@ -283,10 +286,10 @@ mod tests {
                 }))
             }),
         );
-        let responder = PaperExchangeRSocketResponder {
+        let responder = PaperExchangeRSocketResponder::new(
             router,
-            market: paper_exchange::market_data::MarketData::new(),
-        };
+            paper_exchange::market_data::MarketData::new(),
+        );
         let request = Payload::builder()
             .set_data(
                 serde_json::to_vec(&PositionManagementRequest {
