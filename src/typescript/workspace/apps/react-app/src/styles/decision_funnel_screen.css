@@ -1348,12 +1348,8 @@
     height: 28px;
   }
 
-  .dashboard-single-view[data-screen-theme='decisions'] .decision-gate-heading {
-    display: none;
-  }
-
   .dashboard-single-view[data-screen-theme='decisions'] .decision-gate-evidence {
-    padding: 2px 10px 10px;
+    padding: 10px;
   }
 
   .dashboard-single-view[data-screen-theme='decisions'] .decision-gate-tabs {
