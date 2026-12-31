@@ -1879,9 +1879,12 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             activation_blockers.push(
                 "dated-carry uses a separate futures/settlement contract and has no supported strict Paper Exchange entry adapter".to_owned(),
             );
-        } else if historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries) {
+        } else if historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries)
+            && !historical_strategy
+                .is_some_and(strategy::Strategy::supports_paper_long_only_execution)
+        {
             activation_blockers.push(
-                "evaluator accepts bearish entries; authenticated short-open Paper Exchange capability is unavailable (current account contract is spot/long-only)".to_owned(),
+                "evaluator accepts bearish entries and has no validated long-only execution contract".to_owned(),
             );
         }
         if exploratory_execution_enabled != Some(false) {
@@ -1949,7 +1952,7 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 (
                     "source-identified live signal symbol; no fixed catalogue symbol",
                     "event-driven live signal; no fixed candle timeframe",
-                    "bullish and bearish entries",
+                    "bullish entries only in paper_long_only mode; bearish evaluator signals are rejected before order admission",
                 )
             } else {
                 (
@@ -1978,7 +1981,10 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 "symbolPolicy": historical_symbol_policy,
                 "timeframePolicy": historical_timeframe_policy,
                 "directionPolicy": historical_direction_policy,
-                "shortOpenCapabilityRequired": historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries),
+                "sourceDirectionSemantics": if historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries) { "evaluator may emit bullish or bearish entries" } else { "catalogue direction contract" },
+                "recommendedExecutionMode": if historical_strategy.is_some_and(strategy::Strategy::supports_paper_long_only_execution) { "paper_long_only" } else { "paper" },
+                "bearishEntryPolicy": if historical_strategy.is_some_and(strategy::Strategy::supports_paper_long_only_execution) { "reject_before_order_admission" } else { "not_applicable" },
+                "shortOpenCapabilityRequired": historical_strategy.is_some_and(strategy::Strategy::accepts_live_short_entries) && !historical_strategy.is_some_and(strategy::Strategy::supports_paper_long_only_execution),
             },
             "registrations": [],
             "registered": true,
@@ -4161,6 +4167,9 @@ mod tests {
             .find(|candidate| candidate["candidateId"] == "live-momentum")
             .unwrap();
         assert_eq!(live_momentum["executionContract"]["kind"], "live_insight_signal");
+        assert_eq!(live_momentum["executionContract"]["recommendedExecutionMode"], "paper_long_only");
+        assert_eq!(live_momentum["executionContract"]["bearishEntryPolicy"], "reject_before_order_admission");
+        assert_eq!(live_momentum["executionContract"]["shortOpenCapabilityRequired"], false);
         assert_eq!(live_momentum["execution"]["activationEligible"], false);
         assert_eq!(live_momentum["execution"]["currentPositionCount"], 1);
         assert_eq!(live_momentum["execution"]["positionRealizedPnl"], 3.5);
@@ -4168,7 +4177,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .any(|blocker| blocker.as_str().unwrap().contains("authenticated short-open")));
+            .all(|blocker| !blocker.as_str().unwrap().contains("authenticated short-open")));
         std::fs::remove_file(path).unwrap();
     }
 

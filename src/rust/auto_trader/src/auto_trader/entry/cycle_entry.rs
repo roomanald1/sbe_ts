@@ -997,6 +997,13 @@ async fn submit_cycle_signal(
     now: u64,
     now_ms: u64,
 ) -> Result<CycleResult, (StatusCode, String)> {
+    let long_only_blocker = {
+        let settings = state.settings.lock().await;
+        portfolio_direction_blocker(signal, settings.active_portfolio_revision.as_ref())
+    };
+    if let Some(reason) = long_only_blocker {
+        return Ok(skipped_for_signal(signal, reason));
+    }
     let daily_rule_checks = daily_cold_start_exploration_checks(signal);
     let daily_strategy_classification = signal
         .strategy
@@ -3078,6 +3085,7 @@ async fn run_cycle_inner(
         learning_thresholds: &learning_thresholds,
         risk_appetite,
         open_positions: &open_positions,
+        active_portfolio_revision: strategy_settings.active_portfolio_revision.as_ref(),
         max_entries_per_auto_position,
         exploratory_execution_authorized,
     });
@@ -3276,6 +3284,7 @@ async fn run_cycle_inner(
             learning_thresholds: &learning_thresholds,
             risk_appetite,
             open_positions: &open_positions,
+            active_portfolio_revision: strategy_settings.active_portfolio_revision.as_ref(),
             max_entries_per_auto_position,
             exploratory_execution_authorized,
         }) else {

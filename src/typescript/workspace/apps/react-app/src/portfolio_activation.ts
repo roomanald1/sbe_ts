@@ -2,7 +2,7 @@ import { autoTraderRpc } from './auto_trader_rsocket';
 
 export type PortfolioEntryState = {
   status: 'enabled' | 'disabled' | 'blocked' | string;
-  executionMode: 'paper' | 'disabled' | string;
+  executionMode: 'paper' | 'paper_long_only' | 'disabled' | string;
   executionDestination: string | null;
   allocationPoolId: string | null;
   [key: string]: unknown;
@@ -47,6 +47,7 @@ export function portfolioEntryProposal(
   strategyId: string,
   enabled: boolean,
   sourceKind: 'historical' | 'configuration_fixture' | 'native_metadata_only',
+  executionMode = 'paper',
 ): PortfolioRevisionState {
   const existing = activeRevision.entries[strategyId];
   if (!existing)
@@ -58,7 +59,7 @@ export function portfolioEntryProposal(
   entries[strategyId] = {
     ...existing,
     status: enabled ? 'enabled' : 'disabled',
-    executionMode: enabled ? 'paper' : 'disabled',
+    executionMode: enabled ? executionMode : 'disabled',
     executionDestination: enabled ? 'paper_exchange' : null,
     allocationPoolId:
       enabled && sourceKind === 'configuration_fixture'
@@ -74,12 +75,14 @@ export async function activatePortfolioEntry(
   enabled: boolean,
   sourceKind: 'historical' | 'configuration_fixture' | 'native_metadata_only',
   request: AutoTraderRequester = autoTraderRpc,
+  executionMode = 'paper',
 ): Promise<PortfolioRuntimeState> {
   const proposedRevision = portfolioEntryProposal(
     activeRevision,
     strategyId,
     enabled,
     sourceKind,
+    executionMode,
   );
   return readJson<PortfolioRuntimeState>(
     await request('PUT', '/positions/auto-trader/portfolio', {

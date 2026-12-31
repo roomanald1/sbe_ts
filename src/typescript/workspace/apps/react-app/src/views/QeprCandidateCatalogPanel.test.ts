@@ -195,6 +195,35 @@ describe('strategy performance inspector formatting', () => {
       strategyActivationBlocker(blockedDirectionalHistorical),
       /authenticated short-open/,
     );
+    const longOnlyLive = {
+      ...historical,
+      executionContract: {
+        ...historical.executionContract,
+        directionPolicy:
+          'bullish entries only in paper_long_only mode; bearish evaluator signals are rejected before order admission',
+        recommendedExecutionMode: 'paper_long_only',
+        bearishEntryPolicy: 'reject_before_order_admission',
+        shortOpenCapabilityRequired: false,
+      },
+      execution: {
+        stateAvailable: true,
+        activationEligible: true,
+        activationBlockers: [],
+        entriesPaused: false,
+        autoTraderEnabled: true,
+        exploratoryExecutionEnabled: false,
+        executionDestination: 'Paper Exchange',
+        entryPermitted: false,
+      },
+    };
+    assert.equal(
+      strategyActivationBlocker(longOnlyLive),
+      'Eligible to enable; new entries remain disabled until portfolio activation.',
+    );
+    assert.match(
+      longOnlyLive.executionContract.directionPolicy,
+      /bearish evaluator signals are rejected before order admission/,
+    );
   });
 
   it('preserves QEPR research lookup and exact runtime blockers for configured candidates', () => {

@@ -4364,6 +4364,7 @@ mod signal_execution_budget_tests {
             learning_thresholds: &thresholds,
             risk_appetite: 1.0,
             open_positions: &positions,
+            active_portfolio_revision: None,
             max_entries_per_auto_position: 3,
             exploratory_execution_authorized: true,
         })
@@ -6110,6 +6111,7 @@ mod signal_execution_budget_tests {
                     learning_thresholds: &thresholds,
                     risk_appetite: 1.0,
                     open_positions: &positions,
+                    active_portfolio_revision: None,
                     max_entries_per_auto_position: 3,
                     exploratory_execution_authorized: true,
                 })

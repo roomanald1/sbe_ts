@@ -692,7 +692,11 @@ fn active_portfolio_parameter_values_from_revision(
     let revision = revision?;
     let entry = revision.entries.get(strategy_id)?;
     if entry.status != strategy::PortfolioEntryStatus::Enabled
-        || entry.execution_mode != strategy::PortfolioExecutionMode::Paper
+        || !matches!(
+            entry.execution_mode,
+            strategy::PortfolioExecutionMode::Paper
+                | strategy::PortfolioExecutionMode::PaperLongOnly
+        )
         || entry.execution_destination.as_deref() != Some("paper_exchange")
     {
         return None;
@@ -741,6 +745,25 @@ fn validate_portfolio_runtime_readiness(
             ));
         }
     }
+    for entry in revision.entries.values().filter(|entry| {
+        entry.status == strategy::PortfolioEntryStatus::Enabled
+            && catalogue.iter().any(|definition| {
+                definition.strategy_id == entry.strategy_id
+                    && definition.provenance == "historical"
+            })
+    }) {
+        if let Some(historical_strategy) = Strategy::from_name(&entry.strategy_id) {
+            if historical_strategy.accepts_live_short_entries()
+                && (!historical_strategy.supports_paper_long_only_execution()
+                    || entry.execution_mode != strategy::PortfolioExecutionMode::PaperLongOnly)
+            {
+                return Err(format!(
+                    "historical strategy {} accepts bearish entries; spot Paper Exchange activation requires the explicit paper_long_only portfolio mode",
+                    entry.strategy_id
+                ));
+            }
+        }
+    }
     revision
         .validate_against_catalogue(&catalogue)
         .map_err(|error| format!("portfolio schema/readiness validation failed: {error:?}"))?;
@@ -770,9 +793,20 @@ fn validate_portfolio_runtime_readiness(
                     entry.strategy_id
                 ));
             }
-            if historical_strategy.accepts_live_short_entries() {
+            if historical_strategy.accepts_live_short_entries()
+                && (!historical_strategy.supports_paper_long_only_execution()
+                    || entry.execution_mode != strategy::PortfolioExecutionMode::PaperLongOnly)
+            {
                 return Err(format!(
-                    "historical strategy {} accepts bearish entries and requires authenticated short-open Paper Exchange capability; the active spot execution contract is long-only",
+                    "historical strategy {} accepts bearish entries; spot Paper Exchange activation requires the explicit paper_long_only portfolio mode",
+                    entry.strategy_id
+                ));
+            }
+            if !historical_strategy.supports_paper_long_only_execution()
+                && entry.execution_mode == strategy::PortfolioExecutionMode::PaperLongOnly
+            {
+                return Err(format!(
+                    "historical strategy {} does not support the paper_long_only execution contract",
                     entry.strategy_id
                 ));
             }
@@ -2474,7 +2508,7 @@ mod strategy_settings_migration_tests {
     }
 
     #[test]
-    fn active_portfolio_runtime_readiness_accepts_daily_worker_and_rejects_short_insight() {
+    fn active_portfolio_runtime_readiness_requires_explicit_long_only_for_bidirectional_insight() {
         let mut settings = Settings::default();
         initialize_active_portfolio_revision(&mut settings, 123).unwrap();
         let mut proposed = settings.active_portfolio_revision.clone().unwrap();
@@ -2488,8 +2522,16 @@ mod strategy_settings_migration_tests {
         assert!(
             validate_portfolio_runtime_readiness(&settings, &proposed, 456)
                 .unwrap_err()
-                .contains("accepts bearish entries and requires authenticated short-open")
+                .contains("requires the explicit paper_long_only portfolio mode")
         );
+
+        proposed
+            .entries
+            .get_mut(Strategy::LiveMomentum.as_str())
+            .unwrap()
+            .execution_mode = strategy::PortfolioExecutionMode::PaperLongOnly;
+        validate_portfolio_runtime_readiness(&settings, &proposed, 456)
+            .expect("explicit long-only mode keeps the existing authenticated spot execution path");
 
         let mut daily = settings.active_portfolio_revision.clone().unwrap();
         let daily_strategy = daily

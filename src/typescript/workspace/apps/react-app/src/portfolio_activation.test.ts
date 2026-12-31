@@ -85,6 +85,25 @@ describe('canonical portfolio activation client', () => {
     );
   });
 
+  it('uses the authoritative paper_long_only mode for a bidirectional live evaluator', () => {
+    const proposed = portfolioEntryProposal(
+      activeRevision,
+      'live-momentum',
+      true,
+      'historical',
+      'paper_long_only',
+    );
+    assert.equal(
+      proposed.entries['live-momentum'].executionMode,
+      'paper_long_only',
+    );
+    assert.equal(proposed.entries['live-momentum'].status, 'enabled');
+    assert.equal(
+      proposed.entries['live-momentum'].executionDestination,
+      'paper_exchange',
+    );
+  });
+
   it('sends a single expected-revision activation and returns authoritative refreshed state', async () => {
     const nextRevision = {
       ...activeRevision,

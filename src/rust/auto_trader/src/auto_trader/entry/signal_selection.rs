@@ -354,22 +354,38 @@ struct CycleSignalSelection<'a> {
     eligible_candidate_count: usize,
 }
 
+/// Enforce the durable portfolio's spot-long-only contract without changing
+/// the evaluator's source-defined direction semantics. A bearish or unknown
+/// direction must never be translated into a spot sell or an exit.
+fn portfolio_direction_blocker(
+    signal: &Signal,
+    revision: Option<&strategy::PortfolioRevision>,
+) -> Option<&'static str> {
+    let strategy_id = signal.strategy.as_deref()?;
+    let entry = revision?.entries.get(strategy_id)?;
+    (entry.status == strategy::PortfolioEntryStatus::Enabled
+        && entry.execution_mode == strategy::PortfolioExecutionMode::PaperLongOnly
+        && signal.direction != "bullish")
+        .then_some("active_portfolio_paper_long_only_rejects_non_bullish_entry")
+}
+
 fn select_cycle_signal<'a>(
     input: SignalSelectionInput<'a>,
 ) -> Result<CycleSignalSelection<'a>, CycleResult> {
     let SignalSelectionInput {
-        dashboard,
         fresh_directional,
         learning_thresholds,
         risk_appetite,
         now,
+        active_portfolio_revision,
         ..
     } = input;
     let eligible_candidates = fresh_directional
         .iter()
         .copied()
         .filter(|signal| {
-            signal.strategy_candidate
+            portfolio_direction_blocker(signal, active_portfolio_revision).is_none()
+                && signal.strategy_candidate
                 && !is_live_scout_only_signal(signal)
                 && passes_pullback_confirmation(signal)
                 && signal
@@ -437,6 +453,9 @@ fn select_cycle_signal<'a>(
     let strength_qualified = fresh_directional
         .iter()
         .filter(|signal| {
+            if portfolio_direction_blocker(signal, active_portfolio_revision).is_some() {
+                return false;
+            }
             if is_live_scout_only_signal(signal) || !passes_pullback_confirmation(signal) {
                 return false;
             }
@@ -514,7 +533,10 @@ fn select_cycle_signal<'a>(
             .iter()
             .filter(|signal| signal.strategy_candidate || signal.strategy.is_some())
             .filter_map(|signal| {
-                strict_strategy_entry_rejection(signal, input.now).map(|reason| (signal, reason))
+                portfolio_direction_blocker(signal, active_portfolio_revision)
+                    .map(str::to_owned)
+                    .or_else(|| strict_strategy_entry_rejection(signal, input.now))
+                    .map(|reason| (signal, reason))
             })
             .max_by(|(left, _), (right, _)| left.strength.total_cmp(&right.strength));
         let reason = match strict_failure {
@@ -532,6 +554,9 @@ fn select_cycle_signal<'a>(
         .iter()
         .copied()
         .filter(|signal| {
+            if portfolio_direction_blocker(signal, active_portfolio_revision).is_some() {
+                return false;
+            }
             // QEPR has its own exact-hash strict-paper adapter. It is never
             // eligible for exploratory allocation, even if that policy is
             // enabled for unrelated exploratory candidates.
@@ -645,9 +670,64 @@ mod signal_selection_behavior_tests {
             risk_appetite: risk,
             learning_thresholds: &EMPTY_LEARNING_THRESHOLDS,
             open_positions: &EMPTY_POSITIONS,
+            active_portfolio_revision: None,
             max_entries_per_auto_position: 3,
             exploratory_execution_authorized: true,
         }
+    }
+
+    #[test]
+    fn paper_long_only_rejects_bearish_live_entries_before_strict_or_exploratory_selection() {
+        let mut bearish = signal(0.9, -0.9, Some("live-momentum"), true);
+        bearish.direction = "bearish".to_owned();
+        let signals = [bearish.clone()];
+        let fresh = [&signals[0]];
+        let dashboard = dashboard();
+        let revision = strategy::PortfolioRevision {
+            schema_version: 1,
+            revision_id: "test-long-only".to_owned(),
+            revision: 1,
+            created_at_ms: 1,
+            provenance: "test".to_owned(),
+            entries: BTreeMap::from([(
+                "live-momentum".to_owned(),
+                strategy::PortfolioEntry {
+                    strategy_id: "live-momentum".to_owned(),
+                    implementation_version: "1".to_owned(),
+                    status: strategy::PortfolioEntryStatus::Enabled,
+                    configuration_hash: Some("sha256:test".to_owned()),
+                    parameters: serde_json::json!({}),
+                    symbols: Vec::new(),
+                    timeframe: None,
+                    market_universe: None,
+                    execution_mode: strategy::PortfolioExecutionMode::PaperLongOnly,
+                    execution_destination: Some("paper_exchange".to_owned()),
+                    allocation_pool_id: None,
+                },
+            )]),
+        };
+        let mut selection = input(&dashboard, &signals, &fresh, 50.0);
+        selection.active_portfolio_revision = Some(&revision);
+        selection.exploratory_execution_authorized = false;
+
+        let result = match select_cycle_signal(selection) {
+            Err(result) => result,
+            Ok(_) => panic!(
+                "bearish evaluator output must not enter either strict or exploratory allocation"
+            ),
+        };
+        assert!(result
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("active_portfolio_paper_long_only_rejects_non_bullish_entry")));
+        assert_eq!(
+            portfolio_direction_blocker(&signals[0], Some(&revision)),
+            Some("active_portfolio_paper_long_only_rejects_non_bullish_entry")
+        );
+
+        let mut bullish = signals[0].clone();
+        bullish.direction = "bullish".to_owned();
+        assert_eq!(portfolio_direction_blocker(&bullish, Some(&revision)), None);
     }
 
     fn dashboard() -> Dashboard {

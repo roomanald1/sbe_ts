@@ -864,6 +864,15 @@ impl Strategy {
                 | Self::LiveRangeMeanReversion
         )
     }
+    /// These event-driven evaluators retain their source-defined bullish and
+    /// bearish predicates, but can safely run against a cash/spot Paper
+    /// Exchange when the portfolio explicitly selects `paper_long_only`.
+    /// AutoTrader must reject bearish decisions before order admission; this
+    /// capability does not reinterpret sells as closes or modify evaluator
+    /// semantics.
+    pub fn supports_paper_long_only_execution(self) -> bool {
+        self.accepts_live_short_entries()
+    }
     pub fn receives_live_insight(self, signal: &Signal) -> bool {
         self.definition()
             .live_insight_fields
@@ -1510,6 +1519,21 @@ mod strategy_signal_contract_tests {
             );
         }
         assert_eq!(checked, 11, "the registered daily strategy set changed");
+    }
+
+    #[test]
+    fn only_bidirectional_live_strategies_support_paper_long_only_mode() {
+        let live = [
+            Strategy::LiveAbsorptionPressure,
+            Strategy::LiveMomentum,
+            Strategy::LiveOrderBook,
+            Strategy::LiveRangeMeanReversion,
+            Strategy::LiveTradeFlow,
+            Strategy::LiveVwapDislocation,
+        ];
+        assert!(live.into_iter().all(Strategy::supports_paper_long_only_execution));
+        assert!(!Strategy::Donchian20Btc200.supports_paper_long_only_execution());
+        assert!(!Strategy::DatedCarry.supports_paper_long_only_execution());
     }
 
     #[test]

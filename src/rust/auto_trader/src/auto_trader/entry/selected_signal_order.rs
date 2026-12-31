@@ -2844,7 +2844,7 @@ async fn submit_selected_signal_attempt(
                     ));
                 }
             };
-        let Some(lifecycle_identity) = canonical_lifecycle_identity_for_reservation(
+        let Some(mut lifecycle_identity) = canonical_lifecycle_identity_for_reservation(
             &mut settings,
             &decision_id,
             profile_id.clone(),
@@ -2861,6 +2861,21 @@ async fn submit_selected_signal_attempt(
                 "Canonical lifecycle identity sequence is exhausted",
             ));
         };
+        let portfolio_execution_mode = signal
+            .strategy
+            .as_deref()
+            .and_then(|strategy_id| settings.active_portfolio_revision.as_ref()?.entries.get(strategy_id))
+            .filter(|entry| {
+                entry.status == strategy::PortfolioEntryStatus::Enabled
+                    && entry.execution_destination.as_deref() == Some("paper_exchange")
+            })
+            .map(|entry| entry.execution_mode);
+        if portfolio_execution_mode == Some(strategy::PortfolioExecutionMode::PaperLongOnly) {
+            // Persist the active portfolio's execution contract with the
+            // durable lifecycle and send the same value to Position
+            // Management; caller-provided order payloads do not choose it.
+            lifecycle_identity.execution_mode = "paper_long_only".to_owned();
+        }
         let (request_path, mut request_body) = build_order_request(
             &signal.symbol,
             side,

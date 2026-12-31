@@ -21,6 +21,11 @@ pub enum PortfolioEntryStatus {
 #[serde(rename_all = "snake_case")]
 pub enum PortfolioExecutionMode {
     Paper,
+    /// Paper Exchange spot execution for strategies whose evaluators can emit
+    /// bearish signals. Only bullish entries are admissible in this mode;
+    /// bearish decisions are rejected before order admission, never mapped to
+    /// spot sells or position exits.
+    PaperLongOnly,
     Disabled,
 }
 
@@ -89,6 +94,8 @@ pub enum PortfolioValidationError {
     TimeframeMismatch(String),
     EnabledWithoutPaperDestination(String),
     EnabledWithoutAllocationPool(String),
+    LongOnlyModeRequired(String),
+    LongOnlyModeUnsupported(String),
 }
 
 /// Compare JSON configuration values while allowing the lossless integer /
@@ -162,7 +169,8 @@ impl PortfolioRevision {
             if key != &entry.strategy_id || !seen.insert(key) {
                 return Err(PortfolioValidationError::DuplicateEntryIdentity);
             }
-            let Some(definition) = catalogue.iter().find(|record| record.strategy_id == *key) else {
+            let Some(definition) = catalogue.iter().find(|record| record.strategy_id == *key)
+            else {
                 return Err(PortfolioValidationError::UnknownStrategy(key.clone()));
             };
             if definition.definition["blocked"] == true
@@ -171,7 +179,9 @@ impl PortfolioRevision {
                 return Err(PortfolioValidationError::BlockedStrategy(key.clone()));
             }
             if entry.configuration_hash != definition.configuration_hash {
-                return Err(PortfolioValidationError::ConfigurationHashMismatch(key.clone()));
+                return Err(PortfolioValidationError::ConfigurationHashMismatch(
+                    key.clone(),
+                ));
             }
             if !entry.symbols.is_empty()
                 && definition.symbol.as_ref().is_some_and(|symbol| {
@@ -197,12 +207,30 @@ impl PortfolioRevision {
             }
             if entry.status == PortfolioEntryStatus::Enabled
                 && (entry.configuration_hash.is_none()
-                    || entry.execution_mode != PortfolioExecutionMode::Paper
+                    || !matches!(
+                        entry.execution_mode,
+                        PortfolioExecutionMode::Paper | PortfolioExecutionMode::PaperLongOnly
+                    )
                     || entry.execution_destination.as_deref() != Some("paper_exchange"))
             {
                 return Err(PortfolioValidationError::EnabledWithoutPaperDestination(
                     key.clone(),
                 ));
+            }
+            if entry.status == PortfolioEntryStatus::Enabled {
+                let supports_long_only = super::super::Strategy::from_name(key)
+                    .is_some_and(super::super::Strategy::supports_paper_long_only_execution);
+                match (supports_long_only, entry.execution_mode) {
+                    (true, PortfolioExecutionMode::Paper) => {
+                        return Err(PortfolioValidationError::LongOnlyModeRequired(key.clone()));
+                    }
+                    (false, PortfolioExecutionMode::PaperLongOnly) => {
+                        return Err(PortfolioValidationError::LongOnlyModeUnsupported(
+                            key.clone(),
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if entry.status == PortfolioEntryStatus::Enabled
                 && definition.provenance == "qepr_frozen"
@@ -250,12 +278,7 @@ mod tests {
             Value::Object(values) => Value::Object(
                 values
                     .iter()
-                    .map(|(key, value)| {
-                        (
-                            key.clone(),
-                            normalize_javascript_json_numbers(value),
-                        )
-                    })
+                    .map(|(key, value)| (key.clone(), normalize_javascript_json_numbers(value)))
                     .collect(),
             ),
             _ => value.clone(),
@@ -268,7 +291,10 @@ mod tests {
         serde_json::from_value(normalized).expect("JSON client payload deserializes")
     }
 
-    fn revision_with_catalogue_entries() -> (PortfolioRevision, Vec<super::super::super::StrategyCatalogueRecord>) {
+    fn revision_with_catalogue_entries() -> (
+        PortfolioRevision,
+        Vec<super::super::super::StrategyCatalogueRecord>,
+    ) {
         let catalogue = super::super::super::canonical_strategy_catalogue().unwrap();
         let entries = catalogue
             .iter()
@@ -328,17 +354,55 @@ mod tests {
             .validate_against_catalogue(&catalogue)
             .expect("complete disabled revision should validate");
 
-        let strategy_id = catalogue
-            .iter()
-            .find(|definition| definition.provenance == "historical")
-            .unwrap()
-            .strategy_id
-            .clone();
+        let strategy_id = super::super::super::Strategy::Donchian20Btc200
+            .as_str()
+            .to_owned();
         let entry = revision.entries.get_mut(&strategy_id).unwrap();
         entry.status = PortfolioEntryStatus::Enabled;
         entry.execution_mode = PortfolioExecutionMode::Paper;
         entry.execution_destination = Some("paper_exchange".to_owned());
         revision.validate_against_catalogue(&catalogue).unwrap();
+    }
+
+    #[test]
+    fn bidirectional_live_strategies_require_explicit_paper_long_only_mode() {
+        let (mut revision, catalogue) = revision_with_catalogue_entries();
+        let strategy = super::super::super::Strategy::LiveMomentum;
+        let entry = revision.entries.get_mut(strategy.as_str()).unwrap();
+        entry.status = PortfolioEntryStatus::Enabled;
+        entry.execution_mode = PortfolioExecutionMode::Paper;
+        entry.execution_destination = Some("paper_exchange".to_owned());
+        assert_eq!(
+            revision.validate_against_catalogue(&catalogue),
+            Err(PortfolioValidationError::LongOnlyModeRequired(
+                strategy.as_str().to_owned()
+            ))
+        );
+
+        revision
+            .entries
+            .get_mut(strategy.as_str())
+            .unwrap()
+            .execution_mode = PortfolioExecutionMode::PaperLongOnly;
+        revision
+            .validate_against_catalogue(&catalogue)
+            .expect("explicit long-only execution is a valid durable mode");
+    }
+
+    #[test]
+    fn paper_long_only_mode_is_not_available_to_unrelated_strategies() {
+        let (mut revision, catalogue) = revision_with_catalogue_entries();
+        let strategy = super::super::super::Strategy::Donchian20Btc200;
+        let entry = revision.entries.get_mut(strategy.as_str()).unwrap();
+        entry.status = PortfolioEntryStatus::Enabled;
+        entry.execution_mode = PortfolioExecutionMode::PaperLongOnly;
+        entry.execution_destination = Some("paper_exchange".to_owned());
+        assert_eq!(
+            revision.validate_against_catalogue(&catalogue),
+            Err(PortfolioValidationError::LongOnlyModeUnsupported(
+                strategy.as_str().to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -372,8 +436,8 @@ mod tests {
         assert_eq!(revision.entries["DE001"].configuration_hash, de001_hash);
         let de001 = revision.entries.get_mut("DE001").unwrap();
         assert_eq!(
-            de001.parameters["entry"]["conditions"]["conditions"][0]["conditions"]
-                ["parameters"]["threshold_bps"]["value"],
+            de001.parameters["entry"]["conditions"]["conditions"][0]["conditions"]["parameters"]["threshold_bps"]
+                ["value"],
             serde_json::json!(0)
         );
 
@@ -398,9 +462,8 @@ mod tests {
     fn revision_extension_rejects_actual_de001_parameter_change() {
         let (mut revision, catalogue) = revision_with_catalogue_entries();
         revision = javascript_json_round_trip(&revision);
-        revision.entries.get_mut("DE001").unwrap().parameters["entry"]["conditions"]
-            ["conditions"][0]["conditions"]["parameters"]["threshold_bps"]["value"] =
-            serde_json::json!(0.25);
+        revision.entries.get_mut("DE001").unwrap().parameters["entry"]["conditions"]["conditions"]
+            [0]["conditions"]["parameters"]["threshold_bps"]["value"] = serde_json::json!(0.25);
         let day004 = revision.entries.get_mut("DAY004").unwrap();
         day004.status = PortfolioEntryStatus::Enabled;
         day004.execution_mode = PortfolioExecutionMode::Paper;

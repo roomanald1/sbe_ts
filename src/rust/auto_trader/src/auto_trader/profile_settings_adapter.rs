@@ -21,7 +21,11 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
             return;
         };
         if entry.status != strategy::PortfolioEntryStatus::Enabled
-            || entry.execution_mode != strategy::PortfolioExecutionMode::Paper
+            || !matches!(
+                entry.execution_mode,
+                strategy::PortfolioExecutionMode::Paper
+                    | strategy::PortfolioExecutionMode::PaperLongOnly
+            )
             || entry.execution_destination.as_deref() != Some("paper_exchange")
         {
             mark_portfolio_configuration_error(signal, "strategy_not_enabled_in_active_portfolio");

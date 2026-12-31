@@ -567,6 +567,7 @@ struct SignalSelectionInput<'a> {
     learning_thresholds: &'a BTreeMap<String, strategy::ContextThresholds>,
     risk_appetite: f64,
     open_positions: &'a BTreeMap<String, TraderPosition>,
+    active_portfolio_revision: Option<&'a strategy::PortfolioRevision>,
     max_entries_per_auto_position: u32,
     exploratory_execution_authorized: bool,
 }
@@ -592,6 +593,7 @@ fn format_no_tradeable_bias(
         learning_thresholds,
         risk_appetite,
         open_positions,
+        active_portfolio_revision,
         max_entries_per_auto_position,
         ..
     } = *input;
@@ -630,6 +632,8 @@ fn format_no_tradeable_bias(
                     Some(format!("{} {} · Signal freshness (stale flag true; age {}s; max age {}s)", candidate.symbol, candidate.direction, age, signal_max_age_seconds(candidate)))
                 } else if age > signal_max_age_seconds(candidate) {
                     Some(format!("{} {} · Signal freshness (age {}s > max {}s)", candidate.symbol, candidate.direction, age, signal_max_age_seconds(candidate)))
+                } else if let Some(blocker) = portfolio_direction_blocker(candidate, active_portfolio_revision) {
+                    Some(format!("{} {} · {}", candidate.symbol, candidate.direction, blocker))
                 } else if !matches!(candidate.direction.as_str(), "bullish" | "bearish") {
                     let ranging = candidate.ranging_probability.map(|value| format!("{:.1}%", value * 100.0)).unwrap_or_else(|| "n/a (defaults to 0%)".into());
                     Some(format!("{} {} · Directional signal (|score| {:.3} vs floor {:.2}; range probability {} must be below {:.0}% to infer direction)", candidate.symbol, candidate.direction, candidate.score.abs(), neutral_direction_floor, ranging, NEUTRAL_INFERENCE_MAX_RANGE_PROBABILITY * 100.0))

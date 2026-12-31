@@ -29,6 +29,9 @@ type QeprCandidate = {
     symbolPolicy?: string;
     timeframePolicy?: string;
     directionPolicy?: string;
+    sourceDirectionSemantics?: string;
+    recommendedExecutionMode?: string;
+    bearishEntryPolicy?: string;
     shortOpenCapabilityRequired?: boolean;
   };
   configurationHash: string | null;
@@ -496,6 +499,8 @@ export function QeprCandidateCatalogPanel() {
         candidate.candidateId,
         enabling,
         candidate.sourceKind,
+        autoTraderRpc,
+        candidate.executionContract?.recommendedExecutionMode ?? 'paper',
       );
       setPortfolio(result);
       setActionMessage(
@@ -906,9 +911,12 @@ export function QeprCandidateCatalogPanel() {
                       'Direction policy unavailable'}
                     {' · '}
                     {selectedCandidate.executionContract
-                      ?.shortOpenCapabilityRequired
-                      ? 'short-open capability required'
-                      : 'no short-open capability requirement recorded'}
+                      ?.recommendedExecutionMode === 'paper_long_only'
+                      ? 'paper_long_only; bearish entries rejected before order admission'
+                      : selectedCandidate.executionContract
+                            ?.shortOpenCapabilityRequired
+                        ? 'short-open capability required'
+                        : 'no short-open capability requirement recorded'}
                     <details>
                       <summary>Entry and exit semantics</summary>
                       <pre>
