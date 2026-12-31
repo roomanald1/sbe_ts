@@ -4620,6 +4620,9 @@ function DecisionFunnelPanelContent({
                           selectedGateStrategyId === counts.strategyId
                         }
                         onClick={() => {
+                          // A blocker inspection replaces any previously-open
+                          // decision journey instead of stacking two overlays.
+                          onSelectDecisionExplorerRow?.(null);
                           const filters = decisionGateFilter(
                             explorerFilters,
                             counts.gateId,
@@ -4873,23 +4876,13 @@ function DecisionFunnelPanelContent({
                           return (
                             <tr key={`${row.rowId}:${index}`}>
                               <td>
-                                <button
-                                  type="button"
-                                  className="decision-blocker-row-open"
-                                  aria-label="Open decision details"
-                                  onClick={() =>
-                                    onSelectDecisionExplorerRow?.(row.rowId)
-                                  }
+                                <time
+                                  dateTime={new Date(
+                                    row.timestampMs,
+                                  ).toISOString()}
                                 >
-                                  <time
-                                    dateTime={new Date(
-                                      row.timestampMs,
-                                    ).toISOString()}
-                                  >
-                                    {new Date(row.timestampMs).toLocaleString()}
-                                  </time>
-                                  <span className="sr-only">Open details</span>
-                                </button>
+                                  {new Date(row.timestampMs).toLocaleString()}
+                                </time>
                               </td>
                               <td>{selectedGate.strategyId}</td>
                               <td>{String(row.event.symbol ?? '—')}</td>
