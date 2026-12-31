@@ -438,6 +438,16 @@ function persistedFunnelState(
       strategyRejections: 2,
       orderRejections: 1,
     },
+    linkedLifecycle: {
+      identity: 'test-v1',
+      sourceSignalEvents: 10,
+      strategyEvaluations: 12,
+      strategyGateBlockedEvaluations: 7,
+      executionPreflightBlockedEvaluations: 1,
+      positionsOpened: 3,
+      positionsClosed: 2,
+      blockerCountsMayOverlap: true as const,
+    },
   });
   const routine = (name: '1h' | '24h' | '7d') => ({
     window: name,
@@ -550,6 +560,9 @@ describe('DecisionFunnelPanel', () => {
     );
 
     assert.match(markup, /24h AutoTrader decision populations/);
+    assert.match(markup, /Decision flow/);
+    assert.match(markup, /Strategy signals/);
+    assert.match(markup, /Execution preflight blocks/);
     assert.match(markup, /Unique opportunities/);
     assert.match(markup, /Evaluated decisions/);
     assert.match(markup, /Order attempts/);

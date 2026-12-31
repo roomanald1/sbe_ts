@@ -12,6 +12,133 @@
   padding: 4px 0 12px;
 }
 
+/* Keep the funnel screen focused on the flow and the blocker list. The old
+   cross-population summary and QEPR history remain in their dedicated views. */
+.operator-decision-funnel .decision-overview,
+.operator-decision-funnel .decision-qepr-snapshot,
+.operator-decision-funnel .decision-explorer {
+  display: none;
+}
+
+.decision-pipeline-primary {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-raised);
+}
+
+.decision-pipeline-primary > header,
+.decision-pipeline-primary > footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.decision-pipeline-primary h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.decision-pipeline-primary p,
+.decision-pipeline-primary footer {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.decision-pipeline-primary footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.decision-pipeline-flow {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.decision-pipeline-flow > article {
+  display: grid;
+  flex: 1 1 0;
+  align-content: center;
+  gap: 4px;
+  min-width: 115px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-inset);
+}
+
+.decision-pipeline-flow > article > span,
+.decision-pipeline-flow > article > small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.decision-pipeline-flow > article > strong {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-pipeline-flow > article.is-blocker {
+  border-color: color-mix(in srgb, var(--decision-red) 45%, var(--line));
+}
+
+.decision-pipeline-flow > article.is-blocker > strong {
+  color: var(--decision-red);
+}
+
+.decision-pipeline-flow > article.is-entry {
+  border-color: color-mix(in srgb, var(--decision-green) 45%, var(--line));
+}
+
+.decision-pipeline-flow > article.is-entry > strong {
+  color: var(--decision-green);
+}
+
+.decision-pipeline-flow > i {
+  align-self: center;
+  color: var(--muted);
+  font-size: 18px;
+  font-style: normal;
+}
+
+.decision-gate-heading > div > p,
+.decision-gate-population-summary,
+.decision-gate-tabs,
+.decision-gate-stage-index,
+.decision-gate-stat:not(.is-fail),
+.decision-gate-terminal {
+  display: none;
+}
+
+.decision-gate-evaluations > button {
+  grid-template-columns: minmax(220px, 1fr) minmax(75px, auto) auto;
+  gap: 12px;
+}
+
+.decision-gate-evaluations .decision-gate-open {
+  color: var(--decision-blue);
+}
+
+@media (max-width: 920px) {
+  .decision-pipeline-flow {
+    overflow-x: auto;
+    padding-bottom: 5px;
+  }
+  .decision-pipeline-flow > article {
+    flex-basis: 150px;
+  }
+}
+
 .operator-decision-funnel > .operator-panel {
   min-width: 0;
   border: 0;

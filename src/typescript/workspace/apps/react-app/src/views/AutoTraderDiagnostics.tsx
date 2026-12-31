@@ -1338,6 +1338,81 @@ function PersistedAutoTraderFunnelContent({
 
   return (
     <>
+      {window?.linkedLifecycle && (
+        <section
+          className="decision-pipeline-primary"
+          aria-label="Decision pipeline"
+        >
+          <header>
+            <div>
+              <h2>Decision flow</h2>
+              <p>
+                Separate recorded populations. Blocker counts can overlap;
+                select a gate below to inspect decisions.
+              </p>
+            </div>
+            <span>{windowName}</span>
+          </header>
+          <div className="decision-pipeline-flow">
+            <article>
+              <span>Strategy signals</span>
+              <strong>
+                {window.linkedLifecycle.sourceSignalEvents.toLocaleString()}
+              </strong>
+              <small>unique decision identities</small>
+            </article>
+            <i aria-hidden="true">→</i>
+            <article>
+              <span>Strategy evaluations</span>
+              <strong>
+                {window.linkedLifecycle.strategyEvaluations.toLocaleString()}
+              </strong>
+              <small>per strategy</small>
+            </article>
+            <i aria-hidden="true">→</i>
+            <article className="is-blocker">
+              <span>Blocked by strategy gates</span>
+              <strong>
+                {window.linkedLifecycle.strategyGateBlockedEvaluations.toLocaleString()}
+              </strong>
+              <small>gate failures may overlap</small>
+            </article>
+            <i aria-hidden="true">→</i>
+            <article className="is-blocker">
+              <span>Execution preflight blocks</span>
+              <strong>
+                {window.linkedLifecycle.executionPreflightBlockedEvaluations.toLocaleString()}
+              </strong>
+              <small>separate from strategy gates</small>
+            </article>
+            <i aria-hidden="true">→</i>
+            <article className="is-entry">
+              <span>Positions opened</span>
+              <strong>
+                {window.linkedLifecycle.positionsOpened.toLocaleString()}
+              </strong>
+              <small>confirmed filled entries</small>
+            </article>
+          </div>
+          <footer>
+            <span>
+              Positions closed:{' '}
+              <strong>
+                {window.linkedLifecycle.positionsClosed.toLocaleString()}
+              </strong>
+            </span>
+            <span>
+              Allocation outcomes and raw market-data totals are not recorded in
+              this source.
+            </span>
+            {window.completeness.sourceRecordLimitReached && (
+              <span role="status">
+                Source scan capped · counts are lower bounds
+              </span>
+            )}
+          </footer>
+        </section>
+      )}
       {showAuditSummary && (
         <section
           className="decision-overview"
