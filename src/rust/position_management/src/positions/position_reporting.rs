@@ -2529,6 +2529,7 @@ struct OperationalPositionResponse {
     quote_fx_source_record_id: Option<String>,
     executable_close_side: Option<String>,
     executable_mark: Option<f64>,
+    observed_mark_price: Option<f64>,
     executable_bid: Option<f64>,
     executable_ask: Option<f64>,
     mark_age_ms: Option<u64>,
@@ -2762,6 +2763,9 @@ fn project_trade_scoped_operational_position(
     scoped.quote_fx_source_record_id = fx_id.filter(|_| fx_valid).cloned();
     scoped.executable_close_side = mark_is_valid.then(|| close_side.to_owned());
     scoped.executable_mark = close_mark.filter(|_| mark_is_valid);
+    // Keep the latest observed market price visible even when the quote is
+    // too old or lacks provenance for executable valuation.
+    scoped.observed_mark_price = mark.and_then(|mark| mark.mid);
     scoped.executable_bid = mark.filter(|_| mark_is_valid).and_then(|mark| mark.bid);
     scoped.executable_ask = mark.filter(|_| mark_is_valid).and_then(|mark| mark.ask);
     scoped.mark_age_ms = mark_age_ms;
@@ -3094,7 +3098,8 @@ async fn get_operational_positions(
             // legitimately absent while the initial verified market mark is
             // still loading during service startup. Preserve that state as
             // `None` instead of panicking in the reporting task.
-            executable_mark: close_mark.filter(|_| mark_is_valid), mark_age_ms,
+            executable_mark: close_mark.filter(|_| mark_is_valid),
+            observed_mark_price: mark.and_then(|mark| mark.mid), mark_age_ms,
             executable_bid: mark.filter(|_| mark_is_valid).and_then(|mark| mark.bid),
             executable_ask: mark.filter(|_| mark_is_valid).and_then(|mark| mark.ask),
             mark_source_system: mark.and_then(|mark| mark.source_system.clone()),

@@ -1405,6 +1405,7 @@ export type OperationalPosition = Position & {
   quote_fx_source_record_id?: string | null;
   executable_close_side?: string | null;
   executable_mark?: number | null;
+  observed_mark_price?: number | null;
   executable_bid?: number | null;
   executable_ask?: number | null;
   mark_age_ms?: number | null;
@@ -2402,7 +2403,7 @@ export class AutoTraderOutcomesModel {
         // stream is not dropped from the live positions view.
         streamSnapshot?.operational_positions?.schema_version === 1
           ? Promise.resolve(undefined)
-          : retryIncompleteOperationalMarkSnapshot(async () => {
+          : (async () => {
               const response = await sharedGet(
                 '/positions/operational?source=auto',
               ).catch(() => undefined);
@@ -2418,7 +2419,7 @@ export class AutoTraderOutcomesModel {
                 );
               }
               return payload;
-            }),
+            })(),
         // Fills remain useful for open position slippage; closed rows come
         // from the backend activity contract.
         refreshRecentTrades

@@ -376,9 +376,11 @@ function netBar(position: AutoTraderOutcome, stale = false) {
   const mark = operational?.executable_mark;
   const markLabel = finite(mark)
     ? `Executable ${operational?.executable_close_side ?? 'close'} ${number(mark, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}`
-    : operational
-      ? 'Executable mark unavailable'
-      : 'No exact PM identity linked';
+    : finite(operational?.observed_mark_price)
+      ? `Observed mark ${number(operational.observed_mark_price, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency} · not verified executable`
+      : operational
+        ? 'Executable mark unavailable'
+        : 'No exact PM identity linked';
   const currentLabel = finite(returnPercent)
     ? `Close now ${returnPercent >= 0 ? '+' : ''}${number(returnPercent, 3)}% · ${signedMoney(operational?.net_unrealized_usd)}`
     : `${markLabel} · net return unavailable`;
@@ -746,11 +748,13 @@ function OpenRowDetails({
               </dd>
             </div>
             <div>
-              <dt>Executable mark</dt>
+              <dt>Mark price</dt>
               <dd>
                 {finite(operational?.executable_mark)
                   ? `${value(operational.executable_close_side)} ${number(operational.executable_mark, 6)} ${value(operational.quote_currency)} · ${number(operational.mark_age_ms, 0)} ms old · ${value(operational.mark_source_record_id)}`
-                  : unavailable}
+                  : finite(operational?.observed_mark_price)
+                    ? `${number(operational.observed_mark_price, 6)} ${value(operational.quote_currency)} · observed, not verified executable · ${number(operational.mark_age_ms, 0)} ms old`
+                    : unavailable}
               </dd>
             </div>
             <div>
