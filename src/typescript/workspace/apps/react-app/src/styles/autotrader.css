@@ -936,6 +936,21 @@
   min-width: 210px;
 }
 
+.orders-position-risk-reward {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-bottom: 3px;
+  color: var(--ink-muted);
+  font-size: 10px;
+}
+
+.orders-position-risk-reward strong {
+  color: var(--ink);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 .orders-positions-redesign .operator-net-pnl__labels {
   font-size: 9px;
 }

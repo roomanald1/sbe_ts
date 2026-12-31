@@ -367,6 +367,12 @@ function netBar(position: AutoTraderOutcome, stale = false) {
   ];
   const maxAbs =
     Math.max(1, ...markers.map((marker) => Math.abs(marker.value))) * 1.15;
+  const stop = markers.find((marker) => marker.kind === 'stop');
+  const target = markers.find((marker) => marker.kind === 'target');
+  const riskReward =
+    stop && target && stop.value < 0 && target.value > 0
+      ? `1:${number(target.value / Math.abs(stop.value), 2)}`
+      : unavailable;
   const mark = operational?.executable_mark;
   const markLabel = finite(mark)
     ? `Executable ${operational?.executable_close_side ?? 'close'} ${number(mark, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}`
@@ -378,6 +384,13 @@ function netBar(position: AutoTraderOutcome, stale = false) {
     : `${markLabel} · net return unavailable`;
   return (
     <div className="orders-position-net-bar">
+      <div
+        className="orders-position-risk-reward"
+        aria-label={`Risk reward ${riskReward}`}
+      >
+        <span>Risk:Reward</span>
+        <strong>{riskReward}</strong>
+      </div>
       <PositionNetPnlBar
         min={-maxAbs}
         max={maxAbs}
