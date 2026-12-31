@@ -1539,7 +1539,15 @@
 .decision-linked-grid strong { display: block; margin-top: 5px; font-size: 17px; }
 .decision-linked-lifecycle > small { display: block; margin-top: 9px; }
 .decision-blocker-backdrop { position: fixed; z-index: 1090; inset: 0; border: 0; background: rgba(3, 9, 17, .62); cursor: default; }
-.decision-gate-inspector { position: fixed; z-index: 1100; inset: 72px 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; align-items: stretch; gap: 14px; box-sizing: border-box; width: min(760px, calc(100vw - 24px)); min-width: 0; padding: 20px; overflow: auto; border: 1px solid var(--panel-border, #365273); border-right: 0; border-radius: 12px 0 0 0; background: var(--panel-bg, #111e31); box-shadow: -18px 0 54px rgba(0, 0, 0, .35); }
+.decision-gate-inspector { position: fixed; z-index: 1100; inset: 72px 0 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; align-items: stretch; gap: 14px; box-sizing: border-box; width: min(680px, calc(100vw - 24px)); min-width: 0; padding: 20px; overflow: auto; border: 1px solid var(--panel-border, #365273); border-right: 0; border-radius: 12px 0 0 0; background: var(--panel-bg, #111e31); box-shadow: -18px 0 54px rgba(0, 0, 0, .35); animation: decision-inspector-enter 150ms ease-out; }
+.decision-gate-inline-detail { padding: 14px; border: 1px solid var(--line, #263a56); border-radius: 8px; background: var(--surface-inset, #0d1829); }
+.decision-gate-inline-detail > button { min-height: 32px; padding: 5px 9px; border: 1px solid var(--line, #365273); border-radius: 6px; color: var(--text-muted, #92a6c2); background: transparent; cursor: pointer; }
+.decision-gate-inline-detail h4 { margin: 14px 0 4px; font-size: 18px; }
+.decision-gate-inline-detail p { margin: 0; color: var(--text-muted, #92a6c2); font-size: 12px; }
+.decision-gate-inline-detail dl { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 8px 12px; margin: 16px 0 0; font-size: 12px; }
+.decision-gate-inline-detail dt { color: var(--text-muted, #92a6c2); }
+.decision-gate-inline-detail dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+@keyframes decision-inspector-enter { from { opacity: .8; transform: translateX(12px); } to { opacity: 1; transform: translateX(0); } }
 .decision-gate-inspector > * { min-width: 0; }
 .decision-gate-inspector h3 { font-size: 20px; }
 .decision-blocker-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 12px; border: 1px solid var(--line, #263a56); border-radius: 8px; background: var(--surface-inset, #0d1829); }

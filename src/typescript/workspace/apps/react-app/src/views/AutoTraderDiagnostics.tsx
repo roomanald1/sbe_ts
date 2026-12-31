@@ -2302,6 +2302,9 @@ function DecisionFunnelPanelContent({
   const [selectedGateStrategyId, setSelectedGateStrategyId] = useState<
     string | null
   >(null);
+  const [selectedGateDecisionRowId, setSelectedGateDecisionRowId] = useState<
+    string | null
+  >(null);
   const [blockerSymbolFilter, setBlockerSymbolFilter] = useState('');
   const [blockerOutcomeFilter, setBlockerOutcomeFilter] = useState('failed');
   const [blockerReasonFilter, setBlockerReasonFilter] = useState('');
@@ -4620,9 +4623,7 @@ function DecisionFunnelPanelContent({
                           selectedGateStrategyId === counts.strategyId
                         }
                         onClick={() => {
-                          // A blocker inspection replaces any previously-open
-                          // decision journey instead of stacking two overlays.
-                          onSelectDecisionExplorerRow?.(null);
+                          setSelectedGateDecisionRowId(null);
                           const filters = decisionGateFilter(
                             explorerFilters,
                             counts.gateId,
@@ -4853,77 +4854,146 @@ function DecisionFunnelPanelContent({
                 Reset filters
               </button>
               <div className="decision-gate-recorded-matches">
-                <strong>
-                  Matching decisions · {selectedGateDecisions.length} shown
-                  {decisionExplorer.page?.hasMore ? ' · more available' : ''}
-                </strong>
-                {selectedGateDecisions.length ? (
-                  <table className="decision-blocker-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">Time</th>
-                        <th scope="col">Strategy</th>
-                        <th scope="col">Symbol</th>
-                        <th scope="col">Result</th>
-                        <th scope="col">Why</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {selectedGateDecisions.map(
-                        ({ row, evaluation }, index) => {
-                          const eventReason =
-                            row.event.reason ?? row.event.rejection_reason;
-                          return (
-                            <tr key={`${row.rowId}:${index}`}>
-                              <td>
-                                <time
-                                  dateTime={new Date(
-                                    row.timestampMs,
-                                  ).toISOString()}
-                                >
-                                  {new Date(row.timestampMs).toLocaleString()}
-                                </time>
-                              </td>
-                              <td>{selectedGate.strategyId}</td>
-                              <td>{String(row.event.symbol ?? '—')}</td>
-                              <td>
-                                {String(evaluation.outcome ?? 'Not recorded')}
-                              </td>
-                              <td>
-                                {typeof evaluation.reason === 'string' &&
-                                evaluation.reason
-                                  ? evaluation.reason
-                                  : typeof evaluation.reasonCode === 'string'
-                                    ? evaluation.reasonCode.replaceAll('_', ' ')
-                                    : typeof eventReason === 'string' &&
-                                        eventReason
-                                      ? eventReason
-                                      : 'No reason recorded'}
-                              </td>
-                            </tr>
-                          );
-                        },
-                      )}
-                    </tbody>
-                  </table>
-                ) : (
-                  <p role="status">
-                    {decisionExplorer.status === 'loading'
-                      ? 'Searching recorded decisions…'
-                      : decisionExplorer.status === 'unavailable'
-                        ? 'Decision records could not be loaded. Try refreshing this interval.'
-                        : 'No decisions match these filters. Change the strategy, symbol, or result filter to broaden the search.'}
-                  </p>
+                {selectedGateDecisionRowId &&
+                  (() => {
+                    const match = selectedGateDecisions.find(
+                      ({ row }) => row.rowId === selectedGateDecisionRowId,
+                    );
+                    if (!match) return null;
+                    const { row, evaluation } = match;
+                    const reason =
+                      evaluation.reason ??
+                      evaluation.reasonCode ??
+                      row.event.reason ??
+                      row.event.rejection_reason;
+                    return (
+                      <section
+                        className="decision-gate-inline-detail"
+                        aria-label="Decision details"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setSelectedGateDecisionRowId(null)}
+                        >
+                          ← Back to blocker results
+                        </button>
+                        <h4>
+                          {String(row.event.symbol ?? 'Decision')} ·{' '}
+                          {String(evaluation.outcome ?? 'Result not recorded')}
+                        </h4>
+                        <p>
+                          <time
+                            dateTime={new Date(row.timestampMs).toISOString()}
+                          >
+                            {new Date(row.timestampMs).toLocaleString()}
+                          </time>{' '}
+                          · {selectedGate.strategyId}
+                        </p>
+                        <dl>
+                          <dt>Gate</dt>
+                          <dd>{selectedGate.label}</dd>
+                          <dt>Why</dt>
+                          <dd>
+                            {typeof reason === 'string' && reason
+                              ? reason.replaceAll('_', ' ')
+                              : 'No reason recorded'}
+                          </dd>
+                          <dt>Symbol</dt>
+                          <dd>{String(row.event.symbol ?? 'Not recorded')}</dd>
+                        </dl>
+                      </section>
+                    );
+                  })()}
+                {!selectedGateDecisionRowId && (
+                  <strong>
+                    Matching decisions · {selectedGateDecisions.length} shown
+                    {decisionExplorer.page?.hasMore ? ' · more available' : ''}
+                  </strong>
                 )}
-                {decisionExplorer.page?.hasMore && (
-                  <button
-                    type="button"
-                    className="decision-blocker-load-more"
-                    onClick={() => onLoadMoreDecisionExplorer?.()}
-                  >
-                    Load more matching decisions
-                  </button>
-                )}
+                {!selectedGateDecisionRowId &&
+                  (selectedGateDecisions.length ? (
+                    <table className="decision-blocker-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Time</th>
+                          <th scope="col">Strategy</th>
+                          <th scope="col">Symbol</th>
+                          <th scope="col">Result</th>
+                          <th scope="col">Why</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {selectedGateDecisions.map(
+                          ({ row, evaluation }, index) => {
+                            const eventReason =
+                              row.event.reason ?? row.event.rejection_reason;
+                            return (
+                              <tr key={`${row.rowId}:${index}`}>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className="decision-blocker-open-decision"
+                                    aria-label={`Open decision for ${String(row.event.symbol ?? 'unknown symbol')} at ${new Date(row.timestampMs).toLocaleString()}`}
+                                    onClick={() =>
+                                      setSelectedGateDecisionRowId(row.rowId)
+                                    }
+                                  >
+                                    <time
+                                      dateTime={new Date(
+                                        row.timestampMs,
+                                      ).toISOString()}
+                                    >
+                                      {new Date(
+                                        row.timestampMs,
+                                      ).toLocaleString()}
+                                    </time>
+                                    <span>Inspect →</span>
+                                  </button>
+                                </td>
+                                <td>{selectedGate.strategyId}</td>
+                                <td>{String(row.event.symbol ?? '—')}</td>
+                                <td>
+                                  {String(evaluation.outcome ?? 'Not recorded')}
+                                </td>
+                                <td>
+                                  {typeof evaluation.reason === 'string' &&
+                                  evaluation.reason
+                                    ? evaluation.reason
+                                    : typeof evaluation.reasonCode === 'string'
+                                      ? evaluation.reasonCode.replaceAll(
+                                          '_',
+                                          ' ',
+                                        )
+                                      : typeof eventReason === 'string' &&
+                                          eventReason
+                                        ? eventReason
+                                        : 'No reason recorded'}
+                                </td>
+                              </tr>
+                            );
+                          },
+                        )}
+                      </tbody>
+                    </table>
+                  ) : (
+                    <p role="status">
+                      {decisionExplorer.status === 'loading'
+                        ? 'Searching recorded decisions…'
+                        : decisionExplorer.status === 'unavailable'
+                          ? 'Decision records could not be loaded. Try refreshing this interval.'
+                          : 'No decisions match these filters. Change the strategy, symbol, or result filter to broaden the search.'}
+                    </p>
+                  ))}
+                {!selectedGateDecisionRowId &&
+                  decisionExplorer.page?.hasMore && (
+                    <button
+                      type="button"
+                      className="decision-blocker-load-more"
+                      onClick={() => onLoadMoreDecisionExplorer?.()}
+                    >
+                      Load more matching decisions
+                    </button>
+                  )}
               </div>
               <button
                 type="button"
