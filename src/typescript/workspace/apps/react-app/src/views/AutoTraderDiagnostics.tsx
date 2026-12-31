@@ -2327,6 +2327,9 @@ function DecisionFunnelPanelContent({
       outcome: '',
       reason: '',
     });
+  const [unfilteredGateEvidence, setUnfilteredGateEvidence] = useState<
+    NonNullable<DecisionExplorerState['gateEvidence']>['records']
+  >([]);
   const refreshDecisionExplorerRef = useRef(onRefreshDecisionExplorer);
   const refreshStrategyIdentitiesRef = useRef(
     onRefreshDecisionExplorerStrategyIdentities,
@@ -2347,8 +2350,25 @@ function DecisionFunnelPanelContent({
     }
     return [...grouped.entries()].sort(([left], [right]) => left - right);
   }, [decisionExplorer.items]);
+  const currentGateEvidence = decisionExplorer.gateEvidence?.records ?? [];
+  useEffect(() => {
+    if (
+      !explorerFilters.strategy &&
+      !explorerFilters.symbol &&
+      !explorerFilters.gate &&
+      !explorerFilters.outcome &&
+      !explorerFilters.reason &&
+      currentGateEvidence.length > 0
+    ) {
+      setUnfilteredGateEvidence(currentGateEvidence);
+    }
+  }, [currentGateEvidence, explorerFilters]);
   const recordedGateCounts = useMemo(() => {
-    return (decisionExplorer.gateEvidence?.records ?? []).map(
+    const records =
+      unfilteredGateEvidence.length > 0
+        ? unfilteredGateEvidence
+        : currentGateEvidence;
+    return records.map(
       (record) =>
         [
           `${record.strategyId}:${record.parentStage}:${record.gateId}`,
@@ -2365,7 +2385,7 @@ function DecisionFunnelPanelContent({
           },
         ] as const,
     );
-  }, [decisionExplorer.gateEvidence]);
+  }, [currentGateEvidence, unfilteredGateEvidence]);
   const recordedGateStages = useMemo(() => {
     const stages = new Map<string, typeof recordedGateCounts>();
     for (const gate of recordedGateCounts) {
@@ -4558,7 +4578,7 @@ function DecisionFunnelPanelContent({
       {sourceMode === 'auto_trader' && (
         <section
           className="decision-gate-evidence"
-          aria-label="Recorded decision gate evidence"
+          aria-label="Strategy blockers"
         >
           <div className="decision-gate-heading">
             <div>
@@ -4572,7 +4592,7 @@ function DecisionFunnelPanelContent({
           {recordedGateCounts.length ? (
             <div
               className="decision-gate-stages"
-              aria-label="Gate counts from bounded source scan"
+              aria-label="Recorded strategy gate blockers"
             >
               {recordedGateStages.map(([stage, gates], index) => (
                 <details
@@ -4652,11 +4672,11 @@ function DecisionFunnelPanelContent({
           ) : (
             <div className="decision-gate-unknown" role="status">
               <strong>
-                No gate blocker records were returned for this interval.
+                No strategy gates recorded failures in this interval.
               </strong>
               <span>
-                Try a wider interval or clear the strategy filter to see the
-                recorded entry and exit checks.
+                The selected interval and strategy population contain no
+                recorded gate failures.
               </span>
             </div>
           )}
@@ -4713,7 +4733,8 @@ function DecisionFunnelPanelContent({
                       });
                     }}
                   >
-                    {(decisionExplorer.gateEvidence?.records ?? [])
+                    {recordedGateCounts
+                      .map(([, record]) => record)
                       .filter((record) => record.gateId === selectedGate.gateId)
                       .map((record) => record.strategyId)
                       .filter(
