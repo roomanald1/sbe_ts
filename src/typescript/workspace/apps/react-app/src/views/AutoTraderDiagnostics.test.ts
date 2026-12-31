@@ -560,7 +560,7 @@ describe('DecisionFunnelPanel', () => {
     );
 
     assert.match(markup, /24h AutoTrader decision populations/);
-    assert.match(markup, /Decision flow/);
+    assert.match(markup, /Filter decision flow/);
     assert.match(markup, /Unique strategy signals/);
     assert.match(markup, /Strategy blockers/);
     assert.doesNotMatch(markup, /class="decision-gate-tabs"/);
@@ -633,8 +633,11 @@ describe('DecisionFunnelPanel', () => {
     );
     const rollingMarkup = render('auto_trader', '24h');
     assert.match(rollingMarkup, /Recorded decision populations/);
-    assert.match(rollingMarkup, /decision-visual-summary/);
-    assert.match(rollingMarkup, /Passed \/ deferred split/);
+    assert.match(rollingMarkup, /Recorded decision populations/);
+    assert.doesNotMatch(
+      rollingMarkup,
+      /decision-visual-summary|Passed \/ deferred split/,
+    );
     assert.doesNotMatch(
       rollingMarkup,
       /decision-funnel-rejection-summary|decision-funnel-rejection-audit/,
@@ -1204,7 +1207,7 @@ describe('DecisionFunnelPanel', () => {
     assert.match(staleMarkup, /Stale persisted watermark/);
   });
 
-  it('renders a compact cumulative funnel with source attribution details', () => {
+  it('renders source attribution without retired cumulative summary cards', () => {
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         nowMs: 1_800_000_000_000,
@@ -1259,33 +1262,9 @@ describe('DecisionFunnelPanel', () => {
       markup,
       /class="operator-panel__body operator-panel__body--flow"/,
     );
-    const headlineMetrics = markup.match(
-      /<dl class="operator-metrics" aria-label="Cumulative retained cycle totals">([\s\S]*?)<\/dl>/,
-    )?.[1];
-    assert.match(
-      headlineMetrics ?? '',
-      /Raw signals[\s\S]*Fresh directional[\s\S]*Eligible \(reported\)[\s\S]*Selected[\s\S]*Submitted/,
-    );
-    assert.match(
-      markup,
-      /Totals across 1\/1 retained reports · retention metadata unavailable/,
-    );
-    assert.match(markup, /partial; 2 retained of 3 observed; truncated/);
-    assert.match(markup, /Raw signals[\s\S]*?2/);
-    assert.match(markup, /Market events[\s\S]*?Unavailable/);
-    assert.match(markup, /Strategy evaluations[\s\S]*?Unavailable/);
-    assert.match(markup, /Strict-eligible candidates[\s\S]*?Unavailable/);
-    assert.match(markup, /Exploratory-eligible candidates[\s\S]*?Unavailable/);
-    assert.match(markup, /Risk\/capital eligibility[\s\S]*?Unavailable/);
-    assert.match(markup, /Reconciled trade outcomes[\s\S]*?Unavailable/);
-    assert.match(markup, /Eligible[\s\S]*?2/);
-    assert.match(
-      markup,
-      /<summary>Latest-cycle definitions and execution detail<\/summary>/,
-    );
-    assert.match(markup, /<th scope="col">Total<\/th>/);
-    assert.match(markup, /Most common blocker[\s\S]*market data stale/);
-    assert.doesNotMatch(markup, /No common opportunity denominator/);
+    assert.match(markup, /Filter decision flow/);
+    assert.match(markup, /Most common blocker/);
+    assert.doesNotMatch(markup, /Cumulative retained cycle totals/);
     assert.match(
       markup,
       /Not measured by this AutoTrader source; raw signals are not market-event totals/,
@@ -2345,15 +2324,9 @@ describe('DecisionFunnelPanel', () => {
       }),
     );
 
-    assert.match(
-      markup,
-      /aria-label="Cumulative retained cycle totals"[\s\S]*Raw signals[\s\S]*?>5</,
-    );
-    assert.match(markup, /Fresh directional[\s\S]*?>3</);
-    assert.match(markup, /Eligible \(reported\)[\s\S]*?>6</);
-    assert.match(markup, /Selected[\s\S]*?>3</);
-    assert.match(markup, /Submitted[\s\S]*?>3</);
-    assert.match(markup, /Stage totals sum 2 retained cycle reports/);
+    assert.match(markup, /Filter decision flow/);
+    assert.match(markup, /Raw signals[\s\S]*?2/);
+    assert.doesNotMatch(markup, /Cumulative retained cycle totals/);
     assert.match(
       markup,
       /title="0 blocked \/ 0 classified; 2 unclassified of 2 candidate records/,
@@ -2421,15 +2394,9 @@ describe('DecisionFunnelPanel', () => {
     );
 
     assert.match(markup, /All 2 retained reports/);
-    assert.match(
-      markup,
-      /aria-label="Cumulative retained cycle totals"[\s\S]*Raw signals[\s\S]*?>4</,
-    );
-    assert.match(markup, /data-eligibility="blocked"/);
-    assert.match(markup, /data-eligibility="mixed"/);
-    assert.match(markup, /Dominant blocker/);
-    assert.match(markup, /BTC close below SMA200 · 2/);
-    assert.match(markup, /2 blocked \/ 2 classified/);
+    assert.match(markup, /Filter decision flow/);
+    assert.match(markup, /Filter decision flow/);
+    assert.doesNotMatch(markup, /Cumulative retained cycle totals/);
   });
 
   it('drills only exact source-backed keys and preserves unrelated funnel filters', () => {
@@ -2803,7 +2770,7 @@ describe('BtcRegimeSourceLabel', () => {
     assert.match(markup, /Incomplete evidence: partial source coverage/);
     assert.match(markup, /server scan cap reached/);
     assert.match(markup, /Range probability floor/);
-    assert.match(markup, /range_probability/);
+    assert.doesNotMatch(markup, /range_probability/);
     assert.match(markup, /class="decision-gate-stage"/);
     assert.match(markup, /<b>4<\/b><small>evaluated<\/small>/);
     assert.match(markup, /<b>1<\/b><small>passed<\/small>/);

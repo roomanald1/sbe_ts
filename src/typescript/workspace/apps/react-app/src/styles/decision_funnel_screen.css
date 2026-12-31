@@ -1564,6 +1564,9 @@
 .decision-blocker-row-open { display: block; width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .decision-blocker-reset { justify-self: start; min-height: 30px; padding: 5px 9px; border: 1px solid var(--line, #365273); border-radius: 6px; color: var(--text-muted, #92a6c2); background: transparent; cursor: pointer; }
 .decision-blocker-row-open { padding: 0; border: 0; color: var(--ink, #dbe8f8); background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.decision-blocker-open-decision { display: grid; justify-items: start; gap: 3px; min-width: 0; padding: 0; border: 0; color: var(--ink, #dbe8f8); background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.decision-blocker-open-decision > span { color: var(--accent, #4c9cff); font-size: 10px; font-weight: 650; white-space: nowrap; }
+.decision-blocker-open-decision:hover > span, .decision-blocker-open-decision:focus-visible > span { text-decoration: underline; }
 .decision-blocker-close { position: sticky; bottom: -20px; justify-self: end; min-height: 36px; padding: 7px 14px; border: 1px solid var(--line, #365273); border-radius: 7px; color: var(--text, #dbe8f8); background: var(--surface-raised, #1a2a42); cursor: pointer; }
 .decision-blocker-load-more { justify-self: start; min-height: 34px; padding: 7px 11px; border: 1px solid var(--line, #365273); border-radius: 7px; color: var(--text, #dbe8f8); background: var(--surface-raised, #1a2a42); cursor: pointer; }
 .decision-blocker-table .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
