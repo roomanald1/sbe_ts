@@ -23,6 +23,7 @@ const SUBSCRIPTION_BATCH_WINDOW: Duration = Duration::from_millis(25);
 struct MarketFeedEntry {
     updates: broadcast::Sender<Bytes>,
     subscribers: usize,
+    latest_update: Option<Bytes>,
 }
 
 struct SharedMarketFeed {
@@ -34,16 +35,34 @@ struct SharedMarketFeed {
 pub(crate) struct MarketFeedSubscription {
     instrument: String,
     receiver: broadcast::Receiver<Bytes>,
+    pending_snapshot: Option<Bytes>,
     feed: Arc<SharedMarketFeed>,
 }
 
 impl MarketFeedSubscription {
     pub(crate) async fn recv(&mut self) -> std::result::Result<Bytes, broadcast::error::RecvError> {
+        if let Some(snapshot) = self.pending_snapshot.take() {
+            return Ok(snapshot);
+        }
         let result = self.receiver.recv().await;
         let queue = format!("shared_{}/{}", self.feed.kind.label(), self.instrument);
         crate::metrics::record_queue_depth(&queue, self.receiver.len());
         if let Err(broadcast::error::RecvError::Lagged(skipped)) = result {
             crate::metrics::record_queue_lagged(&queue, skipped);
+            if matches!(self.feed.kind, MarketFeedKind::Books) {
+                let entries = self
+                    .feed
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(snapshot) = entries
+                    .get(&self.instrument)
+                    .and_then(|entry| entry.latest_update.clone())
+                {
+                    return Ok(snapshot);
+                }
+            }
+            return Err(broadcast::error::RecvError::Lagged(skipped));
         }
         result
     }
@@ -88,10 +107,16 @@ impl SharedMarketFeed {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let receiver = match entries.entry(instrument.to_owned()) {
+        let (receiver, pending_snapshot) = match entries.entry(instrument.to_owned()) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 entry.get_mut().subscribers += 1;
-                entry.get().updates.subscribe()
+                let entry = entry.get();
+                (
+                    entry.updates.subscribe(),
+                    matches!(self.kind, MarketFeedKind::Books)
+                        .then(|| entry.latest_update.clone())
+                        .flatten(),
+                )
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let (updates, _) = broadcast::channel(match self.kind {
@@ -106,26 +131,31 @@ impl SharedMarketFeed {
                 entry.insert(MarketFeedEntry {
                     updates,
                     subscribers: 1,
+                    latest_update: None,
                 });
                 let _ = self
                     .commands
                     .send(MarketFeedCommand::Subscribe(instrument.to_owned()));
-                receiver
+                (receiver, None)
             }
         };
         MarketFeedSubscription {
             instrument: instrument.to_owned(),
             receiver,
+            pending_snapshot,
             feed: Arc::clone(self),
         }
     }
 
     fn publish(&self, instrument: &str, update: Bytes) {
-        let entries = self
+        let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = entries.get(instrument) {
+        if let Some(entry) = entries.get_mut(instrument) {
+            if matches!(self.kind, MarketFeedKind::Books) {
+                entry.latest_update.replace(update.clone());
+            }
             let event = crate::metrics::market_event_timestamp(&update);
             let delivered = entry.updates.send(update).is_ok();
             if let Some((kind, timestamp_ms)) = event {
@@ -490,6 +520,34 @@ mod shared_market_feed_tests {
         drop(second);
         assert!(
             matches!(command_receiver.try_recv(), Ok(MarketFeedCommand::Unsubscribe(symbol)) if symbol == "BTC-USDT")
+        );
+    }
+
+    #[tokio::test]
+    async fn book_subscriber_gets_latest_snapshot_after_subscribe_and_lag() {
+        let (commands, _command_receiver) = mpsc::unbounded_channel();
+        let feed = Arc::new(SharedMarketFeed {
+            kind: MarketFeedKind::Books,
+            commands,
+            entries: StdMutex::new(HashMap::new()),
+        });
+        let mut first = feed.subscribe("BTC-USDT");
+        feed.publish("BTC-USDT", Bytes::from_static(b"book-1"));
+        assert_eq!(first.recv().await.unwrap(), Bytes::from_static(b"book-1"));
+
+        let mut reconnect = feed.subscribe("BTC-USDT");
+        assert_eq!(
+            reconnect.recv().await.unwrap(),
+            Bytes::from_static(b"book-1")
+        );
+
+        for index in 0..300 {
+            feed.publish("BTC-USDT", Bytes::from(index.to_string()));
+        }
+        assert_eq!(
+            first.recv().await.unwrap(),
+            Bytes::from("299"),
+            "a lagged book subscriber must resync to the latest complete book"
         );
     }
 
