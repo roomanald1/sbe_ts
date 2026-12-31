@@ -55,7 +55,6 @@ import {
   type DecisionExplorerState,
   recordedGateMatches,
   decisionGateFilter,
-  decisionGateReasonFilter,
   filterFunnelCycles,
 } from '../models/AutoTraderDiagnosticsModel';
 import {
@@ -1347,51 +1346,48 @@ function PersistedAutoTraderFunnelContent({
             <div>
               <h2>Decision flow</h2>
               <p>
-                Separate recorded populations. Blocker counts can overlap;
-                select a gate below to inspect decisions.
+                These are different identity counts, not steps in a conserved
+                funnel. A signal may evaluate against multiple strategies; gate
+                failures can overlap.
               </p>
             </div>
             <span>{windowName}</span>
           </header>
           <div className="decision-pipeline-flow">
             <article>
-              <span>Strategy signals</span>
+              <span>Unique strategy signals</span>
               <strong>
                 {window.linkedLifecycle.sourceSignalEvents.toLocaleString()}
               </strong>
-              <small>unique decision identities</small>
+              <small>canonical decision IDs</small>
             </article>
-            <i aria-hidden="true">→</i>
             <article>
               <span>Strategy evaluations</span>
               <strong>
                 {window.linkedLifecycle.strategyEvaluations.toLocaleString()}
               </strong>
-              <small>per strategy</small>
+              <small>distinct decision × strategy pairs</small>
             </article>
-            <i aria-hidden="true">→</i>
             <article className="is-blocker">
               <span>Blocked by strategy gates</span>
               <strong>
                 {window.linkedLifecycle.strategyGateBlockedEvaluations.toLocaleString()}
               </strong>
-              <small>gate failures may overlap</small>
+              <small>distinct pairs with terminal gate failure</small>
             </article>
-            <i aria-hidden="true">→</i>
             <article className="is-blocker">
               <span>Execution preflight blocks</span>
               <strong>
                 {window.linkedLifecycle.executionPreflightBlockedEvaluations.toLocaleString()}
               </strong>
-              <small>separate from strategy gates</small>
+              <small>preflight rejection identities</small>
             </article>
-            <i aria-hidden="true">→</i>
             <article className="is-entry">
               <span>Positions opened</span>
               <strong>
                 {window.linkedLifecycle.positionsOpened.toLocaleString()}
               </strong>
-              <small>confirmed filled entries</small>
+              <small>distinct opened trade IDs</small>
             </article>
           </div>
           <footer>
@@ -2302,9 +2298,6 @@ function DecisionFunnelPanelContent({
   onSetCustomRange?: (fromMs: number, toMs: number) => void;
 }) {
   const [decisionSearch, setDecisionSearch] = useState('');
-  const [gateView, setGateView] = useState<'breakdown' | 'reasons' | 'trend'>(
-    'breakdown',
-  );
   const [selectedGateId, setSelectedGateId] = useState<string | null>(null);
   const [selectedGateStrategyId, setSelectedGateStrategyId] = useState<
     string | null
@@ -2379,7 +2372,20 @@ function DecisionFunnelPanelContent({
       const gates = stages.get(gate[1].parentStage) ?? [];
       stages.set(gate[1].parentStage, [...gates, gate]);
     }
-    return [...stages.entries()];
+    return [...stages.entries()]
+      .map(
+        ([stage, gates]) =>
+          [
+            stage,
+            [...gates].sort(
+              (left, right) => right[1].rejected - left[1].rejected,
+            ),
+          ] as const,
+      )
+      .sort(
+        (left, right) =>
+          (right[1][0]?.[1].rejected ?? 0) - (left[1][0]?.[1].rejected ?? 0),
+      );
   }, [recordedGateCounts]);
   const selectedGate =
     recordedGateCounts.find(
@@ -3226,58 +3232,70 @@ function DecisionFunnelPanelContent({
         className="decision-strategy-navigation"
         aria-label="Strategy decision navigation"
       >
-        <label htmlFor="decision-strategy-search">Search strategies</label>
-        <input
-          id="decision-strategy-search"
-          aria-label="Search strategies"
-          value={strategySearch}
-          placeholder="Type a strategy identity"
-          onChange={(event) => setStrategySearch(event.target.value)}
-        />
-        <label htmlFor="decision-strategy-select">Strategy</label>
-        <select
-          id="decision-strategy-select"
-          aria-label="Strategy selector"
-          value={strategySelection}
-          onChange={(event) => setStrategyRoute(event.target.value)}
-        >
-          <option value="">All recorded strategy populations</option>
-          <option value="live:*">All retained AutoTrader audit records</option>
-          <optgroup label="Disabled non-QEPR strategies (historical audit only)">
-            {visibleStrategies(liveStrategyIds).map((strategy) => (
-              <option key={`live:${strategy}`} value={`live:${strategy}`}>
-                {strategy} · disabled
-              </option>
-            ))}
-          </optgroup>
-          <optgroup label="QEPR observation candidates">
-            {visibleStrategies(qeprStrategyIds).map((strategy) => (
-              <option key={`qepr:${strategy}`} value={`qepr:${strategy}`}>
-                {strategy}
-              </option>
-            ))}
-          </optgroup>
-        </select>
-        {strategySelection === 'live:*' ? (
-          <strong>All retained AutoTrader audit records</strong>
-        ) : strategySelection ? (
-          <strong>
-            {strategySelection.startsWith('qepr:')
-              ? 'QEPR observation'
-              : 'Disabled non-QEPR strategy · historical audit records'}{' '}
-            · {strategySelection.slice(strategySelection.indexOf(':') + 1)}
-          </strong>
-        ) : (
-          <span>All strategy populations</span>
-        )}
+        <header>
+          <strong>Filter decision flow</strong>
+          <span>
+            Choose a strategy population to narrow the gate blockers below.
+          </span>
+        </header>
+        <div className="decision-strategy-controls">
+          <label htmlFor="decision-strategy-search">
+            <span>Find a strategy</span>
+            <input
+              id="decision-strategy-search"
+              aria-label="Search strategies"
+              value={strategySearch}
+              placeholder="Type strategy name…"
+              onChange={(event) => setStrategySearch(event.target.value)}
+            />
+          </label>
+          <label htmlFor="decision-strategy-select">
+            <span>Strategy population</span>
+            <select
+              id="decision-strategy-select"
+              aria-label="Strategy selector"
+              value={strategySelection}
+              onChange={(event) => setStrategyRoute(event.target.value)}
+            >
+              <option value="">All strategies</option>
+              <option value="live:*">All retained AutoTrader records</option>
+              <optgroup label="Disabled strategies · historical records">
+                {visibleStrategies(liveStrategyIds).map((strategy) => (
+                  <option key={`live:${strategy}`} value={`live:${strategy}`}>
+                    {strategy} · disabled
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="QEPR observation candidates">
+                {visibleStrategies(qeprStrategyIds).map((strategy) => (
+                  <option key={`qepr:${strategy}`} value={`qepr:${strategy}`}>
+                    {strategy}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+          </label>
+          <div className="decision-strategy-scope" aria-live="polite">
+            <span>Showing</span>
+            {strategySelection === 'live:*' ? (
+              <strong>All retained AutoTrader records</strong>
+            ) : strategySelection ? (
+              <strong>
+                {strategySelection.slice(strategySelection.indexOf(':') + 1)}
+              </strong>
+            ) : (
+              <strong>All strategy populations</strong>
+            )}
+          </div>
+        </div>
         {strategySelection.startsWith('qepr:') && (
           <p className="operator-muted">
             QEPR observation-only records; this view excludes live execution.
           </p>
         )}
         <small>
-          Funnel overview aggregates retain their source population; the
-          decision evidence below is filtered to this exact identity.
+          Search narrows the strategy menu; the selected population filters the
+          blocker list.
         </small>
         {strategySelection.startsWith('qepr:') && (
           <small>
@@ -4544,51 +4562,14 @@ function DecisionFunnelPanelContent({
         >
           <div className="decision-gate-heading">
             <div>
-              <h2>Decision gates</h2>
+              <h2>Strategy blockers</h2>
               <p>
-                Expand a recorded lifecycle stage, then select a gate to inspect
-                its decisions.
+                Gates with the most recorded failures are listed by lifecycle
+                stage. Select a gate to filter its matching decisions.
               </p>
             </div>
-            <span className="decision-gate-population-summary">
-              Separate populations · evaluated{' '}
-              {selectedPersistedWindow
-                ? count(selectedPersistedWindow.metrics.evaluatedDecisions)
-                : '—'}{' '}
-              · orders{' '}
-              {selectedPersistedWindow
-                ? count(selectedPersistedWindow.metrics.orderAttempts)
-                : '—'}{' '}
-              · fills{' '}
-              {selectedPersistedWindow
-                ? count(selectedPersistedWindow.metrics.actualFills)
-                : '—'}
-            </span>
           </div>
-          <div
-            className="decision-gate-tabs"
-            role="tablist"
-            aria-label="Gate evidence view"
-          >
-            {(
-              [
-                ['breakdown', 'Gate breakdown'],
-                ['reasons', 'Rejection reasons'],
-                ['trend', 'Trend'],
-              ] as const
-            ).map(([view, label]) => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={gateView === view}
-                key={view}
-                onClick={() => setGateView(view)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {gateView === 'breakdown' && recordedGateCounts.length ? (
+          {recordedGateCounts.length ? (
             <div
               className="decision-gate-stages"
               aria-label="Gate counts from bounded source scan"
@@ -4668,7 +4649,7 @@ function DecisionFunnelPanelContent({
                 </details>
               ))}
             </div>
-          ) : gateView === 'breakdown' ? (
+          ) : (
             <div className="decision-gate-unknown" role="status">
               <strong>
                 No gate blocker records were returned for this interval.
@@ -4678,8 +4659,8 @@ function DecisionFunnelPanelContent({
                 recorded entry and exit checks.
               </span>
             </div>
-          ) : null}
-          {gateView === 'breakdown' && selectedGate && (
+          )}
+          {selectedGate && (
             <button
               type="button"
               className="decision-blocker-backdrop"
@@ -4690,7 +4671,7 @@ function DecisionFunnelPanelContent({
               }}
             />
           )}
-          {gateView === 'breakdown' && selectedGate && (
+          {selectedGate && (
             <aside
               className="decision-gate-inspector"
               aria-label={`${selectedGate.label} gate summary`}
@@ -4823,6 +4804,30 @@ function DecisionFunnelPanelContent({
                   </select>
                 </label>
               </div>
+              <button
+                type="button"
+                className="decision-blocker-reset"
+                onClick={() => {
+                  const filters = decisionGateFilter(
+                    explorerFilters,
+                    selectedGate.gateId,
+                    selectedGate.strategyId,
+                  );
+                  setSelectedGateStrategyId(selectedGate.strategyId);
+                  setBlockerSymbolFilter('');
+                  setBlockerOutcomeFilter('failed');
+                  setBlockerReasonFilter('');
+                  setExplorerFilters(filters);
+                  refreshSelectedStrategy({
+                    ...filters,
+                    symbol: '',
+                    outcome: 'failed',
+                    reason: '',
+                  });
+                }}
+              >
+                Reset filters
+              </button>
               <div className="decision-gate-recorded-matches">
                 <strong>
                   Matching decisions · {selectedGateDecisions.length} shown
@@ -4833,6 +4838,7 @@ function DecisionFunnelPanelContent({
                     <thead>
                       <tr>
                         <th scope="col">Time</th>
+                        <th scope="col">Strategy</th>
                         <th scope="col">Symbol</th>
                         <th scope="col">Result</th>
                         <th scope="col">Why</th>
@@ -4864,6 +4870,7 @@ function DecisionFunnelPanelContent({
                                   <span className="sr-only">Open details</span>
                                 </button>
                               </td>
+                              <td>{selectedGate.strategyId}</td>
                               <td>{String(row.event.symbol ?? '—')}</td>
                               <td>
                                 {String(evaluation.outcome ?? 'Not recorded')}
@@ -4915,70 +4922,6 @@ function DecisionFunnelPanelContent({
                 Close
               </button>
             </aside>
-          )}
-          {gateView === 'reasons' && (
-            <div className="decision-gate-view-empty" role="status">
-              <strong>Recorded rejection reasons · bounded source scan</strong>
-              {selectedGateId && recordedDecisionReasons.length ? (
-                <ul className="decision-gate-reasons">
-                  {recordedDecisionReasons.map(
-                    ({ reasonCode, reason, count }) => (
-                      <li key={reasonCode}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const filters = decisionGateReasonFilter(
-                              explorerFilters,
-                              selectedGateId,
-                              reasonCode,
-                            );
-                            setExplorerFilters(filters);
-                            refreshSelectedStrategy(filters);
-                          }}
-                        >
-                          <span>{reason || reasonCode}</span>
-                          <small>
-                            {reasonCode} · {count.toLocaleString()} recorded
-                            failure
-                            {count === 1 ? '' : 's'}
-                          </small>
-                        </button>
-                      </li>
-                    ),
-                  )}
-                </ul>
-              ) : (
-                <span>
-                  {selectedGateId
-                    ? 'No structured rejection reasons are available for this gate in the current source scan.'
-                    : 'Select an individual gate to view its recorded rejection reasons and counts.'}
-                </span>
-              )}
-              {decisionExplorer.gateEvidence?.reasonCountsTruncated && (
-                <span role="status">
-                  Reason-count evidence reached its retention cap; counts are
-                  partial.
-                </span>
-              )}
-            </div>
-          )}
-          {gateView === 'trend' && (
-            <div className="decision-gate-view-empty" role="status">
-              <strong>
-                Trend uses the bounded event-page histogram below.
-              </strong>
-              <span>
-                Only loaded Read Service records are included; the histogram is
-                not a complete-population trend.
-              </span>
-            </div>
-          )}
-          {selectedPersistedWindow?.completeness.sourceRecordLimitReached && (
-            <p role="status">
-              Canonical summary reached its source-record limit; rejection
-              reasons and event detail are incomplete. Page counts below are not
-              population totals.
-            </p>
           )}
         </section>
       )}

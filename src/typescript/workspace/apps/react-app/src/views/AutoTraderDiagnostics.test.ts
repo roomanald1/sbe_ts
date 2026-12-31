@@ -515,12 +515,12 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(markup, /aria-label="Search strategies"/);
     assert.match(markup, /aria-label="Strategy selector"/);
-    assert.match(markup, /<optgroup label="Live strategies">/);
-    assert.match(markup, /<optgroup label="QEPR observation candidates">/);
     assert.match(
       markup,
-      /Funnel overview aggregates retain their source population/,
+      /<optgroup label="Disabled strategies · historical records">/,
     );
+    assert.match(markup, /<optgroup label="QEPR observation candidates">/);
+    assert.match(markup, /selected population filters the blocker list/);
   });
 
   it('uses a compact canonical 24h summary and skips cycle rows by default', () => {
@@ -561,16 +561,12 @@ describe('DecisionFunnelPanel', () => {
 
     assert.match(markup, /24h AutoTrader decision populations/);
     assert.match(markup, /Decision flow/);
-    assert.match(markup, /Strategy signals/);
+    assert.match(markup, /Unique strategy signals/);
+    assert.match(markup, /Strategy blockers/);
+    assert.doesNotMatch(markup, /class="decision-gate-tabs"/);
     assert.match(markup, /Execution preflight blocks/);
-    assert.match(markup, /Unique opportunities/);
-    assert.match(markup, /Evaluated decisions/);
-    assert.match(markup, /Order attempts/);
-    assert.match(markup, /Accepted orders/);
-    assert.match(markup, /Actual fills/);
-    assert.match(markup, /missing opportunity IDs/);
-    assert.match(markup, /queue loss/);
-    assert.match(markup, /Reporting and identity detail/);
+    assert.match(markup, /Strategy population/);
+    assert.match(markup, /distinct decision × strategy pairs/);
     assert.doesNotMatch(
       markup,
       /decision-funnel-rejection-summary|Routine diagnostics/,
