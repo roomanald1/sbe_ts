@@ -3980,6 +3980,34 @@ mod tests {
     }
 
     #[test]
+    fn funnel_keeps_pipeline_snapshot_available_when_optional_qepr_history_exceeds_read_bound() {
+        let path = test_db("funnel-oversized-qepr");
+        fixture(&path);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE setting_qepr_observation_records(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO setting_qepr_observation_records(id,value) VALUES(1,?1)",
+                [format!("{}", "x".repeat(SETTINGS_FIELD_MAX_BYTES as usize + 1))],
+            )
+            .unwrap();
+        drop(connection);
+
+        let funnel = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
+        assert_eq!(funnel["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(funnel["qeprCompletedCandleActivity"]["status"], "unavailable");
+        assert_eq!(
+            funnel["qeprCompletedCandleActivity"]["timeWindowCountsStatus"],
+            "unavailable"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn decision_explorer_counts_each_first_terminal_rejection_once() {
         let path = test_db("decision-terminal-count-once");
         fixture(&path);
@@ -5671,8 +5699,32 @@ fn load_qepr_completed_candle_activity(
     connection: &rusqlite::Connection,
     now_ms: i64,
 ) -> anyhow::Result<serde_json::Value> {
-    let portfolio = read_normalized_settings_field(connection, "active_portfolio_revision")?;
-    let observations = read_normalized_settings_field(connection, "qepr_observation_records")?;
+    let portfolio = match read_normalized_settings_field(connection, "active_portfolio_revision") {
+        Ok(portfolio) => portfolio,
+        Err(_) => {
+            return Ok(serde_json::json!({
+                "status":"unavailable",
+                "source":"auto_trader.qepr_observation_records",
+                "asOfMs":now_ms.max(0),
+                "items":[],
+                "reason":"active portfolio source exceeded or failed the Read Service read bound",
+                "timeWindowCountsStatus":"unavailable"
+            }));
+        }
+    };
+    let observations = match read_normalized_settings_field(connection, "qepr_observation_records") {
+        Ok(observations) => observations,
+        Err(_) => {
+            return Ok(serde_json::json!({
+                "status":"unavailable",
+                "source":"auto_trader.qepr_observation_records",
+                "asOfMs":now_ms.max(0),
+                "items":[],
+                "reason":"QEPR observation history exceeded or failed the Read Service read bound",
+                "timeWindowCountsStatus":"unavailable"
+            }));
+        }
+    };
     let (Some(portfolio), Some(observations)) = (portfolio, observations) else {
         return Ok(serde_json::json!({
             "status":"unavailable",
