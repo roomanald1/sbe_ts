@@ -490,6 +490,7 @@ fn persist_auto_trader_audit_batch(
          );
          CREATE INDEX IF NOT EXISTS auto_trader_audit_events_time ON auto_trader_audit_events(timestamp_ms DESC);
          CREATE INDEX IF NOT EXISTS auto_trader_audit_events_stage_time ON auto_trader_audit_events(stage, timestamp_ms DESC);
+         CREATE INDEX IF NOT EXISTS auto_trader_audit_events_exit_time ON auto_trader_audit_events(timestamp_ms DESC) WHERE stage LIKE 'exit%';
          "
     )?;
     let tx = connection.transaction()?;

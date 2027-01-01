@@ -20,6 +20,42 @@ import { autoTraderRpc } from '../auto_trader_rsocket';
 import { uiReadRpc } from '../ui_read_api';
 
 const AUTO_TRADER_REFRESH_MS = 10_000;
+const ENTRY_AUDIT_URL_PREFIX = '/autotrader/audit?execution=true&decision_ids=';
+const MAX_ENTRY_AUDIT_URL_LENGTH = 8_000;
+
+export function chunkEntryAuditDecisionIds(
+  decisionIds: string[],
+  maxUrlLength = MAX_ENTRY_AUDIT_URL_LENGTH,
+): string[] {
+  const uniqueIds = [...new Set(decisionIds)];
+  const urls: string[] = [];
+  let batch: string[] = [];
+  for (const decisionId of uniqueIds) {
+    const candidate = [...batch, decisionId];
+    const url = `${ENTRY_AUDIT_URL_PREFIX}${encodeURIComponent(candidate.join(','))}`;
+    if (url.length <= maxUrlLength) {
+      batch = candidate;
+      continue;
+    }
+    if (batch.length) {
+      urls.push(
+        `${ENTRY_AUDIT_URL_PREFIX}${encodeURIComponent(batch.join(','))}`,
+      );
+      batch = [];
+    }
+    const singleUrl = `${ENTRY_AUDIT_URL_PREFIX}${encodeURIComponent(decisionId)}`;
+    if (singleUrl.length > maxUrlLength)
+      throw new Error(
+        'A decision ID exceeds the supported audit request URL length',
+      );
+    batch = [decisionId];
+  }
+  if (batch.length)
+    urls.push(
+      `${ENTRY_AUDIT_URL_PREFIX}${encodeURIComponent(batch.join(','))}`,
+    );
+  return urls;
+}
 
 type LedgerLifecycleIdentity = {
   schema_version?: number | null;
@@ -3662,12 +3698,8 @@ export class AutoTraderOutcomesModel {
       this.entryAuditLookupsInFlight.add(decisionId);
     let loadedAny = false;
     try {
-      for (let offset = 0; offset < missing.length; offset += 100) {
-        const batch = missing.slice(offset, offset + 100);
-        const auditResponse = await uiReadRpc(
-          '/autotrader/audit?execution=true&decision_ids=' +
-            encodeURIComponent(batch.join(',')),
-        ).catch(() => undefined);
+      for (const auditUrl of chunkEntryAuditDecisionIds(missing)) {
+        const auditResponse = await uiReadRpc(auditUrl).catch(() => undefined);
         if (!auditResponse?.ok) continue;
         try {
           const page = (await auditResponse.json()) as {

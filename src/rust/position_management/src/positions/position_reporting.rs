@@ -1741,11 +1741,17 @@ async fn attach_exact_settled_fee_evidence(
     if unique.len() != execution_ids.len() {
         return;
     }
+    // Preserve the exact same settled evidence while avoiding serial
+    // Paper Exchange round trips for large all-time activity snapshots.
+    let settled_chunks = futures_util::future::join_all(
+        execution_ids.chunks(128).map(|chunk| {
+            current_operational_settled_execution_evidence(paper_exchange_endpoint, chunk)
+        }),
+    )
+    .await;
     let mut settled = std::collections::HashMap::new();
-    for chunk in execution_ids.chunks(128) {
-        settled.extend(
-            current_operational_settled_execution_evidence(paper_exchange_endpoint, chunk).await,
-        );
+    for chunk in settled_chunks {
+        settled.extend(chunk);
     }
     for trade in trades {
         let Some(execution_id) = trade.paper_exchange_execution_id.as_deref() else {

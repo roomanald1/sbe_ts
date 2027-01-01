@@ -4,6 +4,7 @@ import {
   applyInstanceTodayPnl,
   activitySnapshotStaleMessage,
   AutoTraderOutcomesModel,
+  chunkEntryAuditDecisionIds,
   mergeLatestStrategyDecisions,
   operationalPositionForTrade,
   operationalPositionForTradeFromSnapshots,
@@ -28,6 +29,21 @@ import { buildLegacyLedgerOutcomes } from './legacy_ledger_outcomes';
 import type { PositionTrade } from './PositionTypes';
 
 describe('AutoTraderOutcomesModel', () => {
+  it('keeps targeted audit requests below the URL budget and preserves each ID once', () => {
+    const ids = Array.from(
+      { length: 180 },
+      (_, index) =>
+        `decision:${'x'.repeat(72)}:${index.toString().padStart(3, '0')}`,
+    );
+    const urls = chunkEntryAuditDecisionIds([...ids, ids[0]], 2_000);
+    assert.ok(urls.length > 1);
+    assert.ok(urls.every((url) => url.length <= 2_000));
+    const recovered = urls.flatMap((url) =>
+      decodeURIComponent(url.split('decision_ids=')[1]).split(','),
+    );
+    assert.deepEqual(recovered, ids);
+  });
+
   it('marks stale or unversioned Closed activity snapshots as not current', () => {
     assert.equal(
       activitySnapshotStaleMessage({

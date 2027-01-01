@@ -303,6 +303,7 @@ async fn attach_activity_protective_barriers(
 }
 
 async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
+    let snapshot_started = std::time::Instant::now();
     let today_start = utc_day_start_ms();
     let (position_snapshot, pending_post_exit_counts, extended_observations) = {
         let settings = state.settings.lock().await;
@@ -419,6 +420,10 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         position_exit_policies,
     } = position_snapshot;
     attach_activity_protective_barriers(state, &mut strategy_positions).await;
+    eprintln!(
+        "activity_snapshot_stage stage=positions_and_barriers elapsed_ms={:.1}",
+        snapshot_started.elapsed().as_secs_f64() * 1_000.0
+    );
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     strategy_positions.extend(
         carry_positions
@@ -465,16 +470,28 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     apply_protection_order_failure_reasons(state, &mut orders, &open_position_symbols).await;
     // Read the fill ledger and realized P&L once per background snapshot. The
     // browser route serves the cached JSON and never opens ledger queries.
+    let fills_started = std::time::Instant::now();
     let ledger_trades = state
         .position_management_get("/positions/trades?source=auto")
         .await
         .map_err(|error| format!("fetching Auto position fills: {error}"))?;
+    eprintln!(
+        "activity_snapshot_stage stage=position_trades elapsed_ms={:.1} rows={}",
+        fills_started.elapsed().as_secs_f64() * 1_000.0,
+        ledger_trades["trades"].as_array().map_or(0, Vec::len)
+    );
     if !ledger_trades["trades"].is_array() {
         return Err("Position Manager fills response has no trades array".into());
     }
+    let day_pnl_started = std::time::Instant::now();
     let ledger_pnl = fetch_ledger_realized_pnl(state)
         .await
         .map_err(|(_, error)| format!("fetching Auto realized P&L: {error}"))?;
+    eprintln!(
+        "activity_snapshot_stage stage=day_realized_pnl elapsed_ms={:.1}",
+        day_pnl_started.elapsed().as_secs_f64() * 1_000.0
+    );
+    let all_time_started = std::time::Instant::now();
     let realized_by_parent = state
         .position_management_get("/positions/realized-pnl?source=auto&since_ms=0")
         .await
@@ -485,11 +502,16 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             )
             .ok()
         });
+    eprintln!(
+        "activity_snapshot_stage stage=all_time_parent_pnl elapsed_ms={:.1}",
+        all_time_started.elapsed().as_secs_f64() * 1_000.0
+    );
     let (mut realized_pnl, mut realized_pnl_by_quote, mut pnl_breakdown) =
         activity_realized_pnl(&mut orders, Some(&ledger_pnl));
     // Closed-position ledger rows are supplied by the backend activity contract
     // so the client does not have to infer strategy ownership from fill history.
     let realized_by_parent = realized_by_parent.as_ref();
+    let closed_rows_started = std::time::Instant::now();
     let mut closed_ledger_rows = build_closed_ledger_rows(
         &orders,
         &lifecycle_links,
@@ -511,6 +533,11 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     .await
     .map_err(|error| format!("closed excursion summary query task failed: {error}"))?
     .map_err(|(_, error)| format!("reading closed excursion summaries: {error}"))?;
+    eprintln!(
+        "activity_snapshot_stage stage=closed_ledger_and_excursions elapsed_ms={:.1} closed_rows={}",
+        closed_rows_started.elapsed().as_secs_f64() * 1_000.0,
+        closed_ledger_rows.len()
+    );
     attach_closed_excursion_summaries(
         &mut closed_ledger_rows,
         &excursion_summaries,

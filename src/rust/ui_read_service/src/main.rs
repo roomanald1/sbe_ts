@@ -2807,7 +2807,8 @@ mod tests {
                 timestamp_ms INTEGER NOT NULL, symbol TEXT NOT NULL, payload_json TEXT NOT NULL
              );
              CREATE INDEX auto_trader_audit_events_time ON auto_trader_audit_events(timestamp_ms DESC);
-             CREATE INDEX auto_trader_audit_events_stage_time ON auto_trader_audit_events(stage,timestamp_ms DESC);",
+             CREATE INDEX auto_trader_audit_events_stage_time ON auto_trader_audit_events(stage,timestamp_ms DESC);
+             CREATE INDEX auto_trader_audit_events_exit_time ON auto_trader_audit_events(timestamp_ms DESC) WHERE stage LIKE 'exit%';",
         ).unwrap();
         let now = unix_now_ms();
         let event = serde_json::json!({
@@ -3697,8 +3698,8 @@ mod tests {
         );
         let execution_plan = plan_connection
             .prepare(
-                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
-                 WHERE stage IN ('entry','entry_fill','entry_status','dated_carry_entry','dated_carry_exit') OR stage LIKE 'exit%'
+                "EXPLAIN QUERY PLAN SELECT rowid,payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_exit_time
+                 WHERE stage LIKE 'exit%'
                  ORDER BY timestamp_ms DESC LIMIT ?1",
             )
             .unwrap()
@@ -3709,12 +3710,12 @@ mod tests {
         assert!(
             execution_plan
                 .iter()
-                .any(|line| line.contains("auto_trader_audit_events_time")),
-            "execution audit pages must stream in timestamp order: {execution_plan:?}"
+                .any(|line| line.contains("auto_trader_audit_events_exit_time")),
+            "exit audit scan must use the partial timestamp index: {execution_plan:?}"
         );
         assert!(
             !execution_plan.iter().any(|line| line.contains("TEMP B-TREE")),
-            "execution audit pages must not sort the full history: {execution_plan:?}"
+            "execution audit stage scans must not sort the matching history: {execution_plan:?}"
         );
         drop(plan_connection);
         let (status, funnel) = get(path.clone(), "/api/ui/v1/autotrader/funnel?window=1h").await;
@@ -4715,6 +4716,70 @@ fn load_auto_trader_audit_page(
         return Ok(serde_json::json!({"items": [], "nextCursor": null}));
     }
     let limit = limit.clamp(1, 10_000);
+    // An execution audit page spans several stages. A single OR predicate
+    // forces SQLite to sort the entire matching history; issue bounded scans
+    // through the stage/time index and merge only the first page per stage.
+    if execution_only && stage.is_none() {
+        let mut rows = Vec::<(i64, i64, String)>::new();
+        let has_exit_index = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='auto_trader_audit_events_exit_time')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let exit_index = if has_exit_index {
+            "auto_trader_audit_events_exit_time"
+        } else {
+            // Read safely against a database produced by an older AutoTrader
+            // before its next audit write installs the partial index.
+            "auto_trader_audit_events_time"
+        };
+        let stage_ranges = vec![
+            ("stage=?1", vec![rusqlite::types::Value::Text("entry".into())], "auto_trader_audit_events_stage_time"),
+            ("stage=?1", vec![rusqlite::types::Value::Text("entry_fill".into())], "auto_trader_audit_events_stage_time"),
+            ("stage=?1", vec![rusqlite::types::Value::Text("entry_status".into())], "auto_trader_audit_events_stage_time"),
+            ("stage=?1", vec![rusqlite::types::Value::Text("dated_carry_entry".into())], "auto_trader_audit_events_stage_time"),
+            ("stage=?1", vec![rusqlite::types::Value::Text("dated_carry_exit".into())], "auto_trader_audit_events_stage_time"),
+            // AutoTrader emits lower-case exit stages; a partial index keeps
+            // this prefix scan in global timestamp order without sorting.
+            ("stage LIKE 'exit%'", vec![], exit_index),
+        ];
+        for (stage_predicate, mut stage_parameters, index) in stage_ranges {
+            let mut predicates = vec![stage_predicate.to_owned()];
+            if let Some(since_ms) = since_ms {
+                stage_parameters.push(rusqlite::types::Value::Integer(since_ms));
+                predicates.push(format!("timestamp_ms>=?{}", stage_parameters.len()));
+            }
+            if let Some(before_rowid) = before_rowid {
+                stage_parameters.push(rusqlite::types::Value::Integer(before_rowid));
+                predicates.push(format!("rowid<?{}", stage_parameters.len()));
+            }
+            stage_parameters.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+            let sql = format!(
+                "SELECT rowid,timestamp_ms,payload_json FROM auto_trader_audit_events INDEXED BY {index} WHERE {} ORDER BY timestamp_ms DESC LIMIT ?{}",
+                predicates.join(" AND "),
+                stage_parameters.len()
+            );
+            let mut statement = connection.prepare(&sql)?;
+            rows.extend(
+                statement
+                    .query_map(rusqlite::params_from_iter(stage_parameters.iter()), |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        rows.sort_by(|left, right| right.1.cmp(&left.1));
+        rows.truncate(limit + 1);
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = has_more.then(|| rows.last().map(|(rowid, _, _)| *rowid)).flatten();
+        let mut items = rows
+            .into_iter()
+            .map(|(_, _, json)| serde_json::from_str(&json))
+            .collect::<Result<Vec<serde_json::Value>, _>>()?;
+        items.reverse();
+        return Ok(serde_json::json!({"items": items, "nextCursor": next_cursor}));
+    }
     let mut predicates = Vec::new();
     let mut parameters = Vec::<rusqlite::types::Value>::new();
     if let Some(stage) = stage {
