@@ -41,6 +41,7 @@ struct AutoTraderResponder(
     Router,
     Option<::auto_trader::auto_trader::AutoTraderSocketApi>,
     SnapshotResponseCache,
+    SnapshotResponseCache,
 );
 
 const SNAPSHOT_RESPONSE_CACHE_TTL: Duration = Duration::from_secs(1);
@@ -136,9 +137,26 @@ impl RSocket for AutoTraderResponder {
             serde_json::from_value(value).context("invalid AutoTrader RSocket route request")?;
         let response = match request {
             RouteRequest::Browser(request) => {
-                let result =
-                    dispatch_route(&self.0, &request.method, &request.path, request.body).await?;
-                serde_json::to_vec(&result)?
+                if request.method == "GET" && request.path == "/positions/auto-trader" {
+                    self.3
+                        .get_or_build(|| async {
+                            let result = dispatch_route(
+                                &self.0,
+                                &request.method,
+                                &request.path,
+                                request.body,
+                            )
+                            .await?;
+                            Ok(Bytes::from(serde_json::to_vec(&result)?))
+                        })
+                        .await?
+                        .to_vec()
+                } else {
+                    let result =
+                        dispatch_route(&self.0, &request.method, &request.path, request.body)
+                            .await?;
+                    serde_json::to_vec(&result)?
+                }
             }
             RouteRequest::Scout(strategy::ScoutCoordinatorRequest::WorkerRoute(command)) => {
                 if command.strategy.is_some() {
@@ -458,6 +476,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     ::auto_trader::service_log!("INFO", "AutoTrader RSocket API listening on ws://{address}");
     let snapshot_cache = SnapshotResponseCache::default();
+    let status_cache = SnapshotResponseCache::default();
     RSocketFactory::receive()
         .transport(WebsocketServerTransport::from(address))
         .acceptor(Box::new(move |_setup, _socket| {
@@ -465,6 +484,7 @@ pub async fn serve(
                 router.clone(),
                 Some(socket_api.clone()),
                 snapshot_cache.clone(),
+                status_cache.clone(),
             )))
         }))
         .serve()
@@ -533,7 +553,12 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_live_strategy_request_directly_and_keeps_browser_route_fallback() {
-        let responder = AutoTraderResponder(Router::new(), None, SnapshotResponseCache::default());
+        let responder = AutoTraderResponder(
+            Router::new(),
+            None,
+            SnapshotResponseCache::default(),
+            SnapshotResponseCache::default(),
+        );
         let request = strategy::LiveStrategySocketRequest::ReportDiagnostic(
             strategy::LiveStrategyWorkerDiagnostic {
                 contract_version: 1,
@@ -568,11 +593,16 @@ mod tests {
         let payload = Payload::builder()
             .set_data(serde_json::to_vec(&browser_request).unwrap())
             .build();
-        let response = AutoTraderResponder(router, None, SnapshotResponseCache::default())
-            .request_response(payload)
-            .await
-            .unwrap()
-            .unwrap();
+        let response = AutoTraderResponder(
+            router,
+            None,
+            SnapshotResponseCache::default(),
+            SnapshotResponseCache::default(),
+        )
+        .request_response(payload)
+        .await
+        .unwrap()
+        .unwrap();
         let response: Value = serde_json::from_slice(response.data().unwrap()).unwrap();
         assert_eq!(response["status"], 200);
         assert_eq!(response["body"]["enabled"], true);
@@ -840,6 +870,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_status_clients_share_one_short_lived_route_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let handler_reads = Arc::clone(&reads);
+        let router = Router::new().route(
+            "/positions/auto-trader",
+            get(move || {
+                let reads = Arc::clone(&handler_reads);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let count = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(serde_json::json!({"read": count}))
+                }
+            }),
+        );
+        let responder = Arc::new(AutoTraderResponder(
+            router,
+            None,
+            SnapshotResponseCache::default(),
+            SnapshotResponseCache::default(),
+        ));
+        let clients = (0..24)
+            .map(|_| {
+                let responder = Arc::clone(&responder);
+                tokio::spawn(async move {
+                    let payload = Payload::builder()
+                        .set_data(
+                            serde_json::to_vec(&serde_json::json!({
+                                "method": "GET",
+                                "path": "/positions/auto-trader"
+                            }))
+                            .unwrap(),
+                        )
+                        .build();
+                    let response = responder.request_response(payload).await.unwrap().unwrap();
+                    serde_json::from_slice::<Value>(response.data().unwrap()).unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let responses = futures_util::future::join_all(clients).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(responses.into_iter().all(|response| {
+            let response = response.unwrap();
+            response["status"] == 200 && response["body"]["read"] == 1
+        }));
+    }
+
+    #[tokio::test]
     async fn request_response_returns_snapshot_for_the_supported_route() {
         let router = Router::new()
             .route(
@@ -858,7 +938,12 @@ mod tests {
                 "/positions/auto-trader/dated-carry",
                 get(|| async { axum::Json(serde_json::json!({"positions": []})) }),
             );
-        let responder = AutoTraderResponder(router, None, SnapshotResponseCache::default());
+        let responder = AutoTraderResponder(
+            router,
+            None,
+            SnapshotResponseCache::default(),
+            SnapshotResponseCache::default(),
+        );
         let payload = Payload::builder()
             .set_data(
                 serde_json::to_vec(&serde_json::json!({
