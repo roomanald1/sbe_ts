@@ -23,7 +23,7 @@ fn recent_net_pnl_edge(outcomes: &LearningStats) -> Option<f64> {
 }
 
 fn effective_entry_stop(strategy: Option<Strategy>, stop: f64, volatility: Option<f64>) -> f64 {
-    if strategy.is_some() {
+    if strategy.is_some_and(|kind| !kind.is_live_insight()) {
         stop
     } else {
         volatility_adjusted_stop_loss_percent(stop, volatility)
@@ -6270,9 +6270,10 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn named_strategy_stop_uses_its_profile_without_unvalidated_widening() {
+    fn live_strategy_stop_scales_to_entry_volatility_but_other_profiles_are_unchanged() {
+        assert!(effective_entry_stop(Some(Strategy::LiveTradeFlow), 0.5, Some(0.5)) > 0.5);
         assert_eq!(
-            effective_entry_stop(Some(Strategy::LiveTradeFlow), 0.5, Some(0.5)),
+            effective_entry_stop(Some(Strategy::Trend50200), 0.5, Some(0.5)),
             0.5
         );
         assert!(effective_entry_stop(None, 0.5, Some(0.5)) > 0.5);

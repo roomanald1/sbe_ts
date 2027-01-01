@@ -608,6 +608,14 @@ fn select_position_exit_reason(
     existing_reason.or_else(|| has_structural_invalidation.then_some("structural-invalidation"))
 }
 
+fn threshold_profit_exits_enabled(position: &TraderPosition) -> bool {
+    !position
+        .strategy
+        .as_deref()
+        .and_then(Strategy::from_name)
+        .is_some_and(Strategy::is_live_insight)
+}
+
 fn position_strategy_parameters(position: &TraderPosition) -> BTreeMap<String, f64> {
     position
         .strategy_decision
@@ -894,13 +902,12 @@ fn next_thesis_failure_confirmation(
     last_signal_timestamp_ms: u64,
     signal_timestamp_ms: Option<u64>,
     invalidated: bool,
-    loss_activation_reached: bool,
     required: u32,
 ) -> (u32, u64) {
     let Some(signal_timestamp_ms) = signal_timestamp_ms.filter(|timestamp| *timestamp > 0) else {
         return (0, 0);
     };
-    if !invalidated || !loss_activation_reached {
+    if !invalidated {
         return (0, 0);
     }
     if signal_timestamp_ms <= last_signal_timestamp_ms {
@@ -1576,8 +1583,6 @@ async fn evaluate_position_exit(
         .as_ref()
         .map(|report| report.decision != strategy::LiveStrategyDecision::Exit);
     let thesis_failure_parameters = thesis_failure_parameters(&position);
-    let loss_activation_reached = thesis_failure_parameters
-        .is_some_and(|(activation, _, _)| immediate_net_return_percent <= -activation);
     let latest_live_signals = state
         .latest_live_strategy_signals
         .lock()
@@ -1611,7 +1616,6 @@ async fn evaluate_position_exit(
             position.thesis_failure_last_signal_timestamp_ms,
             signal_timestamp_ms,
             thesis_invalidation,
-            loss_activation_reached,
             required,
         );
         if next_count != position.thesis_failure_confirmation_count
@@ -1635,8 +1639,7 @@ async fn evaluate_position_exit(
             }
         }
     }
-    let thesis_failure_confirmed = loss_activation_reached
-        && thesis_invalidation
+    let thesis_failure_confirmed = thesis_invalidation
         && thesis_failure_parameters
             .is_some_and(|(_, required, _)| position.thesis_failure_confirmation_count >= required);
     // Existing strategy invalidation remains immediate. A confirmed opposing
@@ -1753,6 +1756,7 @@ async fn evaluate_position_exit(
             .and_then(|report| report.signal.strategy_decision.clone()),
     });
     let strategy_rebalance = strategy_decision == StrategyDecision::Rebalance;
+    let threshold_profit_exits_enabled = threshold_profit_exits_enabled(&position);
     let signal_managed_strategy = strategy_no_longer_eligible
         .as_deref()
         .and_then(Strategy::from_name)
@@ -1766,12 +1770,16 @@ async fn evaluate_position_exit(
             signal_managed_strategy,
             immediate_exit_return_fraction,
             stop_loss_percent,
-            profit_protection_exit,
-            profile_exit_protection.trailing_stop_exit,
-            profile_exit_protection.breakeven_exit,
+            profit_protection_exit && threshold_profit_exits_enabled,
+            profile_exit_protection.trailing_stop_exit && threshold_profit_exits_enabled,
+            profile_exit_protection.breakeven_exit && threshold_profit_exits_enabled,
             maximum_hold.expired,
             profit_exit_return_fraction,
-            take_profit_percent,
+            if threshold_profit_exits_enabled {
+                take_profit_percent
+            } else {
+                f64::INFINITY
+            },
         ),
         structural_invalidation.is_some(),
     );
@@ -3529,6 +3537,53 @@ mod position_exit_profit_protection_tests {
     }
 
     #[test]
+    fn threshold_profit_exits_are_disabled_only_for_live_insight_strategies() {
+        let mut live = position(1.0, serde_json::json!({}), None);
+        live.strategy = Some("live-momentum".into());
+        assert!(!threshold_profit_exits_enabled(&live));
+
+        let mut historical = position(1.0, serde_json::json!({}), None);
+        historical.strategy = Some("rsi2-oversold-rebound".into());
+        assert!(threshold_profit_exits_enabled(&historical));
+
+        let live_reason = position_exit_reason(
+            false,
+            false,
+            false,
+            false,
+            false,
+            0.01,
+            0.5,
+            false,
+            false,
+            false,
+            false,
+            0.01,
+            f64::INFINITY,
+        );
+        assert_eq!(
+            live_reason, None,
+            "profit alone does not close a live thesis"
+        );
+        let hard_stop_reason = position_exit_reason(
+            false,
+            false,
+            false,
+            false,
+            false,
+            -0.006,
+            0.5,
+            false,
+            false,
+            false,
+            false,
+            0.0,
+            f64::INFINITY,
+        );
+        assert_eq!(hard_stop_reason, Some("stop-loss"));
+    }
+
+    #[test]
     fn monthly_momentum_global_fallbacks_do_not_create_fixed_protection() {
         let strategy = Strategy::from_name("risk-adjusted-monthly-momentum").unwrap();
         assert!(!strategy.uses_protective_stops());
@@ -4158,25 +4213,20 @@ mod position_exit_profit_protection_tests {
     }
 
     #[test]
-    fn thesis_failure_requires_distinct_invalidated_snapshots_inside_the_loss_zone() {
-        let first = next_thesis_failure_confirmation(0, 0, Some(100), true, true, 2);
+    fn thesis_failure_requires_distinct_invalidated_snapshots_regardless_of_pnl() {
+        let first = next_thesis_failure_confirmation(0, 0, Some(100), true, 2);
         assert_eq!(first, (1, 100));
         assert_eq!(
-            next_thesis_failure_confirmation(first.0, first.1, Some(100), true, true, 2),
+            next_thesis_failure_confirmation(first.0, first.1, Some(100), true, 2),
             first,
             "reprocessing one snapshot must not count twice"
         );
-        let second = next_thesis_failure_confirmation(first.0, first.1, Some(200), true, true, 2);
+        let second = next_thesis_failure_confirmation(first.0, first.1, Some(200), true, 2);
         assert_eq!(second, (2, 200));
         assert_eq!(
-            next_thesis_failure_confirmation(second.0, second.1, Some(300), false, true, 2),
+            next_thesis_failure_confirmation(second.0, second.1, Some(300), false, 2),
             (0, 0),
             "an active signal resets invalidation evidence"
-        );
-        assert_eq!(
-            next_thesis_failure_confirmation(first.0, first.1, Some(200), true, false, 2),
-            (0, 0),
-            "losses below activation do not accumulate early-exit evidence"
         );
     }
 
