@@ -1000,75 +1000,6 @@ fn read_normalized_settings_snapshot(
     })
 }
 
-fn read_trade_excursion_summaries(
-    connection: &rusqlite::Connection,
-    trade_id: &str,
-) -> Result<serde_json::Value, (StatusCode, String)> {
-    let exists: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_excursion_summaries')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(settings_persistence_error)?;
-    if !exists {
-        return Ok(serde_json::json!({
-            "gross_mfe_percent":null,"gross_mae_percent":null,
-            "complete":false,"missing_reasons":["running_excursion_summary_unavailable"]
-        }));
-    }
-    let summary = connection
-        .query_row(
-            "SELECT gross_mfe_percent,gross_mae_percent,continuity_complete,continuity_uncertain,
-                    gross_mfe_at_ms,gross_mae_at_ms
-             FROM trade_excursion_summaries WHERE trade_id=?1",
-            [trade_id],
-            |row| {
-                let complete = row.get::<_, i64>(2)? != 0 && row.get::<_, i64>(3)? == 0;
-                let missing = if row.get::<_, i64>(3)? != 0 {
-                    vec!["process_restart_continuity_unknown"]
-                } else if row.get::<_, i64>(2)? == 0 {
-                    vec!["running_excursion_incomplete"]
-                } else {
-                    Vec::<&str>::new()
-                };
-                Ok(serde_json::json!({
-                    "gross_mfe_percent": row.get::<_, Option<f64>>(0)?,
-                    "gross_mae_percent": row.get::<_, Option<f64>>(1)?,
-                    "gross_mfe_at_ms": row.get::<_, Option<i64>>(4)?.map(|value| value.max(0) as u64),
-                    "gross_mae_at_ms": row.get::<_, Option<i64>>(5)?.map(|value| value.max(0) as u64),
-                    "complete": complete,
-                    "missing_reasons": missing,
-                }))
-            },
-        )
-        .optional()
-        .map_err(settings_persistence_error)?;
-    Ok(summary.unwrap_or_else(|| {
-        serde_json::json!({
-            "gross_mfe_percent":null,"gross_mae_percent":null,
-            "complete":false,
-            "missing_reasons":["post_exit_excursion_summary_not_recorded"]
-        })
-    }))
-}
-
-fn read_closed_trade_excursion_summary(
-    connection: &rusqlite::Connection,
-    trade_id: &str,
-) -> Result<serde_json::Value, (StatusCode, String)> {
-    let lifetime_excursion_evidence = read_trade_excursion_summaries(connection, trade_id)?;
-    Ok(serde_json::json!({
-        "lifetime_excursion_evidence": lifetime_excursion_evidence,
-        "extended_observation": {
-            "status":"not_recorded",
-            "sample_count":0,
-            "complete":false,
-            "missing_reasons":["post_exit_quote_history_retired"]
-        }
-    }))
-}
-
 fn read_closed_trade_excursion_summaries(
     database_path: &PathBuf,
     trade_ids: &[String],
@@ -1081,17 +1012,164 @@ fn read_closed_trade_excursion_summaries(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(settings_persistence_error)?;
+    let table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_excursion_summaries')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    let mut statement = if table_exists {
+        Some(
+            connection
+                .prepare(
+                    "SELECT gross_mfe_percent,gross_mae_percent,continuity_complete,continuity_uncertain,
+                            gross_mfe_at_ms,gross_mae_at_ms
+                     FROM trade_excursion_summaries WHERE trade_id=?1",
+                )
+                .map_err(settings_persistence_error)?,
+        )
+    } else {
+        None
+    };
     let mut summaries = std::collections::BTreeMap::new();
     for trade_id in trade_ids
         .iter()
         .filter(|trade_id| !trade_id.trim().is_empty())
     {
+        let lifetime_excursion_evidence = if let Some(statement) = statement.as_mut() {
+            let summary = statement
+                .query_row([trade_id], |row| {
+                    let complete = row.get::<_, i64>(2)? != 0 && row.get::<_, i64>(3)? == 0;
+                    let missing = if row.get::<_, i64>(3)? != 0 {
+                        vec!["process_restart_continuity_unknown"]
+                    } else if row.get::<_, i64>(2)? == 0 {
+                        vec!["running_excursion_incomplete"]
+                    } else {
+                        Vec::<&str>::new()
+                    };
+                    Ok(serde_json::json!({
+                        "gross_mfe_percent": row.get::<_, Option<f64>>(0)?,
+                        "gross_mae_percent": row.get::<_, Option<f64>>(1)?,
+                        "gross_mfe_at_ms": row.get::<_, Option<i64>>(4)?.map(|value| value.max(0) as u64),
+                        "gross_mae_at_ms": row.get::<_, Option<i64>>(5)?.map(|value| value.max(0) as u64),
+                        "complete": complete,
+                        "missing_reasons": missing,
+                    }))
+                })
+                .optional()
+                .map_err(settings_persistence_error)?;
+            summary.unwrap_or_else(|| {
+                serde_json::json!({
+                    "gross_mfe_percent":null,"gross_mae_percent":null,
+                    "complete":false,
+                    "missing_reasons":["post_exit_excursion_summary_not_recorded"]
+                })
+            })
+        } else {
+            serde_json::json!({
+                "gross_mfe_percent":null,"gross_mae_percent":null,
+                "complete":false,"missing_reasons":["running_excursion_summary_unavailable"]
+            })
+        };
         summaries.insert(
             trade_id.clone(),
-            read_closed_trade_excursion_summary(&connection, trade_id)?,
+            serde_json::json!({
+                "lifetime_excursion_evidence": lifetime_excursion_evidence,
+                "extended_observation": {
+                    "status":"not_recorded",
+                    "sample_count":0,
+                    "complete":false,
+                    "missing_reasons":["post_exit_quote_history_retired"]
+                }
+            }),
         );
     }
     Ok(summaries)
+}
+
+#[cfg(test)]
+mod closed_excursion_batch_tests {
+    use super::*;
+
+    fn temporary_database(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "sbe-auto-trader-{label}-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ))
+    }
+
+    #[test]
+    fn closed_excursion_batch_preserves_rows_and_missing_summary_semantics() {
+        let path = temporary_database("closed-excursion-batch");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE trade_excursion_summaries (
+                    trade_id TEXT PRIMARY KEY,
+                    gross_mfe_percent REAL,
+                    gross_mae_percent REAL,
+                    continuity_complete INTEGER NOT NULL,
+                    continuity_uncertain INTEGER NOT NULL,
+                    gross_mfe_at_ms INTEGER,
+                    gross_mae_at_ms INTEGER
+                );
+                INSERT INTO trade_excursion_summaries VALUES
+                    ('trade-profitable', 0.75, -0.10, 1, 0, 110, 120),
+                    ('trade-incomplete', 0.25, -0.30, 0, 1, 210, 220);",
+            )
+            .unwrap();
+        drop(connection);
+
+        let rows = read_closed_trade_excursion_summaries(
+            &path,
+            &[
+                "trade-profitable".into(),
+                "trade-incomplete".into(),
+                "trade-no-summary".into(),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows["trade-profitable"]["lifetime_excursion_evidence"]["gross_mfe_percent"],
+            0.75
+        );
+        assert_eq!(
+            rows["trade-profitable"]["lifetime_excursion_evidence"]["complete"],
+            true
+        );
+        assert_eq!(
+            rows["trade-incomplete"]["lifetime_excursion_evidence"]["missing_reasons"][0],
+            "process_restart_continuity_unknown"
+        );
+        assert_eq!(
+            rows["trade-no-summary"]["lifetime_excursion_evidence"]["missing_reasons"][0],
+            "post_exit_excursion_summary_not_recorded"
+        );
+        assert_eq!(
+            rows["trade-profitable"]["extended_observation"]["missing_reasons"][0],
+            "post_exit_quote_history_retired"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn closed_excursion_batch_preserves_missing_table_semantics() {
+        let path = temporary_database("closed-excursion-no-table");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        drop(connection);
+
+        let rows =
+            read_closed_trade_excursion_summaries(&path, &["trade-without-table".into()]).unwrap();
+        assert_eq!(
+            rows["trade-without-table"]["lifetime_excursion_evidence"]["missing_reasons"][0],
+            "running_excursion_summary_unavailable"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn persist_settings_snapshot_with_metrics(
