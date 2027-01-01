@@ -7,14 +7,37 @@ async fn get_status(State(state): State<AutoTraderState>) -> Json<StatusResponse
 async fn get_strategy_open_position_counts(
     State(state): State<AutoTraderState>,
 ) -> Json<BTreeMap<String, usize>> {
-    let settings = state.settings.lock().await;
-    let carry_positions = state.dated_carry.lock().await;
-    let open_carry_count = carry_positions
-        .positions
-        .iter()
-        .filter(|position| position.status.eq_ignore_ascii_case("open"))
-        .count();
-    Json(strategy_open_position_counts(&settings, open_carry_count))
+    Json(
+        strategy_open_position_counts_from_locks(
+            state.settings.as_ref(),
+            state.dated_carry.as_ref(),
+        )
+        .await,
+    )
+}
+
+async fn strategy_open_position_counts_from_locks(
+    settings: &tokio::sync::Mutex<Settings>,
+    dated_carry: &tokio::sync::Mutex<DatedCarryBook>,
+) -> BTreeMap<String, usize> {
+    // Dated-carry signal handling acquires these locks in the opposite order
+    // while deciding whether an entry is allowed. Never await the carry lock
+    // while holding Settings or the two paths can deadlock and stall every
+    // AutoTrader route that reads Settings, including activity refresh.
+    let mut counts = {
+        let settings = settings.lock().await;
+        strategy_open_position_counts(&settings, 0)
+    };
+    let open_carry_count = {
+        let carry_positions = dated_carry.lock().await;
+        carry_positions
+            .positions
+            .iter()
+            .filter(|position| position.status.eq_ignore_ascii_case("open"))
+            .count()
+    };
+    *counts.entry("dated-futures-carry".to_owned()).or_default() += open_carry_count;
+    counts
 }
 
 fn strategy_open_position_counts(
@@ -40,6 +63,34 @@ fn strategy_open_position_counts(
 #[cfg(test)]
 mod strategy_open_position_count_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn count_snapshot_does_not_hold_settings_while_waiting_for_carry() {
+        let settings = std::sync::Arc::new(tokio::sync::Mutex::new(Settings::default()));
+        let carry = std::sync::Arc::new(tokio::sync::Mutex::new(DatedCarryBook::default()));
+        let carry_guard = carry.lock().await;
+        let task = {
+            let settings = std::sync::Arc::clone(&settings);
+            let carry = std::sync::Arc::clone(&carry);
+            tokio::spawn(async move {
+                strategy_open_position_counts_from_locks(settings.as_ref(), carry.as_ref()).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // A dated-carry signal may hold the carry lock while waiting for
+        // Settings. The count reader must release Settings before it waits
+        // for carry, so the opposite side can still make progress.
+        let settings_guard = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            settings.lock(),
+        )
+        .await
+        .expect("count reader must not retain Settings while waiting for carry");
+        drop(settings_guard);
+        drop(carry_guard);
+        assert!(task.await.unwrap().contains_key("dated-futures-carry"));
+    }
 
     #[test]
     fn counts_only_nonzero_authoritative_strategy_positions_and_carry() {
