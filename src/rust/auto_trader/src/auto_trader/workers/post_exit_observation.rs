@@ -5,6 +5,9 @@ const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
 const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const CLOSED_POSITION_CANDLE_BACKFILL_INTERVAL_MS: u64 = 60_000;
 const CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE: usize = 32;
+const CLOSED_POSITION_CANDLE_BACKFILL_CONCURRENCY: usize = 2;
+const CLOSED_POSITION_CANDLE_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(135);
 
 fn start_post_exit_observation_worker(state: &AutoTraderState) {
     let candle_worker_state = state.clone();
@@ -192,19 +195,33 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
     );
 
     let mut tasks = tokio::task::JoinSet::new();
+    let request_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        CLOSED_POSITION_CANDLE_BACKFILL_CONCURRENCY,
+    ));
     for request in candidates {
+        let request_slots = request_slots.clone();
         tasks.spawn(async move {
             let row_id = request["row_id"].as_str().unwrap_or_default().to_owned();
             let realized_r_multiple = request["realized_r_multiple"].clone();
             let realized_r_evidence = request["realized_r_evidence"].clone();
             let entry_risk_quote_amount = request["entry_risk_quote_amount"].clone();
             let entry_risk_source = request["entry_risk_source"].clone();
-            let response = crate::service_rpc::learning_request(
-                strategy::ScoutWorkerHttpMethod::Post,
-                "/closed-position-post-exit-excursion",
-                Some(request),
-            )
-            .await;
+            let response = match request_slots.acquire_owned().await {
+                Ok(_permit) => tokio::time::timeout(
+                    CLOSED_POSITION_CANDLE_REQUEST_TIMEOUT,
+                    crate::service_rpc::learning_request(
+                        strategy::ScoutWorkerHttpMethod::Post,
+                        "/closed-position-post-exit-excursion",
+                        Some(request),
+                    ),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("Learning candle request timed out"))
+                .and_then(|response| response),
+                Err(error) => Err(anyhow::anyhow!(
+                    "Learning candle request queue closed: {error}"
+                )),
+            };
             (
                 row_id,
                 response,
