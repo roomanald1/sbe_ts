@@ -300,6 +300,7 @@ fn build_closed_ledger_rows(
         })
         .collect::<std::collections::BTreeSet<_>>();
     let mut rows = Vec::new();
+    let mut represented_parent_orders = std::collections::BTreeSet::<String>::new();
     for ((strategy, decision_id, symbol), mut trades) in groups {
         trades.sort_by_key(|trade| trade["timestamp"].as_u64().unwrap_or_default());
         let net = trades
@@ -423,9 +424,85 @@ fn build_closed_ledger_rows(
         };
         let key = format!("{strategy}:{decision_id}:{symbol}");
         rows.push(serde_json::json!({"rowId":format!("ledger-summary:{key}"),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":entry_side,"openedAt":first["timestamp"],"closedAt":last["timestamp"],"quantity":quantity,"signedQuantity":if entry_side == "buy" {quantity} else {-quantity},"entryPrice":entry_price,"pnl":realized_pnl,"entryFees":entry_fees,"totalFees":total_fees,"estimatedExitFeeRate":0,"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":if entry_side == "buy" {"LONG"} else {"SHORT"},"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"manuallyClosed":manually_closed,"components":{}}));
+        represented_parent_orders.extend(parent_orders.iter().map(|parent| (*parent).to_owned()));
         for trade in trades {
             let trade_source = trade["source"].as_str().unwrap_or("auto");
             rows.push(serde_json::json!({"rowId":format!("ledger-trade:{}",trade["id"].as_str().unwrap_or_default()),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":trade["side"],"openedAt":trade["timestamp"],"closedAt":trade["timestamp"],"quantity":trade["quantity"],"signedQuantity":if trade["side"].as_str()==Some("buy"){trade["quantity"].as_f64().unwrap_or_default()}else{-trade["quantity"].as_f64().unwrap_or_default()},"entryPrice":trade["execution_price"],"pnl":0,"entryFees":trade["fee"],"estimatedExitFeeRate":trade["fee_rate"],"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":trade["side"],"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"components":{},"ledgerTrade":trade,"ledgerSource":trade_source}));
+        }
+    }
+    // A closed cycle can outlive its AutoTrader order/lifecycle records while
+    // Position Management still retains the fills and durable realized P&L.
+    // Preserve those realizations as explicit order-level, unattributed rows;
+    // never infer strategy, entry price, direction, or complete fee coverage.
+    if let Some(realized) = realized_by_parent {
+        let mut orphaned_realized_fills = BTreeMap::<String, Vec<&serde_json::Value>>::new();
+        for trade in body["trades"].as_array().into_iter().flatten() {
+            if trade["source"].as_str().unwrap_or("auto") != "auto" {
+                continue;
+            }
+            let Some(parent) = trade["parent_order_id"].as_str() else {
+                continue;
+            };
+            if realized.contains_key(parent) && !represented_parent_orders.contains(parent) {
+                orphaned_realized_fills
+                    .entry(parent.to_owned())
+                    .or_default()
+                    .push(trade);
+            }
+        }
+        for (parent_order_id, mut fills) in orphaned_realized_fills {
+            let Some(pnl) = realized
+                .get(&parent_order_id)
+                .copied()
+                .filter(|value| value.is_finite())
+            else {
+                continue;
+            };
+            fills.sort_by_key(|trade| trade["timestamp"].as_u64().unwrap_or_default());
+            let Some(first) = fills.first() else {
+                continue;
+            };
+            let Some(last) = fills.last() else {
+                continue;
+            };
+            let Some(symbol) = first["symbol"].as_str() else {
+                continue;
+            };
+            let quantity = fills
+                .iter()
+                .map(|trade| trade["quantity"].as_f64().unwrap_or_default())
+                .sum::<f64>();
+            let close_side = first["side"].as_str().unwrap_or("unattributed");
+            let closed_at = last["timestamp"].clone();
+            let decision_id = format!("unattributed-auto-parent:{parent_order_id}");
+            rows.push(serde_json::json!({
+                "rowId":format!("ledger-summary:unattributed-auto-parent:{parent_order_id}"),
+                "status":"Closed",
+                "decisionId":decision_id,
+                "strategyInstanceId":decision_id,
+                "symbol":symbol,
+                "side":"unattributed",
+                "openedAt":closed_at,
+                "closedAt":closed_at,
+                "quantity":quantity,
+                "signedQuantity":0,
+                "entryPrice":null,
+                "pnl":pnl,
+                "entryFees":null,
+                "totalFees":null,
+                "estimatedExitFeeRate":null,
+                "estimatedExitSlippageBps":null,
+                "pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),
+                "strategy":"unattributed-auto",
+                "direction":"UNATTRIBUTED",
+                "strength":null,
+                "scout":false,
+                "source":"unknown",
+                "provenance":{"parentOrderId":parent_order_id,"attributionStatus":"order_history_unavailable"},
+                "manuallyClosed":false,
+                "components":{},
+                "unattributedCloseSide":close_side
+            }));
         }
     }
     rows.extend(
@@ -1256,6 +1333,87 @@ mod closed_ledger_rows_tests {
             assert_eq!(row["strategy"], "unattributed-auto");
             assert_eq!(row["pnl"].as_f64().unwrap(), expected_pnl);
             assert!((row["totalFees"].as_f64().unwrap() - expected_fees).abs() < 1e-12);
+            assert_eq!(row["manuallyClosed"], false);
+        }
+    }
+
+    #[test]
+    fn closed_rows_surface_parent_realizations_when_only_the_entry_is_attributed() {
+        let orders =
+            vec![
+            serde_json::from_value(serde_json::json!({
+                "timestamp":10,"symbol":"BTC-USDT","side":"buy","order_type":"Market",
+                "purpose":"signal","strategy":"live-vwap-dislocation","decision_id":"btc-decision",
+                "quantity":0.001,"filled_quantity":0.001,"status":"filled","realized_pnl":0.0
+            })).unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "timestamp":30,"symbol":"ETH-USDT","side":"buy","order_type":"Market",
+                "purpose":"signal","strategy":"live-vwap-dislocation","decision_id":"eth-decision",
+                "quantity":0.01,"filled_quantity":0.01,"status":"filled","realized_pnl":0.0
+            })).unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "timestamp":50,"symbol":"AVAX-USDT","side":"buy","order_type":"Market",
+                "purpose":"signal","strategy":"live-trade-flow","decision_id":"avax-decision",
+                "quantity":1.0,"filled_quantity":1.0,"status":"filled","realized_pnl":0.0
+            })).unwrap(),
+        ];
+        let links = BTreeMap::from([
+            (
+                "btc-decision".to_owned(),
+                serde_json::json!({"opportunity_id":"opportunity-btc"}),
+            ),
+            (
+                "eth-decision".to_owned(),
+                serde_json::json!({"opportunity_id":"opportunity-eth"}),
+            ),
+            (
+                "avax-decision".to_owned(),
+                serde_json::json!({"opportunity_id":"opportunity-avax"}),
+            ),
+        ]);
+        let trades = serde_json::json!({"trades":[
+            {"id":"btc-entry", "source":"auto", "symbol":"BTC-USDT", "side":"buy", "timestamp":10,
+             "quantity":0.001, "execution_price":50000.0, "fee":-0.05, "parent_order_id":"opportunity-btc"},
+            {"id":"btc-exit", "source":"auto", "symbol":"BTC-USDT", "side":"sell", "timestamp":20,
+             "quantity":0.001, "execution_price":50136.0, "fee":-0.05, "parent_order_id":"1798724821194"},
+            {"id":"eth-entry", "source":"auto", "symbol":"ETH-USDT", "side":"buy", "timestamp":30,
+             "quantity":0.01, "execution_price":1600.0, "fee":-0.01, "parent_order_id":"opportunity-eth"},
+            {"id":"eth-exit", "source":"auto", "symbol":"ETH-USDT", "side":"sell", "timestamp":40,
+             "quantity":0.01, "execution_price":1602.5, "fee":-0.01, "parent_order_id":"1798723966214"},
+            {"id":"avax-entry", "source":"auto", "symbol":"AVAX-USDT", "side":"buy", "timestamp":50,
+             "quantity":1.0, "execution_price":5.50, "fee":-0.04, "parent_order_id":"opportunity-avax"},
+            {"id":"avax-exit", "source":"auto", "symbol":"AVAX-USDT", "side":"sell", "timestamp":60,
+             "quantity":1.0, "execution_price":5.70, "fee":-0.04, "parent_order_id":"1798723964894"}
+        ]});
+        let realized = BTreeMap::from([
+            ("1798724821194".to_owned(), 0.03610649979117797),
+            ("1798723966214".to_owned(), 0.004855808064569533),
+            ("1798723964894".to_owned(), 0.1197133704964859),
+        ]);
+
+        let rows = build_closed_ledger_rows(&orders, &links, &[], &[], &trades, Some(&realized));
+        let summaries = rows
+            .iter()
+            .filter(|row| {
+                row["rowId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("ledger-summary:unattributed-auto-parent:"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 3);
+        for (symbol, expected_pnl) in [
+            ("BTC-USDT", 0.03610649979117797),
+            ("ETH-USDT", 0.004855808064569533),
+            ("AVAX-USDT", 0.1197133704964859),
+        ] {
+            let row = summaries
+                .iter()
+                .find(|row| row["symbol"] == symbol)
+                .unwrap();
+            assert_eq!(row["strategy"], "unattributed-auto");
+            assert_eq!(row["direction"], "UNATTRIBUTED");
+            assert_eq!(row["pnl"].as_f64().unwrap(), expected_pnl);
+            assert!(row["totalFees"].is_null());
             assert_eq!(row["manuallyClosed"], false);
         }
     }
