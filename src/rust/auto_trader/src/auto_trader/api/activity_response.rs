@@ -305,7 +305,12 @@ async fn attach_activity_protective_barriers(
 async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
     let snapshot_started = std::time::Instant::now();
     let today_start = utc_day_start_ms();
-    let (position_inputs, post_exit_observations, post_exit_history) = {
+    let (
+        position_inputs,
+        post_exit_observations,
+        post_exit_history,
+        closed_position_candle_evidence,
+    ) = {
         let settings_lock_started = std::time::Instant::now();
         let settings = state.settings.lock().await;
         let settings_lock_acquired = std::time::Instant::now();
@@ -319,6 +324,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         let position_inputs = capture_activity_position_inputs(&settings, today_start);
         let post_exit_observations = settings.post_exit_observations.clone();
         let post_exit_history = settings.post_exit_adaptation_history.clone();
+        let closed_position_candle_evidence = settings.closed_position_candle_evidence.clone();
         eprintln!(
             "activity_snapshot_stage stage=settings_lock_hold elapsed_ms={:.1} strategies={} selected_orders={} lifecycle_links={} post_exit_observations={} post_exit_history={}",
             settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
@@ -328,7 +334,12 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             settings.post_exit_observations.len(),
             settings.post_exit_adaptation_history.len(),
         );
-        (position_inputs, post_exit_observations, post_exit_history)
+        (
+            position_inputs,
+            post_exit_observations,
+            post_exit_history,
+            closed_position_candle_evidence,
+        )
     };
     let position_snapshot = snapshot_activity_positions_from_inputs(position_inputs);
     let pending_post_exit_counts = post_exit_observations
@@ -454,6 +465,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 symbol: position.future_symbol.clone(),
                 strategy: "dated-futures-carry".into(),
                 decision_id: Some(format!("dated-carry:{}", position.future_symbol)),
+                candidate_configuration_identity: None,
                 lifecycle: None,
                 quantity: position.quantity,
                 average_entry_price: position.spot_entry_price,
@@ -569,6 +581,10 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         &pending_post_exit_counts,
     );
     attach_live_extended_observations(&mut closed_ledger_rows, &extended_observations);
+    attach_closed_position_candle_evidence(
+        &mut closed_ledger_rows,
+        &closed_position_candle_evidence,
+    );
     let excursion_coverage =
         closed_population_excursion_coverage(&closed_ledger_rows, current_time_ms());
     for position in carry_positions.iter().filter(|position| {
@@ -762,6 +778,7 @@ mod activity_barrier_contract_tests {
             symbol: "BTC-USDT".into(),
             strategy: "momentum".into(),
             decision_id: None,
+            candidate_configuration_identity: None,
             lifecycle: Some(serde_json::json!({"trade_id":"trade-a"})),
             quantity: 1.0,
             average_entry_price: 100.0,

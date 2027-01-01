@@ -3,6 +3,8 @@ const POST_EXIT_SCHEDULER_POLL_MS: u64 = 1_000;
 const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 2;
 const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
 const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
+const CLOSED_POSITION_CANDLE_BACKFILL_INTERVAL_MS: u64 = 60_000;
+const CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE: usize = 32;
 
 fn start_post_exit_observation_worker(state: &AutoTraderState) {
     let worker_state = state.clone();
@@ -13,6 +15,8 @@ fn start_post_exit_observation_worker(state: &AutoTraderState) {
         collection_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut feedback_ticker = tokio::time::interval(std::time::Duration::from_secs(15));
         feedback_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut candle_backfill_ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        candle_backfill_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = collection_ticker.tick() => {
@@ -25,9 +29,232 @@ fn start_post_exit_observation_worker(state: &AutoTraderState) {
                         crate::service_log!("WARN", "Post-exit learning feedback failed: {}", error);
                     }
                 }
+                _ = candle_backfill_ticker.tick() => {
+                    if let Err(error) = backfill_missing_closed_position_candles(&worker_state).await {
+                        crate::service_log!("WARN", "Closed-position candle backfill failed: {}", error);
+                    }
+                }
             }
         }
     });
+}
+
+async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Result<(), String> {
+    if std::env::var("LEARNING_RSOCKET_URL").is_err() {
+        return Ok(());
+    }
+    let Some(snapshot_bytes) = state.activity_snapshot.lock().await.clone() else {
+        return Ok(());
+    };
+    let snapshot: serde_json::Value = serde_json::from_slice(&snapshot_bytes)
+        .map_err(|error| format!("cached activity snapshot is invalid: {error}"))?;
+    let now_ms = current_time_ms();
+    let existing = state
+        .settings
+        .lock()
+        .await
+        .closed_position_candle_evidence
+        .iter()
+        .filter_map(|record| Some((record["row_id"].as_str()?.to_owned(), record.clone())))
+        .collect::<BTreeMap<_, _>>();
+    let mut closed_rows = snapshot["closed_ledger_rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row["status"] == "Closed"
+                && row["rowId"]
+                    .as_str()
+                    .is_some_and(|row_id| row_id.starts_with("ledger-summary:"))
+        })
+        .collect::<Vec<_>>();
+    closed_rows.sort_by_key(|row| std::cmp::Reverse(row["closedAt"].as_u64().unwrap_or_default()));
+    let mut candidates = Vec::new();
+    for row in closed_rows {
+        let Some(row_id) = row["rowId"].as_str().filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let prior = existing.get(row_id);
+        let prior_evidence = &prior.map(|record| &record["candle_history_evidence"]);
+        let post_exit_complete =
+            prior_evidence.and_then(|evidence| evidence["complete"].as_bool()) == Some(true);
+        let lifetime_complete = prior_evidence
+            .and_then(|evidence| evidence["pre_exit_coverage_complete"].as_bool())
+            == Some(true)
+            && prior_evidence
+                .and_then(|evidence| evidence["pre_exit_gross_mfe_percent"].as_f64())
+                .is_some()
+            && prior_evidence
+                .and_then(|evidence| evidence["pre_exit_gross_mae_percent"].as_f64())
+                .is_some();
+        if post_exit_complete && (lifetime_complete || row["entryPrice"].as_f64().is_none()) {
+            continue;
+        }
+        if prior.is_some_and(|record| {
+            now_ms.saturating_sub(record["last_attempt_at_ms"].as_u64().unwrap_or_default())
+                < CLOSED_POSITION_CANDLE_BACKFILL_INTERVAL_MS
+        }) {
+            continue;
+        }
+        // Rows with existing extended values already have the requested data;
+        // this loop is strictly a missing-data repair path.
+        let needs_post_exit = row["extendedMfePercent"].as_f64().is_none()
+            || row["extendedMaePercent"].as_f64().is_none();
+        let needs_lifetime = row["lifetimeExcursionEvidence"]["complete"].as_bool() != Some(true);
+        let has_entry = row["entryPrice"].as_f64().is_some()
+            && row["openedAt"].as_u64().is_some()
+            && row["side"]
+                .as_str()
+                .is_some_and(|side| matches!(side, "buy" | "sell"));
+        if !needs_post_exit && (!needs_lifetime || !has_entry) {
+            continue;
+        }
+        let Some(symbol) = row["symbol"].as_str() else {
+            continue;
+        };
+        let Some(exit_timestamp_ms) = row["exitTimestampMs"]
+            .as_u64()
+            .or_else(|| row["closedAt"].as_u64())
+            .filter(|timestamp| *timestamp > 0 && now_ms > timestamp.saturating_add(60_000))
+        else {
+            continue;
+        };
+        let entry_price = row["entryPrice"]
+            .as_f64()
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let reference_price = row["postExitReferencePrice"]
+            .as_f64()
+            .or(entry_price)
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let direction = row["postExitDirection"]
+            .as_f64()
+            .or_else(|| match row["side"].as_str() {
+                Some("buy") => Some(1.0),
+                Some("sell") => Some(-1.0),
+                _ => None,
+            });
+        let (Some(reference_price), Some(direction)) = (reference_price, direction) else {
+            continue;
+        };
+        candidates.push(serde_json::json!({
+            "row_id": row_id,
+            "symbol": symbol,
+            "reference_price": reference_price,
+            "direction": direction,
+            "exit_timestamp_ms": exit_timestamp_ms,
+            "realized_r_multiple": row["realizedRMultiple"],
+            "realized_r_evidence": row["realizedREvidence"],
+            "entry_risk_quote_amount": row["entryRiskQuoteAmount"],
+            "entry_risk_source": row["entryRiskSource"],
+            "entry_timestamp_ms": if has_entry { row["openedAt"].clone() } else { serde_json::Value::Null },
+            "entry_price": if has_entry { row["entryPrice"].clone() } else { serde_json::Value::Null },
+            "horizon_ms": POST_EXIT_OBSERVATION_HORIZON_MS,
+            "reference_basis": row["postExitReferenceBasis"].as_str().unwrap_or("entry_price")
+        }));
+        if candidates.len() >= CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for request in candidates {
+        tasks.spawn(async move {
+            let row_id = request["row_id"].as_str().unwrap_or_default().to_owned();
+            let realized_r_multiple = request["realized_r_multiple"].clone();
+            let realized_r_evidence = request["realized_r_evidence"].clone();
+            let entry_risk_quote_amount = request["entry_risk_quote_amount"].clone();
+            let entry_risk_source = request["entry_risk_source"].clone();
+            let response = crate::service_rpc::learning_request(
+                strategy::ScoutWorkerHttpMethod::Post,
+                "/closed-position-post-exit-excursion",
+                Some(request),
+            )
+            .await;
+            (
+                row_id,
+                response,
+                realized_r_multiple,
+                realized_r_evidence,
+                entry_risk_quote_amount,
+                entry_risk_source,
+            )
+        });
+    }
+    let mut completed = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok((
+                row_id,
+                Ok(response),
+                realized_r_multiple,
+                realized_r_evidence,
+                entry_risk_quote_amount,
+                entry_risk_source,
+            )) if (200..300).contains(&response.status) => {
+                let evidence = response.body["candle_history_evidence"].clone();
+                if evidence.is_object() {
+                    completed.push(serde_json::json!({
+                        "row_id": row_id,
+                        "last_attempt_at_ms": now_ms,
+                        "realized_r_multiple": realized_r_multiple,
+                        "realized_r_evidence": realized_r_evidence,
+                        "entry_risk_quote_amount": entry_risk_quote_amount,
+                        "entry_risk_source": entry_risk_source,
+                        "candle_history_evidence": evidence
+                    }));
+                }
+            }
+            Ok((row_id, Ok(response), _, _, _, _)) => crate::service_log!(
+                "WARN",
+                "Learning rejected post-exit candle analysis row_id={} status={}",
+                row_id,
+                response.status
+            ),
+            Ok((row_id, Err(error), _, _, _, _)) => crate::service_log!(
+                "WARN",
+                "Learning post-exit candle analysis failed row_id={} error={}",
+                row_id,
+                error
+            ),
+            Err(error) => crate::service_log!(
+                "WARN",
+                "Learning post-exit candle analysis task failed: {}",
+                error
+            ),
+        }
+    }
+    if completed.is_empty() {
+        return Ok(());
+    }
+    let mut settings = state.settings.lock().await;
+    for record in completed {
+        let row_id = record["row_id"].as_str().unwrap_or_default();
+        if let Some(existing) = settings
+            .closed_position_candle_evidence
+            .iter_mut()
+            .find(|item| item["row_id"].as_str() == Some(row_id))
+        {
+            *existing = record;
+        } else {
+            settings.closed_position_candle_evidence.push(record);
+        }
+    }
+    if settings.closed_position_candle_evidence.len() > 4096 {
+        settings
+            .closed_position_candle_evidence
+            .sort_by_key(|record| record["last_attempt_at_ms"].as_u64().unwrap_or_default());
+        let excess = settings.closed_position_candle_evidence.len() - 4096;
+        settings.closed_position_candle_evidence.drain(..excess);
+    }
+    drop(settings);
+    request_settings_persist(state).map_err(|error| error.1)?;
+    persist_settings_snapshot_durable(state)
+        .await
+        .map_err(|error| error.1)?;
+    Ok(())
 }
 
 async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(), String> {

@@ -1426,9 +1426,12 @@ function ClosedRowDetails({
             <div>
               <dt>MFE / MAE</dt>
               <dd>
-                {position.executablePricePathEvidence?.complete
-                  ? `${number(position.executablePricePathEvidence.grossExecutableMfePercent, 3)}% / ${number(position.executablePricePathEvidence.grossExecutableMaePercent, 3)}% gross executable`
-                  : 'Incomplete executable path · not eligible as complete MFE/MAE evidence'}
+                {position.lifetimeExcursionEvidence?.source ===
+                'okx_historical_candles'
+                  ? `${number(position.grossMfePercent, 3)}% / ${number(position.grossMaePercent, 3)}% gross OHLC market estimate · ${position.lifetimeExcursionEvidence.complete ? 'complete candle coverage' : 'partial candle coverage'}`
+                  : position.executablePricePathEvidence?.complete
+                    ? `${number(position.executablePricePathEvidence.grossExecutableMfePercent, 3)}% / ${number(position.executablePricePathEvidence.grossExecutableMaePercent, 3)}% gross executable`
+                    : 'Incomplete executable path · not eligible as complete MFE/MAE evidence'}
               </dd>
             </div>
             <div>
@@ -1577,13 +1580,13 @@ function ClosedPositionsTable({
           <th scope="col">MAE</th>
           <th
             scope="col"
-            title="Post-exit gross OHLC excursion relative to entry; not fee-adjusted or executable"
+            title="Post-exit gross OHLC excursion from OKX candles; not fee-adjusted or executable"
           >
             Ext. MFE
           </th>
           <th
             scope="col"
-            title="Post-exit gross OHLC excursion relative to entry; not fee-adjusted or executable"
+            title="Post-exit gross OHLC excursion from OKX candles; not fee-adjusted or executable"
           >
             Ext. MAE
           </th>
@@ -1598,12 +1601,24 @@ function ClosedPositionsTable({
           const excursionTooltip = excursionIsComplete
             ? 'Complete executable price-path evidence'
             : 'Partial executable price-path evidence; observed extrema may understate the full-trade MFE/MAE';
+          const metricTooltip =
+            position.lifetimeExcursionEvidence?.source ===
+            'okx_historical_candles'
+              ? 'Gross pre-exit MFE/MAE estimated from OKX OHLC candles; not executable quote evidence'
+              : excursionTooltip;
           const grossMfe =
             position.grossMfePercent ?? path?.grossExecutableMfePercent;
           const grossMae =
             position.grossMaePercent ?? path?.grossExecutableMaePercent;
           const extendedMfe = position.extendedMfePercent;
           const extendedMae = position.extendedMaePercent;
+          const extendedReference =
+            position.extendedObservation?.referenceBasis === 'exit_fill_price'
+              ? 'closing fill'
+              : 'entry price';
+          const extendedTooltip =
+            `Post-exit gross OHLC excursion relative to ${extendedReference}; ` +
+            'estimated from OKX candles, not fee-adjusted or executable';
           return (
             <tr key={position.rowId}>
               <td>
@@ -1645,28 +1660,34 @@ function ClosedPositionsTable({
                 )}
               </td>
               <td>
-                <span className={signedTone(grossMfe)} title={excursionTooltip}>
+                <span className={signedTone(grossMfe)} title={metricTooltip}>
                   {finite(grossMfe)
                     ? `${number(grossMfe, 2)}%${excursionIsComplete ? '' : '†'}`
                     : unavailable}
                 </span>
               </td>
               <td>
-                <span className={signedTone(grossMae)} title={excursionTooltip}>
+                <span className={signedTone(grossMae)} title={metricTooltip}>
                   {finite(grossMae)
                     ? `${number(grossMae, 2)}%${excursionIsComplete ? '' : '†'}`
                     : unavailable}
                 </span>
               </td>
               <td>
-                <span className={signedTone(extendedMfe)}>
+                <span
+                  className={signedTone(extendedMfe)}
+                  title={extendedTooltip}
+                >
                   {finite(extendedMfe)
                     ? `${number(extendedMfe, 2)}%`
                     : unavailable}
                 </span>
               </td>
               <td>
-                <span className={signedTone(extendedMae)}>
+                <span
+                  className={signedTone(extendedMae)}
+                  title={extendedTooltip}
+                >
                   {finite(extendedMae)
                     ? `${number(extendedMae, 2)}%`
                     : unavailable}

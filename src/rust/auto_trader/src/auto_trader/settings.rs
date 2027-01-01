@@ -165,6 +165,11 @@ struct Settings {
     post_exit_observations: Vec<serde_json::Value>,
     #[serde(default)]
     post_exit_adaptation_history: Vec<serde_json::Value>,
+    /// Cached post-exit OHLC excursion results keyed by closed ledger row ID.
+    /// Kept separately from Learning feedback because legacy and unattributed
+    /// rows do not always have a canonical trade identity.
+    #[serde(default)]
+    closed_position_candle_evidence: Vec<serde_json::Value>,
     #[serde(default)]
     exit_timing_feedback_outbox: Vec<serde_json::Value>,
     #[serde(default)]
@@ -1102,6 +1107,7 @@ impl Settings {
         self.feedback_outbox.clear();
         self.post_exit_observations.clear();
         self.post_exit_adaptation_history.clear();
+        self.closed_position_candle_evidence.clear();
         self.exit_timing_feedback_outbox.clear();
         self.exit_timing_history_backfill_version = 0;
         self.recent_profile_context_returns.clear();
@@ -1733,6 +1739,7 @@ impl Default for Settings {
             feedback_outbox: Vec::new(),
             post_exit_observations: Vec::new(),
             post_exit_adaptation_history: Vec::new(),
+            closed_position_candle_evidence: Vec::new(),
             exit_timing_feedback_outbox: Vec::new(),
             exit_timing_history_backfill_version: 0,
             profile_registration_outbox: Vec::new(),

@@ -93,8 +93,149 @@ pub(crate) async fn capture_candle_evidence(
         serde_json::json!(extended_mae);
     observation["candle_history_evidence"]["post_exit_candle_count"] =
         serde_json::json!(extended_candle_count);
+    let pre_exit_evidence = crate::market_history::summarize_pre_exit(
+        &series,
+        entry_price,
+        direction,
+        exit_timestamp_ms,
+    );
+    observation["candle_history_evidence"]["pre_exit_gross_mfe_percent"] =
+        pre_exit_evidence["gross_mfe_percent"].clone();
+    observation["candle_history_evidence"]["pre_exit_gross_mae_percent"] =
+        pre_exit_evidence["gross_mae_percent"].clone();
+    observation["candle_history_evidence"]["pre_exit_candle_count"] =
+        pre_exit_evidence["candle_count"].clone();
+    observation["candle_history_evidence"]["pre_exit_coverage_complete"] = serde_json::json!(
+        pre_exit_evidence["coverage_complete"] == true
+            && pre_exit_evidence["candle_count"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+    );
+    observation["candle_history_evidence"]["pre_exit_partial_boundary_candles_excluded"] =
+        pre_exit_evidence["partial_boundary_candles_excluded"].clone();
     discard_historical_path_payload(observation);
     Ok(())
+}
+
+/// Computes post-close OHLC excursion for a display-ledger row, including
+/// legacy rows that have no canonical lifecycle identity. Results are scoped
+/// to a single row and are market evidence only; they are not executable fills.
+pub(crate) async fn capture_closed_position_post_exit_evidence(
+    request: &Value,
+) -> Result<Value, (StatusCode, String)> {
+    let row_id = request["row_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512)
+        .ok_or_else(|| invalid("closed-position row identity is missing"))?;
+    let symbol = request["symbol"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid("closed-position symbol is missing"))?;
+    if !strategy::is_autotrader_symbol_allowed(symbol) {
+        return Err(invalid("symbol is outside the AutoTrader allowlist"));
+    }
+    let reference_price = request["reference_price"]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid("closed-position reference price is invalid"))?;
+    let direction = request["direction"]
+        .as_f64()
+        .filter(|value| value.is_finite() && value.abs() == 1.0)
+        .ok_or_else(|| invalid("closed-position direction is invalid"))?;
+    let exit_timestamp_ms = request["exit_timestamp_ms"]
+        .as_u64()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid("closed-position exit timestamp is missing"))?;
+    let horizon_ms = request["horizon_ms"]
+        .as_u64()
+        .filter(|value| (60_000..=86_400_000).contains(value))
+        .ok_or_else(|| invalid("closed-position analysis horizon is invalid"))?;
+    let reference_basis = request["reference_basis"]
+        .as_str()
+        .filter(|value| matches!(*value, "entry_price" | "exit_fill_price"))
+        .ok_or_else(|| invalid("closed-position reference basis is invalid"))?;
+    let target_end_ms = exit_timestamp_ms
+        .checked_add(horizon_ms)
+        .ok_or_else(|| invalid("closed-position analysis range overflow"))?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    if now_ms <= exit_timestamp_ms {
+        return Err(invalid("closed-position exit is not yet in the past"));
+    }
+    let analysis_end_ms = now_ms.min(target_end_ms);
+    let entry_timestamp_ms = request["entry_timestamp_ms"]
+        .as_u64()
+        .filter(|timestamp| *timestamp > 0 && *timestamp < exit_timestamp_ms);
+    let entry_price = request["entry_price"]
+        .as_f64()
+        .filter(|price| price.is_finite() && *price > 0.0);
+    let series = tokio::time::timeout(
+        CANDLE_FETCH_DEADLINE,
+        crate::market_history::candles(symbol, exit_timestamp_ms, analysis_end_ms),
+    )
+    .await
+    .map_err(|_| unavailable("OKX post-exit candle retrieval exceeded its deadline"))?
+    .map_err(unavailable)?;
+    let (mfe, mae, candle_count) = crate::market_history::summarize_post_exit(
+        &series,
+        reference_price,
+        direction,
+        exit_timestamp_ms,
+    );
+    let complete = now_ms >= target_end_ms && series.coverage_complete && candle_count > 0;
+    let pre_exit_evidence =
+        if let (Some(entry_timestamp_ms), Some(entry_price)) = (entry_timestamp_ms, entry_price) {
+            let pre_series = tokio::time::timeout(
+                CANDLE_FETCH_DEADLINE,
+                crate::market_history::candles(symbol, entry_timestamp_ms, exit_timestamp_ms),
+            )
+            .await
+            .map_err(|_| unavailable("OKX pre-exit candle retrieval exceeded its deadline"))?
+            .map_err(unavailable)?;
+            Some(crate::market_history::summarize(
+                &pre_series,
+                entry_price,
+                direction,
+            ))
+        } else {
+            None
+        };
+    let pre_exit_candle_count = pre_exit_evidence
+        .as_ref()
+        .and_then(|evidence| evidence["candle_count"].as_u64())
+        .unwrap_or_default();
+    let pre_exit_complete = pre_exit_evidence.as_ref().is_some_and(|evidence| {
+        evidence["coverage_complete"].as_bool() == Some(true) && pre_exit_candle_count > 0
+    });
+    Ok(serde_json::json!({
+        "row_id": row_id,
+        "source": "okx_historical_candles",
+        "measurement": "post_exit_gross_candle_ohlc",
+        "reference_basis": reference_basis,
+        "reference_price": reference_price,
+        "direction": direction,
+        "exit_timestamp_ms": exit_timestamp_ms,
+        "analysis_end_ms": analysis_end_ms,
+        "target_end_ms": target_end_ms,
+        "post_exit_gross_mfe_percent": mfe,
+        "post_exit_gross_mae_percent": mae,
+        "post_exit_candle_count": candle_count,
+        "pre_exit_gross_mfe_percent": pre_exit_evidence.as_ref().and_then(|evidence| evidence["gross_mfe_percent"].as_f64()),
+        "pre_exit_gross_mae_percent": pre_exit_evidence.as_ref().and_then(|evidence| evidence["gross_mae_percent"].as_f64()),
+        "pre_exit_gross_mfe_at_ms": pre_exit_evidence.as_ref().and_then(|evidence| evidence["gross_mfe_at_ms"].as_u64()),
+        "pre_exit_gross_mae_at_ms": pre_exit_evidence.as_ref().and_then(|evidence| evidence["gross_mae_at_ms"].as_u64()),
+        "pre_exit_candle_count": pre_exit_candle_count,
+        "pre_exit_coverage_complete": pre_exit_complete,
+        "pre_exit_entry_timestamp_ms": entry_timestamp_ms,
+        "pre_exit_reference_basis": entry_price.map(|_| "entry_price"),
+        "coverage_complete": series.coverage_complete,
+        "complete": complete,
+        "partial_boundary_candles_excluded": true
+    }))
 }
 
 fn discard_historical_path_payload(observation: &mut Value) {

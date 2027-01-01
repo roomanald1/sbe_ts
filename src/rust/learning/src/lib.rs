@@ -2180,6 +2180,10 @@ fn service_router(service: ServiceState) -> Router {
         .route("/feedback", post(accept_learning_feedback))
         .route("/scout-feedback-ingress", get(get_scout_feedback_ingress))
         .route("/exit-timing", post(accept_exit_timing_observation))
+        .route(
+            "/closed-position-post-exit-excursion",
+            post(analyze_closed_position_post_exit_excursion),
+        )
         .route("/strategy-replays", get(get_strategy_replays))
         .route("/evidence-requests", get(get_evidence_requests))
         .route("/evidence-gains", get(get_evidence_gains))
@@ -2765,6 +2769,22 @@ async fn accept_exit_timing_observation(
         "accepted": true,
         "duplicate": duplicate,
         "candle_history_evidence": observation["candle_history_evidence"]
+    })))
+}
+
+async fn analyze_closed_position_post_exit_excursion(
+    Json(request): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if serde_json::to_vec(&request).map_or(true, |encoded| encoded.len() > 4 * 1024) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "closed-position candle request exceeds the 4 KiB limit".into(),
+        ));
+    }
+    let evidence = exit_timing::capture_closed_position_post_exit_evidence(&request).await?;
+    Ok(Json(serde_json::json!({
+        "accepted": true,
+        "candle_history_evidence": evidence
     })))
 }
 

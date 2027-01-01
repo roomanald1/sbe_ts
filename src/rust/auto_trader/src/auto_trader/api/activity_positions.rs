@@ -124,6 +124,17 @@ fn initial_risk_evidence_status(position: &TraderPosition, symbol: &str) -> &'st
     "eligible_for_r_multiple"
 }
 
+fn entry_order_stop_risk_percent(order: Option<&TraderOrder>) -> Option<f64> {
+    let percent = order?
+        .revalidation_snapshot
+        .as_ref()?
+        .submission_recovery_context
+        .as_ref()?
+        .get("effective_stop_loss_percent")?
+        .as_f64()?;
+    (percent.is_finite() && percent > 0.0 && percent <= 100.0).then_some(percent)
+}
+
 fn external_close_order_for_trade<'a>(
     trade: &serde_json::Value,
     orders: &'a [TraderOrder],
@@ -405,6 +416,20 @@ fn build_closed_ledger_rows(
                 && order.symbol == symbol
                 && matches!(order.purpose.as_str(), "signal" | "scout")
         });
+        let entry_stop_risk_percent = entry_order_stop_risk_percent(entry_order);
+        let authoritative_realized_pnl = realized_by_parent.is_some_and(|realized| {
+            parent_orders
+                .iter()
+                .any(|parent| realized.get(*parent).is_some_and(|value| value.is_finite()))
+        });
+        let entry_risk_quote_amount = entry_stop_risk_percent
+            .map(|percent| entry_notional * percent / 100.0)
+            .filter(|amount| amount.is_finite() && *amount > 0.0);
+        let stop_based_realized_r = authoritative_realized_pnl
+            .then_some(entry_risk_quote_amount)
+            .flatten()
+            .map(|risk| realized_pnl / risk)
+            .filter(|value| value.is_finite());
         let lifecycle = lifecycle_links.get(&decision_id);
         let worker_identity = entry_order
             .and_then(|order| order.revalidation_snapshot.as_ref())
@@ -436,7 +461,7 @@ fn build_closed_ledger_rows(
             }
         };
         let key = format!("{strategy}:{decision_id}:{symbol}");
-        rows.push(serde_json::json!({"rowId":format!("ledger-summary:{key}"),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":entry_side,"openedAt":first["timestamp"],"closedAt":last["timestamp"],"quantity":quantity,"signedQuantity":if entry_side == "buy" {quantity} else {-quantity},"entryPrice":entry_price,"pnl":realized_pnl,"entryFees":entry_fees,"totalFees":total_fees,"estimatedExitFeeRate":0,"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":if entry_side == "buy" {"LONG"} else {"SHORT"},"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"manuallyClosed":manually_closed,"components":{}}));
+        rows.push(serde_json::json!({"rowId":format!("ledger-summary:{key}"),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":entry_side,"openedAt":first["timestamp"],"closedAt":last["timestamp"],"quantity":quantity,"signedQuantity":if entry_side == "buy" {quantity} else {-quantity},"entryPrice":entry_price,"pnl":realized_pnl,"realizedRMultiple":stop_based_realized_r,"realizedREvidence":if stop_based_realized_r.is_some() {serde_json::json!({"source":"entry_order_effective_stop","status":"derived","initial_risk_quote_amount":entry_risk_quote_amount,"effective_stop_loss_percent":entry_stop_risk_percent,"pnl_source":"position_management_realized_pnl"})} else {serde_json::Value::Null},"entryRiskQuoteAmount":entry_risk_quote_amount,"entryRiskSource":entry_stop_risk_percent.map(|_| "entry_order_effective_stop"),"entryFees":entry_fees,"totalFees":total_fees,"estimatedExitFeeRate":0,"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":if entry_side == "buy" {"LONG"} else {"SHORT"},"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"manuallyClosed":manually_closed,"components":{}}));
         represented_parent_orders.extend(parent_orders.iter().map(|parent| (*parent).to_owned()));
         for trade in trades {
             let trade_source = trade["source"].as_str().unwrap_or("auto");
@@ -485,7 +510,22 @@ fn build_closed_ledger_rows(
                 .iter()
                 .map(|trade| trade["quantity"].as_f64().unwrap_or_default())
                 .sum::<f64>();
+            let exit_notional = fills
+                .iter()
+                .map(|trade| {
+                    trade["quantity"].as_f64().unwrap_or_default()
+                        * trade["execution_price"].as_f64().unwrap_or_default()
+                })
+                .sum::<f64>();
+            let exit_reference_price = (quantity > 0.0)
+                .then_some(exit_notional / quantity)
+                .filter(|price| price.is_finite() && *price > 0.0);
             let close_side = first["side"].as_str().unwrap_or("unattributed");
+            let post_exit_direction = match close_side {
+                "sell" => Some(1.0),
+                "buy" => Some(-1.0),
+                _ => None,
+            };
             let closed_at = last["timestamp"].clone();
             let decision_id = format!("unattributed-auto-parent:{parent_order_id}");
             rows.push(serde_json::json!({
@@ -500,6 +540,9 @@ fn build_closed_ledger_rows(
                 "quantity":quantity,
                 "signedQuantity":0,
                 "entryPrice":null,
+                "postExitReferencePrice":exit_reference_price,
+                "postExitDirection":post_exit_direction,
+                "postExitReferenceBasis":"exit_fill_price",
                 "pnl":pnl,
                 "entryFees":null,
                 "totalFees":null,
@@ -648,6 +691,55 @@ fn attach_live_extended_observations(
             continue;
         };
         let candle_evidence = &observation["candle_history_evidence"];
+        let mut used_historical_candle_fallback = false;
+        let existing_lifetime_complete =
+            row["lifetimeExcursionEvidence"]["complete"].as_bool() == Some(true);
+        for (row_field, evidence_field) in [
+            ("grossMfePercent", "pre_exit_gross_mfe_percent"),
+            ("grossMaePercent", "pre_exit_gross_mae_percent"),
+        ] {
+            if !existing_lifetime_complete
+                && candle_evidence[evidence_field]
+                    .as_f64()
+                    .is_some_and(f64::is_finite)
+            {
+                row[row_field] = candle_evidence[evidence_field].clone();
+                used_historical_candle_fallback = true;
+            }
+        }
+        if used_historical_candle_fallback {
+            let lifetime = row
+                .get("lifetimeExcursionEvidence")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut lifetime = serde_json::Value::Object(lifetime);
+            lifetime["gross_mfe_percent"] = row["grossMfePercent"].clone();
+            lifetime["gross_mae_percent"] = row["grossMaePercent"].clone();
+            lifetime["source"] = serde_json::json!("okx_historical_candles");
+            lifetime["measurement"] = serde_json::json!("pre_exit_gross_ohlc_from_entry");
+            lifetime["candle_count"] = candle_evidence["pre_exit_candle_count"].clone();
+            lifetime["complete"] = serde_json::json!(
+                candle_evidence["pre_exit_coverage_complete"]
+                    .as_bool()
+                    .unwrap_or(false)
+            );
+            lifetime["gross_mfe_at_ms"] = candle_evidence["pre_exit_gross_mfe_at_ms"].clone();
+            lifetime["gross_mae_at_ms"] = candle_evidence["pre_exit_gross_mae_at_ms"].clone();
+            lifetime["missing_reasons"] = if lifetime["complete"].as_bool() == Some(true) {
+                serde_json::json!([])
+            } else {
+                serde_json::json!(["pre_exit_candle_coverage_incomplete"])
+            };
+            row["lifetimeExcursionEvidence"] = lifetime;
+        }
+        if row["realizedRMultiple"].as_f64().is_none() {
+            row["realizedRMultiple"] =
+                observation["realized_r_evidence"]["net_realized_r_multiple"]
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .map_or(serde_json::Value::Null, serde_json::Value::from);
+        }
         let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64();
         let status = observation["collection_status"]
             .as_str()
@@ -700,9 +792,105 @@ fn attach_live_extended_observations(
     }
 }
 
+fn attach_closed_position_candle_evidence(
+    rows: &mut [serde_json::Value],
+    records: &[serde_json::Value],
+) {
+    let by_row_id = records
+        .iter()
+        .filter_map(|record| Some((record["row_id"].as_str()?.to_owned(), record)))
+        .collect::<BTreeMap<_, _>>();
+    for row in rows.iter_mut().filter(|row| row["status"] == "Closed") {
+        let Some(row_id) = row["rowId"].as_str() else {
+            continue;
+        };
+        let Some(record) = by_row_id.get(row_id) else {
+            continue;
+        };
+        if row["realizedRMultiple"].as_f64().is_none()
+            && record["realized_r_multiple"]
+                .as_f64()
+                .is_some_and(f64::is_finite)
+        {
+            row["realizedRMultiple"] = record["realized_r_multiple"].clone();
+            row["realizedREvidence"] = record["realized_r_evidence"].clone();
+            row["entryRiskQuoteAmount"] = record["entry_risk_quote_amount"].clone();
+            row["entryRiskSource"] = record["entry_risk_source"].clone();
+        }
+        let evidence = &record["candle_history_evidence"];
+        if !evidence.is_object() {
+            continue;
+        }
+        for (row_field, evidence_field) in [
+            ("extendedMfePercent", "post_exit_gross_mfe_percent"),
+            ("extendedMaePercent", "post_exit_gross_mae_percent"),
+            ("extendedGrossMfePercent", "post_exit_gross_mfe_percent"),
+            ("extendedGrossMaePercent", "post_exit_gross_mae_percent"),
+        ] {
+            if row[row_field].as_f64().is_none()
+                && evidence[evidence_field]
+                    .as_f64()
+                    .is_some_and(f64::is_finite)
+            {
+                row[row_field] = evidence[evidence_field].clone();
+            }
+        }
+        if row["lifetimeExcursionEvidence"]["complete"].as_bool() != Some(true)
+            && evidence["pre_exit_gross_mfe_percent"]
+                .as_f64()
+                .is_some_and(f64::is_finite)
+            && evidence["pre_exit_gross_mae_percent"]
+                .as_f64()
+                .is_some_and(f64::is_finite)
+        {
+            row["grossMfePercent"] = evidence["pre_exit_gross_mfe_percent"].clone();
+            row["grossMaePercent"] = evidence["pre_exit_gross_mae_percent"].clone();
+            row["lifetimeExcursionEvidence"] = serde_json::json!({
+                "complete": evidence["pre_exit_coverage_complete"],
+                "gross_mfe_percent": evidence["pre_exit_gross_mfe_percent"],
+                "gross_mae_percent": evidence["pre_exit_gross_mae_percent"],
+                "gross_mfe_at_ms": evidence["pre_exit_gross_mfe_at_ms"],
+                "gross_mae_at_ms": evidence["pre_exit_gross_mae_at_ms"],
+                "source": evidence["source"],
+                "measurement": "pre_exit_gross_ohlc_from_entry",
+                "candle_count": evidence["pre_exit_candle_count"],
+                "partial_boundary_candles_excluded": true,
+                "missing_reasons": if evidence["pre_exit_coverage_complete"].as_bool() == Some(true) {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!(["pre_exit_candle_coverage_incomplete"])
+                }
+            });
+        }
+        row["extendedExcursionEvidence"] = evidence.clone();
+        row["extendedObservedAtMs"] = record["last_attempt_at_ms"].clone();
+        let complete = evidence["complete"].as_bool() == Some(true);
+        row["extendedObservation"] = serde_json::json!({
+            "status": if complete {"complete"} else {"collecting"},
+            "sampleCount": evidence["post_exit_candle_count"],
+            "complete": complete,
+            "targetHorizonMs": evidence["target_end_ms"].as_u64()
+                .zip(evidence["exit_timestamp_ms"].as_u64())
+                .map(|(end, exit)| end.saturating_sub(exit)),
+            "source": evidence["source"],
+            "coverageComplete": evidence["coverage_complete"],
+            "measurement": evidence["measurement"],
+            "referenceBasis": evidence["reference_basis"],
+            "missingReasons": if evidence["post_exit_candle_count"].as_u64().unwrap_or_default() == 0 {
+                serde_json::json!(["no_complete_post_exit_candles_yet"])
+            } else if complete {
+                serde_json::json!([])
+            } else {
+                serde_json::json!(["post_exit_horizon_or_candle_coverage_incomplete"])
+            }
+        });
+    }
+}
+
 /// Reconciles excursion and Learning coverage over position summaries only.
 /// Fill-detail rows are intentionally excluded: they are components of a
 /// position, not additional closed positions.
+
 fn closed_population_excursion_coverage(
     rows: &[serde_json::Value],
     as_of_ms: u64,
@@ -970,6 +1158,10 @@ mod closed_ledger_rows_tests {
                 "collection_progress_percent":20.0,
                 "exit_timestamp_ms":1500,
                 "candle_history_evidence":{
+                    "pre_exit_gross_mfe_percent":0.7,
+                    "pre_exit_gross_mae_percent":-0.25,
+                    "pre_exit_candle_count":4,
+                    "pre_exit_coverage_complete":true,
                     "post_exit_gross_mfe_percent":0.84,
                     "post_exit_gross_mae_percent":-0.31,
                     "post_exit_candle_count":9,
@@ -988,6 +1180,7 @@ mod closed_ledger_rows_tests {
                     "potential_missed_profit_percent":0.71,"avoided_loss_percent":0.12,
                     "net_status":"source_costed","sample_count":12
                 },
+                "realized_r_evidence":{"net_realized_r_multiple":0.6},
                 "pre_exit_price_path":(0..300).map(|index| serde_json::json!({
                     "timestamp":1000 + index,
                     "bid":100.0 + index as f64 / 100.0,
@@ -1020,6 +1213,45 @@ mod closed_ledger_rows_tests {
         assert_eq!(rows[0]["extendedObservation"]["status"], "collecting");
         assert_eq!(rows[0]["extendedObservation"]["progressPercent"], 20.0);
         assert_eq!(rows[0]["learningIngestion"]["status"], "acknowledged");
+        assert_eq!(rows[0]["realizedRMultiple"], 0.6);
+    }
+
+    #[test]
+    fn historical_candles_fill_missing_lifetime_metrics_without_replacing_live_values() {
+        let mut rows = vec![serde_json::json!({
+            "status":"Closed",
+            "provenance":{"tradeId":"trade-candles"}
+        })];
+        let observations = BTreeMap::from([(
+            "trade-candles".to_owned(),
+            serde_json::json!({
+                "exit_timestamp_ms":1_500,
+                "realized_r_evidence":{"net_realized_r_multiple":-0.25},
+                "candle_history_evidence":{
+                    "source":"okx_historical_candles",
+                    "pre_exit_gross_mfe_percent":0.9,
+                    "pre_exit_gross_mae_percent":-0.4,
+                    "pre_exit_candle_count":5,
+                    "pre_exit_coverage_complete":true,
+                    "post_exit_gross_mfe_percent":1.1,
+                    "post_exit_gross_mae_percent":-0.7,
+                    "post_exit_candle_count":3
+                }
+            }),
+        )]);
+
+        attach_live_extended_observations(&mut rows, &observations);
+
+        assert_eq!(rows[0]["grossMfePercent"], 0.9);
+        assert_eq!(rows[0]["grossMaePercent"], -0.4);
+        assert_eq!(
+            rows[0]["lifetimeExcursionEvidence"]["source"],
+            "okx_historical_candles"
+        );
+        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["complete"], true);
+        assert_eq!(rows[0]["extendedMfePercent"], 1.1);
+        assert_eq!(rows[0]["extendedMaePercent"], -0.7);
+        assert_eq!(rows[0]["realizedRMultiple"], -0.25);
     }
 
     #[test]
@@ -1873,6 +2105,12 @@ fn snapshot_activity_positions_from_inputs(
                         symbol: symbol.clone(),
                         strategy: strategy.clone(),
                         decision_id: position.entry_decision_id.clone(),
+                        candidate_configuration_identity: position
+                            .candidate_configuration_snapshot
+                            .as_ref()
+                            .and_then(|snapshot| snapshot.get("identity"))
+                            .filter(|identity| identity.is_object())
+                            .cloned(),
                         lifecycle: None,
                         quantity: position.quantity,
                         average_entry_price: position.average_entry_price,

@@ -349,6 +349,8 @@ export type OpenPathAcquisitionProgress = {
 
 export type LifetimeExcursionEvidence = {
   complete?: boolean;
+  source?: string;
+  measurement?: string;
   sampleCount?: number;
   maximumGapMs?: number;
   grossMfeAtMs?: number;
@@ -361,6 +363,8 @@ export type LifetimeExcursionEvidence = {
 
 export type ExtendedObservationEvidence = {
   status: 'pending' | 'collecting' | 'complete' | 'interrupted' | 'unavailable';
+  source?: string;
+  referenceBasis?: 'entry_price' | 'exit_fill_price' | string;
   sampleCount?: number;
   elapsedMs?: number;
   targetHorizonMs?: number;
@@ -402,6 +406,9 @@ type RawClosedLedgerRow = Omit<
   lifetimeExcursionEvidence?: {
     gross_mfe_percent?: number | null;
     gross_mae_percent?: number | null;
+    source?: string;
+    measurement?: string;
+    candle_count?: number;
     net_mfe_percent?: number | null;
     net_mae_percent?: number | null;
     net_excursion_status?: string | null;
@@ -416,6 +423,8 @@ type RawClosedLedgerRow = Omit<
   };
   extendedObservation?: {
     status?: string;
+    source?: string;
+    referenceBasis?: 'entry_price' | 'exit_fill_price' | string;
     sampleCount?: number;
     elapsedMs?: number;
     targetHorizonMs?: number;
@@ -625,6 +634,7 @@ export type AutoTraderOutcome = {
   independentReconciliation?: { status?: string; source?: string };
   todayRealizedUsd?: number;
   strategyInstanceId?: string;
+  candidateId?: string;
   ledgerSource?: string;
   ledgerOrderType?: string;
   manuallyClosed?: boolean;
@@ -1182,12 +1192,14 @@ export function projectClosedExcursionEvidence(
     row.grossMaePercent !== undefined ||
     row.lifetimeExcursionEvidence !== undefined;
   const lifetime = row.lifetimeExcursionEvidence;
+  const hasHistoricalCandleSummary =
+    lifetime?.source === 'okx_historical_candles';
   const auditFallback =
     !hasCanonicalSummary && !row.executablePricePathEvidence
       ? executablePathFromAudit(exitAudit)
       : undefined;
   const executablePricePathEvidence: ExecutablePricePathEvidence | undefined =
-    hasCanonicalSummary
+    hasCanonicalSummary && !hasHistoricalCandleSummary
       ? {
           source: 'persisted_canonical_summary',
           sourceStatus:
@@ -1248,7 +1260,7 @@ export function projectClosedExcursionEvidence(
         'number' &&
       Number.isFinite(exitAudit.realized_r_evidence.net_realized_r_multiple)
         ? exitAudit.realized_r_evidence.net_realized_r_multiple
-        : undefined,
+        : finiteAuditNumber(row.realizedRMultiple),
     independentReconciliation: exitAudit?.independent_reconciliation
       ? {
           status: exitAudit.independent_reconciliation.status ?? undefined,
@@ -1259,6 +1271,8 @@ export function projectClosedExcursionEvidence(
     lifetimeExcursionEvidence: hasCanonicalSummary
       ? {
           complete: lifetime?.complete,
+          source: lifetime?.source ?? 'persisted_canonical_summary',
+          measurement: lifetime?.measurement,
           sampleCount: finiteAuditNumber(lifetime?.event_sample_count),
           maximumGapMs: finiteAuditNumber(lifetime?.event_maximum_gap_ms),
           grossMfeAtMs: finiteAuditNumber(lifetime?.gross_mfe_at_ms),
@@ -1279,6 +1293,8 @@ export function projectClosedExcursionEvidence(
     extendedObservation: row.extendedObservation
       ? {
           status: extendedPath.status,
+          source: row.extendedObservation.source,
+          referenceBasis: row.extendedObservation.referenceBasis,
           sampleCount: finiteAuditNumber(row.extendedObservation.sampleCount),
           elapsedMs: finiteAuditNumber(row.extendedObservation.elapsedMs),
           targetHorizonMs: finiteAuditNumber(
@@ -1937,6 +1953,10 @@ type OpenStrategyPosition = {
   symbol: string;
   strategy: string;
   decision_id?: string | null;
+  candidate_configuration_identity?: {
+    candidate_id?: string;
+    candidateId?: string;
+  } | null;
   lifecycle?: LedgerLifecycleIdentity | null;
   quantity: number;
   average_entry_price: number;
@@ -2087,6 +2107,7 @@ type OpenPositionLot = {
   estimated_exit_fee_rate: number;
   last_trade_timestamp: number;
   strategy?: string;
+  candidate_configuration_identity?: OpenStrategyPosition['candidate_configuration_identity'];
   exit_control_mode?: string | null;
   decision_id?: string | null;
   lifecycle?: LedgerLifecycleIdentity | null;
@@ -3392,6 +3413,8 @@ export class AutoTraderOutcomesModel {
                 ?.estimated_exit_fee_rate ?? 0,
             last_trade_timestamp: position.entry_timestamp_ms,
             strategy: position.strategy,
+            candidate_configuration_identity:
+              position.candidate_configuration_identity,
             exit_control_mode: position.exit_control_mode,
             decision_id: position.decision_id,
             lifecycle: position.lifecycle,
@@ -3517,7 +3540,12 @@ export class AutoTraderOutcomesModel {
           position.decision_id ??
           latestFilledOrder?.decision_id ??
           'ledger:' + symbol + ':' + (position.strategy ?? 'unknown');
+        const candidateId =
+          position.candidate_configuration_identity?.candidate_id ??
+          position.candidate_configuration_identity?.candidateId ??
+          position.strategy?.match(/::qepr:([^:]+):v\d+:/)?.[1];
         const strategyLabel =
+          (candidateId ? `QEPR · ${candidateId}` : undefined) ??
           position.strategy ??
           entry?.strategy ??
           entryOrder?.strategy ??
@@ -3595,6 +3623,7 @@ export class AutoTraderOutcomesModel {
               ? 1
               : usdRates[quoteCurrency(symbol)],
           strategy: strategyLabel,
+          candidateId,
           grossMfePercent:
             position.running_excursion_evidence?.gross_mfe_percent ?? null,
           grossMaePercent:

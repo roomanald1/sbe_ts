@@ -2794,6 +2794,7 @@ impl ScoutCoordinator {
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
         let path = command.path.split('?').next().unwrap_or(&command.path);
         if path != "/runtime-control"
+            && path != "/closed-position-post-exit-excursion"
             && command.method != ScoutWorkerHttpMethod::Get
             && !crate::load_runtime_control(&self.state.path)
                 .map_err(anyhow::Error::msg)?
@@ -3547,6 +3548,10 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
             | (ScoutWorkerHttpMethod::Post, "/profiles")
             | (ScoutWorkerHttpMethod::Post, "/feedback")
             | (ScoutWorkerHttpMethod::Post, "/exit-timing")
+            | (
+                ScoutWorkerHttpMethod::Post,
+                "/closed-position-post-exit-excursion"
+            )
             | (ScoutWorkerHttpMethod::Post, "/context-thresholds")
             | (ScoutWorkerHttpMethod::Post, "/execution-decision")
             | (ScoutWorkerHttpMethod::Post, "/execution-outcomes")

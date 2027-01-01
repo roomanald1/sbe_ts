@@ -91,6 +91,46 @@ pub(crate) fn summarize(
     } else {
         (None, None)
     };
+    let favorable_at_ms = if valid_entry && valid_direction {
+        analyzed
+            .iter()
+            .max_by(|left, right| {
+                let left_price = if direction > 0.0 {
+                    left.high
+                } else {
+                    -left.low
+                };
+                let right_price = if direction > 0.0 {
+                    right.high
+                } else {
+                    -right.low
+                };
+                left_price.total_cmp(&right_price)
+            })
+            .map(|candle| candle.timestamp_ms)
+    } else {
+        None
+    };
+    let adverse_at_ms = if valid_entry && valid_direction {
+        analyzed
+            .iter()
+            .min_by(|left, right| {
+                let left_price = if direction > 0.0 {
+                    left.low
+                } else {
+                    -left.high
+                };
+                let right_price = if direction > 0.0 {
+                    right.low
+                } else {
+                    -right.high
+                };
+                left_price.total_cmp(&right_price)
+            })
+            .map(|candle| candle.timestamp_ms)
+    } else {
+        None
+    };
     let first_timestamp_ms = analyzed.first().map(|candle| candle.timestamp_ms);
     let last_timestamp_ms = analyzed.last().map(|candle| candle.timestamp_ms);
     let boundaries_aligned = series.requested_start_ms % series.interval_ms == 0
@@ -114,6 +154,8 @@ pub(crate) fn summarize(
         "analysis_end_ms": last_timestamp_ms.and_then(|timestamp| timestamp.checked_add(series.interval_ms)),
         "gross_mfe_percent": mfe,
         "gross_mae_percent": mae,
+        "gross_mfe_at_ms": favorable_at_ms,
+        "gross_mae_at_ms": adverse_at_ms,
         "uncertainty": {
             "executable_quote_evidence": false,
             "intrabar_ordering_known": false,
@@ -123,6 +165,20 @@ pub(crate) fn summarize(
             "requested_interval_boundary_uncertainty": !boundaries_aligned
         }
     })
+}
+
+/// Summarizes only complete candles that end at or before the position exit.
+/// This is market OHLC evidence and must remain distinct from executable
+/// quote-path evidence maintained by AutoTrader.
+pub(crate) fn summarize_pre_exit(
+    series: &CandleSeries,
+    entry_price: f64,
+    direction: f64,
+    exit_timestamp_ms: u64,
+) -> serde_json::Value {
+    let mut pre_exit = series.clone();
+    pre_exit.requested_end_ms = exit_timestamp_ms.min(series.requested_end_ms);
+    summarize(&pre_exit, entry_price, direction)
 }
 
 /// Summarizes the post-exit portion of the same complete-candle interval.
@@ -570,6 +626,51 @@ mod tests {
         assert!((mfe.unwrap() - 2.0).abs() < 1e-9);
         assert!((mae.unwrap() + 4.0).abs() < 1e-9);
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn pre_exit_summary_excludes_post_exit_candles_and_partial_bars() {
+        let series = CandleSeries {
+            instrument: "BTC-USDT".into(),
+            bar: "1m",
+            interval_ms: 60_000,
+            requested_start_ms: 60_000,
+            requested_end_ms: 240_000,
+            candles: vec![
+                Candle {
+                    timestamp_ms: 60_000,
+                    open: 100.0,
+                    high: 102.0,
+                    low: 99.0,
+                    close: 101.0,
+                },
+                Candle {
+                    timestamp_ms: 120_000,
+                    open: 101.0,
+                    high: 110.0,
+                    low: 90.0,
+                    close: 100.0,
+                },
+                Candle {
+                    timestamp_ms: 180_000,
+                    open: 100.0,
+                    high: 120.0,
+                    low: 80.0,
+                    close: 100.0,
+                },
+            ],
+            coverage_complete: true,
+            missing_intervals: 0,
+        };
+
+        let summary = summarize_pre_exit(&series, 100.0, 1.0, 120_000);
+
+        assert!((summary["gross_mfe_percent"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((summary["gross_mae_percent"].as_f64().unwrap() + 1.0).abs() < 1e-9);
+        assert_eq!(summary["gross_mfe_at_ms"], 60_000);
+        assert_eq!(summary["gross_mae_at_ms"], 60_000);
+        assert_eq!(summary["candle_count"], 1);
+        assert_eq!(summary["partial_boundary_candles_excluded"], false);
     }
 
     #[tokio::test]

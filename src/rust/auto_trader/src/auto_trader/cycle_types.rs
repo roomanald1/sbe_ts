@@ -28,6 +28,8 @@ struct OpenStrategyPosition {
     strategy: String,
     decision_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_configuration_identity: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     lifecycle: Option<serde_json::Value>,
     quantity: f64,
     average_entry_price: f64,
