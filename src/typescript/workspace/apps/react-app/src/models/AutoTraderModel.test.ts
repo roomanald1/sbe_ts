@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AutoTraderModel,
+  hasCompleteActivityOrders,
   hasCompleteActivityClosedOutcomeCounts,
   hasCompleteLearningControlState,
   parseAuditQueueLossWatermark,
@@ -16,6 +17,15 @@ import {
 import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
 
 describe('AutoTraderModel', () => {
+  it('accepts only complete activity order arrays, including genuinely empty arrays', () => {
+    assert.equal(hasCompleteActivityOrders({}), false);
+    assert.equal(hasCompleteActivityOrders({ orders: null }), false);
+    assert.equal(hasCompleteActivityOrders({ orders: [] }), true);
+    assert.equal(
+      hasCompleteActivityOrders({ orders: [{ timestamp: 1 }] }),
+      true,
+    );
+  });
   it('keeps master enablement independent from an unavailable entry-pause field', () => {
     assert.deepEqual(projectAutoTraderControlState({ enabled: true }), {
       enabled: true,

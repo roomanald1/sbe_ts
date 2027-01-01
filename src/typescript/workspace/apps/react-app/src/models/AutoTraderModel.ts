@@ -844,6 +844,16 @@ type TraderActivity = {
   parameter_profile_samples?: number[];
 };
 
+export function hasCompleteActivityOrders(
+  value: unknown,
+): value is TraderActivity {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    Array.isArray((value as { orders?: unknown }).orders)
+  );
+}
+
 export function hasCompleteActivityClosedOutcomeCounts(
   activity: Pick<
     TraderActivity,
@@ -1194,6 +1204,14 @@ export class AutoTraderModel {
         positions = (await positionsResponse.json()) as {
           positions: Array<{ symbol: string; quantity: number }>;
         };
+      }
+      // Activity is a complete snapshot contract. Missing/null orders means the
+      // response is incomplete, not an empty ledger; fail before projecting any
+      // financial values so the catch path can mark the prior snapshot stale.
+      if (!hasCompleteActivityOrders(activity)) {
+        throw new Error(
+          'AutoTrader activity snapshot incomplete: orders must be an array',
+        );
       }
       let usdRates = this.usdRates;
       const quoteTotals = [
@@ -1692,6 +1710,7 @@ export class AutoTraderModel {
       this.state$.next({
         ...current,
         autoTraderStatusRefreshError: refreshError,
+        activitySnapshotState: 'stale',
       });
     } finally {
       this.workerDecisionStatusRefreshInFlight = false;

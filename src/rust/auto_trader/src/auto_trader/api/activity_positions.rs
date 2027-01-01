@@ -182,8 +182,6 @@ fn build_closed_ledger_rows(
             continue;
         };
         let side = trade["side"].as_str();
-        let is_manual_auto_fill =
-            parent.starts_with("execution-check-") || parent.starts_with("auto-manual-close:");
         let exact_opportunity_order = orders_by_opportunity
             .get(parent)
             .filter(|matches| matches.len() == 1)
@@ -207,7 +205,7 @@ fn build_closed_ledger_rows(
         // position-cycle reconstruction below, including fills with no order
         // object at all (for example, immediate IOC market orders).
         let Some(order) = order else {
-            if trade_source == "auto" && is_manual_auto_fill {
+            if trade_source == "auto" {
                 unassigned_auto_trades
                     .entry(symbol.to_owned())
                     .or_default()
@@ -219,7 +217,7 @@ fn build_closed_ledger_rows(
             continue;
         }
         if order.strategy.is_none() || order.decision_id.is_none() {
-            if trade_source != "auto" || !is_manual_auto_fill {
+            if trade_source != "auto" {
                 continue;
             }
             unassigned_auto_trades
@@ -267,10 +265,22 @@ fn build_closed_ledger_rows(
                     .first()
                     .and_then(|fill| fill["timestamp"].as_u64())
                     .unwrap_or_default();
-                let decision_id = format!("manual-auto:{symbol}:{opened_at}");
-                let key = ("manual".to_owned(), decision_id, symbol.clone());
+                let manually_closed = cycle.iter().any(|fill| {
+                    let parent = fill["parent_order_id"].as_str().unwrap_or_default();
+                    parent.starts_with("execution-check-")
+                        || parent.starts_with("auto-manual-close:")
+                });
+                let strategy = if manually_closed {
+                    "manual"
+                } else {
+                    "unattributed-auto"
+                };
+                let decision_id = format!("{strategy}:{symbol}:{opened_at}");
+                let key = (strategy.to_owned(), decision_id, symbol.clone());
                 entry_groups.insert(key.clone());
-                manual_close_groups.insert(key.clone());
+                if manually_closed {
+                    manual_close_groups.insert(key.clone());
+                }
                 groups.insert(key, std::mem::take(&mut cycle));
             }
         }
@@ -1196,6 +1206,58 @@ mod closed_ledger_rows_tests {
             {"id":"fill-2", "source":"auto", "symbol":"LINK-USDT", "side":"sell", "timestamp":120,
              "quantity":1.0, "execution_price":11.0, "fee":0.1, "fee_rate":0.01, "parent_order_id":"exit-order"}
         ]})
+    }
+
+    #[test]
+    fn closed_rows_retain_realized_cycles_when_order_attribution_has_expired() {
+        // This mirrors the live regression: Position Management retains the
+        // entry/exit fills and realized-by-parent values after AutoTrader's
+        // bounded order snapshot has rotated out both order identities.
+        let trades = serde_json::json!({"trades":[
+            {"id":"btc-entry", "source":"auto", "symbol":"BTC-USDT", "side":"buy", "timestamp":10,
+             "quantity":0.001, "execution_price":50000.0, "fee":-0.05, "parent_order_id":"opportunity-btc"},
+            {"id":"btc-exit", "source":"auto", "symbol":"BTC-USDT", "side":"sell", "timestamp":20,
+             "quantity":0.001, "execution_price":50136.0, "fee":-0.05, "parent_order_id":"1798724821194"},
+            {"id":"eth-entry", "source":"auto", "symbol":"ETH-USDT", "side":"buy", "timestamp":30,
+             "quantity":0.01, "execution_price":1600.0, "fee":-0.01, "parent_order_id":"opportunity-eth"},
+            {"id":"eth-exit", "source":"auto", "symbol":"ETH-USDT", "side":"sell", "timestamp":40,
+             "quantity":0.01, "execution_price":1602.5, "fee":-0.01, "parent_order_id":"1798723966214"},
+            {"id":"avax-entry", "source":"auto", "symbol":"AVAX-USDT", "side":"buy", "timestamp":50,
+             "quantity":1.0, "execution_price":5.50, "fee":-0.04, "parent_order_id":"opportunity-avax"},
+            {"id":"avax-exit", "source":"auto", "symbol":"AVAX-USDT", "side":"sell", "timestamp":60,
+             "quantity":1.0, "execution_price":5.70, "fee":-0.04, "parent_order_id":"1798723964894"}
+        ]});
+        let realized = BTreeMap::from([
+            ("1798724821194".to_owned(), 0.03610649979117797),
+            ("1798723966214".to_owned(), 0.004855808064569533),
+            ("1798723964894".to_owned(), 0.1197133704964859),
+        ]);
+
+        let rows =
+            build_closed_ledger_rows(&[], &BTreeMap::new(), &[], &[], &trades, Some(&realized));
+        let summaries = rows
+            .iter()
+            .filter(|row| {
+                row["rowId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("ledger-summary:"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(summaries.len(), 3);
+        for (symbol, expected_pnl, expected_fees) in [
+            ("BTC-USDT", 0.03610649979117797, 0.1),
+            ("ETH-USDT", 0.004855808064569533, 0.02),
+            ("AVAX-USDT", 0.1197133704964859, 0.08),
+        ] {
+            let row = summaries
+                .iter()
+                .find(|row| row["symbol"] == symbol)
+                .unwrap();
+            assert_eq!(row["strategy"], "unattributed-auto");
+            assert_eq!(row["pnl"].as_f64().unwrap(), expected_pnl);
+            assert!((row["totalFees"].as_f64().unwrap() - expected_fees).abs() < 1e-12);
+            assert_eq!(row["manuallyClosed"], false);
+        }
     }
 
     #[test]

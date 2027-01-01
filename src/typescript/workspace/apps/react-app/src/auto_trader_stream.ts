@@ -15,6 +15,30 @@ export type AutoTraderUiSnapshot = {
 const snapshot$ = new BehaviorSubject<AutoTraderUiSnapshot | undefined>(
   undefined,
 );
+export function assembleAutoTraderSnapshot(
+  message:
+    | { type: 'snapshot'; state: AutoTraderUiSnapshot }
+    | { type: 'delta'; changes: Partial<AutoTraderUiSnapshot> },
+  prior?: AutoTraderUiSnapshot,
+): AutoTraderUiSnapshot | undefined {
+  const value =
+    message.type === 'snapshot'
+      ? message.state
+      : prior
+        ? { ...prior, ...message.changes }
+        : undefined;
+  if (
+    !value ||
+    !value.status ||
+    !value.activity ||
+    !Array.isArray(value.activity.orders) ||
+    !value.parameters ||
+    !value.dated_carry ||
+    !Array.isArray(value.execution_audit?.items)
+  )
+    return undefined;
+  return value;
+}
 export const AUTO_TRADER_SNAPSHOT_MAX_AGE_MS = 45_000;
 
 export function isAutoTraderSnapshotFresh(
@@ -49,20 +73,8 @@ function connect() {
         const message = JSON.parse(Buffer.from(data).toString()) as
           | { type: 'snapshot'; state: AutoTraderUiSnapshot }
           | { type: 'delta'; changes: Partial<AutoTraderUiSnapshot> };
-        const value =
-          message.type === 'snapshot'
-            ? message.state
-            : message.type === 'delta' && snapshot$.value
-              ? { ...snapshot$.value, ...message.changes }
-              : undefined;
-        if (
-          value &&
-          value.status &&
-          value.activity &&
-          value.parameters &&
-          value.dated_carry &&
-          Array.isArray(value.execution_audit?.items)
-        ) {
+        const value = assembleAutoTraderSnapshot(message, snapshot$.value);
+        if (value) {
           snapshot$.next(value);
           retryDelay = 1000;
           resolveFirstSnapshot?.(value);
