@@ -7,6 +7,19 @@ const CLOSED_POSITION_CANDLE_BACKFILL_INTERVAL_MS: u64 = 60_000;
 const CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE: usize = 32;
 
 fn start_post_exit_observation_worker(state: &AutoTraderState) {
+    let candle_worker_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = backfill_missing_closed_position_candles(&candle_worker_state).await
+            {
+                crate::service_log!("WARN", "Closed-position candle backfill failed: {}", error);
+            }
+        }
+    });
+
     let worker_state = state.clone();
     tokio::spawn(async move {
         let mut collection_ticker = tokio::time::interval(std::time::Duration::from_millis(
@@ -15,8 +28,6 @@ fn start_post_exit_observation_worker(state: &AutoTraderState) {
         collection_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut feedback_ticker = tokio::time::interval(std::time::Duration::from_secs(15));
         feedback_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut candle_backfill_ticker = tokio::time::interval(std::time::Duration::from_secs(60));
-        candle_backfill_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = collection_ticker.tick() => {
@@ -27,11 +38,6 @@ fn start_post_exit_observation_worker(state: &AutoTraderState) {
                 _ = feedback_ticker.tick() => {
                     if let Err(error) = publish_exit_timing_feedback(&worker_state).await {
                         crate::service_log!("WARN", "Post-exit learning feedback failed: {}", error);
-                    }
-                }
-                _ = candle_backfill_ticker.tick() => {
-                    if let Err(error) = backfill_missing_closed_position_candles(&worker_state).await {
-                        crate::service_log!("WARN", "Closed-position candle backfill failed: {}", error);
                     }
                 }
             }
