@@ -4,8 +4,8 @@ const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 2;
 const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
 const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const CLOSED_POSITION_CANDLE_BACKFILL_INTERVAL_MS: u64 = 60_000;
-const CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE: usize = 32;
-const CLOSED_POSITION_CANDLE_BACKFILL_CONCURRENCY: usize = 2;
+const CLOSED_POSITION_CANDLE_BACKFILL_BATCH_SIZE: usize = 1;
+const CLOSED_POSITION_CANDLE_BACKFILL_CONCURRENCY: usize = 1;
 const CLOSED_POSITION_CANDLE_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(135);
 
@@ -232,7 +232,7 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
             )
         });
     }
-    let mut completed = Vec::new();
+    let mut completed_count = 0usize;
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok((
@@ -245,7 +245,7 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
             )) if (200..300).contains(&response.status) => {
                 let evidence = response.body["candle_history_evidence"].clone();
                 if evidence.is_object() {
-                    completed.push(serde_json::json!({
+                    let record = serde_json::json!({
                         "row_id": row_id,
                         "last_attempt_at_ms": now_ms,
                         "realized_r_multiple": realized_r_multiple,
@@ -253,7 +253,9 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
                         "entry_risk_quote_amount": entry_risk_quote_amount,
                         "entry_risk_source": entry_risk_source,
                         "candle_history_evidence": evidence
-                    }));
+                    });
+                    persist_closed_position_candle_evidence(state, record).await?;
+                    completed_count = completed_count.saturating_add(1);
                 }
             }
             Ok((row_id, Ok(response), _, _, _, _)) => crate::service_log!(
@@ -278,23 +280,25 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
     crate::service_log!(
         "INFO",
         "Closed-position candle backfill received {} successful evidence records",
-        completed.len()
+        completed_count
     );
-    if completed.is_empty() {
-        return Ok(());
-    }
+    Ok(())
+}
+
+async fn persist_closed_position_candle_evidence(
+    state: &AutoTraderState,
+    record: serde_json::Value,
+) -> Result<(), String> {
+    let row_id = record["row_id"].as_str().unwrap_or_default().to_owned();
     let mut settings = state.settings.lock().await;
-    for record in completed {
-        let row_id = record["row_id"].as_str().unwrap_or_default();
-        if let Some(existing) = settings
-            .closed_position_candle_evidence
-            .iter_mut()
-            .find(|item| item["row_id"].as_str() == Some(row_id))
-        {
-            *existing = record;
-        } else {
-            settings.closed_position_candle_evidence.push(record);
-        }
+    if let Some(existing) = settings
+        .closed_position_candle_evidence
+        .iter_mut()
+        .find(|item| item["row_id"].as_str() == Some(row_id.as_str()))
+    {
+        *existing = record;
+    } else {
+        settings.closed_position_candle_evidence.push(record);
     }
     if settings.closed_position_candle_evidence.len() > 4096 {
         settings
@@ -307,8 +311,7 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
     request_settings_persist(state).map_err(|error| error.1)?;
     persist_settings_snapshot_durable(state)
         .await
-        .map_err(|error| error.1)?;
-    Ok(())
+        .map_err(|error| error.1)
 }
 
 async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(), String> {
