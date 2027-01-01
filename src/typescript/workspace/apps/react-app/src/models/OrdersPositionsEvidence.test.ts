@@ -198,6 +198,29 @@ describe('paper execution evidence', () => {
     assert.deepEqual(buildActivityOnlyActiveOrders(protectionEvents, []), []);
   });
 
+  it('does not count an accepted opportunity as a resting exchange order', () => {
+    assert.deepEqual(
+      buildActivityOnlyActiveOrders(
+        [
+          {
+            timestamp: 100,
+            symbol: 'BTC-USDT',
+            exchange_order_id: 'autotrader:v1:opportunity:reset-example:490',
+            status: 'accepted',
+          },
+          {
+            timestamp: 101,
+            symbol: 'ADA-USDT',
+            exchange_order_id: 'order-1',
+            status: 'accepted',
+          },
+        ],
+        [],
+      ).map((order) => order.id),
+      ['order-1'],
+    );
+  });
+
   it('parses complete and partial Paper Exchange fill evidence without fabricating totals', () => {
     const base = {
       sourceEpoch: 'paper-epoch',

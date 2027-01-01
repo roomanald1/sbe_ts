@@ -1276,12 +1276,21 @@ export function buildActivityOnlyTerminalOrders(
 
 const ACTIVE_ORDER_STATUSES = new Set([
   'active',
-  'accepted',
   'open',
   'pending',
   'partially_filled',
   'resting',
 ]);
+
+function hasConcreteExchangeOrderIdentity(
+  activity: ActivityOrderIdentity,
+): boolean {
+  const identity =
+    activity.execution_order_id ?? activity.exchange_order_id ?? '';
+  return (
+    identity.length > 0 && !identity.startsWith('autotrader:v1:opportunity:')
+  );
+}
 
 /** Preserve exact AutoTrader order identities when PM has not reconciled them yet. */
 export function buildActivityOnlyActiveOrders(
@@ -1305,7 +1314,9 @@ export function buildActivityOnlyActiveOrders(
       const status = activity.status?.trim().toLowerCase();
       return (
         !!status &&
-        ACTIVE_ORDER_STATUSES.has(status) &&
+        (ACTIVE_ORDER_STATUSES.has(status) ||
+          (status === 'accepted' &&
+            hasConcreteExchangeOrderIdentity(activity))) &&
         !activityHasUniquePmRecord(activity, pmOrders)
       );
     })
