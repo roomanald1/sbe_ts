@@ -107,7 +107,7 @@ function reportedEquityCurve(intervals: PortfolioInterval[]) {
   let segment = 0;
   for (const point of points) {
     const contiguous =
-      point.startMs !== null &&
+      typeof point.startMs === 'number' &&
       previousEnd !== null &&
       point.startMs === previousEnd;
     if (!contiguous) {

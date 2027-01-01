@@ -25,6 +25,8 @@ let viteServer: ViteDevServer;
 let DecisionFunnelPanel: typeof import('./AutoTraderDiagnostics').DecisionFunnelPanel;
 let BtcRegimeSourceLabel: typeof import('./AutoTraderDiagnostics').BtcRegimeSourceLabel;
 let drillCandidateHeatmapCell: typeof import('./AutoTraderDiagnostics').drillCandidateHeatmapCell;
+let gateEvidenceForScope: typeof import('./AutoTraderDiagnostics').gateEvidenceForScope;
+let strategyEvaluationEvidenceLabel: typeof import('./AutoTraderDiagnostics').strategyEvaluationEvidenceLabel;
 
 before(async () => {
   viteServer = await createServer({
@@ -41,6 +43,10 @@ before(async () => {
     module.BtcRegimeSourceLabel as typeof BtcRegimeSourceLabel;
   drillCandidateHeatmapCell =
     module.drillCandidateHeatmapCell as typeof drillCandidateHeatmapCell;
+  gateEvidenceForScope =
+    module.gateEvidenceForScope as typeof gateEvidenceForScope;
+  strategyEvaluationEvidenceLabel =
+    module.strategyEvaluationEvidenceLabel as typeof strategyEvaluationEvidenceLabel;
 });
 
 after(async () => {
@@ -515,12 +521,79 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(markup, /aria-label="Search strategies"/);
     assert.match(markup, /aria-label="Strategy selector"/);
+    assert.match(markup, /<optgroup label="Strategies">/);
+    assert.doesNotMatch(
+      markup,
+      /<optgroup label="QEPR observation candidates">/,
+    );
     assert.match(
       markup,
-      /<optgroup label="Disabled strategies · historical records">/,
+      /Choose a strategy population to narrow the gate blockers/,
     );
-    assert.match(markup, /<optgroup label="QEPR observation candidates">/);
-    assert.match(markup, /selected population filters the blocker list/);
+  });
+
+  it('drops cached blockers when a selected interval has no gate records', () => {
+    const previousRangeRows = [{ strategyId: 'live-momentum', failed: 12 }];
+    assert.deepEqual(
+      gateEvidenceForScope(
+        'today',
+        { scopeKey: '24h', records: previousRangeRows },
+        [],
+      ),
+      [],
+    );
+    const currentRangeRows = [{ strategyId: 'live-trade-flow', failed: 1 }];
+    assert.deepEqual(
+      gateEvidenceForScope(
+        'today',
+        { scopeKey: 'today', records: currentRangeRows },
+        [],
+      ),
+      currentRangeRows,
+    );
+  });
+
+  it('keeps enabled, observed and incomplete strategy evaluation states distinct', () => {
+    assert.equal(
+      strategyEvaluationEvidenceLabel({
+        coverage: 'complete',
+        evaluationCount: 0,
+      }),
+      'enabled · not observed in interval',
+    );
+    assert.equal(
+      strategyEvaluationEvidenceLabel({
+        coverage: 'unknown',
+        evaluationCount: null,
+      }),
+      'evaluation status unknown · telemetry incomplete',
+    );
+    assert.match(
+      strategyEvaluationEvidenceLabel({
+        coverage: 'unknown',
+        evaluationCount: null,
+        lastEvaluationAtMs: 1_800_000_000_000,
+      }),
+      /^evaluation observed · count unavailable · last /,
+    );
+    assert.match(
+      strategyEvaluationEvidenceLabel({
+        coverage: 'complete',
+        evaluationCount: 3,
+        eligibleSignalCount: 1,
+        noSignalCount: 1,
+        rejectedCount: 1,
+        lastEvaluationAtMs: 1_800_000_000_000,
+      }),
+      /3 evaluations · 1 eligible signals · 1 no signal · 1 predicate rejected · last /,
+    );
+    assert.match(
+      strategyEvaluationEvidenceLabel({
+        coverage: 'partial',
+        evaluationCount: 2,
+      }),
+      /^≥2 evaluations · outcome detail unavailable · last evaluation timestamp unavailable$/,
+    );
   });
 
   it('uses a compact canonical 24h summary and skips cycle rows by default', () => {

@@ -115,6 +115,7 @@ export type DecisionFunnelViewState = {
   eligibilityMode: 'strictEligibility' | 'exploratoryEligibility';
   sourceMode: 'auto_trader' | 'scout';
   timeRange:
+    | 'today'
     | 'latest'
     | 'last_cycle'
     | '5m'
@@ -161,18 +162,40 @@ export function recordedGateMatches(
   if (!gateId) return [];
   return items.flatMap((row) => {
     const raw = row.event.canonical_gate_evaluations;
-    if (!Array.isArray(raw)) return [];
-    return raw
+    const canonical = Array.isArray(raw)
+      ? raw
+          .filter(
+            (record): record is Record<string, unknown> =>
+              record !== null &&
+              typeof record === 'object' &&
+              !Array.isArray(record) &&
+              record.schemaVersion === 1 &&
+              record.gateId === gateId &&
+              (!strategyId || record.strategyId === strategyId),
+          )
+          .map((evaluation) => ({ row, evaluation }))
+      : [];
+    if (row.event.sourcePopulation !== 'qepr_observation') return canonical;
+    const candidateId = row.event.candidateId;
+    if (strategyId && candidateId !== strategyId) return canonical;
+    const qeprGateEvidence = row.event.gateEvidence;
+    if (!Array.isArray(qeprGateEvidence)) return canonical;
+    const qepr = qeprGateEvidence
       .filter(
         (record): record is Record<string, unknown> =>
           record !== null &&
           typeof record === 'object' &&
           !Array.isArray(record) &&
-          record.schemaVersion === 1 &&
           record.gateId === gateId &&
-          (!strategyId || record.strategyId === strategyId),
+          ['pass', 'fail', 'deferred', 'skipped'].includes(
+            String(record.outcome),
+          ),
       )
-      .map((evaluation) => ({ row, evaluation }));
+      .map((record) => ({
+        row,
+        evaluation: { ...record, strategyId: candidateId },
+      }));
+    return [...canonical, ...qepr];
   });
 }
 
@@ -371,7 +394,7 @@ export type ScoutDecisionFunnelState = {
   error?: string;
 };
 
-export type PersistedFunnelWindowName = '1h' | '24h' | '7d';
+export type PersistedFunnelWindowName = 'today' | '1h' | '24h' | '7d';
 export type FunnelCompleteness = 'complete' | 'partial' | 'unknown';
 export type CanonicalFunnelMetric = number | null;
 export type RoutineDiagnosticGroup = {
@@ -918,7 +941,8 @@ export function parsePersistedAutoTraderFunnelSnapshot(
     const linkedLifecycle = funnelRecord(window?.linkedLifecycle);
     if (
       !window ||
-      (window.window !== '1h' &&
+      (window.window !== 'today' &&
+        window.window !== '1h' &&
         window.window !== '24h' &&
         window.window !== '7d') ||
       !funnelSafeNumber(window.windowStartMs) ||
@@ -1495,7 +1519,7 @@ const initialDecisionFunnelViewState: DecisionFunnelViewState = {
   dimension: 'strategy',
   eligibilityMode: 'strictEligibility',
   sourceMode: 'auto_trader',
-  timeRange: '24h',
+  timeRange: 'today',
   symbolFilter: '',
   strategyFilter: '',
   profileIdFilter: '',
@@ -2457,7 +2481,8 @@ export class AutoTraderDiagnosticsModel {
       void this.refreshScoutDecisionFunnel();
     if (
       this.funnelView.sourceMode === 'auto_trader' &&
-      (this.funnelView.timeRange === '1h' ||
+      (this.funnelView.timeRange === 'today' ||
+        this.funnelView.timeRange === '1h' ||
         this.funnelView.timeRange === '24h' ||
         this.funnelView.timeRange === '7d')
     )
@@ -2484,7 +2509,8 @@ export class AutoTraderDiagnosticsModel {
     this.persistedFunnelTimer = this.scheduleInterval(() => {
       if (
         this.funnelView.sourceMode === 'auto_trader' &&
-        (this.funnelView.timeRange === '1h' ||
+        (this.funnelView.timeRange === 'today' ||
+          this.funnelView.timeRange === '1h' ||
           this.funnelView.timeRange === '24h' ||
           this.funnelView.timeRange === '7d')
       )
@@ -2580,6 +2606,7 @@ export class AutoTraderDiagnosticsModel {
       this.scoutFunnelRequestId++;
       this.scoutFunnelRefreshPending = false;
       if (
+        this.funnelView.timeRange === 'today' ||
         this.funnelView.timeRange === '1h' ||
         this.funnelView.timeRange === '24h' ||
         this.funnelView.timeRange === '7d'
@@ -2594,7 +2621,12 @@ export class AutoTraderDiagnosticsModel {
     });
     if (this.funnelView.sourceMode === 'scout')
       void this.refreshScoutDecisionFunnel();
-    else if (timeRange === '1h' || timeRange === '24h' || timeRange === '7d') {
+    else if (
+      timeRange === 'today' ||
+      timeRange === '1h' ||
+      timeRange === '24h' ||
+      timeRange === '7d'
+    ) {
       void this.refreshPersistedAutoTraderFunnel();
       void this.refreshStrategyRejectionAudit();
     }
@@ -2817,6 +2849,7 @@ export class AutoTraderDiagnosticsModel {
 
   private decisionRange() {
     const now = this.now();
+    const utcTodayStart = Math.floor(now / 86_400_000) * 86_400_000;
     const durations: Record<string, number> = {
       '5m': 300_000,
       '15m': 900_000,
@@ -2837,6 +2870,8 @@ export class AutoTraderDiagnosticsModel {
         fromMs: this.funnelView.customFromMs,
         toMs: this.funnelView.customToMs,
       };
+    if (this.funnelView.timeRange === 'today')
+      return { fromMs: utcTodayStart, toMs: now };
     const duration = durations[this.funnelView.timeRange] ?? 86_400_000;
     return { fromMs: now - duration, toMs: now };
   }
@@ -3010,6 +3045,7 @@ export class AutoTraderDiagnosticsModel {
     );
     try {
       const timeRange = requestedRange;
+      const utcTodayStart = Math.floor(this.now() / 86_400_000) * 86_400_000;
       const durationMs =
         timeRange === '1h'
           ? 60 * 60 * 1_000
@@ -3019,7 +3055,11 @@ export class AutoTraderDiagnosticsModel {
               ? 7 * 24 * 60 * 60 * 1_000
               : null;
       const since =
-        durationMs === null ? '' : `&since=${this.now() - durationMs}`;
+        timeRange === 'today'
+          ? `&since=${utcTodayStart}`
+          : durationMs === null
+            ? ''
+            : `&since=${this.now() - durationMs}`;
       const response = await this.fetchStrategyRejectionAudit(
         `/autotrader/audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}${since}`,
       );
@@ -3066,6 +3106,7 @@ export class AutoTraderDiagnosticsModel {
         this.rejectionAuditRefreshPending ||
         this.funnelView.timeRange !== requestedRange;
       const selectedRangeSupportsAudit =
+        this.funnelView.timeRange === 'today' ||
         this.funnelView.timeRange === '1h' ||
         this.funnelView.timeRange === '24h' ||
         this.funnelView.timeRange === '7d';

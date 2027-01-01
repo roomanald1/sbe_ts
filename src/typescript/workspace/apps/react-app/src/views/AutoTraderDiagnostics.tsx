@@ -1092,6 +1092,16 @@ function DecisionAuditLossWatermarkPanel({
   timeRange: DecisionFunnelViewState['timeRange'];
   refreshError: string | null;
 }) {
+  if (timeRange === 'today')
+    return (
+      <section aria-label="Decision audit producer-loss watermark">
+        <h3>Decision audit producer loss · Today</h3>
+        <p role="status">
+          A UTC calendar-day queue-loss watermark is not recorded by this
+          source; the rolling 1h value is not substituted.
+        </p>
+      </section>
+    );
   if (!watermark)
     return (
       <section aria-label="Decision audit producer-loss watermark">
@@ -1264,9 +1274,11 @@ function PersistedAutoTraderFunnelContent({
   };
   const rangeEndMs = qeprActivity?.asOfMs ?? state.data?.asOfMs ?? null;
   const rangeStartMs =
-    rangeEndMs !== null && historyWindowMs[windowName] !== undefined
-      ? rangeEndMs - historyWindowMs[windowName]!
-      : null;
+    windowName === 'today' && rangeEndMs !== null
+      ? Math.floor(rangeEndMs / 86_400_000) * 86_400_000
+      : rangeEndMs !== null && historyWindowMs[windowName] !== undefined
+        ? rangeEndMs - historyWindowMs[windowName]!
+        : null;
   const selectedCandidateId = selectedStrategy.startsWith('qepr:')
     ? selectedStrategy.slice('qepr:'.length)
     : null;
@@ -1324,7 +1336,10 @@ function PersistedAutoTraderFunnelContent({
   const formatCount = (value: number | null | undefined) =>
     value === null || value === undefined ? '—' : value.toLocaleString();
   const supportedWindow =
-    windowName === '1h' || windowName === '24h' || windowName === '7d';
+    windowName === 'today' ||
+    windowName === '1h' ||
+    windowName === '24h' ||
+    windowName === '7d';
   const strategyRejectionRate =
     window?.completeness.status === 'complete' &&
     typeof window.metrics.evaluatedDecisions === 'number' &&
@@ -1351,15 +1366,25 @@ function PersistedAutoTraderFunnelContent({
                 failures can overlap.
               </p>
             </div>
-            <span>{windowName}</span>
+            <span>
+              {windowName === 'today' ? 'Today · UTC' : windowName}
+              {' · '}as of{' '}
+              {new Date(window.windowEndMs).toLocaleTimeString('en-GB', {
+                timeZone: 'UTC',
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+                timeZoneName: 'short',
+              })}
+            </span>
           </header>
           <div className="decision-pipeline-flow">
             <article>
-              <span>Unique strategy signals</span>
+              <span>Strategy signal events</span>
               <strong>
                 {window.linkedLifecycle.sourceSignalEvents.toLocaleString()}
               </strong>
-              <small>canonical decision IDs</small>
+              <small>unique canonical decision IDs · not raw feed ticks</small>
             </article>
             <article>
               <span>Strategy evaluations</span>
@@ -1383,17 +1408,16 @@ function PersistedAutoTraderFunnelContent({
               <small>preflight rejection identities</small>
             </article>
             <article className="is-entry">
-              <span>Positions opened</span>
-              <strong>
-                {window.linkedLifecycle.positionsOpened.toLocaleString()}
-              </strong>
-              <small>distinct opened trade IDs</small>
+              <span>Order attempts</span>
+              <strong>{formatCount(window.metrics.orderAttempts)}</strong>
+              <small>recorded submission attempts</small>
             </article>
           </div>
           <footer>
             <span>
-              Positions closed:{' '}
+              Positions opened / closed:{' '}
               <strong>
+                {window.linkedLifecycle.positionsOpened.toLocaleString()} /{' '}
                 {window.linkedLifecycle.positionsClosed.toLocaleString()}
               </strong>
             </span>
@@ -1663,7 +1687,7 @@ function PersistedAutoTraderFunnelContent({
                   ? 'The source does not provide authoritative cycle boundaries. No rolling duration is substituted.'
                   : supportedWindow
                     ? `${state.error ? `Read Service error: ${state.error}. ` : ''}No persisted population summary is available for this interval. Use the recorded gate breakdown below to inspect observed blockers.`
-                    : 'This summary endpoint provides only rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
+                    : 'This summary endpoint provides Today, rolling 1h, 24h and 7d windows. The bounded event explorer below uses the selected interval.'}
               </p>
               {supportedWindow && state.status !== 'loading' && (
                 <button type="button" onClick={onRefresh}>
@@ -2184,6 +2208,61 @@ function PersistedAutoTraderFunnelContent({
   );
 }
 
+export function gateEvidenceForScope<T>(
+  scopeKey: string,
+  cached: { scopeKey: string; records: readonly T[] } | null,
+  currentRecords: readonly T[],
+): readonly T[] {
+  return cached?.scopeKey === scopeKey ? cached.records : currentRecords;
+}
+
+export type StrategyEvaluationStatusEvidence = {
+  coverage: 'complete' | 'partial' | 'unknown';
+  evaluationCount: number | null;
+  eligibleSignalCount?: number;
+  noSignalCount?: number;
+  rejectedCount?: number;
+  lastEvaluationAtMs?: number | null;
+};
+
+export function strategyEvaluationEvidenceLabel(
+  evidence: StrategyEvaluationStatusEvidence,
+): string {
+  if (evidence.evaluationCount === null) {
+    if (
+      Number.isFinite(evidence.lastEvaluationAtMs) &&
+      (evidence.lastEvaluationAtMs ?? 0) > 0
+    )
+      return `evaluation observed · count unavailable · last ${new Date(evidence.lastEvaluationAtMs!).toISOString()}`;
+    return evidence.coverage === 'complete'
+      ? 'enabled · not observed in interval'
+      : 'evaluation status unknown · telemetry incomplete';
+  }
+  if (evidence.evaluationCount === 0) {
+    return evidence.coverage === 'complete'
+      ? 'enabled · not observed in interval'
+      : 'evaluation status unknown · telemetry incomplete';
+  }
+  const prefix = evidence.coverage === 'partial' ? '≥' : '';
+  const classifications = [
+    evidence.eligibleSignalCount,
+    evidence.noSignalCount,
+    evidence.rejectedCount,
+  ];
+  const classified = classifications.every((count) => count !== undefined);
+  const countLabel =
+    evidence.coverage === 'unknown'
+      ? `${evidence.evaluationCount.toLocaleString()} retained evaluations · coverage unknown`
+      : `${prefix}${evidence.evaluationCount.toLocaleString()} evaluations`;
+  const label = classified
+    ? `${countLabel} · ${prefix}${evidence.eligibleSignalCount!.toLocaleString()} eligible signals · ${prefix}${evidence.noSignalCount!.toLocaleString()} no signal · ${prefix}${evidence.rejectedCount!.toLocaleString()} predicate rejected`
+    : `${countLabel} · outcome detail unavailable`;
+  const lastEvaluationAtMs = evidence.lastEvaluationAtMs;
+  return Number.isFinite(lastEvaluationAtMs) && (lastEvaluationAtMs ?? 0) > 0
+    ? `${label} · last ${new Date(lastEvaluationAtMs!).toISOString()}`
+    : `${label} · last evaluation timestamp unavailable`;
+}
+
 function DecisionFunnelPanelContent({
   cycles,
   availableFromApiCount = cycles.length,
@@ -2316,8 +2395,10 @@ function DecisionFunnelPanelContent({
   });
   const [strategySearch, setStrategySearch] = useState('');
   const [qeprStrategyIds, setQeprStrategyIds] = useState<string[]>([]);
-  const [disabledHistoricalStrategyIds, setDisabledHistoricalStrategyIds] =
+  const [enabledHistoricalStrategyIds, setEnabledHistoricalStrategyIds] =
     useState<string[]>([]);
+  const [strategyLastEvaluationAtMsById, setStrategyLastEvaluationAtMsById] =
+    useState<Record<string, number>>({});
   const [strategyRegistryStatus, setStrategyRegistryStatus] = useState<
     'loading' | 'available' | 'unavailable'
   >('loading');
@@ -2338,6 +2419,36 @@ function DecisionFunnelPanelContent({
     onRefreshDecisionExplorerStrategyIdentities,
   );
   const strategyIdentitiesRequestedRef = useRef(false);
+  const controls: DecisionFunnelViewState = viewState ?? {
+    tab: initialTab,
+    dimension: 'strategy',
+    eligibilityMode: 'strictEligibility',
+    sourceMode: 'auto_trader',
+    timeRange: 'today',
+    symbolFilter: '',
+    strategyFilter: '',
+    profileIdFilter: '',
+    policyFilter: 'all',
+    cycleFilter: 'all',
+    selectedStage: null,
+    scoutDetailSource: 'planner_candidates',
+    scoutPage: 0,
+  };
+  const {
+    tab,
+    dimension,
+    eligibilityMode,
+    sourceMode,
+    timeRange,
+    scoutDetailSource,
+    scoutPage,
+    symbolFilter,
+    strategyFilter,
+    profileIdFilter,
+    policyFilter,
+    cycleFilter,
+    selectedStage,
+  } = controls;
   useEffect(() => {
     refreshDecisionExplorerRef.current = onRefreshDecisionExplorer;
   }, [onRefreshDecisionExplorer]);
@@ -2353,42 +2464,203 @@ function DecisionFunnelPanelContent({
     }
     return [...grouped.entries()].sort(([left], [right]) => left - right);
   }, [decisionExplorer.items]);
-  const currentGateEvidence = decisionExplorer.gateEvidence?.records ?? [];
+  const liveStrategyIds = enabledHistoricalStrategyIds;
+  const qeprActivity =
+    persistedAutoTraderFunnel.data?.qeprCompletedCandleActivity ?? null;
+  const qeprWindowDurationMs: Partial<
+    Record<DecisionFunnelViewState['timeRange'], number>
+  > = {
+    '5m': 5 * 60_000,
+    '15m': 15 * 60_000,
+    '30m': 30 * 60_000,
+    '1h': 60 * 60_000,
+    '3h': 3 * 60 * 60_000,
+    '6h': 6 * 60 * 60_000,
+    '12h': 12 * 60 * 60_000,
+    '24h': 24 * 60 * 60_000,
+    '7d': 7 * 24 * 60 * 60_000,
+  };
+  const qeprSelectedWindowMs = qeprWindowDurationMs[timeRange];
+  const customWindowFromMs = Date.parse(customFrom);
+  const customWindowToMs = Date.parse(customTo);
+  const qeprWindowEndMs =
+    timeRange === 'custom' && Number.isFinite(customWindowToMs)
+      ? customWindowToMs
+      : (qeprActivity?.asOfMs ?? Date.now());
+  const qeprWindowStartMs =
+    timeRange === 'today'
+      ? Math.floor(qeprWindowEndMs / 86_400_000) * 86_400_000
+      : qeprSelectedWindowMs !== undefined
+        ? qeprWindowEndMs - qeprSelectedWindowMs
+        : timeRange === 'custom'
+          ? Number.isFinite(customWindowFromMs)
+            ? customWindowFromMs
+            : null
+          : 0;
+  const selectedQeprCandidateId = strategySelection.startsWith('qepr:')
+    ? strategySelection.slice('qepr:'.length)
+    : null;
+  const qeprWindowItems = (qeprActivity?.items ?? []).filter(
+    (item) =>
+      qeprStrategyIds.includes(item.candidateId) &&
+      qeprWindowStartMs !== null &&
+      item.evaluatedAtMs !== null &&
+      item.evaluatedAtMs >= qeprWindowStartMs &&
+      item.evaluatedAtMs <= qeprWindowEndMs,
+  );
+  const qeprSnapshotItems = qeprWindowItems.filter(
+    (item) =>
+      (strategySelection === '' || selectedQeprCandidateId !== null) &&
+      (selectedQeprCandidateId === null ||
+        item.candidateId === selectedQeprCandidateId),
+  );
+  const qeprSnapshotEligible = qeprSnapshotItems.filter(
+    (item) => item.eligible === true,
+  ).length;
+  const qeprSnapshotNotEligible = qeprSnapshotItems.filter(
+    (item) => item.eligible === false,
+  ).length;
+  const qeprSnapshotUnknown =
+    qeprSnapshotItems.length - qeprSnapshotEligible - qeprSnapshotNotEligible;
+  const currentGateEvidence = useMemo(
+    () => decisionExplorer.gateEvidence?.records ?? [],
+    [decisionExplorer.gateEvidence],
+  );
+  const gateEvidenceScopeKey = JSON.stringify([
+    sourceMode,
+    timeRange,
+    customFrom,
+    customTo,
+    strategySelection,
+  ]);
+  const [unfilteredGateEvidenceScopeKey, setUnfilteredGateEvidenceScopeKey] =
+    useState<string | null>(null);
   useEffect(() => {
     if (
       !explorerFilters.strategy &&
       !explorerFilters.symbol &&
       !explorerFilters.gate &&
       !explorerFilters.outcome &&
-      !explorerFilters.reason &&
-      currentGateEvidence.length > 0
+      !explorerFilters.reason
     ) {
       setUnfilteredGateEvidence(currentGateEvidence);
+      setUnfilteredGateEvidenceScopeKey(gateEvidenceScopeKey);
     }
-  }, [currentGateEvidence, explorerFilters]);
+  }, [currentGateEvidence, explorerFilters, gateEvidenceScopeKey]);
   const recordedGateCounts = useMemo(() => {
-    const records =
-      unfilteredGateEvidence.length > 0
-        ? unfilteredGateEvidence
-        : currentGateEvidence;
-    return records.map(
-      (record) =>
-        [
-          `${record.strategyId}:${record.parentStage}:${record.gateId}`,
-          {
-            gateId: record.gateId,
-            strategyId: record.strategyId,
-            passed: record.passed,
-            rejected: record.failed,
-            deferred: record.deferred + record.skipped,
-            evaluated: record.evaluated,
-            firstTerminalRejections: record.firstTerminalRejections,
-            label: record.label,
-            parentStage: record.parentStage,
+    type GateCount = {
+      source: 'live' | 'qepr';
+      gateId: string;
+      strategyId: string;
+      passed: number;
+      rejected: number;
+      deferred: number;
+      noSignal: number;
+      evaluated: number;
+      firstTerminalRejections: number | null;
+      label: string;
+      parentStage: string;
+    };
+    const records = gateEvidenceForScope(
+      gateEvidenceScopeKey,
+      unfilteredGateEvidenceScopeKey === null
+        ? null
+        : {
+            scopeKey: unfilteredGateEvidenceScopeKey,
+            records: unfilteredGateEvidence,
           },
-        ] as const,
+      currentGateEvidence,
     );
-  }, [currentGateEvidence, unfilteredGateEvidence]);
+    const liveRecords: [string, GateCount][] = records
+      .filter((record) => liveStrategyIds.includes(record.strategyId))
+      .map(
+        (record) =>
+          [
+            `${record.strategyId}:${record.parentStage}:${record.gateId}`,
+            {
+              source: 'live' as const,
+              gateId: record.gateId,
+              strategyId: record.strategyId,
+              passed: record.passed,
+              rejected: record.failed,
+              deferred: record.deferred + record.skipped,
+              noSignal: record.notApplicable,
+              evaluated: record.evaluated,
+              firstTerminalRejections: record.firstTerminalRejections,
+              label: record.label,
+              parentStage: record.parentStage,
+            },
+          ] as const,
+      );
+    const qeprRecords = new Map<string, GateCount>();
+    for (const item of qeprSnapshotItems) {
+      if (item.state !== 'persisted_completed_candle_evaluation') continue;
+      for (const rawGate of item.gateEvidence ?? []) {
+        if (
+          typeof rawGate !== 'object' ||
+          rawGate === null ||
+          Array.isArray(rawGate)
+        )
+          continue;
+        const gate = rawGate as Record<string, unknown>;
+        if (typeof gate.gateId !== 'string') continue;
+        const predicateResults = Array.isArray(gate.predicateResults)
+          ? gate.predicateResults.filter(
+              (result): result is Record<string, unknown> =>
+                typeof result === 'object' &&
+                result !== null &&
+                !Array.isArray(result),
+            )
+          : [];
+        const outcome =
+          gate.outcome === 'fail' ||
+          predicateResults.some((result) => result.outcome === 'fail')
+            ? 'failed'
+            : gate.outcome === 'pass' ||
+                (predicateResults.length > 0 &&
+                  predicateResults.every((result) => result.outcome === 'pass'))
+              ? 'passed'
+              : gate.outcome === 'deferred'
+                ? 'deferred'
+                : gate.outcome === 'skipped'
+                  ? 'skipped'
+                  : null;
+        if (!outcome) continue;
+        const key = `${item.candidateId}:qepr_observation:${gate.gateId}`;
+        const current = qeprRecords.get(key) ?? {
+          source: 'qepr' as const,
+          gateId: gate.gateId,
+          strategyId: item.candidateId,
+          passed: 0,
+          rejected: 0,
+          deferred: 0,
+          noSignal: 0,
+          evaluated: 0,
+          firstTerminalRejections: null,
+          label: gate.gateId.replaceAll('_', ' '),
+          parentStage: 'strategy_evaluation',
+        };
+        current.evaluated += 1;
+        if (outcome === 'passed') current.passed += 1;
+        else if (outcome === 'failed') current.rejected += 1;
+        else current.deferred += 1;
+        qeprRecords.set(key, current);
+      }
+    }
+    return [
+      ...liveRecords,
+      ...[...qeprRecords.entries()].map(
+        ([key, value]) => [key, value] as const,
+      ),
+    ];
+  }, [
+    currentGateEvidence,
+    gateEvidenceScopeKey,
+    liveStrategyIds,
+    qeprSnapshotItems,
+    unfilteredGateEvidence,
+    unfilteredGateEvidenceScopeKey,
+  ]);
   const recordedGateStages = useMemo(() => {
     const stages = new Map<string, typeof recordedGateCounts>();
     for (const gate of recordedGateCounts) {
@@ -2410,6 +2682,108 @@ function DecisionFunnelPanelContent({
           (right[1][0]?.[1].rejected ?? 0) - (left[1][0]?.[1].rejected ?? 0),
       );
   }, [recordedGateCounts]);
+  const strategyEvaluatorEvidence = useMemo(() => {
+    const records = new Map<
+      string,
+      { evaluated: number; eligible: number; noSignal: number; failed: number }
+    >();
+    for (const [, gate] of recordedGateCounts) {
+      if (
+        gate.parentStage !== 'strategy_evaluation' ||
+        gate.gateId !== `strategy_evaluator:${gate.strategyId}`
+      )
+        continue;
+      records.set(gate.strategyId, {
+        evaluated: gate.evaluated,
+        eligible: gate.passed,
+        noSignal: gate.noSignal,
+        failed: gate.rejected,
+      });
+    }
+    return records;
+  }, [recordedGateCounts]);
+  const strategyGateEvidenceIds = useMemo(
+    () => new Set(recordedGateCounts.map(([, gate]) => gate.strategyId)),
+    [recordedGateCounts],
+  );
+  const observedEvaluationStrategyCount = useMemo(
+    () =>
+      new Set([
+        ...strategyEvaluatorEvidence.keys(),
+        ...qeprWindowItems.map((item) => item.candidateId),
+      ]).size,
+    [qeprWindowItems, strategyEvaluatorEvidence],
+  );
+  const strategyEvaluationLabel = (strategyId: string) => {
+    const catalogueLastEvaluationAtMs =
+      strategyLastEvaluationAtMsById[strategyId] ?? null;
+    const lastEvaluationAtMsInRange =
+      catalogueLastEvaluationAtMs !== null &&
+      qeprWindowStartMs !== null &&
+      catalogueLastEvaluationAtMs >= qeprWindowStartMs &&
+      catalogueLastEvaluationAtMs <= qeprWindowEndMs
+        ? catalogueLastEvaluationAtMs
+        : null;
+    const evaluator = strategyEvaluatorEvidence.get(strategyId);
+    if (evaluator) {
+      const coverage =
+        decisionExplorer.gateEvidence?.coverage === 'complete' &&
+        !decisionExplorer.gateEvidence.queryTruncated
+          ? 'complete'
+          : decisionExplorer.gateEvidence?.coverage === 'partial' ||
+              decisionExplorer.completeness?.queryTruncated
+            ? 'partial'
+            : 'unknown';
+      return strategyEvaluationEvidenceLabel({
+        coverage,
+        evaluationCount: evaluator.evaluated,
+        eligibleSignalCount: evaluator.eligible,
+        noSignalCount: evaluator.noSignal,
+        rejectedCount: evaluator.failed,
+        lastEvaluationAtMs: lastEvaluationAtMsInRange,
+      });
+    }
+    if (strategyGateEvidenceIds.has(strategyId))
+      return 'evaluation status unknown · gate detail incomplete';
+    if (qeprStrategyIds.includes(strategyId)) {
+      if (qeprActivity?.status !== 'available')
+        return 'evaluation status unknown · QEPR telemetry unavailable';
+      const observations = qeprWindowItems.filter(
+        (item) => item.candidateId === strategyId,
+      );
+      return strategyEvaluationEvidenceLabel({
+        coverage:
+          qeprActivity.retentionLimitReached === true ? 'partial' : 'complete',
+        evaluationCount: observations.length,
+        eligibleSignalCount: observations.filter(
+          (item) => item.eligible === true,
+        ).length,
+        noSignalCount: 0,
+        rejectedCount: observations.filter((item) => item.eligible === false)
+          .length,
+        lastEvaluationAtMs: observations.reduce<number | null>(
+          (latest, item) =>
+            item.evaluatedAtMs === null
+              ? latest
+              : Math.max(latest ?? 0, item.evaluatedAtMs),
+          null,
+        ),
+      });
+    }
+    const coverage =
+      decisionExplorer.gateEvidence?.coverage === 'complete' &&
+      !decisionExplorer.gateEvidence.queryTruncated
+        ? 'complete'
+        : decisionExplorer.gateEvidence?.coverage === 'partial' ||
+            decisionExplorer.completeness?.queryTruncated
+          ? 'partial'
+          : 'unknown';
+    return strategyEvaluationEvidenceLabel({
+      coverage,
+      evaluationCount: null,
+      lastEvaluationAtMs: lastEvaluationAtMsInRange,
+    });
+  };
   const selectedGate =
     recordedGateCounts.find(
       ([, counts]) =>
@@ -2443,39 +2817,10 @@ function DecisionFunnelPanelContent({
       )?.reasonCounts ?? []
     );
   }, [decisionExplorer.gateEvidence, selectedGateId, selectedGateStrategyId]);
-  const controls: DecisionFunnelViewState = viewState ?? {
-    tab: initialTab,
-    dimension: 'strategy',
-    eligibilityMode: 'strictEligibility',
-    sourceMode: 'auto_trader',
-    timeRange: 'latest',
-    symbolFilter: '',
-    strategyFilter: '',
-    profileIdFilter: '',
-    policyFilter: 'all',
-    cycleFilter: 'all',
-    selectedStage: null,
-    scoutDetailSource: 'planner_candidates',
-    scoutPage: 0,
-  };
-  const {
-    tab,
-    dimension,
-    eligibilityMode,
-    sourceMode,
-    timeRange,
-    scoutDetailSource,
-    scoutPage,
-    symbolFilter,
-    strategyFilter,
-    profileIdFilter,
-    policyFilter,
-    cycleFilter,
-    selectedStage,
-  } = controls;
   const persistedMode =
     sourceMode === 'auto_trader' &&
-    (timeRange === 'last_cycle' ||
+    (timeRange === 'today' ||
+      timeRange === 'last_cycle' ||
       timeRange === '1h' ||
       timeRange === '24h' ||
       timeRange === '7d');
@@ -2519,6 +2864,11 @@ function DecisionFunnelPanelContent({
               candidateId?: unknown;
               sourceKind?: unknown;
               blockedReason?: unknown;
+              observationLastEvaluationAtMs?: unknown;
+              execution?: {
+                portfolioStatus?: unknown;
+                lastEvaluationAtMs?: unknown;
+              };
             }[];
           } | null,
         ) => {
@@ -2537,16 +2887,45 @@ function DecisionFunnelPanelContent({
                   candidate.sourceKind === 'configuration_fixture' ||
                   candidate.sourceKind === 'native_metadata_only',
               )
+              .filter(
+                (candidate) =>
+                  candidate.execution?.portfolioStatus === 'enabled',
+              )
               .map((candidate) => candidate.candidateId)
               .filter((id): id is string => typeof id === 'string')
               .sort(),
           );
-          setDisabledHistoricalStrategyIds(
+          setEnabledHistoricalStrategyIds(
             candidates
-              .filter((candidate) => candidate.sourceKind === 'historical')
+              .filter(
+                (candidate) =>
+                  candidate.sourceKind === 'historical' &&
+                  candidate.execution?.portfolioStatus === 'enabled',
+              )
               .map((candidate) => candidate.candidateId)
               .filter((id): id is string => typeof id === 'string')
               .sort(),
+          );
+          setStrategyLastEvaluationAtMsById(
+            Object.fromEntries(
+              candidates
+                .filter(
+                  (candidate) =>
+                    typeof candidate.candidateId === 'string' &&
+                    candidate.execution?.portfolioStatus === 'enabled',
+                )
+                .flatMap((candidate) => {
+                  const timestamp =
+                    candidate.sourceKind === 'configuration_fixture' ||
+                    candidate.sourceKind === 'native_metadata_only'
+                      ? candidate.observationLastEvaluationAtMs
+                      : candidate.execution?.lastEvaluationAtMs;
+                  return typeof timestamp === 'number' &&
+                    Number.isFinite(timestamp)
+                    ? [[String(candidate.candidateId), timestamp]]
+                    : [];
+                }),
+            ),
           );
           setQeprBlockers(
             Object.fromEntries(
@@ -2568,7 +2947,8 @@ function DecisionFunnelPanelContent({
         if (active) {
           setStrategyRegistryStatus('unavailable');
           setQeprStrategyIds([]);
-          setDisabledHistoricalStrategyIds([]);
+          setEnabledHistoricalStrategyIds([]);
+          setStrategyLastEvaluationAtMsById({});
         }
       });
     return () => {
@@ -2600,50 +2980,6 @@ function DecisionFunnelPanelContent({
     window.addEventListener('popstate', applyLocation);
     return () => window.removeEventListener('popstate', applyLocation);
   }, []);
-  const liveStrategyIds = disabledHistoricalStrategyIds;
-  const qeprActivity =
-    persistedAutoTraderFunnel.data?.qeprCompletedCandleActivity ?? null;
-  const qeprWindowDurationMs: Partial<
-    Record<DecisionFunnelViewState['timeRange'], number>
-  > = {
-    '5m': 5 * 60_000,
-    '15m': 15 * 60_000,
-    '30m': 30 * 60_000,
-    '1h': 60 * 60_000,
-    '3h': 3 * 60 * 60_000,
-    '6h': 6 * 60 * 60_000,
-    '12h': 12 * 60 * 60_000,
-    '24h': 24 * 60 * 60_000,
-    '7d': 7 * 24 * 60 * 60_000,
-  };
-  const qeprSelectedWindowMs = qeprWindowDurationMs[timeRange];
-  const qeprWindowEndMs = qeprActivity?.asOfMs ?? Date.now();
-  const qeprWindowStartMs =
-    qeprSelectedWindowMs === undefined
-      ? null
-      : qeprWindowEndMs - qeprSelectedWindowMs;
-  const selectedQeprCandidateId = strategySelection.startsWith('qepr:')
-    ? strategySelection.slice('qepr:'.length)
-    : null;
-  const qeprSnapshotItems = (qeprActivity?.items ?? []).filter(
-    (item) =>
-      qeprStrategyIds.includes(item.candidateId) &&
-      (strategySelection === '' || selectedQeprCandidateId !== null) &&
-      (selectedQeprCandidateId === null ||
-        item.candidateId === selectedQeprCandidateId) &&
-      qeprWindowStartMs !== null &&
-      item.evaluatedAtMs !== null &&
-      item.evaluatedAtMs >= qeprWindowStartMs &&
-      item.evaluatedAtMs <= qeprWindowEndMs,
-  );
-  const qeprSnapshotEligible = qeprSnapshotItems.filter(
-    (item) => item.eligible === true,
-  ).length;
-  const qeprSnapshotNotEligible = qeprSnapshotItems.filter(
-    (item) => item.eligible === false,
-  ).length;
-  const qeprSnapshotUnknown =
-    qeprSnapshotItems.length - qeprSnapshotEligible - qeprSnapshotNotEligible;
   const setStrategyRoute = (value: string) => {
     setStrategySelection(value);
     const url = decisionStrategyUrl(window.location.href, value);
@@ -2659,6 +2995,7 @@ function DecisionFunnelPanelContent({
     const identity = identityParts.join(':');
     if (identity && source === 'qepr')
       onRefreshDecisionExplorer?.({
+        ...filters,
         source: 'qepr_observation',
         candidate_id: identity,
         limit: '30',
@@ -3281,18 +3618,15 @@ function DecisionFunnelPanelContent({
               onChange={(event) => setStrategyRoute(event.target.value)}
             >
               <option value="">All strategies</option>
-              <option value="live:*">All retained AutoTrader records</option>
-              <optgroup label="Disabled strategies · historical records">
+              <optgroup label="Strategies">
                 {visibleStrategies(liveStrategyIds).map((strategy) => (
                   <option key={`live:${strategy}`} value={`live:${strategy}`}>
-                    {strategy} · disabled
+                    {strategy} · {strategyEvaluationLabel(strategy)}
                   </option>
                 ))}
-              </optgroup>
-              <optgroup label="QEPR observation candidates">
                 {visibleStrategies(qeprStrategyIds).map((strategy) => (
                   <option key={`qepr:${strategy}`} value={`qepr:${strategy}`}>
-                    {strategy}
+                    {strategy} · {strategyEvaluationLabel(strategy)}
                   </option>
                 ))}
               </optgroup>
@@ -3307,26 +3641,20 @@ function DecisionFunnelPanelContent({
                 {strategySelection.slice(strategySelection.indexOf(':') + 1)}
               </strong>
             ) : (
-              <strong>All strategy populations</strong>
+              <strong>
+                {strategyRegistryStatus === 'available'
+                  ? `${liveStrategyIds.length + qeprStrategyIds.length} enabled · ${decisionExplorer.gateEvidence?.coverage === 'partial' || decisionExplorer.gateEvidence?.queryTruncated ? '≥' : ''}${observedEvaluationStrategyCount} with retained evaluation events in range · AutoTrader gate telemetry ${decisionExplorer.gateEvidence?.coverage ?? 'unavailable'} · QEPR telemetry ${qeprActivity?.status ?? 'unavailable'}`
+                  : 'Enabled strategy registry unavailable'}
+              </strong>
             )}
           </div>
         </div>
-        {strategySelection.startsWith('qepr:') && (
-          <p className="operator-muted">
-            QEPR observation-only records; this view excludes live execution.
-          </p>
-        )}
         <small>
-          Search narrows the strategy menu; the selected population filters the
-          blocker list.
+          Strategy labels use retained worker evaluation evidence for the
+          selected interval. “Not observed” is shown only with complete source
+          coverage; otherwise the status remains unknown. Daily/live worker
+          aggregates do not include a per-strategy last-evaluation timestamp.
         </small>
-        {strategySelection.startsWith('qepr:') && (
-          <small>
-            QEPR retained completed-candle evaluations are separate from live
-            AutoTrader events and paper execution. Select a QEPR identity to
-            filter its decision evidence to the selected time interval.
-          </small>
-        )}
       </section>
       {sourceMode === 'auto_trader' && (
         <section
@@ -3534,6 +3862,7 @@ function DecisionFunnelPanelContent({
               )}
               {sourceMode === 'auto_trader' && (
                 <>
+                  <option value="today">Today (UTC)</option>
                   <option value="last_cycle" disabled>
                     Last Cycle · boundary unavailable
                   </option>
@@ -3584,7 +3913,8 @@ function DecisionFunnelPanelContent({
                   ['3h', '3 h'],
                   ['6h', '6 h'],
                   ['12h', '12 h'],
-                  ['24h', '24 h'],
+                  ['today', 'Today'],
+                  ['24h', '24 h rolling'],
                   ['custom', 'Custom'],
                 ] as const
               ).map(([range, label]) => (
@@ -4403,12 +4733,14 @@ function DecisionFunnelPanelContent({
               timeRange={timeRange}
               refreshError={autoTraderStatusRefreshError}
             />
-            <PersistedDecisionAuditLossWatermarkPanel
-              period={
-                timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h'
-              }
-              state={persistedDecisionAuditLossWatermark}
-            />
+            {timeRange !== 'today' && (
+              <PersistedDecisionAuditLossWatermarkPanel
+                period={
+                  timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h'
+                }
+                state={persistedDecisionAuditLossWatermark}
+              />
+            )}
             <LearningEvidenceGainPanel state={learningEvidenceGains} />
             {downstreamRuntime && (
               <DownstreamRuntimeSection
@@ -4634,10 +4966,21 @@ function DecisionFunnelPanelContent({
                           setSelectedGateStrategyId(counts.strategyId);
                           setBlockerOutcomeFilter('failed');
                           setBlockerReasonFilter('');
-                          refreshSelectedStrategy({
-                            ...filters,
-                            outcome: 'failed',
-                          });
+                          if (counts.source === 'qepr') {
+                            setStrategyRoute(`qepr:${counts.strategyId}`);
+                            onRefreshDecisionExplorer?.({
+                              source: 'qepr_observation',
+                              candidate_id: counts.strategyId,
+                              gate: counts.gateId,
+                              outcome: 'failed',
+                              limit: '30',
+                            });
+                          } else {
+                            refreshSelectedStrategy({
+                              ...filters,
+                              outcome: 'failed',
+                            });
+                          }
                         }}
                       >
                         <span className="decision-gate-name">
@@ -4662,7 +5005,9 @@ function DecisionFunnelPanelContent({
                         </span>
                         <span className="decision-gate-terminal">
                           <b>
-                            {counts.firstTerminalRejections.toLocaleString()}
+                            {counts.firstTerminalRejections === null
+                              ? '—'
+                              : counts.firstTerminalRejections.toLocaleString()}
                           </b>
                           <small>terminal rejects</small>
                         </span>
