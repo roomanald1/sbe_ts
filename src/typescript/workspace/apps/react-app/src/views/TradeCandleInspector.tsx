@@ -262,12 +262,14 @@ export function TradeCandleInspector({
   timestampLabel = 'Decision timestamp',
   timeViewLabel = 'Decision-time',
   initialView = 'decision',
+  compact = false,
 }: {
   outcome: CandleInspectionSource;
   sourceLabel?: string;
   timestampLabel?: string;
   timeViewLabel?: string;
   initialView?: CandleView;
+  compact?: boolean;
 }) {
   const decisionAvailable = validTime(outcome.decisionAt);
   const openedAvailable = validTime(outcome.openedAt);
@@ -444,44 +446,46 @@ export function TradeCandleInspector({
           </button>
         </div>
       </header>
-      <dl className="trade-candle-inspector-identity">
-        <div>
-          <dt>Record ID</dt>
-          <dd>{outcome.rowId || 'Unavailable'}</dd>
-        </div>
-        <div>
-          <dt>Decision ID</dt>
-          <dd>{outcome.decisionId || 'Unavailable'}</dd>
-        </div>
-        <div>
-          <dt>Trade ID</dt>
-          <dd>{outcome.tradeId || 'Unavailable'}</dd>
-        </div>
-        <div>
-          <dt>{timestampLabel}</dt>
-          <dd>
-            {decisionAvailable
-              ? new Date(outcome.decisionAt!).toISOString()
-              : 'Unavailable'}
-          </dd>
-        </div>
-        <div>
-          <dt>Opened</dt>
-          <dd>
-            {openedAvailable
-              ? new Date(outcome.openedAt!).toISOString()
-              : 'Unavailable'}
-          </dd>
-        </div>
-        <div>
-          <dt>Closed</dt>
-          <dd>
-            {validTime(outcome.closedAt)
-              ? new Date(outcome.closedAt).toISOString()
-              : 'Open or unavailable'}
-          </dd>
-        </div>
-      </dl>
+      {!compact && (
+        <dl className="trade-candle-inspector-identity">
+          <div>
+            <dt>Record ID</dt>
+            <dd>{outcome.rowId || 'Unavailable'}</dd>
+          </div>
+          <div>
+            <dt>Decision ID</dt>
+            <dd>{outcome.decisionId || 'Unavailable'}</dd>
+          </div>
+          <div>
+            <dt>Trade ID</dt>
+            <dd>{outcome.tradeId || 'Unavailable'}</dd>
+          </div>
+          <div>
+            <dt>{timestampLabel}</dt>
+            <dd>
+              {decisionAvailable
+                ? new Date(outcome.decisionAt!).toISOString()
+                : 'Unavailable'}
+            </dd>
+          </div>
+          <div>
+            <dt>Opened</dt>
+            <dd>
+              {openedAvailable
+                ? new Date(outcome.openedAt!).toISOString()
+                : 'Unavailable'}
+            </dd>
+          </div>
+          <div>
+            <dt>Closed</dt>
+            <dd>
+              {validTime(outcome.closedAt)
+                ? new Date(outcome.closedAt).toISOString()
+                : 'Open or unavailable'}
+            </dd>
+          </div>
+        </dl>
+      )}
       {view === 'combined' && (
         <dl
           className="trade-candle-inspector-excursions"
@@ -510,19 +514,25 @@ export function TradeCandleInspector({
                 outcome.extendedMaeAtMs,
               ],
             ] as const
-          ).map(([label, percent, atMs]) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd>
-                {typeof percent === 'number' && Number.isFinite(percent)
-                  ? `${percent.toFixed(3)}%`
-                  : 'Unavailable'}
-                {validTime(atMs)
-                  ? ` · ${new Date(atMs).toISOString()}`
-                  : ' · exact timestamp unavailable'}
-              </dd>
-            </div>
-          ))}
+          )
+            .filter(
+              ([, percent]) =>
+                !compact ||
+                (typeof percent === 'number' && Number.isFinite(percent)),
+            )
+            .map(([label, percent, atMs]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>
+                  {typeof percent === 'number' && Number.isFinite(percent)
+                    ? `${percent.toFixed(3)}%`
+                    : 'Unavailable'}
+                  {validTime(atMs)
+                    ? ` · ${new Date(atMs).toISOString()}`
+                    : ' · exact timestamp unavailable'}
+                </dd>
+              </div>
+            ))}
         </dl>
       )}
       {!openedAvailable && (
@@ -551,10 +561,12 @@ export function TradeCandleInspector({
             {view === 'decision'
               ? `${timeViewLabel} view excludes every candle whose close is after the recorded ${timestampLabel.toLowerCase()}; no later market data is shown.`
               : view === 'combined'
-                ? `Combined entry-to-exit and extended-observation timeline. Exchange OHLCV is market context only; entry, exit and excursion markers are authoritative executable evidence.${outcome.evidenceStatusLabel ? ` Observation evidence: ${outcome.evidenceStatusLabel}.` : ''}`
+                ? compact
+                  ? 'Entry, exit and recorded MFE/MAE are marked on the trade timeline; candles are market context.'
+                  : `Combined entry-to-exit and extended-observation timeline. Exchange OHLCV is market context only; entry, exit and excursion markers are authoritative executable evidence.${outcome.evidenceStatusLabel ? ` Observation evidence: ${outcome.evidenceStatusLabel}.` : ''}`
                 : 'Outcome view spans the recorded trade lifecycle. Candles are market context only, not fills or executable price evidence.'}{' '}
-            History coverage is partial because the API does not attest
-            completeness.
+            {!compact &&
+              'History coverage is partial because the API does not attest completeness.'}
             {rangeWasClamped
               ? ' Earlier candles are outside the supported 366-day history window.'
               : ''}

@@ -1099,11 +1099,8 @@ function ClosedRowDetails({
   const [dialogOpen, setDialogOpen] = useState(false);
   const risk = position.initialRiskEvidence;
   const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
-  const direction = tradeDirection === 'Long' ? 1 : -1;
-  const excursionPrice = (percent: number | null | undefined) =>
-    finite(percent) && finite(position.entryPrice)
-      ? position.entryPrice * (1 + (percent / 100) * direction)
-      : undefined;
+  const entryGate = position.entryStrategyDecision;
+  const exitGate = position.profitProtection;
   return (
     <div className="position-details-control">
       <button
@@ -1202,49 +1199,50 @@ function ClosedRowDetails({
             </dd>
           </div>
         </dl>
-        {position.closedAt && (
-          <div className="position-excursion-path-cell position-details-path">
-            <dt>Entry through exit and extended path</dt>
-            <dd>
-              <TradeCandleInspector
-                initialView="combined"
-                sourceLabel="Trade excursion"
-                outcome={{
-                  rowId: position.rowId,
-                  tradeId: position.tradeId,
-                  symbol: position.symbol,
-                  openedAt: position.openedAt,
-                  closedAt: position.closedAt,
-                  observationEndAt: position.extendedObservedAtMs,
-                  entryPrice: position.entryPrice,
-                  exitPrice: position.exitExecutionPrice,
-                  originalMfeAtMs:
-                    position.lifetimeExcursionEvidence?.grossMfeAtMs,
-                  originalMaeAtMs:
-                    position.lifetimeExcursionEvidence?.grossMaeAtMs,
-                  extendedMfeAtMs: position.extendedMfeAtMs,
-                  extendedMaeAtMs: position.extendedMaeAtMs,
-                  originalMfePercent: position.grossMfePercent,
-                  originalMaePercent: position.grossMaePercent,
-                  extendedMfePercent: position.extendedGrossMfePercent,
-                  extendedMaePercent: position.extendedGrossMaePercent,
-                  originalMfePrice: excursionPrice(position.grossMfePercent),
-                  originalMaePrice: excursionPrice(position.grossMaePercent),
-                  extendedMfePrice: excursionPrice(
-                    position.extendedGrossMfePercent,
-                  ),
-                  extendedMaePrice: excursionPrice(
-                    position.extendedGrossMaePercent,
-                  ),
-                  evidenceStatusLabel: position.extendedObservation
-                    ? `${position.extendedObservation.status}${position.extendedObservation.missingReasons.length ? ` · ${position.extendedObservation.missingReasons.join(', ')}` : ''}`
-                    : 'unavailable',
-                }}
-              />
-            </dd>
+        <section className="closed-trade-gates" aria-label="Trade gate audit">
+          <div>
+            <h3>Entry gate</h3>
+            {entryGate ? (
+              <p>
+                {entryGate.primary_rule ?? 'Strategy gate'}
+                {finite(entryGate.primary_metric_value) &&
+                  ` · observed ${number(entryGate.primary_metric_value, 3)}${entryGate.primary_metric_unit ?? ''}`}
+                {finite(entryGate.primary_level) &&
+                  ` · required ${number(entryGate.primary_level, 3)}${entryGate.primary_metric_unit ?? ''}`}
+                {typeof entryGate.primary_passed === 'boolean' &&
+                  ` · ${entryGate.primary_passed ? 'passed' : 'failed'}`}
+                {entryGate.secondary_rule &&
+                  ` · ${entryGate.secondary_rule}${typeof entryGate.secondary_passed === 'boolean' ? (entryGate.secondary_passed ? ' passed' : ' failed') : ''}`}
+                {typeof entryGate.btc_gate_passed === 'boolean' &&
+                  ` · BTC filter ${entryGate.btc_gate_passed ? 'passed' : 'failed'}`}
+              </p>
+            ) : (
+              <p>Entry gate audit unavailable</p>
+            )}
           </div>
+          <div>
+            <h3>Exit gate</h3>
+            <p>
+              {position.exitReason ?? 'Exit reason unavailable'}
+              {exitGate &&
+                ` · protection ${exitGate.triggered ? 'triggered' : 'not triggered'}`}
+              {finite(exitGate?.activationPercent) &&
+                ` · activates at ${number(exitGate.activationPercent, 2)}%`}
+              {finite(exitGate?.givebackPercent) &&
+                ` · giveback ${number(exitGate.givebackPercent, 2)}%`}
+              {finite(exitGate?.peakReturnPercent) &&
+                ` · peak ${number(exitGate.peakReturnPercent, 2)}%`}
+            </p>
+          </div>
+        </section>
+        {dialogOpen && position.closedAt && (
+          <TradeCandleInspector
+            outcome={position}
+            initialView="combined"
+            sourceLabel="Trade path"
+            compact
+          />
         )}
-        {dialogOpen && <TradeCandleInspector outcome={position} />}
       </dialog>
     </div>
   );
