@@ -49,6 +49,7 @@ const allowedRoutes = {
     "/internal/strategy/configured-candidates/observations",
     "/positions/auto-trader",
     "/positions/auto-trader/parameters",
+    "/positions/auto-trader/portfolio",
     "/positions/auto-trader/activity",
     "/positions/auto-trader/dated-carry",
     "/positions/auto-trader/dated-carry/path",

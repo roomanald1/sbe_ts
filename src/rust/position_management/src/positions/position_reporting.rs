@@ -144,6 +144,10 @@ struct FinancialSnapshotLedgerCoverage {
 #[derive(Serialize)]
 struct FinancialSnapshotResponse {
     snapshot_id: String,
+    /// Stable fingerprint of the exact durable fill population used for this
+    /// projection. Unlike snapshot_id (a per-read identifier), this lets
+    /// independently rendered views prove they consumed the same ledger.
+    ledger_snapshot_key: String,
     captured_at_ms: u64,
     execution_mode: &'static str,
     snapshot_consistency: &'static str,
@@ -154,6 +158,7 @@ struct FinancialSnapshotResponse {
     realized_pnl: RealizedPnlResponse,
     fee_summary: FeeSummaryResponse,
     fee_rates: FeeRatesResponse,
+    trades: Vec<PositionTrade>,
     ledger_snapshot_consistent: bool,
     ledger_coverage: FinancialSnapshotLedgerCoverage,
 }
@@ -491,9 +496,17 @@ fn build_financial_snapshot(
         "pm-paper-v1:{}:{captured_at_ms}:{sequence}",
         std::process::id(),
     );
+    let population_bytes = serde_json::to_vec(&(
+        ledger.fill_id_epoch.as_deref(),
+        ledger.trades.as_slice(),
+    ))
+    .map_err(internal_error)?;
+    use sha2::{Digest, Sha256};
+    let ledger_snapshot_key = format!("pm-ledger-v1:{:x}", Sha256::digest(&population_bytes));
 
     Ok(FinancialSnapshotResponse {
         snapshot_id,
+        ledger_snapshot_key,
         captured_at_ms,
         execution_mode: "paper",
         snapshot_consistency: "single_locked_ledger_clone",
@@ -504,6 +517,7 @@ fn build_financial_snapshot(
         positions,
         realized_pnl,
         fee_summary,
+        trades: ledger.trades.clone(),
         fee_rates: FeeRatesResponse {
             maker: configured_fees.maker.abs(),
             taker: configured_fees.taker.abs(),
@@ -5077,6 +5091,17 @@ mod financial_snapshot_tests {
         assert_eq!(snapshot.account.fees_paid, 2.0);
         assert_eq!(snapshot.fee_summary.fills, 3);
         assert_eq!(snapshot.ledger_coverage.trade_rows, 3);
+        assert_eq!(snapshot.trades.len(), 3);
+        let same_population = build_financial_snapshot(
+            &store,
+            &ledger,
+            &rates,
+            BTreeMap::new(),
+            43,
+        )
+        .unwrap();
+        assert_ne!(snapshot.snapshot_id, same_population.snapshot_id);
+        assert_eq!(snapshot.ledger_snapshot_key, same_population.ledger_snapshot_key);
         assert_eq!(
             snapshot.ledger_coverage.ledger_evidence_epoch_status,
             "legacy_or_unknown"
@@ -5102,6 +5127,8 @@ mod financial_snapshot_tests {
 
         let serialized = serde_json::to_value(snapshot).unwrap();
         assert_eq!(serialized["execution_mode"], "paper");
+        assert!(serialized["ledger_snapshot_key"].as_str().unwrap().starts_with("pm-ledger-v1:"));
+        assert_eq!(serialized["trades"].as_array().unwrap().len(), 3);
         assert_eq!(serialized["ledger_coverage"]["unknown_fee_fills"], 1);
         assert_eq!(
             serialized["ledger_coverage"]["ledger_evidence_epoch_status"],

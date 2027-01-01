@@ -508,10 +508,20 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     // Read the fill ledger and realized P&L once per background snapshot. The
     // browser route serves the cached JSON and never opens ledger queries.
     let fills_started = std::time::Instant::now();
-    let ledger_trades = state
-        .position_management_get("/positions/trades?source=auto")
+    let pm_financial_snapshot = state
+        .position_management_get("/positions/financial-snapshot")
         .await
-        .map_err(|error| format!("fetching Auto position fills: {error}"))?;
+        .map_err(|error| format!("fetching atomic PM financial snapshot: {error}"))?;
+    let pm_ledger_snapshot_key = pm_financial_snapshot["ledger_snapshot_key"]
+        .as_str()
+        .filter(|key| key.starts_with("pm-ledger-v1:"))
+        .ok_or_else(|| "PM financial snapshot is missing its ledger population key".to_owned())?
+        .to_owned();
+    let ledger_trades = serde_json::json!({
+        "trades": pm_financial_snapshot["trades"].as_array().cloned().unwrap_or_default()
+            .into_iter().filter(|trade| trade["source"].as_str().unwrap_or("auto") == "auto")
+            .collect::<Vec<_>>()
+    });
     eprintln!(
         "activity_snapshot_stage stage=position_trades elapsed_ms={:.1} rows={}",
         fills_started.elapsed().as_secs_f64() * 1_000.0,
@@ -523,22 +533,16 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     let day_pnl_started = std::time::Instant::now();
     let ledger_pnl = fetch_ledger_realized_pnl(state)
         .await
-        .map_err(|(_, error)| format!("fetching Auto realized P&L: {error}"))?;
+        .map_err(|(_, error)| format!("fetching Auto daily realized P&L: {error}"))?;
     eprintln!(
         "activity_snapshot_stage stage=day_realized_pnl elapsed_ms={:.1}",
         day_pnl_started.elapsed().as_secs_f64() * 1_000.0
     );
     let all_time_started = std::time::Instant::now();
-    let realized_by_parent = state
-        .position_management_get("/positions/realized-pnl?source=auto&since_ms=0")
-        .await
-        .ok()
-        .and_then(|value| {
-            serde_json::from_value::<BTreeMap<String, f64>>(
-                value["realized_pnl_all_time_by_parent_order"].clone(),
-            )
-            .ok()
-        });
+    let realized_by_parent = serde_json::from_value::<BTreeMap<String, f64>>(
+        pm_financial_snapshot["realized_pnl"]["realized_pnl_all_time_by_parent_order"].clone(),
+    )
+    .ok();
     eprintln!(
         "activity_snapshot_stage stage=all_time_parent_pnl elapsed_ms={:.1}",
         all_time_started.elapsed().as_secs_f64() * 1_000.0
@@ -684,6 +688,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         position_exit_policies,
         pnl_breakdown,
         closed_ledger_rows,
+        pm_ledger_snapshot_key,
         excursion_coverage,
         realized_pnl,
         realized_pnl_by_quote,
@@ -722,7 +727,7 @@ mod activity_barrier_contract_tests {
         use http_body_util::BodyExt;
 
         let cached = axum::body::Bytes::from_static(
-            br#"{"orders":[{"id":"order-1"}],"closed_ledger_rows":[{"trade_id":"trade-1","excursion":{"mfe":1.25}}]}"#,
+            br#"{"orders":[{"id":"order-1"}],"pm_ledger_snapshot_key":"pm-ledger-v1:abc","closed_ledger_rows":[{"trade_id":"trade-1","excursion":{"mfe":1.25}}]}"#,
         );
         let body = cached_activity_response_body(
             cached,
@@ -741,6 +746,7 @@ mod activity_barrier_contract_tests {
         let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
         assert_eq!(response["orders"][0]["id"], "order-1");
+        assert_eq!(response["pm_ledger_snapshot_key"], "pm-ledger-v1:abc");
         assert_eq!(response["closed_ledger_rows"][0]["trade_id"], "trade-1");
         assert_eq!(response["closed_ledger_rows"][0]["excursion"]["mfe"], 1.25);
         assert_eq!(response["snapshot_state"], "fresh");

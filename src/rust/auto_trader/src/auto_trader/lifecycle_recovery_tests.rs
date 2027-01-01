@@ -3770,7 +3770,9 @@ async fn run_real_frozen_candidate_lifecycle(
         let server = tokio::spawn(async move {
             RSocketFactory::receive()
                 .transport(WebsocketServerTransport::from(proxy_address.to_string()))
-                .acceptor(Box::new(move |_, _| Ok(Box::new(proxy_for_acceptor.clone()))))
+                .acceptor(Box::new(move |_, _| {
+                    Ok(Box::new(proxy_for_acceptor.clone()))
+                }))
                 .serve()
                 .await
                 .expect("test ack-loss proxy remains available");
@@ -4109,7 +4111,8 @@ async fn run_real_frozen_candidate_lifecycle(
             );
         }
     };
-    let state = if let (Some(proxy), Some(_proxy_server)) = (proxy.as_ref(), proxy_server.as_ref()) {
+    let state = if let (Some(proxy), Some(_proxy_server)) = (proxy.as_ref(), proxy_server.as_ref())
+    {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let pending = state
@@ -4175,12 +4178,13 @@ async fn run_real_frozen_candidate_lifecycle(
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|order| order["client_order_id"] == resting_order
-                    .revalidation_snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.submission_request.as_ref())
-                    .and_then(|request| request.body["client_order_id"].as_str())
-                    .unwrap_or_default())
+                .filter(|order| order["client_order_id"]
+                    == resting_order
+                        .revalidation_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.submission_request.as_ref())
+                        .and_then(|request| request.body["client_order_id"].as_str())
+                        .unwrap_or_default())
                 .count(),
             1,
             "the real PM ledger contains exactly one committed copy of the stable client order"
@@ -5169,7 +5173,10 @@ fn qepr_mt007_paper_lifecycle_uses_its_fixed_holding_exit() {
 }
 
 fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped(candidate_id: &'static str) {
-    qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss(candidate_id, false);
+    qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss(
+        candidate_id,
+        false,
+    );
 }
 
 fn qepr_candidate_paper_lifecycle_runs_with_learning_service_stopped_and_ack_loss(

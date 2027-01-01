@@ -115,6 +115,13 @@ type QeprCandidate = {
     evaluationEvidenceStatus?: string;
     observationLastEvaluationAtMs?: number | null;
     currentPositionCount?: number | null;
+    openPositions?: Array<{
+      symbol: string;
+      side: 'long' | 'short';
+      quantity: number;
+      averageEntryPrice?: number | null;
+      realizedPnl?: number | null;
+    }> | null;
     openOrderCount?: number | null;
     orderRealizedPnl?: number | null;
     positionRealizedPnl?: number | null;
@@ -172,6 +179,14 @@ export const strategyResearchLabel = (candidate: QeprCandidate) =>
     : qeprResearchCandidate(candidate.candidateId)
       ? 'QEPR final-selection evidence available'
       : 'No matching QEPR final-selection record';
+
+/** Historical strategies expose realized P&L from their attributed positions;
+ * QEPR candidates expose it from attributable order history. Keep these
+ * populations separate rather than presenting an order-only null as no P&L. */
+export const strategyActualRealizedPnl = (candidate: QeprCandidate) =>
+  candidate.sourceKind === 'historical'
+    ? candidate.execution?.positionRealizedPnl
+    : candidate.execution?.orderRealizedPnl;
 
 const researchIdentity = (candidate: QeprCandidate) => {
   if (candidate.sourceKind === 'historical') {
@@ -406,22 +421,11 @@ export function QeprCandidateCatalogPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void Promise.all([
-      uiReadRpc('/strategy-catalogue', undefined, controller.signal),
-      autoTraderRpc('GET', '/positions/auto-trader/portfolio'),
-    ])
-      .then(async ([response, portfolioResponse]) => {
+    void uiReadRpc('/strategy-catalogue', undefined, controller.signal)
+      .then(async (response) => {
         if (!response.ok)
           throw new Error(`Read Service returned ${response.status}`);
-        if (!portfolioResponse.ok) {
-          const detail = await portfolioResponse.text();
-          throw new Error(
-            detail || `AutoTrader returned ${portfolioResponse.status}`,
-          );
-        }
         setCatalog((await response.json()) as QeprCatalog);
-        setPortfolio((await portfolioResponse.json()) as PortfolioRuntimeState);
-        setPortfolioError(null);
         setError(null);
       })
       .catch((reason: unknown) => {
@@ -431,6 +435,23 @@ export function QeprCandidateCatalogPanel() {
             reason instanceof Error ? reason.message : 'Catalog unavailable',
           );
         }
+      });
+    void autoTraderRpc('GET', '/positions/auto-trader/portfolio')
+      .then(async (response) => {
+        if (!response.ok) {
+          const detail = await response.text();
+          throw new Error(detail || `AutoTrader returned ${response.status}`);
+        }
+        setPortfolio((await response.json()) as PortfolioRuntimeState);
+        setPortfolioError(null);
+      })
+      .catch((reason: unknown) => {
+        setPortfolio(null);
+        setPortfolioError(
+          reason instanceof Error
+            ? reason.message
+            : 'Portfolio runtime state unavailable',
+        );
       });
     return () => controller.abort();
   }, []);
@@ -676,7 +697,7 @@ export function QeprCandidateCatalogPanel() {
             <thead>
               <tr>
                 <th>Strategy</th>
-                <th>Actual · P&amp;L*</th>
+                <th>Actual · net realized P&amp;L*</th>
                 <th>Backtest · mean / win rate</th>
                 <th>Evidence</th>
                 <th>Runtime · portfolio control</th>
@@ -697,7 +718,7 @@ export function QeprCandidateCatalogPanel() {
                       ? blockers.join('; ')
                       : strategyActivationBlocker(candidate);
                 const research = researchForRow(candidate);
-                const realizedPnl = execution?.orderRealizedPnl;
+                const realizedPnl = strategyActualRealizedPnl(candidate);
                 const inspected = selectedCandidateId === candidate.candidateId;
                 return (
                   <tr
@@ -741,6 +762,16 @@ export function QeprCandidateCatalogPanel() {
                           ? 'position count unknown'
                           : `${execution.currentPositionCount} open position${execution.currentPositionCount === 1 ? '' : 's'}`}
                       </small>
+                      {execution?.openPositions?.length ? (
+                        <small className="qepr-catalog__actual-position-list">
+                          {execution.openPositions
+                            .map(
+                              (position) =>
+                                `${position.symbol} ${position.side} ${position.quantity.toLocaleString(undefined, { maximumFractionDigits: 8 })}`,
+                            )
+                            .join(' · ')}
+                        </small>
+                      ) : null}
                     </td>
                     <td
                       className={
@@ -870,11 +901,54 @@ export function QeprCandidateCatalogPanel() {
             </header>
             <dl>
               <div>
-                <dt>Actual realized P&amp;L · orders</dt>
+                <dt>Open position count</dt>
                 <dd>
-                  {selectedCandidate.execution?.orderRealizedPnl == null
+                  {selectedCandidate.execution?.currentPositionCount == null
                     ? 'Unavailable'
-                    : selectedCandidate.execution.orderRealizedPnl.toFixed(2)}
+                    : selectedCandidate.execution.currentPositionCount}
+                </dd>
+              </div>
+              <div>
+                <dt>
+                  Net realized P&amp;L ·{' '}
+                  {selectedCandidate.sourceKind === 'historical'
+                    ? 'positions'
+                    : 'orders'}
+                </dt>
+                <dd>
+                  {strategyActualRealizedPnl(selectedCandidate) == null
+                    ? 'Unavailable'
+                    : strategyActualRealizedPnl(selectedCandidate)?.toFixed(2)}
+                </dd>
+              </div>
+              <div>
+                <dt>Actual position details</dt>
+                <dd>
+                  {selectedCandidate.execution?.openPositions == null ? (
+                    'Position details unavailable'
+                  ) : selectedCandidate.execution.openPositions.length === 0 ? (
+                    'No open positions'
+                  ) : (
+                    <ul className="qepr-catalog__actual-position-list">
+                      {selectedCandidate.execution.openPositions.map(
+                        (position) => (
+                          <li key={position.symbol}>
+                            <strong>{position.symbol}</strong> · {position.side}{' '}
+                            · qty{' '}
+                            {position.quantity.toLocaleString(undefined, {
+                              maximumFractionDigits: 8,
+                            })}
+                            {position.averageEntryPrice == null
+                              ? ' · entry unavailable'
+                              : ` · entry ${position.averageEntryPrice.toLocaleString(undefined, { maximumFractionDigits: 8 })}`}
+                            {position.realizedPnl == null
+                              ? ' · net realized P&L unavailable'
+                              : ` · net realized P&L ${position.realizedPnl >= 0 ? '+' : ''}${position.realizedPnl.toFixed(2)}`}
+                          </li>
+                        ),
+                      )}
+                    </ul>
+                  )}
                 </dd>
               </div>
               <div>
@@ -1044,9 +1118,11 @@ export function QeprCandidateCatalogPanel() {
       </div>
 
       <p className="qepr-catalog__note">
-        * Actual values come from exact-identity realized order records, in
-        source quote currency (not FX-normalized). Backtest metrics are
-        retrospective trade-level evidence, not a forecast or portfolio return.
+        * Net realized P&amp;L comes from attributed position records for
+        historical strategies and exact-identity orders for QEPR candidates, in
+        source quote currency. It excludes unrealized mark-to-market. Backtest
+        metrics are retrospective trade-level evidence, not a forecast or
+        portfolio return.
       </p>
     </section>
   );

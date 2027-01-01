@@ -61,6 +61,10 @@ describe('strategy performance inspector formatting', () => {
     assert.match(source, /approvalExpiresAtMs/);
     assert.match(source, /entryPermitted/);
     assert.match(source, /attributedActivityStatus/);
+    assert.match(source, /openPositions/);
+    assert.match(source, /averageEntryPrice/);
+    assert.match(source, /Actual position details/);
+    assert.match(source, /Net realized P&amp;L/);
     assert.match(source, /predicate\.predicateId \?\? predicate\.predicate_id/);
     assert.match(
       source,
@@ -79,6 +83,20 @@ describe('strategy performance inspector formatting', () => {
       source,
       /setCatalog\(\(await response\.json\(\)\) as QeprCatalog\)/,
     );
+  });
+
+  it('loads strategy actuals independently from portfolio controls', () => {
+    const source = readFileSync(
+      new URL('./QeprCandidateCatalogPanel.tsx', import.meta.url),
+      'utf8',
+    );
+    assert.ok(source.includes("void uiReadRpc('/strategy-catalogue'"));
+    assert.ok(
+      source.includes(
+        "void autoTraderRpc('GET', '/positions/auto-trader/portfolio')",
+      ),
+    );
+    assert.match(source, /setPortfolioError/);
   });
 
   it('renders effective historical portfolio state and precise runtime blockers', () => {

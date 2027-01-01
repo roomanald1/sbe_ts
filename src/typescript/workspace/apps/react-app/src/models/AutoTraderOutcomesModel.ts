@@ -401,6 +401,9 @@ type RawClosedLedgerRow = Omit<
   | 'extendedObservation'
   | 'executablePricePathEvidence'
 > & {
+  entryRiskQuoteAmount?: number | null;
+  entryRiskSource?: string | null;
+  realizedREvidence?: { source?: string; status?: string } | null;
   grossMfePercent?: number | null;
   grossMaePercent?: number | null;
   lifetimeExcursionEvidence?: {
@@ -631,6 +634,7 @@ export type AutoTraderOutcome = {
   netPnlUsd?: number;
   realizedNetReturnPercent?: number;
   realizedRMultiple?: number;
+  realizedRSource?: string;
   independentReconciliation?: { status?: string; source?: string };
   todayRealizedUsd?: number;
   strategyInstanceId?: string;
@@ -1095,6 +1099,26 @@ function initialRiskFromAudit(audit?: AuditRecord): InitialRiskEvidence {
   );
 }
 
+function initialRiskFromClosedRow(
+  row: RawClosedLedgerRow,
+  audit?: AuditRecord,
+): InitialRiskEvidence {
+  const authoritative = initialRiskFromAudit(audit);
+  if (authoritative.eligibleForRMultiple && authoritative.quoteAmount != null) {
+    return authoritative;
+  }
+  const quoteAmount = finiteAuditNumber(row.entryRiskQuoteAmount);
+  if (quoteAmount == null || quoteAmount <= 0) return authoritative;
+  return {
+    eligibilityStatus: 'derived_from_entry_order_stop',
+    referenceStatus: 'derived',
+    eligibleForRMultiple: false,
+    quoteCurrency: row.pnlQuoteCurrency,
+    quoteAmount,
+    source: row.entryRiskSource ?? 'entry_order_effective_stop',
+  };
+}
+
 export function executablePathFromAudit(
   audit?: AuditRecord,
 ): ExecutablePricePathEvidence | undefined {
@@ -1261,6 +1285,10 @@ export function projectClosedExcursionEvidence(
       Number.isFinite(exitAudit.realized_r_evidence.net_realized_r_multiple)
         ? exitAudit.realized_r_evidence.net_realized_r_multiple
         : finiteAuditNumber(row.realizedRMultiple),
+    realizedRSource:
+      typeof row.realizedREvidence?.source === 'string'
+        ? row.realizedREvidence.source
+        : undefined,
     independentReconciliation: exitAudit?.independent_reconciliation
       ? {
           status: exitAudit.independent_reconciliation.status ?? undefined,
@@ -3332,7 +3360,7 @@ export class AutoTraderOutcomesModel {
               Number.isFinite(entryAudit.effective_take_profit_percent)
                 ? 'entry audit effective_take_profit_percent'
                 : undefined,
-            initialRiskEvidence: initialRiskFromAudit(latestExit),
+            initialRiskEvidence: initialRiskFromClosedRow(row, latestExit),
             entryStrategyDecision: entryAudit.strategy_decision,
             explorationRisk: explorationRiskFromAudit(entryAudit),
             latestStrategyEvaluation: latestStrategyEvaluation(

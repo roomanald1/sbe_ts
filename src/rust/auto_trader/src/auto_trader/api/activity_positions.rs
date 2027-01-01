@@ -364,15 +364,28 @@ fn build_closed_ledger_rows(
         } else {
             first["execution_price"].as_f64().unwrap_or_default()
         };
-        let total_fees = trades
-            .iter()
-            .map(|trade| trade["fee"].as_f64().unwrap_or_default().abs())
-            .sum::<f64>();
-        let entry_fees = trades
-            .iter()
-            .filter(|trade| trade["side"].as_str() == Some(entry_side))
-            .map(|trade| trade["fee"].as_f64().unwrap_or_default().abs())
-            .sum::<f64>();
+        let quote_currency = symbol
+            .split_once('-')
+            .map(|(_, quote)| quote)
+            .unwrap_or("USD");
+        let fees_complete = trades.iter().all(|trade| {
+            trade["fee_known"].as_bool() == Some(true)
+                && trade["fee_currency"].as_str() == Some(quote_currency)
+                && trade["fee"].as_f64().is_some_and(f64::is_finite)
+        });
+        let total_fees = fees_complete.then(|| {
+            trades
+                .iter()
+                .map(|trade| trade["fee"].as_f64().unwrap_or_default().abs())
+                .sum::<f64>()
+        });
+        let entry_fees = fees_complete.then(|| {
+            trades
+                .iter()
+                .filter(|trade| trade["side"].as_str() == Some(entry_side))
+                .map(|trade| trade["fee"].as_f64().unwrap_or_default().abs())
+                .sum::<f64>()
+        });
         let parent_orders = trades
             .iter()
             .filter_map(|trade| trade["parent_order_id"].as_str())
@@ -461,11 +474,20 @@ fn build_closed_ledger_rows(
             }
         };
         let key = format!("{strategy}:{decision_id}:{symbol}");
-        rows.push(serde_json::json!({"rowId":format!("ledger-summary:{key}"),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":entry_side,"openedAt":first["timestamp"],"closedAt":last["timestamp"],"quantity":quantity,"signedQuantity":if entry_side == "buy" {quantity} else {-quantity},"entryPrice":entry_price,"pnl":realized_pnl,"realizedRMultiple":stop_based_realized_r,"realizedREvidence":if stop_based_realized_r.is_some() {serde_json::json!({"source":"entry_order_effective_stop","status":"derived","initial_risk_quote_amount":entry_risk_quote_amount,"effective_stop_loss_percent":entry_stop_risk_percent,"pnl_source":"position_management_realized_pnl"})} else {serde_json::Value::Null},"entryRiskQuoteAmount":entry_risk_quote_amount,"entryRiskSource":entry_stop_risk_percent.map(|_| "entry_order_effective_stop"),"entryFees":entry_fees,"totalFees":total_fees,"estimatedExitFeeRate":0,"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":if entry_side == "buy" {"LONG"} else {"SHORT"},"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"manuallyClosed":manually_closed,"components":{}}));
+        rows.push(serde_json::json!({"rowId":format!("ledger-summary:{key}"),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":entry_side,"openedAt":first["timestamp"],"closedAt":last["timestamp"],"quantity":quantity,"signedQuantity":if entry_side == "buy" {quantity} else {-quantity},"entryPrice":entry_price,"pnl":realized_pnl,"realizedRMultiple":stop_based_realized_r,"realizedREvidence":if stop_based_realized_r.is_some() {serde_json::json!({"source":"entry_order_effective_stop","status":"derived","initial_risk_quote_amount":entry_risk_quote_amount,"effective_stop_loss_percent":entry_stop_risk_percent,"pnl_source":"position_management_realized_pnl"})} else {serde_json::Value::Null},"entryRiskQuoteAmount":entry_risk_quote_amount,"entryRiskSource":entry_stop_risk_percent.map(|_| "entry_order_effective_stop"),"entryFees":entry_fees,"totalFees":total_fees,"estimatedExitFeeRate":0,"estimatedExitSlippageBps":0,"pnlQuoteCurrency":quote_currency,"strategy":strategy,"direction":if entry_side == "buy" {"LONG"} else {"SHORT"},"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"manuallyClosed":manually_closed,"components":{}}));
         represented_parent_orders.extend(parent_orders.iter().map(|parent| (*parent).to_owned()));
         for trade in trades {
             let trade_source = trade["source"].as_str().unwrap_or("auto");
-            rows.push(serde_json::json!({"rowId":format!("ledger-trade:{}",trade["id"].as_str().unwrap_or_default()),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":trade["side"],"openedAt":trade["timestamp"],"closedAt":trade["timestamp"],"quantity":trade["quantity"],"signedQuantity":if trade["side"].as_str()==Some("buy"){trade["quantity"].as_f64().unwrap_or_default()}else{-trade["quantity"].as_f64().unwrap_or_default()},"entryPrice":trade["execution_price"],"pnl":0,"entryFees":trade["fee"],"estimatedExitFeeRate":trade["fee_rate"],"estimatedExitSlippageBps":0,"pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),"strategy":strategy,"direction":trade["side"],"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"components":{},"ledgerTrade":trade,"ledgerSource":trade_source}));
+            let fee = (trade["fee_known"].as_bool() == Some(true)
+                && trade["fee_currency"].as_str() == Some(quote_currency))
+            .then(|| {
+                trade["fee"]
+                    .as_f64()
+                    .filter(|fee| fee.is_finite())
+                    .map(f64::abs)
+            })
+            .flatten();
+            rows.push(serde_json::json!({"rowId":format!("ledger-trade:{}",trade["id"].as_str().unwrap_or_default()),"status":"Closed","decisionId":decision_id,"strategyInstanceId":decision_id,"symbol":symbol,"side":trade["side"],"openedAt":trade["timestamp"],"closedAt":trade["timestamp"],"quantity":trade["quantity"],"signedQuantity":if trade["side"].as_str()==Some("buy"){trade["quantity"].as_f64().unwrap_or_default()}else{-trade["quantity"].as_f64().unwrap_or_default()},"entryPrice":trade["execution_price"],"pnl":0,"entryFees":trade["fee"],"totalFees":fee,"estimatedExitFeeRate":trade["fee_rate"],"estimatedExitSlippageBps":0,"pnlQuoteCurrency":quote_currency,"strategy":strategy,"direction":trade["side"],"strength":null,"scout":entry_order.is_some_and(|order| order.purpose == "scout"),"source":outcome_source,"provenance":provenance.clone(),"components":{},"ledgerTrade":trade,"ledgerSource":trade_source}));
         }
     }
     // A closed cycle can outlive its AutoTrader order/lifecycle records while
@@ -528,6 +550,13 @@ fn build_closed_ledger_rows(
             };
             let closed_at = last["timestamp"].clone();
             let decision_id = format!("unattributed-auto-parent:{parent_order_id}");
+            let fee_total = fills.iter().try_fold(0.0, |sum, trade| {
+                (trade["fee_known"].as_bool() == Some(true)
+                    && trade["fee_currency"].as_str()
+                        == symbol.split_once('-').map(|(_, quote)| quote)
+                    && trade["fee"].as_f64().is_some_and(f64::is_finite))
+                .then(|| sum + trade["fee"].as_f64().unwrap_or_default().abs())
+            });
             rows.push(serde_json::json!({
                 "rowId":format!("ledger-summary:unattributed-auto-parent:{parent_order_id}"),
                 "status":"Closed",
@@ -545,7 +574,7 @@ fn build_closed_ledger_rows(
                 "postExitReferenceBasis":"exit_fill_price",
                 "pnl":pnl,
                 "entryFees":null,
-                "totalFees":null,
+                "totalFees":fee_total,
                 "estimatedExitFeeRate":null,
                 "estimatedExitSlippageBps":null,
                 "pnlQuoteCurrency":symbol.split_once('-').map(|(_,q)|q).unwrap_or("USD"),
@@ -890,7 +919,6 @@ fn attach_closed_position_candle_evidence(
 /// Reconciles excursion and Learning coverage over position summaries only.
 /// Fill-detail rows are intentionally excluded: they are components of a
 /// position, not additional closed positions.
-
 fn closed_population_excursion_coverage(
     rows: &[serde_json::Value],
     as_of_ms: u64,
@@ -1144,7 +1172,7 @@ mod closed_ledger_rows_tests {
             "status":"Closed",
             "grossMfePercent":0.65,
             "grossMaePercent":-0.12,
-                "lifetimeExcursionEvidence":{"gross_mfe_at_ms":1201,"gross_mae_at_ms":1203},
+                "lifetimeExcursionEvidence":{"complete":true,"gross_mfe_at_ms":1201,"gross_mae_at_ms":1203},
             "provenance":{"tradeId":"trade-live"}
         })];
         let observations = BTreeMap::from([(
@@ -1231,6 +1259,8 @@ mod closed_ledger_rows_tests {
                     "source":"okx_historical_candles",
                     "pre_exit_gross_mfe_percent":0.9,
                     "pre_exit_gross_mae_percent":-0.4,
+                    "pre_exit_gross_mfe_at_ms":1_200,
+                    "pre_exit_gross_mae_at_ms":1_300,
                     "pre_exit_candle_count":5,
                     "pre_exit_coverage_complete":true,
                     "post_exit_gross_mfe_percent":1.1,
@@ -1249,9 +1279,67 @@ mod closed_ledger_rows_tests {
             "okx_historical_candles"
         );
         assert_eq!(rows[0]["lifetimeExcursionEvidence"]["complete"], true);
+        assert_eq!(
+            rows[0]["lifetimeExcursionEvidence"]["gross_mfe_at_ms"],
+            1_200
+        );
+        assert_eq!(
+            rows[0]["lifetimeExcursionEvidence"]["gross_mae_at_ms"],
+            1_300
+        );
         assert_eq!(rows[0]["extendedMfePercent"], 1.1);
         assert_eq!(rows[0]["extendedMaePercent"], -0.7);
         assert_eq!(rows[0]["realizedRMultiple"], -0.25);
+    }
+
+    #[test]
+    fn entry_order_stop_risk_produces_r_only_with_authoritative_realized_pnl() {
+        let mut entry = lineage_order(false, true);
+        entry
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context = Some(serde_json::json!({
+            "effective_stop_loss_percent":0.5
+        }));
+        let mut close = external_close_order();
+        close.decision_id = Some("decision-1".into());
+        let trades = closed_trades();
+        let realized = BTreeMap::from([("exit-order".to_owned(), 0.1)]);
+        let rows = build_closed_ledger_rows(
+            &[entry.clone(), close.clone()],
+            &BTreeMap::new(),
+            &[],
+            &[],
+            &trades,
+            Some(&realized),
+        );
+        let summary = rows
+            .iter()
+            .find(|row| {
+                row["rowId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("ledger-summary:"))
+            })
+            .unwrap();
+        assert_eq!(summary["entryRiskQuoteAmount"], 0.05);
+        assert_eq!(summary["realizedRMultiple"], 2.0);
+        assert_eq!(
+            summary["realizedREvidence"]["source"],
+            "entry_order_effective_stop"
+        );
+
+        let without_authoritative_pnl =
+            build_closed_ledger_rows(&[entry, close], &BTreeMap::new(), &[], &[], &trades, None);
+        let summary = without_authoritative_pnl
+            .iter()
+            .find(|row| {
+                row["rowId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("ledger-summary:"))
+            })
+            .unwrap();
+        assert!(summary["realizedRMultiple"].is_null());
     }
 
     #[test]
@@ -1524,9 +1612,9 @@ mod closed_ledger_rows_tests {
     fn closed_trades() -> serde_json::Value {
         serde_json::json!({"trades":[
             {"id":"fill-1", "source":"auto", "symbol":"LINK-USDT", "side":"buy", "timestamp":100,
-             "quantity":1.0, "execution_price":10.0, "fee":0.1, "fee_rate":0.01, "parent_order_id":"entry-order"},
+             "quantity":1.0, "execution_price":10.0, "fee":0.1, "fee_known":true, "fee_currency":"USDT", "fee_rate":0.01, "parent_order_id":"entry-order"},
             {"id":"fill-2", "source":"auto", "symbol":"LINK-USDT", "side":"sell", "timestamp":120,
-             "quantity":1.0, "execution_price":11.0, "fee":0.1, "fee_rate":0.01, "parent_order_id":"exit-order"}
+             "quantity":1.0, "execution_price":11.0, "fee":0.1, "fee_known":true, "fee_currency":"USDT", "fee_rate":0.01, "parent_order_id":"exit-order"}
         ]})
     }
 
@@ -1537,17 +1625,17 @@ mod closed_ledger_rows_tests {
         // bounded order snapshot has rotated out both order identities.
         let trades = serde_json::json!({"trades":[
             {"id":"btc-entry", "source":"auto", "symbol":"BTC-USDT", "side":"buy", "timestamp":10,
-             "quantity":0.001, "execution_price":50000.0, "fee":-0.05, "parent_order_id":"opportunity-btc"},
+             "quantity":0.001, "execution_price":50000.0, "fee":-0.05, "fee_known":true, "fee_currency":"USDT", "parent_order_id":"opportunity-btc"},
             {"id":"btc-exit", "source":"auto", "symbol":"BTC-USDT", "side":"sell", "timestamp":20,
-             "quantity":0.001, "execution_price":50136.0, "fee":-0.05, "parent_order_id":"1798724821194"},
+             "quantity":0.001, "execution_price":50136.0, "fee":-0.05, "fee_known":true, "fee_currency":"USDT", "parent_order_id":"1798724821194"},
             {"id":"eth-entry", "source":"auto", "symbol":"ETH-USDT", "side":"buy", "timestamp":30,
-             "quantity":0.01, "execution_price":1600.0, "fee":-0.01, "parent_order_id":"opportunity-eth"},
+             "quantity":0.01, "execution_price":1600.0, "fee":-0.01, "fee_known":true, "fee_currency":"USDT", "parent_order_id":"opportunity-eth"},
             {"id":"eth-exit", "source":"auto", "symbol":"ETH-USDT", "side":"sell", "timestamp":40,
-             "quantity":0.01, "execution_price":1602.5, "fee":-0.01, "parent_order_id":"1798723966214"},
+             "quantity":0.01, "execution_price":1602.5, "fee":-0.01, "fee_known":true, "fee_currency":"USDT", "parent_order_id":"1798723966214"},
             {"id":"avax-entry", "source":"auto", "symbol":"AVAX-USDT", "side":"buy", "timestamp":50,
-             "quantity":1.0, "execution_price":5.50, "fee":-0.04, "parent_order_id":"opportunity-avax"},
+             "quantity":1.0, "execution_price":5.50, "fee":-0.04, "fee_known":true, "fee_currency":"USDT", "parent_order_id":"opportunity-avax"},
             {"id":"avax-exit", "source":"auto", "symbol":"AVAX-USDT", "side":"sell", "timestamp":60,
-             "quantity":1.0, "execution_price":5.70, "fee":-0.04, "parent_order_id":"1798723964894"}
+             "quantity":1.0, "execution_price":5.70, "fee":-0.04, "fee_known":false, "fee_currency":"USDT", "parent_order_id":"1798723964894"}
         ]});
         let realized = BTreeMap::from([
             ("1798724821194".to_owned(), 0.03610649979117797),
@@ -1577,9 +1665,19 @@ mod closed_ledger_rows_tests {
                 .unwrap();
             assert_eq!(row["strategy"], "unattributed-auto");
             assert_eq!(row["pnl"].as_f64().unwrap(), expected_pnl);
-            assert!((row["totalFees"].as_f64().unwrap() - expected_fees).abs() < 1e-12);
+            if symbol == "AVAX-USDT" {
+                assert!(row["totalFees"].is_null());
+            } else {
+                assert!((row["totalFees"].as_f64().unwrap() - expected_fees).abs() < 1e-12);
+            }
             assert_eq!(row["manuallyClosed"], false);
         }
+        let avax_fill = rows
+            .iter()
+            .find(|row| row["rowId"] == "ledger-trade:avax-exit")
+            .unwrap();
+        assert!(avax_fill["totalFees"].is_null());
+        assert_eq!(avax_fill["entryFees"], -0.04);
     }
 
     #[test]

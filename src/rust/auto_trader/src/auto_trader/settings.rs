@@ -734,8 +734,7 @@ fn validate_portfolio_runtime_readiness(
     for entry in revision.entries.values().filter(|entry| {
         entry.status == strategy::PortfolioEntryStatus::Enabled
             && catalogue.iter().any(|definition| {
-                definition.strategy_id == entry.strategy_id
-                    && definition.provenance != "historical"
+                definition.strategy_id == entry.strategy_id && definition.provenance != "historical"
             })
     }) {
         let configured_direction = entry
@@ -753,8 +752,7 @@ fn validate_portfolio_runtime_readiness(
     for entry in revision.entries.values().filter(|entry| {
         entry.status == strategy::PortfolioEntryStatus::Enabled
             && catalogue.iter().any(|definition| {
-                definition.strategy_id == entry.strategy_id
-                    && definition.provenance == "historical"
+                definition.strategy_id == entry.strategy_id && definition.provenance == "historical"
             })
     }) {
         if let Some(historical_strategy) = Strategy::from_name(&entry.strategy_id) {
@@ -1991,9 +1989,11 @@ mod canonical_lifecycle_identity_tests {
         // Settings is the durable AutoTrader snapshot loaded on process start.
         let snapshot = serde_json::to_vec(&before_restart).unwrap();
         let mut after_restart: Settings = serde_json::from_slice(&snapshot).unwrap();
-        assert!(after_restart
-            .configured_candidate_execution_evaluations
-            .contains_key(&key));
+        assert!(
+            after_restart
+                .configured_candidate_execution_evaluations
+                .contains_key(&key)
+        );
 
         let duplicate_source_key = configured_candidate_execution_evaluation_key(
             &identity,
@@ -2012,9 +2012,11 @@ mod canonical_lifecycle_identity_tests {
             "binance:ETHUSDT:1d:2026-12-29",
         );
         assert_ne!(next_source_key, key);
-        assert!(!after_restart
-            .configured_candidate_execution_evaluations
-            .contains_key(&next_source_key));
+        assert!(
+            !after_restart
+                .configured_candidate_execution_evaluations
+                .contains_key(&next_source_key)
+        );
         let next_evaluation = after_restart
             .configured_candidate_execution_evaluations
             .get(&key)
@@ -2023,9 +2025,11 @@ mod canonical_lifecycle_identity_tests {
         after_restart
             .configured_candidate_execution_evaluations
             .insert(next_source_key.clone(), next_evaluation);
-        assert!(after_restart
-            .configured_candidate_execution_evaluations
-            .contains_key(&next_source_key));
+        assert!(
+            after_restart
+                .configured_candidate_execution_evaluations
+                .contains_key(&next_source_key)
+        );
     }
 
     #[test]

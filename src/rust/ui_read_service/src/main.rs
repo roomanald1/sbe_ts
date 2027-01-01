@@ -764,11 +764,13 @@ async fn funnel(
     if query
         .window
         .as_deref()
-        .is_some_and(|window| !matches!(window, "1h" | "24h" | "7d"))
+        .is_some_and(|window| !matches!(window, "today" | "1h" | "24h" | "7d"))
     {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"status":"error","reason":"window_must_be_1h_24h_or_7d"})),
+            Json(
+                serde_json::json!({"status":"error","reason":"window_must_be_today_1h_24h_or_7d"}),
+            ),
         ));
     }
     let path = state.database_path.clone();
@@ -1203,6 +1205,25 @@ mod qepr_execution_status_tests {
     }
 }
 
+fn strategy_open_position_projection(symbol: &str, position: &Value) -> Option<Value> {
+    let quantity = position["quantity"]
+        .as_f64()
+        .filter(|quantity| quantity.is_finite() && quantity.abs() > 1e-12)?;
+    let average_entry_price = position["average_entry_price"]
+        .as_f64()
+        .filter(|price| price.is_finite() && *price > 0.0);
+    let realized_pnl = position["realized_pnl"]
+        .as_f64()
+        .filter(|pnl| pnl.is_finite());
+    Some(serde_json::json!({
+        "symbol": symbol,
+        "side": if quantity > 0.0 { "long" } else { "short" },
+        "quantity": quantity,
+        "averageEntryPrice": average_entry_price,
+        "realizedPnl": realized_pnl
+    }))
+}
+
 fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
     anyhow::ensure!(
         path.exists(),
@@ -1454,6 +1475,17 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         } else {
             &[]
         };
+        let candidate_open_positions = attributed_positions
+            .iter()
+            .filter_map(|(symbol, position)| strategy_open_position_projection(symbol, position))
+            .chain(
+                candidate_strategy_positions
+                    .iter()
+                    .filter_map(|(symbol, position)| {
+                        strategy_open_position_projection(symbol, position)
+                    }),
+            )
+            .collect::<Vec<_>>();
         let current_position_count = attributed_positions
             .iter()
             .filter(|(_, position)| position["quantity"].as_f64().unwrap_or_default() > 0.0)
@@ -1571,25 +1603,33 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         let configured_direction = configuration.market.direction;
         let mut activation_blockers = Vec::new();
         if !active_portfolio_available {
-            activation_blockers.push("authoritative active portfolio revision is unavailable".to_owned());
+            activation_blockers
+                .push("authoritative active portfolio revision is unavailable".to_owned());
         }
         if !registrations_available {
             activation_blockers.push("executable registration state is unavailable".to_owned());
         } else if executable_registration.is_none() {
-            activation_blockers.push("exact frozen executable configuration is not loaded".to_owned());
+            activation_blockers
+                .push("exact frozen executable configuration is not loaded".to_owned());
         }
         if !frozen_identity_matches {
-            activation_blockers.push("observation registration does not match the exact frozen identity".to_owned());
+            activation_blockers.push(
+                "observation registration does not match the exact frozen identity".to_owned(),
+            );
         }
         if !approval_valid {
-            activation_blockers.push("exact-hash paper authorization is missing, expired, invalid, or revoked".to_owned());
+            activation_blockers.push(
+                "exact-hash paper authorization is missing, expired, invalid, or revoked"
+                    .to_owned(),
+            );
         }
         if !approval_enabled {
             activation_blockers.push("exact-hash paper approval gate is disabled".to_owned());
         }
         if configured_direction != strategy::core::TradeDirection::Long {
             activation_blockers.push(
-                "authenticated derivative/short Paper Exchange capability is unavailable".to_owned(),
+                "authenticated derivative/short Paper Exchange capability is unavailable"
+                    .to_owned(),
             );
         }
         if exploratory_execution_enabled != Some(false) {
@@ -1744,6 +1784,7 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
             "openOrderCount": if orders_available { Value::from(open_order_count) } else { Value::Null },
             "orderRealizedPnl": if orders_available { Value::from(candidate_order_realized_pnl) } else { Value::Null },
             "positionRealizedPnl": if positions_available || strategy_positions_available { Value::from(candidate_position_realized_pnl) } else { Value::Null },
+            "openPositions": if positions_available || strategy_positions_available { Value::from(candidate_open_positions) } else { Value::Null },
             "attributedActivityStatus": if orders_available && (positions_available || strategy_positions_available) { "exact candidate identity joins available" } else if !orders_available { "order history exceeds the bounded UI read or is unavailable; order activity is unknown" } else { "candidate-linked position source unavailable" },
             "lastEvaluationAtMs": latest_execution_evaluation.and_then(|value| value["evaluatedAtMs"].as_u64()),
             "lastDecision": last_execution_decision,
@@ -1869,11 +1910,12 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
         let historical_strategy = strategy::Strategy::from_name(strategy_id);
         let supported_live_contract = historical_strategy
             .is_some_and(strategy::Strategy::has_production_entry_signal_contract);
-        let daily_worker_contract = historical_strategy
-            .is_some_and(strategy::Strategy::has_daily_worker_signal_contract);
+        let daily_worker_contract =
+            historical_strategy.is_some_and(strategy::Strategy::has_daily_worker_signal_contract);
         let mut activation_blockers = Vec::new();
         if !active_portfolio_available {
-            activation_blockers.push("authoritative active portfolio revision is unavailable".to_owned());
+            activation_blockers
+                .push("authoritative active portfolio revision is unavailable".to_owned());
         }
         if !supported_live_contract {
             activation_blockers.push(
@@ -1926,6 +1968,14 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 .iter()
                 .map(|(_, position)| position["realized_pnl"].as_f64().unwrap_or_default())
                 .sum::<f64>()
+        });
+        let historical_open_positions = strategy_positions_available.then(|| {
+            historical_positions
+                .iter()
+                .filter_map(|(symbol, position)| {
+                    strategy_open_position_projection(symbol, position)
+                })
+                .collect::<Vec<_>>()
         });
         let (historical_symbol_policy, historical_timeframe_policy, historical_direction_policy) =
             if daily_worker_contract {
@@ -2030,6 +2080,7 @@ fn load_strategy_catalogue(path: &PathBuf) -> anyhow::Result<Value> {
                 "openOrderCount": Value::Null,
                 "orderRealizedPnl": Value::Null,
                 "positionRealizedPnl": historical_position_realized_pnl,
+                "openPositions": historical_open_positions,
                 "attributedActivityStatus": if historical_position_count.is_some() { "current positions joined by canonical historical strategy identity; closed-order history remains unavailable in this projection" } else { "historical position attribution source unavailable" }
             }
         }));
@@ -3714,7 +3765,9 @@ mod tests {
             "exit audit scan must use the partial timestamp index: {execution_plan:?}"
         );
         assert!(
-            !execution_plan.iter().any(|line| line.contains("TEMP B-TREE")),
+            !execution_plan
+                .iter()
+                .any(|line| line.contains("TEMP B-TREE")),
             "execution audit stage scans must not sort the matching history: {execution_plan:?}"
         );
         drop(plan_connection);
@@ -3884,14 +3937,18 @@ mod tests {
         };
         let page = load_decision_explorer_page(&path, &query, 10).unwrap();
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
-        assert_eq!(page["items"][0]["event"]["decision_id"], "decision-gate-strategy");
+        assert_eq!(
+            page["items"][0]["event"]["decision_id"],
+            "decision-gate-strategy"
+        );
         let mismatched_gate_strategy_outcome = DecisionExplorerQuery {
             strategy: Some("order-book".into()),
             gate: Some("momentum:entry-quality".into()),
             outcome: Some("passed".into()),
             ..query
         };
-        let page = load_decision_explorer_page(&path, &mismatched_gate_strategy_outcome, 10).unwrap();
+        let page =
+            load_decision_explorer_page(&path, &mismatched_gate_strategy_outcome, 10).unwrap();
         assert!(page["items"].as_array().unwrap().is_empty());
         std::fs::remove_file(path).unwrap();
     }
@@ -3993,14 +4050,20 @@ mod tests {
         connection
             .execute(
                 "INSERT INTO setting_qepr_observation_records(id,value) VALUES(1,?1)",
-                [format!("{}", "x".repeat(SETTINGS_FIELD_MAX_BYTES as usize + 1))],
+                [format!(
+                    "{}",
+                    "x".repeat(SETTINGS_FIELD_MAX_BYTES as usize + 1)
+                )],
             )
             .unwrap();
         drop(connection);
 
         let funnel = load_auto_trader_funnel_snapshot(&path, Some("1h")).unwrap();
         assert_eq!(funnel["windows"].as_array().unwrap().len(), 1);
-        assert_eq!(funnel["qeprCompletedCandleActivity"]["status"], "unavailable");
+        assert_eq!(
+            funnel["qeprCompletedCandleActivity"]["status"],
+            "unavailable"
+        );
         assert_eq!(
             funnel["qeprCompletedCandleActivity"]["timeWindowCountsStatus"],
             "unavailable"
@@ -4015,9 +4078,27 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).unwrap();
         let timestamp = unix_now_ms();
         for (event_key, event_id, strategy_id, reason_code, reason) in [
-            ("terminal-a-momentum", "terminal-a", "momentum", "momentum_block", "momentum reason"),
-            ("terminal-b-momentum", "terminal-b", "momentum", "momentum_block", "momentum reason"),
-            ("terminal-a-order-book", "terminal-a", "order-book", "order_book_block", "order-book reason"),
+            (
+                "terminal-a-momentum",
+                "terminal-a",
+                "momentum",
+                "momentum_block",
+                "momentum reason",
+            ),
+            (
+                "terminal-b-momentum",
+                "terminal-b",
+                "momentum",
+                "momentum_block",
+                "momentum reason",
+            ),
+            (
+                "terminal-a-order-book",
+                "terminal-a",
+                "order-book",
+                "order_book_block",
+                "order-book reason",
+            ),
         ] {
             let event = serde_json::json!({
                 "decision_id":event_id,"canonical_decision_id":format!("strategy-insight:v1:{event_id}"),
@@ -4052,8 +4133,14 @@ mod tests {
         let page = load_decision_explorer_page(&path, &query, 10).unwrap();
         let evidence = page["gateEvidence"]["records"].as_array().unwrap();
         assert_eq!(evidence.len(), 2);
-        let momentum = evidence.iter().find(|row| row["strategyId"] == "momentum").unwrap();
-        let order_book = evidence.iter().find(|row| row["strategyId"] == "order-book").unwrap();
+        let momentum = evidence
+            .iter()
+            .find(|row| row["strategyId"] == "momentum")
+            .unwrap();
+        let order_book = evidence
+            .iter()
+            .find(|row| row["strategyId"] == "order-book")
+            .unwrap();
         assert_eq!(momentum["evaluated"], 2);
         assert_eq!(momentum["failed"], 2);
         assert_eq!(momentum["firstTerminalRejections"], 2);
@@ -4061,7 +4148,10 @@ mod tests {
         assert_eq!(momentum["reasonCounts"][0]["count"], 2);
         assert_eq!(order_book["evaluated"], 1);
         assert_eq!(order_book["firstTerminalRejections"], 1);
-        assert_eq!(order_book["reasonCounts"][0]["reasonCode"], "order_book_block");
+        assert_eq!(
+            order_book["reasonCounts"][0]["reasonCode"],
+            "order_book_block"
+        );
         assert_eq!(order_book["reasonCounts"][0]["count"], 1);
         std::fs::remove_file(path).unwrap();
     }
@@ -4175,12 +4265,15 @@ mod tests {
         connection
             .execute(
                 "UPDATE setting_strategy_positions SET value=?1",
-                [r#"{"BTC-USDT":{"live-momentum":{"quantity":1.25,"realized_pnl":3.5}}}"#],
+                [r#"{"BTC-USDT":{"live-momentum":{"quantity":1.25,"average_entry_price":100.0,"realized_pnl":3.5}}}"#],
             )
             .unwrap();
         let oversized_runtime_history =
             format!("{{\"history\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
-        for field in ["configured_candidate_observations", "qepr_observation_records"] {
+        for field in [
+            "configured_candidate_observations",
+            "qepr_observation_records",
+        ] {
             connection
                 .execute(
                     &format!("UPDATE setting_{field} SET value=?1"),
@@ -4239,14 +4332,22 @@ mod tests {
         assert_eq!(day001["observationRegistered"], false);
         assert_eq!(day001["execution"]["entryPermitted"], Value::Null);
         assert_eq!(day001["execution"]["entriesPaused"], false);
-        assert_eq!(day001["execution"]["portfolioRevisionId"], "portfolio-test-r1");
+        assert_eq!(
+            day001["execution"]["portfolioRevisionId"],
+            "portfolio-test-r1"
+        );
         assert_eq!(day001["execution"]["exploratoryExecutionEnabled"], false);
         assert_eq!(day001["execution"]["activationEligible"], false);
-        assert!(day001["execution"]["activationBlockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|blocker| blocker.as_str().unwrap().contains("exact frozen executable configuration")));
+        assert!(
+            day001["execution"]["activationBlockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|blocker| blocker
+                    .as_str()
+                    .unwrap()
+                    .contains("exact frozen executable configuration"))
+        );
         assert_eq!(day001["execution"]["evaluationCount24h"], 0);
         assert_eq!(day001["execution"]["eligibleSignalCount24h"], 0);
         assert_eq!(day001["execution"]["lastEvaluationAtMs"], Value::Null);
@@ -4271,44 +4372,94 @@ mod tests {
             .iter()
             .find(|candidate| candidate["candidateId"] == "dated-futures-carry")
             .unwrap();
-        assert!(unsupported_historical["execution"]["activationBlockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|blocker| blocker.as_str().unwrap().contains("dated-carry uses a separate futures/settlement contract")));
+        assert!(
+            unsupported_historical["execution"]["activationBlockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|blocker| blocker
+                    .as_str()
+                    .unwrap()
+                    .contains("dated-carry uses a separate futures/settlement contract"))
+        );
         assert_eq!(unsupported_historical["parityStatus"], "not_applicable");
-        assert_eq!(unsupported_historical["execution"]["strictExecutionEligible"], false);
+        assert_eq!(
+            unsupported_historical["execution"]["strictExecutionEligible"],
+            false
+        );
         let daily = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "donchian-20-btc200")
             .unwrap();
-        assert_eq!(daily["executionContract"]["kind"], "insights_daily_worker_signal");
-        assert_eq!(daily["executionContract"]["timeframePolicy"], "completed daily source candles");
-        assert_eq!(daily["executionContract"]["directionPolicy"], "bullish / long entries only");
+        assert_eq!(
+            daily["executionContract"]["kind"],
+            "insights_daily_worker_signal"
+        );
+        assert_eq!(
+            daily["executionContract"]["timeframePolicy"],
+            "completed daily source candles"
+        );
+        assert_eq!(
+            daily["executionContract"]["directionPolicy"],
+            "bullish / long entries only"
+        );
         assert_eq!(daily["execution"]["activationEligible"], false);
-        assert!(daily["execution"]["activationBlockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|blocker| blocker.as_str().unwrap().contains("Paper Exchange-only destination is not confirmed")));
+        assert!(
+            daily["execution"]["activationBlockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|blocker| blocker
+                    .as_str()
+                    .unwrap()
+                    .contains("Paper Exchange-only destination is not confirmed"))
+        );
         assert_eq!(daily["execution"]["entryPermitted"], Value::Null);
         assert_eq!(daily["execution"]["currentPositionCount"], 0);
+        assert_eq!(daily["execution"]["openPositions"], serde_json::json!([]));
         let live_momentum = candidates
             .iter()
             .find(|candidate| candidate["candidateId"] == "live-momentum")
             .unwrap();
-        assert_eq!(live_momentum["executionContract"]["kind"], "live_insight_signal");
-        assert_eq!(live_momentum["executionContract"]["recommendedExecutionMode"], "paper_long_only");
-        assert_eq!(live_momentum["executionContract"]["bearishEntryPolicy"], "reject_before_order_admission");
-        assert_eq!(live_momentum["executionContract"]["shortOpenCapabilityRequired"], false);
+        assert_eq!(
+            live_momentum["executionContract"]["kind"],
+            "live_insight_signal"
+        );
+        assert_eq!(
+            live_momentum["executionContract"]["recommendedExecutionMode"],
+            "paper_long_only"
+        );
+        assert_eq!(
+            live_momentum["executionContract"]["bearishEntryPolicy"],
+            "reject_before_order_admission"
+        );
+        assert_eq!(
+            live_momentum["executionContract"]["shortOpenCapabilityRequired"],
+            false
+        );
         assert_eq!(live_momentum["execution"]["activationEligible"], false);
         assert_eq!(live_momentum["execution"]["currentPositionCount"], 1);
         assert_eq!(live_momentum["execution"]["positionRealizedPnl"], 3.5);
-        assert!(live_momentum["execution"]["activationBlockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|blocker| !blocker.as_str().unwrap().contains("authenticated short-open")));
+        assert_eq!(
+            live_momentum["execution"]["openPositions"],
+            serde_json::json!([{
+                "symbol": "BTC-USDT",
+                "side": "long",
+                "quantity": 1.25,
+                "averageEntryPrice": 100.0,
+                "realizedPnl": 3.5
+            }])
+        );
+        assert!(
+            live_momentum["execution"]["activationBlockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|blocker| !blocker
+                    .as_str()
+                    .unwrap()
+                    .contains("authenticated short-open"))
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -4734,11 +4885,31 @@ fn load_auto_trader_audit_page(
             "auto_trader_audit_events_time"
         };
         let stage_ranges = vec![
-            ("stage=?1", vec![rusqlite::types::Value::Text("entry".into())], "auto_trader_audit_events_stage_time"),
-            ("stage=?1", vec![rusqlite::types::Value::Text("entry_fill".into())], "auto_trader_audit_events_stage_time"),
-            ("stage=?1", vec![rusqlite::types::Value::Text("entry_status".into())], "auto_trader_audit_events_stage_time"),
-            ("stage=?1", vec![rusqlite::types::Value::Text("dated_carry_entry".into())], "auto_trader_audit_events_stage_time"),
-            ("stage=?1", vec![rusqlite::types::Value::Text("dated_carry_exit".into())], "auto_trader_audit_events_stage_time"),
+            (
+                "stage=?1",
+                vec![rusqlite::types::Value::Text("entry".into())],
+                "auto_trader_audit_events_stage_time",
+            ),
+            (
+                "stage=?1",
+                vec![rusqlite::types::Value::Text("entry_fill".into())],
+                "auto_trader_audit_events_stage_time",
+            ),
+            (
+                "stage=?1",
+                vec![rusqlite::types::Value::Text("entry_status".into())],
+                "auto_trader_audit_events_stage_time",
+            ),
+            (
+                "stage=?1",
+                vec![rusqlite::types::Value::Text("dated_carry_entry".into())],
+                "auto_trader_audit_events_stage_time",
+            ),
+            (
+                "stage=?1",
+                vec![rusqlite::types::Value::Text("dated_carry_exit".into())],
+                "auto_trader_audit_events_stage_time",
+            ),
             // AutoTrader emits lower-case exit stages; a partial index keeps
             // this prefix scan in global timestamp order without sorting.
             ("stage LIKE 'exit%'", vec![], exit_index),
@@ -4763,7 +4934,11 @@ fn load_auto_trader_audit_page(
             rows.extend(
                 statement
                     .query_map(rusqlite::params_from_iter(stage_parameters.iter()), |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             );
@@ -4772,7 +4947,9 @@ fn load_auto_trader_audit_page(
         rows.truncate(limit + 1);
         let has_more = rows.len() > limit;
         rows.truncate(limit);
-        let next_cursor = has_more.then(|| rows.last().map(|(rowid, _, _)| *rowid)).flatten();
+        let next_cursor = has_more
+            .then(|| rows.last().map(|(rowid, _, _)| *rowid))
+            .flatten();
         let mut items = rows
             .into_iter()
             .map(|(_, _, json)| serde_json::from_str(&json))
@@ -4920,12 +5097,15 @@ fn load_decision_explorer_page(
     let query_truncated = source_has_more;
     let mut extra_match = false;
     let mut missing_gate_evidence_events = 0_u64;
-    let mut gate_counts = std::collections::BTreeMap::<(String, String, String, String), [u64; 6]>::new();
+    let mut gate_counts =
+        std::collections::BTreeMap::<(String, String, String, String), [u64; 6]>::new();
     let mut gate_reason_counts =
         std::collections::BTreeMap::<(String, String, String, String, String), u64>::new();
     let mut gate_reason_counts_truncated = false;
-    let mut terminal_decisions =
-        std::collections::BTreeMap::<(String, String), (u64, (String, String, String, String))>::new();
+    let mut terminal_decisions = std::collections::BTreeMap::<
+        (String, String),
+        (u64, (String, String, String, String)),
+    >::new();
     let mut breakdown_query = query.clone();
     breakdown_query.gate = None;
     breakdown_query.outcome = None;
@@ -4941,16 +5121,27 @@ fn load_decision_explorer_page(
                     if gate["schemaVersion"].as_u64() != Some(1) {
                         continue;
                     }
-                    let (Some(gate_id), Some(label), Some(parent_stage), Some(strategy), Some(outcome)) = (
+                    let (
+                        Some(gate_id),
+                        Some(label),
+                        Some(parent_stage),
+                        Some(strategy),
+                        Some(outcome),
+                    ) = (
                         gate["gateId"].as_str(),
                         gate["gateLabel"].as_str(),
                         gate["parentStage"].as_str(),
                         gate["strategyId"].as_str(),
                         gate["outcome"].as_str(),
-                    ) else {
+                    )
+                    else {
                         continue;
                     };
-                    if gate_id.len() > 96 || label.len() > 128 || parent_stage.len() > 64 || strategy.len() > 64 {
+                    if gate_id.len() > 96
+                        || label.len() > 128
+                        || parent_stage.len() > 64
+                        || strategy.len() > 64
+                    {
                         continue;
                     }
                     let slot = match outcome {
@@ -5259,14 +5450,23 @@ fn load_auto_trader_execution_audits_by_decision_ids(
 }
 
 fn empty_auto_trader_funnel_snapshot(now: i64, selected_window: Option<&str>) -> serde_json::Value {
-    const WINDOW_MS: [(&str, i64); 3] =
-        [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
+    const WINDOW_MS: [(&str, i64); 4] = [
+        ("today", 0),
+        ("1h", 3_600_000),
+        ("24h", 86_400_000),
+        ("7d", 604_800_000),
+    ];
     let windows = WINDOW_MS
         .iter()
         .filter(|(name, _)| selected_window.map_or(true, |selected| selected == *name))
         .map(|(name, duration)| {
+            let start = if *name == "today" {
+                now.div_euclid(86_400_000) * 86_400_000
+            } else {
+                now.saturating_sub(*duration).max(0)
+            };
             serde_json::json!({
-                "window":name,"windowStartMs":now.saturating_sub(*duration).max(0),"windowEndMs":now.max(0),
+                "window":name,"windowStartMs":start,"windowEndMs":now.max(0),
                 "completeness":{"status":"unknown","missingOpportunityIdentityCount":null,"queueLossCount":null},
                 "metrics":{"uniqueOpportunities":null,"evaluatedDecisions":null,"orderAttempts":null,"acceptedOrders":null,"actualFills":null,"partiallyFilledOrders":null,"strategyRejections":null,"orderRejections":null}
             })
@@ -5303,8 +5503,12 @@ fn load_auto_trader_funnel_snapshot_timed(
     selected_window: Option<&str>,
 ) -> anyhow::Result<TimedFunnelSnapshot> {
     use std::collections::BTreeSet;
-    const WINDOW_MS: [(&str, i64); 3] =
-        [("1h", 3_600_000), ("24h", 86_400_000), ("7d", 604_800_000)];
+    const WINDOW_MS: [(&str, i64); 4] = [
+        ("today", 0),
+        ("1h", 3_600_000),
+        ("24h", 86_400_000),
+        ("7d", 604_800_000),
+    ];
     const MAX_EVENTS: usize = 250_000;
     const MAX_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
     const MAX_WINDOW_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -5333,7 +5537,11 @@ fn load_auto_trader_funnel_snapshot_timed(
         if selected_window.is_some_and(|selected| selected != window_name) {
             continue;
         }
-        let start = now.saturating_sub(duration);
+        let start = if window_name == "today" {
+            now.div_euclid(86_400_000) * 86_400_000
+        } else {
+            now.saturating_sub(duration)
+        };
         let sql_started = Instant::now();
         let mut statement = connection.prepare(
                 "SELECT payload_json FROM auto_trader_audit_events INDEXED BY auto_trader_audit_events_time
@@ -5467,9 +5675,9 @@ fn load_auto_trader_funnel_snapshot_timed(
                     && id.starts_with("strategy-insight:v1:")
                     && !id.chars().any(char::is_control)
             });
-            let strategy_id = event["strategy"].as_str().filter(|id| {
-                !id.is_empty() && id.len() <= 64 && !id.chars().any(char::is_control)
-            });
+            let strategy_id = event["strategy"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 64 && !id.chars().any(char::is_control));
             if let Some(id) = decision_id {
                 if matches!(stage, "decision" | "strategy_rejection")
                     && let Some(strategy) = strategy_id
@@ -5487,19 +5695,19 @@ fn load_auto_trader_funnel_snapshot_timed(
                             })
                         })
                     {
-                        linked_strategy_gate_blocks
-                            .insert((id.to_owned(), strategy.to_owned()));
+                        linked_strategy_gate_blocks.insert((id.to_owned(), strategy.to_owned()));
                     }
                 }
                 if stage == "execution_gate_rejection"
                     && let Some(strategy) = strategy_id
                 {
-                    linked_execution_preflight_blocks
-                        .insert((id.to_owned(), strategy.to_owned()));
+                    linked_execution_preflight_blocks.insert((id.to_owned(), strategy.to_owned()));
                 }
             }
             if stage == "entry"
-                && event["filled_quantity"].as_f64().is_some_and(|filled| filled > 0.0)
+                && event["filled_quantity"]
+                    .as_f64()
+                    .is_some_and(|filled| filled > 0.0)
                 && let Some(trade_id) = event["trade_id"].as_str().filter(|id| !id.is_empty())
             {
                 linked_positions_opened.insert(trade_id.to_owned());
@@ -5639,9 +5847,10 @@ fn load_auto_trader_funnel_snapshot_timed(
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         ).optional()?.and_then(|(timestamp, raw)| serde_json::from_str::<serde_json::Value>(&raw).ok().map(|value| (timestamp, value)));
         let window_key = match window_name {
-            "1h" => "one_hour",
-            "24h" => "twenty_four_hours",
-            _ => "seven_days",
+            "today" => None,
+            "1h" => Some("one_hour"),
+            "24h" => Some("twenty_four_hours"),
+            _ => Some("seven_days"),
         };
         let watermark_fresh = watermark
             .as_ref()
@@ -5650,12 +5859,12 @@ fn load_auto_trader_funnel_snapshot_timed(
             .as_ref()
             .filter(|_| watermark_fresh)
             .and_then(|(_, value)| value.get("decision_audit_loss_watermark"))
-            .and_then(|value| value.get(window_key));
+            .and_then(|value| value.get(window_key?));
         let execution_queue_window = watermark
             .as_ref()
             .filter(|_| watermark_fresh)
             .and_then(|(_, value)| value.get("execution_audit_loss_watermark"))
-            .and_then(|value| value.get(window_key));
+            .and_then(|value| value.get(window_key?));
         let queue_window_loss = |value: Option<&serde_json::Value>| {
             Some(
                 value?["dropped_events"]
@@ -5777,7 +5986,8 @@ fn load_qepr_completed_candle_activity(
             }));
         }
     };
-    let observations = match read_normalized_settings_field(connection, "qepr_observation_records") {
+    let observations = match read_normalized_settings_field(connection, "qepr_observation_records")
+    {
         Ok(observations) => observations,
         Err(_) => {
             return Ok(serde_json::json!({
