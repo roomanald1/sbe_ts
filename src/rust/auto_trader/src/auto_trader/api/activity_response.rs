@@ -306,7 +306,16 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     let snapshot_started = std::time::Instant::now();
     let today_start = utc_day_start_ms();
     let (position_snapshot, pending_post_exit_counts, extended_observations) = {
+        let settings_lock_started = std::time::Instant::now();
         let settings = state.settings.lock().await;
+        let settings_lock_acquired = std::time::Instant::now();
+        eprintln!(
+            "activity_snapshot_stage stage=settings_lock_wait elapsed_ms={:.1}",
+            settings_lock_acquired
+                .duration_since(settings_lock_started)
+                .as_secs_f64()
+                * 1_000.0
+        );
         let pending = settings
             .post_exit_observations
             .iter()
@@ -405,11 +414,19 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             }
             extended.insert(trade_id.to_owned(), live);
         }
-        (
+        let snapshot = (
             snapshot_activity_positions(&settings, today_start),
             pending,
             extended,
-        )
+        );
+        eprintln!(
+            "activity_snapshot_stage stage=settings_lock_hold elapsed_ms={:.1} strategies={} post_exit_observations={} post_exit_history={}",
+            settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+            settings.strategies.len(),
+            settings.post_exit_observations.len(),
+            settings.post_exit_adaptation_history.len(),
+        );
+        snapshot
     };
     eprintln!(
         "activity_snapshot_stage stage=settings_position_snapshot elapsed_ms={:.1}",
