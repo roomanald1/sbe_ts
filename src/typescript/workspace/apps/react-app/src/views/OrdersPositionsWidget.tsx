@@ -2306,8 +2306,8 @@ export function OrdersPositionsPanel({
       >
         {population === 'autotrader' && state.outcomesError && (
           <p role="status" className="operator-muted">
-            Positions unavailable · latest refresh failed; any retained rows or
-            counts are stale. {state.outcomesError}
+            AutoTrader activity unavailable or stale; displayed rows and counts
+            are not current. {state.outcomesError}
           </p>
         )}
         {population === 'scouts' &&

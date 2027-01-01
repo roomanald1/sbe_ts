@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyInstanceTodayPnl,
+  activitySnapshotStaleMessage,
   AutoTraderOutcomesModel,
   mergeLatestStrategyDecisions,
   operationalPositionForTrade,
@@ -27,6 +28,29 @@ import { buildLegacyLedgerOutcomes } from './legacy_ledger_outcomes';
 import type { PositionTrade } from './PositionTypes';
 
 describe('AutoTraderOutcomesModel', () => {
+  it('marks stale or unversioned Closed activity snapshots as not current', () => {
+    assert.equal(
+      activitySnapshotStaleMessage({
+        snapshot_state: 'stale',
+        snapshot_age_ms: 1_007_917,
+        snapshot_last_error:
+          'activity snapshot refresh timed out after 10000 ms',
+      }),
+      'Closed activity snapshot is stale · last generated 1007s ago · activity snapshot refresh timed out after 10000 ms',
+    );
+    assert.equal(
+      activitySnapshotStaleMessage({
+        snapshot_state: 'fresh',
+        snapshot_age_ms: 50,
+      }),
+      undefined,
+    );
+    assert.equal(
+      activitySnapshotStaleMessage({}),
+      'Closed activity snapshot freshness is unavailable',
+    );
+  });
+
   it('projects persisted gross and net excursion values without calculating missing values', () => {
     const path = executablePathFromAudit({
       price_path_evidence: {

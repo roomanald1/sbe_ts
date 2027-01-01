@@ -2012,6 +2012,9 @@ type AutoTraderLearningResponse = {
   intraday_strategy_budgets?: StrategyLearning[];
 };
 type ActivityResponse = {
+  snapshot_state?: 'fresh' | 'stale' | 'warming' | null;
+  snapshot_age_ms?: number | null;
+  snapshot_last_error?: string | null;
   closed_ledger_rows?: RawClosedLedgerRow[];
   orders?: StrategyOrder[];
   pnl_breakdown?: Array<{
@@ -2037,6 +2040,27 @@ type ActivityResponse = {
     take_profit_percent: number;
   }>;
 };
+
+export function activitySnapshotStaleMessage(
+  snapshot: Pick<
+    ActivityResponse,
+    'snapshot_state' | 'snapshot_age_ms' | 'snapshot_last_error'
+  >,
+): string | undefined {
+  if (snapshot.snapshot_state === 'fresh') return undefined;
+  const age =
+    typeof snapshot.snapshot_age_ms === 'number' &&
+    Number.isFinite(snapshot.snapshot_age_ms) &&
+    snapshot.snapshot_age_ms >= 0
+      ? ` · last generated ${Math.floor(snapshot.snapshot_age_ms / 1_000)}s ago`
+      : '';
+  const reason = snapshot.snapshot_last_error?.trim();
+  if (snapshot.snapshot_state === 'stale')
+    return `Closed activity snapshot is stale${age}${reason ? ` · ${reason}` : ''}`;
+  if (snapshot.snapshot_state === 'warming')
+    return `Closed activity snapshot is warming${age}${reason ? ` · ${reason}` : ''}`;
+  return `Closed activity snapshot freshness is unavailable${reason ? ` · ${reason}` : ''}`;
+}
 type DatedCarryDiagnostics = {
   enabled?: boolean;
   checked_at_ms?: number;
@@ -3606,7 +3630,7 @@ export class AutoTraderOutcomesModel {
           ? strategyLots.map(({ symbol, strategy }) => ({ symbol, strategy }))
           : (activityData.open_positions ?? []),
         loading: false,
-        error: undefined,
+        error: activitySnapshotStaleMessage(activityData),
         auditCursor: this.auditCursor,
         hasOlderLedgerTrades: false,
       });

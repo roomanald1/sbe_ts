@@ -371,10 +371,6 @@ describe('OrdersPositionsWidgetModel', () => {
         pnlQuoteCurrency: 'USDT',
         openedAt: target.closedAt,
         closedAt: target.closedAt,
-        provenance: {
-          parentOrderId: target.parent,
-          attributionStatus: 'order_history_unavailable',
-        },
       }),
     );
 
@@ -389,8 +385,9 @@ describe('OrdersPositionsWidgetModel', () => {
 
     assert.equal(sorted.length, 32);
     for (const [index, target] of targetRows.entries()) {
+      const parentDecisionId = `unattributed-auto-parent:${target.parent}`;
       const rank = sorted.findIndex(
-        (row) => row.provenance?.parentOrderId === target.parent,
+        (row) => row.decisionId === parentDecisionId,
       );
       assert.equal(rank, 29 + index);
       assert.equal(sorted[rank].strategy, 'unattributed-auto');
