@@ -18,6 +18,7 @@ import {
   projectExtendedPathStatus,
   projectOpenPositionLifecycleIdentity,
   projectLedgerLifecycleIdentity,
+  reconcileClosedOutcomeAuditFields,
   projectCurrentEffectiveThresholds,
   projectSelectedExitParameters,
   resolveLedgerOrder,
@@ -691,6 +692,46 @@ describe('AutoTraderOutcomesModel', () => {
       projectedSummary.lifecycleSource,
       'auto_trader_entry_reservation',
     );
+  });
+
+  it('fills placeholder closed-row attribution from exact decision audits', () => {
+    const incomplete = {
+      rowId: 'ledger-summary:decision-closed',
+      status: 'Closed',
+      decisionId: 'decision-closed',
+      symbol: 'BTC-USDT',
+      side: '—',
+      openedAt: 1_000,
+      quantity: 1,
+      signedQuantity: 1,
+      entryPrice: 100,
+      pnl: 1,
+      entryFees: 0,
+      estimatedExitFeeRate: 0,
+      estimatedExitSlippageBps: 0,
+      pnlQuoteCurrency: 'USDT',
+      strategy: 'unattributed',
+      direction: '—',
+      strength: null,
+      scout: false,
+      source: 'unknown',
+      components: {},
+    } as AutoTraderOutcome;
+    const reconciled = reconcileClosedOutcomeAuditFields(
+      incomplete,
+      {
+        decision_id: 'decision-closed',
+        stage: 'entry',
+        side: 'buy',
+        direction: 'bullish',
+        strategy: 'mean-reversion',
+      },
+      { decision_id: 'decision-closed', stage: 'exit', reason: 'take-profit' },
+    );
+    assert.equal(reconciled.side, 'buy');
+    assert.equal(reconciled.direction, 'bullish');
+    assert.equal(reconciled.strategy, 'mean-reversion');
+    assert.equal(reconciled.exitReason, 'take-profit');
   });
 
   it('leaves missing lifecycle links absent without deriving historical IDs', () => {

@@ -978,6 +978,82 @@ type AuditRecord = {
     rejection_reasons?: string[];
   };
 };
+function meaningfulRowText(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.trim().length > 0 &&
+    value.trim() !== '—' &&
+    value.trim().toLowerCase() !== 'unattributed'
+  );
+}
+
+/** Fill explicit ledger placeholders from the exact decision's audits. */
+export function reconcileClosedOutcomeAuditFields(
+  row: AutoTraderOutcome,
+  entryAudit?: AuditRecord,
+  latestExit?: AuditRecord,
+): AutoTraderOutcome {
+  const auditedDirection = meaningfulRowText(entryAudit?.direction)
+    ? entryAudit.direction
+    : meaningfulRowText(entryAudit?.strategy_decision?.direction)
+      ? entryAudit.strategy_decision.direction
+      : undefined;
+  const auditedSide = meaningfulRowText(entryAudit?.side)
+    ? entryAudit.side
+    : undefined;
+  const directionFromSide = (side?: string) => {
+    switch (side?.trim().toLowerCase()) {
+      case 'buy':
+      case 'long':
+        return 'bullish';
+      case 'sell':
+      case 'short':
+        return 'bearish';
+      default:
+        return undefined;
+    }
+  };
+  const sideFromDirection = (direction?: string) => {
+    switch (direction?.trim().toLowerCase()) {
+      case 'bullish':
+      case 'long':
+        return 'buy';
+      case 'bearish':
+      case 'short':
+        return 'sell';
+      default:
+        return undefined;
+    }
+  };
+  const strategy = meaningfulRowText(row.strategy)
+    ? row.strategy
+    : meaningfulRowText(entryAudit?.strategy)
+      ? entryAudit.strategy
+      : meaningfulRowText(entryAudit?.strategy_decision?.strategy)
+        ? entryAudit.strategy_decision.strategy
+        : undefined;
+  const side = meaningfulRowText(row.side)
+    ? row.side
+    : (auditedSide ?? sideFromDirection(auditedDirection ?? row.direction));
+  const direction = meaningfulRowText(row.direction)
+    ? row.direction
+    : (auditedDirection ?? directionFromSide(side));
+  const exitReason = meaningfulRowText(row.exitReason)
+    ? row.exitReason
+    : meaningfulRowText(latestExit?.reason)
+      ? latestExit.reason
+      : meaningfulRowText(latestExit?.exit_rule_trace?.reason)
+        ? latestExit.exit_rule_trace.reason
+        : undefined;
+  return {
+    ...row,
+    ...(strategy ? { strategy } : {}),
+    ...(side ? { side } : {}),
+    ...(direction ? { direction } : {}),
+    ...(exitReason ? { exitReason } : {}),
+  };
+}
+
 function explorationRiskFromAudit(
   entry?: AuditRecord,
 ): AutoTraderOutcome['explorationRisk'] {
@@ -3142,6 +3218,26 @@ export class AutoTraderOutcomesModel {
       ];
       void this.loadMissingEntryAudits(missingAuditDecisionIds);
       const closedLedgerRows = closedLedgerSource.map((sourceRow) => {
+        const entryAudit = this.auditRows.find(
+          (record) =>
+            record.decision_id === sourceRow.decisionId &&
+            record.stage === 'entry',
+        );
+        const entryOrders = activityOrders.filter(
+          (order) =>
+            order.decision_id === sourceRow.decisionId &&
+            ['signal', 'scout'].includes(order.purpose ?? ''),
+        );
+        const uniqueEntryValue = (key: 'side' | 'strategy') => {
+          const values = new Set(
+            entryOrders
+              .map((order) => order[key]?.trim())
+              .filter((value): value is string => Boolean(value)),
+          );
+          return values.size === 1 ? [...values][0] : undefined;
+        };
+        const activityEntrySide = uniqueEntryValue('side');
+        const activityEntryStrategy = uniqueEntryValue('strategy');
         const latestExit = this.auditRows
           .filter(
             (record) =>
@@ -3166,10 +3262,16 @@ export class AutoTraderOutcomesModel {
           latestExit,
           postExit,
         );
-        const row = projectLedgerLifecycleIdentity(excursion);
-        const entryAudit = this.auditRows.find(
-          (record) =>
-            record.decision_id === row.decisionId && record.stage === 'entry',
+        const row = reconcileClosedOutcomeAuditFields(
+          projectLedgerLifecycleIdentity(excursion),
+          {
+            ...(activityEntrySide ? { side: activityEntrySide } : {}),
+            ...(activityEntryStrategy
+              ? { strategy: activityEntryStrategy }
+              : {}),
+            ...entryAudit,
+          },
+          latestExit,
         );
         if (entryAudit) {
           const components = componentsWithEffectiveEntryThresholds(entryAudit);
@@ -3219,7 +3321,9 @@ export class AutoTraderOutcomesModel {
             stopLossPercent: latestExit?.effective_stop_loss_percent,
             takeProfitPercent: latestExit?.effective_take_profit_percent,
             exitReason:
-              latestExit?.reason ?? latestExit?.exit_rule_trace?.reason,
+              latestExit?.reason ??
+              latestExit?.exit_rule_trace?.reason ??
+              row.exitReason,
             profitProtection: latestExit?.exit_rule_trace?.profit_protection
               ? {
                   activationPercent:
