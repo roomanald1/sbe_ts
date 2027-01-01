@@ -11,13 +11,22 @@ struct AccountLedgerSnapshot {
     fees_paid: f64,
     unknown_fee_fills: usize,
     equity_available: bool,
-    positions: BTreeMap<String, Position>,
 }
 
 fn account_snapshot_with_rates(
     store: &PositionStore,
     ledger: &Ledger,
     rates: &BTreeMap<String, f64>,
+) -> Result<AccountResponse, (StatusCode, String)> {
+    let realized = replay_realized_pnl(ledger);
+    account_snapshot_with_replay(store, ledger, rates, &realized)
+}
+
+fn account_snapshot_with_replay(
+    store: &PositionStore,
+    ledger: &Ledger,
+    rates: &BTreeMap<String, f64>,
+    realized: &RealizedPnlLedgerSnapshot,
 ) -> Result<AccountResponse, (StatusCode, String)> {
     let snapshot = with_ledger_trade_index(store, ledger, |index| {
         let mut cash_delta = 0.0;
@@ -43,9 +52,9 @@ fn account_snapshot_with_rates(
             fees_paid,
             unknown_fee_fills,
             equity_available,
-            positions: index.positions.get(&None).cloned().unwrap_or_default(),
         }
     });
+    let positions = realized.positions.values().cloned().collect::<Vec<_>>();
     let cash = ledger.initial_cash
         + ledger.topups.iter().map(|topup| topup.amount).sum::<f64>()
         + snapshot.cash_delta
@@ -66,13 +75,19 @@ fn account_snapshot_with_rates(
             .map(|position| position.entry_fees)
             .sum::<f64>();
     let mut equity_available = snapshot.equity_available;
-    let positions = snapshot.positions.into_values().collect::<Vec<_>>();
     let marks = store.market_marks_snapshot();
     let now = now_ms().unwrap_or_default();
     let mut equity = cash;
     let mut realized_pnl = 0.0;
     let mut unrealized_pnl = 0.0;
     let mut estimated_exit_fees = 0.0;
+    for (quote, quote_realized) in &realized.all_time_by_quote {
+        if let Some(rate) = rates.get(quote) {
+            realized_pnl += quote_realized * rate;
+        } else {
+            equity_available = false;
+        }
+    }
     for position in &positions {
         let quote = position
             .symbol
@@ -85,9 +100,6 @@ fn account_snapshot_with_rates(
             }
             continue;
         };
-        // Keep realized P&L from fully closed symbols; they remain in the
-        // ledger summary with zero quantity, but still contribute to account P&L.
-        realized_pnl += position.realized_pnl * rate;
         if position.quantity.abs() <= EPSILON {
             continue;
         }
@@ -219,6 +231,30 @@ mod account_snapshot_tests {
     }
 
     #[test]
+    fn unattributed_close_fill_uses_fill_replay_for_account_realized_pnl() {
+        let store = store();
+        let ledger = Ledger {
+            initial_cash: 1_000.0,
+            trades: serde_json::from_value(serde_json::json!([
+                {"id":"entry","symbol":"BTC-USDT","side":"buy","quantity":1.0,"execution_price":100.0,"timestamp":1,"fee":-1.0,"fee_currency":"USDT","fee_known":true,"lifecycle":{"schema_version":1,"opportunity_id":"entry-opportunity","episode_id":"entry-episode","trade_id":"entry-cycle","execution_mode":"paper","entry_policy":"limit","source":"strategy"}},
+                {"id":"unattributed-close","symbol":"BTC-USDT","side":"sell","quantity":1.0,"execution_price":110.0,"timestamp":2,"fee":-1.0,"fee_currency":"USDT","fee_known":true}
+            ])).unwrap(),
+            ..Ledger::default()
+        };
+        let rates = BTreeMap::from([("USDT".to_owned(), 1.0)]);
+
+        let account = account_snapshot_with_rates(&store, &ledger, &rates).unwrap();
+        let replay = replay_realized_pnl(&ledger);
+        let replay_total = replay.all_time_by_quote.values().sum::<f64>();
+
+        assert_eq!(replay_total, 8.0);
+        assert_eq!(account.cash - account.initial_cash, 8.0);
+        assert_eq!(account.realized_pnl, replay_total);
+        assert_eq!(account.unrealized_pnl, 0.0);
+        assert_eq!(account.equity, 1_008.0);
+    }
+
+    #[test]
     fn same_symbol_round_trip_preserves_open_lifecycle_cost_basis_and_equity() {
         let store = store();
         let now = now_ms().unwrap();
@@ -255,8 +291,11 @@ mod account_snapshot_tests {
 
         assert!(account.equity_available);
         assert_eq!(account.cash, 820.0);
-        assert_eq!(account.realized_pnl, 20.0);
-        assert_eq!(account.unrealized_pnl, 10.0 - account.estimated_exit_fees);
+        // Account reporting uses fungible symbol inventory, the same average-
+        // cost replay used by realized P&L and Closed; strategy lifecycle views
+        // retain their separate entry basis below.
+        assert_eq!(account.realized_pnl, -30.0);
+        assert_eq!(account.unrealized_pnl, 60.0 - account.estimated_exit_fees);
         assert_eq!(account.equity, 1_030.0);
         assert_eq!(
             account.equity - account.initial_cash,

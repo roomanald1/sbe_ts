@@ -329,10 +329,10 @@ fn build_financial_snapshot(
 
     static SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-    let account = account_snapshot_with_rates(store, ledger, rates)?;
+    let realized = replay_realized_pnl(ledger);
+    let account = account_snapshot_with_replay(store, ledger, rates, &realized)?;
     let positions = cached_position_summary(store, ledger, None);
     let fee_summary = fee_summary_for_ledger(ledger);
-    let realized = replay_realized_pnl(ledger);
     let today_by_quote = realized.today_by_quote.clone();
     let today_by_parent_order = realized.today_by_parent_order.clone();
     let today_by_barrier_created_at = realized.today_by_barrier_created_at.clone();
@@ -578,6 +578,7 @@ fn replay_realized_pnl(ledger: &Ledger) -> RealizedPnlLedgerSnapshot {
         today_by_barrier_created_at: by_barrier_created_at,
         all_time_by_parent_order: by_parent_order,
         all_time_by_quote: by_quote,
+        positions,
     }
 }
 
@@ -597,6 +598,7 @@ struct RealizedPnlLedgerSnapshot {
     today_by_barrier_created_at: BTreeMap<String, f64>,
     all_time_by_parent_order: BTreeMap<String, f64>,
     all_time_by_quote: BTreeMap<String, f64>,
+    positions: BTreeMap<String, Position>,
 }
 
 async fn get_realized_pnl(
@@ -707,6 +709,7 @@ async fn get_realized_pnl(
                 today_by_barrier_created_at,
                 all_time_by_parent_order,
                 all_time_by_quote,
+                positions,
             });
         } else {
             drop(ledger);
@@ -4964,6 +4967,48 @@ mod financial_snapshot_tests {
             entry_policy: "limit".to_owned(),
             source: "strategy".to_owned(),
         }
+    }
+
+    #[test]
+    fn financial_snapshot_account_and_closed_realized_share_fill_replay_population() {
+        let store = test_store();
+        let mut entry = trade(
+            "entry-fill",
+            TradeSide::Buy,
+            1.0,
+            100.0,
+            1,
+            -1.0,
+            true,
+            Some("entry-parent"),
+        );
+        entry.lifecycle = Some(complete_lifecycle_link());
+        let exit = trade(
+            "unattributed-exit-fill",
+            TradeSide::Sell,
+            1.0,
+            110.0,
+            2,
+            -1.0,
+            true,
+            Some("exit-parent"),
+        );
+        let ledger = Ledger {
+            initial_cash: 1_000.0,
+            trades: vec![entry, exit],
+            ..Ledger::default()
+        };
+        let rates = BTreeMap::from([("USDT".to_owned(), 1.0)]);
+        let snapshot = build_financial_snapshot(&store, &ledger, &rates, BTreeMap::new(), 42)
+            .unwrap();
+
+        assert_eq!(snapshot.account.realized_pnl, 8.0);
+        assert_eq!(snapshot.realized_pnl.realized_pnl_all_time_usd, Some(8.0));
+        assert_eq!(
+            snapshot.realized_pnl.realized_pnl_all_time_by_parent_order["exit-parent"],
+            8.0
+        );
+        assert_eq!(snapshot.account.cash - snapshot.account.initial_cash, 8.0);
     }
 
     #[test]
