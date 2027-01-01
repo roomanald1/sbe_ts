@@ -1,7 +1,7 @@
 use anyhow::{Context, bail};
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     http::{Method, Request, StatusCode},
 };
 use futures_util::{Stream, stream};
@@ -9,7 +9,8 @@ use rsocket_rust::prelude::*;
 use rsocket_rust_transport_websocket::WebsocketServerTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use std::{pin::Pin, time::Duration};
+use std::{pin::Pin, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -39,7 +40,37 @@ struct BrowserRouteResponse {
 struct AutoTraderResponder(
     Router,
     Option<::auto_trader::auto_trader::AutoTraderSocketApi>,
+    SnapshotResponseCache,
 );
+
+const SNAPSHOT_RESPONSE_CACHE_TTL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Default)]
+struct SnapshotResponseCache {
+    cached: Arc<Mutex<Option<(tokio::time::Instant, Bytes)>>>,
+}
+
+impl SnapshotResponseCache {
+    async fn get_or_build<F, Fut>(&self, build: F) -> anyhow::Result<Bytes>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<Bytes>>,
+    {
+        // Hold the cache lock through construction so a burst of snapshot
+        // requests from newly connected browser tabs performs one upstream
+        // build instead of multiplying the same four internal route reads.
+        let mut cached = self.cached.lock().await;
+        if let Some((created_at, body)) = cached.as_ref()
+            && created_at.elapsed() < SNAPSHOT_RESPONSE_CACHE_TTL
+        {
+            return Ok(body.clone());
+        }
+
+        let body = build().await?;
+        *cached = Some((tokio::time::Instant::now(), body.clone()));
+        Ok(body)
+    }
+}
 
 #[rsocket_rust::async_trait]
 impl RSocket for AutoTraderResponder {
@@ -89,11 +120,16 @@ impl RSocket for AutoTraderResponder {
         let value: Value =
             serde_json::from_slice(bytes).context("invalid AutoTrader RSocket route request")?;
         if value.get("route").and_then(Value::as_str) == Some("autotrader:snapshot") {
-            let snapshot = build_snapshot(&self.0).await?;
-            let response = serde_json::to_vec(&serde_json::json!({
-                "type": "snapshot",
-                "state": snapshot,
-            }))?;
+            let response = self
+                .2
+                .get_or_build(|| async {
+                    let snapshot = build_snapshot(&self.0).await?;
+                    Ok(Bytes::from(serde_json::to_vec(&serde_json::json!({
+                        "type": "snapshot",
+                        "state": snapshot,
+                    }))?))
+                })
+                .await?;
             return Ok(Some(Payload::builder().set_data(response).build()));
         }
         let request: RouteRequest =
@@ -421,12 +457,14 @@ pub async fn serve(
     socket_api: ::auto_trader::auto_trader::AutoTraderSocketApi,
 ) -> anyhow::Result<()> {
     ::auto_trader::service_log!("INFO", "AutoTrader RSocket API listening on ws://{address}");
+    let snapshot_cache = SnapshotResponseCache::default();
     RSocketFactory::receive()
         .transport(WebsocketServerTransport::from(address))
         .acceptor(Box::new(move |_setup, _socket| {
             Ok(Box::new(AutoTraderResponder(
                 router.clone(),
                 Some(socket_api.clone()),
+                snapshot_cache.clone(),
             )))
         }))
         .serve()
@@ -495,7 +533,7 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_live_strategy_request_directly_and_keeps_browser_route_fallback() {
-        let responder = AutoTraderResponder(Router::new(), None);
+        let responder = AutoTraderResponder(Router::new(), None, SnapshotResponseCache::default());
         let request = strategy::LiveStrategySocketRequest::ReportDiagnostic(
             strategy::LiveStrategyWorkerDiagnostic {
                 contract_version: 1,
@@ -530,7 +568,7 @@ mod tests {
         let payload = Payload::builder()
             .set_data(serde_json::to_vec(&browser_request).unwrap())
             .build();
-        let response = AutoTraderResponder(router, None)
+        let response = AutoTraderResponder(router, None, SnapshotResponseCache::default())
             .request_response(payload)
             .await
             .unwrap()
@@ -770,6 +808,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_snapshot_clients_share_one_in_flight_build() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = SnapshotResponseCache::default();
+        let builds = Arc::new(AtomicUsize::new(0));
+        let clients = (0..24)
+            .map(|_| {
+                let cache = cache.clone();
+                let builds = Arc::clone(&builds);
+                tokio::spawn(async move {
+                    cache
+                        .get_or_build(|| async move {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(Bytes::from_static(b"same-snapshot"))
+                        })
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let responses = futures_util::future::join_all(clients).await;
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(
+            responses
+                .into_iter()
+                .all(|response| response.unwrap().as_ref() == b"same-snapshot")
+        );
+    }
+
+    #[tokio::test]
     async fn request_response_returns_snapshot_for_the_supported_route() {
         let router = Router::new()
             .route(
@@ -788,7 +858,7 @@ mod tests {
                 "/positions/auto-trader/dated-carry",
                 get(|| async { axum::Json(serde_json::json!({"positions": []})) }),
             );
-        let responder = AutoTraderResponder(router, None);
+        let responder = AutoTraderResponder(router, None, SnapshotResponseCache::default());
         let payload = Payload::builder()
             .set_data(
                 serde_json::to_vec(&serde_json::json!({
