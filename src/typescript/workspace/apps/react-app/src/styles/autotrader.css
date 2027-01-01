@@ -485,6 +485,19 @@
   white-space: nowrap;
 }
 
+/* Keep the closed-ledger labels above scrolled rows in both dashboard and
+   full-screen layouts (where the page, rather than the panel body, scrolls). */
+.orders-positions-redesign
+  .operator-compact-table[aria-label='Closed positions']
+  > thead
+  > tr
+  > th {
+  position: sticky;
+  z-index: 5;
+  top: 0;
+  background: var(--surface-control-inset);
+}
+
 .orders-positions-redesign .operator-compact-table td {
   padding: 7px 8px;
   border-top: 1px solid var(--line);
