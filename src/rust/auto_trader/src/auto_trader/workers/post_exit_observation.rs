@@ -50,6 +50,10 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
         return Ok(());
     }
     let Some(snapshot_bytes) = state.activity_snapshot.lock().await.clone() else {
+        crate::service_log!(
+            "WARN",
+            "Closed-position candle backfill has no activity snapshot yet"
+        );
         return Ok(());
     };
     let snapshot: serde_json::Value = serde_json::from_slice(&snapshot_bytes)
@@ -162,8 +166,30 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
         }
     }
     if candidates.is_empty() {
+        crate::service_log!(
+            "INFO",
+            "Closed-position candle backfill pass found no candidates (closed_rows={} evidence_records={})",
+            snapshot["closed_ledger_rows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    row["status"] == "Closed"
+                        && row["rowId"]
+                            .as_str()
+                            .is_some_and(|row_id| row_id.starts_with("ledger-summary:"))
+                })
+                .count(),
+            existing.len()
+        );
         return Ok(());
     }
+    crate::service_log!(
+        "INFO",
+        "Closed-position candle backfill processing {} candidates (evidence_records={})",
+        candidates.len(),
+        existing.len()
+    );
 
     let mut tasks = tokio::task::JoinSet::new();
     for request in candidates {
@@ -232,6 +258,11 @@ async fn backfill_missing_closed_position_candles(state: &AutoTraderState) -> Re
             ),
         }
     }
+    crate::service_log!(
+        "INFO",
+        "Closed-position candle backfill received {} successful evidence records",
+        completed.len()
+    );
     if completed.is_empty() {
         return Ok(());
     }
