@@ -7,6 +7,19 @@ struct ActivityPositionSnapshot {
     position_exit_policies: Vec<PositionExitPolicy>,
 }
 
+/// Minimal immutable input captured under Settings' mutex. Projection work is
+/// performed after releasing the lock so retained-order scans and derived
+/// adaptive exit-policy fields cannot block execution or status readers.
+struct ActivityPositionInputs {
+    eligible_closed_trade_returns: Vec<f64>,
+    orders: Vec<TraderOrder>,
+    canonical_lifecycle_links: BTreeMap<String, CanonicalLifecycleIdentity>,
+    positions: BTreeMap<String, TraderPosition>,
+    strategy_positions: BTreeMap<String, BTreeMap<String, TraderPosition>>,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+}
+
 fn selected_exit_parameter_source(position: &TraderPosition, parameter: &str) -> String {
     position
         .exit_parameter_provenance
@@ -1715,9 +1728,16 @@ mod closed_ledger_rows_tests {
     }
 }
 
+#[cfg(test)]
 fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> ActivityPositionSnapshot {
+    snapshot_activity_positions_from_inputs(capture_activity_position_inputs(settings, today_start))
+}
+
+fn capture_activity_position_inputs(
+    settings: &Settings,
+    today_start: u64,
+) -> ActivityPositionInputs {
     let today = utc_day();
-    let eligible_closed_trade_returns = closed_trade_learning_returns(settings);
     let orders = settings
         .orders
         .iter()
@@ -1731,38 +1751,58 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
         .rev()
         .take(MAX_RETAINED_AUTO_TRADER_ORDERS)
         .cloned()
-        .map(|mut order| {
-            if order.target_price.is_none() && order.purpose == "stop-loss" {
-                if let Some(position) = settings
-                    .positions
-                    .get(&order.symbol)
-                    .filter(|position| position.quantity.abs() > 1e-12)
-                {
-                    let quantity = position.quantity.abs();
-                    let loss_fraction = settings.stop_loss_percent / 100.0;
-                    let fee_rate = configured_taker_fee_rate();
-                    order.target_price = Some(if position.quantity > 0.0 {
-                        (quantity * position.average_entry_price * (1.0 - loss_fraction)
-                            + position.entry_fees)
-                            / (quantity * (1.0 - fee_rate))
-                    } else {
-                        (quantity * position.average_entry_price * (1.0 + loss_fraction)
-                            - position.entry_fees)
-                            / (quantity * (1.0 + fee_rate))
-                    });
-                }
-            }
-            if order.quantity > 0.0
-                && order.filled_quantity >= order.quantity
-                && matches!(order.status.as_str(), "armed" | "resting")
+        .collect();
+    ActivityPositionInputs {
+        eligible_closed_trade_returns: closed_trade_learning_returns(settings),
+        orders,
+        canonical_lifecycle_links: settings.canonical_lifecycle_links.clone(),
+        positions: settings.positions.clone(),
+        strategy_positions: settings.strategy_positions.clone(),
+        stop_loss_percent: settings.stop_loss_percent,
+        take_profit_percent: settings.take_profit_percent,
+    }
+}
+
+fn snapshot_activity_positions_from_inputs(
+    inputs: ActivityPositionInputs,
+) -> ActivityPositionSnapshot {
+    let ActivityPositionInputs {
+        eligible_closed_trade_returns,
+        mut orders,
+        canonical_lifecycle_links,
+        positions,
+        strategy_positions: source_strategy_positions,
+        stop_loss_percent,
+        take_profit_percent,
+    } = inputs;
+    for order in &mut orders {
+        if order.target_price.is_none() && order.purpose == "stop-loss" {
+            if let Some(position) = positions
+                .get(&order.symbol)
+                .filter(|position| position.quantity.abs() > 1e-12)
             {
-                order.status = "filled".into();
+                let quantity = position.quantity.abs();
+                let loss_fraction = stop_loss_percent / 100.0;
+                let fee_rate = configured_taker_fee_rate();
+                order.target_price = Some(if position.quantity > 0.0 {
+                    (quantity * position.average_entry_price * (1.0 - loss_fraction)
+                        + position.entry_fees)
+                        / (quantity * (1.0 - fee_rate))
+                } else {
+                    (quantity * position.average_entry_price * (1.0 + loss_fraction)
+                        - position.entry_fees)
+                        / (quantity * (1.0 + fee_rate))
+                });
             }
-            order
-        })
-        .collect::<Vec<_>>();
-    let auto_positions = settings
-        .positions
+        }
+        if order.quantity > 0.0
+            && order.filled_quantity >= order.quantity
+            && matches!(order.status.as_str(), "armed" | "resting")
+        {
+            order.status = "filled".into();
+        }
+    }
+    let auto_positions = positions
         .iter()
         .filter(|(_, position)| position.quantity.abs() > 1e-12)
         .map(|(symbol, position)| {
@@ -1770,8 +1810,7 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
             if position.strategy.is_none() {
                 // Reconciliation can leave zero-quantity strategy lots behind. They must
                 // not make an otherwise unambiguous live position lose its attribution.
-                let active_lots = settings
-                    .strategy_positions
+                let active_lots = source_strategy_positions
                     .get(symbol)
                     .into_iter()
                     .flat_map(|lots| lots.iter())
@@ -1791,8 +1830,7 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let mut strategy_positions = settings
-        .strategy_positions
+    let mut strategy_positions = source_strategy_positions
         .iter()
         .flat_map(|(symbol, lots)| {
             lots.iter()
@@ -1803,12 +1841,11 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         strategy_kind.map_or(true, Strategy::uses_protective_stops);
                     let take_profit_active =
                         strategy_kind.map_or(true, Strategy::uses_fixed_take_profit);
-                    let effective_stop_loss = position
-                        .stop_loss_percent
-                        .unwrap_or(settings.stop_loss_percent);
+                    let effective_stop_loss =
+                        position.stop_loss_percent.unwrap_or(stop_loss_percent);
                     let effective_take_profit = if take_profit_active {
                         let (candidate, _) =
-                            position_take_profit_candidate(position, settings.take_profit_percent);
+                            position_take_profit_candidate(position, take_profit_percent);
                         let learned_exit_policy = position_uses_learned_exit_policy(position);
                         let effective_candidate = if learned_exit_policy {
                             candidate
@@ -1871,8 +1908,8 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         ),
                         stop_loss_source: selected_exit_parameter_source(position, "stop_loss"),
                         take_profit_source: selected_exit_parameter_source(position, "take_profit"),
-                        fallback_stop_loss_percent: Some(settings.stop_loss_percent),
-                        fallback_take_profit_percent: Some(settings.take_profit_percent),
+                        fallback_stop_loss_percent: Some(stop_loss_percent),
+                        fallback_take_profit_percent: Some(take_profit_percent),
                         exit_profile_id: position
                             .exit_parameter_provenance
                             .as_ref()
@@ -1939,13 +1976,12 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                 })
         })
         .collect::<Vec<_>>();
-    let lifecycle_links = settings
-        .canonical_lifecycle_links
-        .iter()
+    let lifecycle_links = canonical_lifecycle_links
+        .into_iter()
         .filter_map(|(key, identity)| {
             serde_json::to_value(identity)
                 .ok()
-                .map(|value| (key.clone(), value))
+                .map(|value| (key, value))
         })
         .collect::<BTreeMap<_, _>>();
     for position in &mut strategy_positions {
@@ -1975,10 +2011,8 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
         .iter()
         .map(|(symbol, position)| {
             let (take_profit_candidate, _) =
-                position_take_profit_candidate(position, settings.take_profit_percent);
-            let stop_loss_percent = position
-                .stop_loss_percent
-                .unwrap_or(settings.stop_loss_percent);
+                position_take_profit_candidate(position, take_profit_percent);
+            let stop_loss_percent = position.stop_loss_percent.unwrap_or(stop_loss_percent);
             let take_profit_percent = confidence_adjusted_take_profit_percent(
                 &eligible_closed_trade_returns,
                 take_profit_candidate,

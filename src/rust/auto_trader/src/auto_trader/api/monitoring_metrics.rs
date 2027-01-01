@@ -2,10 +2,28 @@ async fn get_monitoring_metrics(State(state): State<AutoTraderState>) -> Json<se
     let today_start = utc_day_start_ms();
     let today = utc_day();
     let settings_lock_wait_started = std::time::Instant::now();
-    let settings = state.settings.lock().await;
-    let settings_lock_acquired = std::time::Instant::now();
-    let snapshot = snapshot_activity_positions(&settings, today_start);
-    let learning = calculate_activity_learning_metrics(&settings, today_start);
+    let (position_inputs, learning, realized_pnl, settings_lock_wait_ms, settings_lock_hold_ms) = {
+        let settings = state.settings.lock().await;
+        let settings_lock_acquired = std::time::Instant::now();
+        let position_inputs = capture_activity_position_inputs(&settings, today_start);
+        let learning = calculate_activity_learning_metrics(&settings, today_start);
+        let realized_pnl = if settings.pnl_utc_day == today {
+            settings.daily_realized_pnl
+        } else {
+            0.0
+        };
+        (
+            position_inputs,
+            learning,
+            realized_pnl,
+            settings_lock_acquired
+                .duration_since(settings_lock_wait_started)
+                .as_secs_f64()
+                * 1_000.0,
+            settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+        )
+    };
+    let snapshot = snapshot_activity_positions_from_inputs(position_inputs);
     let mut pnl_by_strategy = BTreeMap::<String, (f64, usize)>::new();
     for order in &snapshot.orders {
         if order.strategy_realized_pnl_day.as_deref() != Some(today.as_str()) {
@@ -19,19 +37,10 @@ async fn get_monitoring_metrics(State(state): State<AutoTraderState>) -> Json<se
             summary.1 += 1;
         }
     }
-    let realized_pnl = if settings.pnl_utc_day == today {
-        settings.daily_realized_pnl
-    } else {
-        0.0
-    };
-    drop(settings);
     eprintln!(
         "autotrader_settings_lock route=monitoring_metrics wait_ms={:.1} hold_ms={:.1} orders={} closed_trade_samples={}",
-        settings_lock_acquired
-            .duration_since(settings_lock_wait_started)
-            .as_secs_f64()
-            * 1_000.0,
-        settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+        settings_lock_wait_ms,
+        settings_lock_hold_ms,
         snapshot.orders.len(),
         learning.exit_learning_samples,
     );

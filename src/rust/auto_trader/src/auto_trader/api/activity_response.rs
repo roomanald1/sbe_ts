@@ -305,7 +305,7 @@ async fn attach_activity_protective_barriers(
 async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
     let snapshot_started = std::time::Instant::now();
     let today_start = utc_day_start_ms();
-    let (position_snapshot, pending_post_exit_counts, extended_observations) = {
+    let (position_inputs, post_exit_observations, post_exit_history) = {
         let settings_lock_started = std::time::Instant::now();
         let settings = state.settings.lock().await;
         let settings_lock_acquired = std::time::Instant::now();
@@ -316,118 +316,116 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 .as_secs_f64()
                 * 1_000.0
         );
-        let pending = settings
-            .post_exit_observations
-            .iter()
-            .filter_map(|observation| {
-                let trade_id = observation["trade_id"].as_str()?;
-                Some((
-                    trade_id.to_owned(),
-                    observation["sample_count"].as_u64().unwrap_or_default(),
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
-        let mut extended = settings
-            .post_exit_adaptation_history
-            .iter()
-            .filter_map(|observation| {
-                Some((
-                    observation["trade_id"].as_str()?.to_owned(),
-                    observation.clone(),
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
-        for observation in &settings.post_exit_observations {
-            let Some(trade_id) = observation["trade_id"].as_str() else {
-                continue;
-            };
-            let mut live = observation.clone();
-            let elapsed = current_time_ms().saturating_sub(
-                observation["exit_timestamp_ms"]
-                    .as_u64()
-                    .unwrap_or_default(),
-            );
-            let horizon = observation["target_horizon_ms"]
-                .as_u64()
-                .unwrap_or_else(|| {
-                    observation["observe_at_ms"]
-                        .as_u64()
-                        .unwrap_or_default()
-                        .saturating_sub(
-                            observation["exit_timestamp_ms"]
-                                .as_u64()
-                                .unwrap_or_default(),
-                        )
-                });
-            live["elapsed_observation_ms"] = serde_json::json!(elapsed);
-            live["target_horizon_ms"] = serde_json::json!(horizon);
-            live["collection_progress_percent"] = serde_json::json!(if horizon > 0 {
-                (elapsed as f64 / horizon as f64 * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            });
-            live["collection_status"] = serde_json::json!(if observation["restart_interrupted"]
-                .as_bool()
-                == Some(true)
-            {
-                "interrupted"
-            } else if observation["resource_limit_exceeded"].as_bool() == Some(true) {
-                "interrupted"
-            } else if observation["sample_count"].as_u64().unwrap_or_default() == 0 {
-                "pending"
-            } else {
-                "collecting"
-            });
-            let mut live_missing_reasons = Vec::new();
-            if observation["missed_checkpoint_offsets_ms"]
-                .as_array()
-                .is_some_and(|offsets| !offsets.is_empty())
-            {
-                live_missing_reasons
-                    .push(serde_json::json!("required_immediate_checkpoint_missed"));
-            }
-            if observation["restart_interrupted"].as_bool() == Some(true) {
-                live_missing_reasons.push(serde_json::json!("process_restart_interrupted"));
-            }
-            if observation["resource_limit_exceeded"].as_bool() == Some(true) {
-                live_missing_reasons.push(serde_json::json!(
-                    observation["last_collection_status"]
-                        .as_str()
-                        .unwrap_or("post_exit_observation_resource_limit_exceeded")
-                ));
-            }
-            if let Some(collection_status) = observation["last_collection_status"].as_str()
-                && !matches!(collection_status, "sampled" | "completion_pending_durable")
-            {
-                live_missing_reasons.push(serde_json::json!(collection_status));
-            }
-            live["observation_coverage"] = serde_json::json!({
-                "missing_reasons":live_missing_reasons,
-                "restart_interrupted":observation["restart_interrupted"]
-            });
-            if let Some(evidence) = extended
-                .get(trade_id)
-                .filter(|event| event["candle_history_evidence"].is_object())
-                .map(|event| event["candle_history_evidence"].clone())
-            {
-                live["candle_history_evidence"] = evidence;
-            }
-            extended.insert(trade_id.to_owned(), live);
-        }
-        let snapshot = (
-            snapshot_activity_positions(&settings, today_start),
-            pending,
-            extended,
-        );
+        let position_inputs = capture_activity_position_inputs(&settings, today_start);
+        let post_exit_observations = settings.post_exit_observations.clone();
+        let post_exit_history = settings.post_exit_adaptation_history.clone();
         eprintln!(
-            "activity_snapshot_stage stage=settings_lock_hold elapsed_ms={:.1} strategies={} post_exit_observations={} post_exit_history={}",
+            "activity_snapshot_stage stage=settings_lock_hold elapsed_ms={:.1} strategies={} selected_orders={} lifecycle_links={} post_exit_observations={} post_exit_history={}",
             settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
             settings.strategies.len(),
+            position_inputs.orders.len(),
+            position_inputs.canonical_lifecycle_links.len(),
             settings.post_exit_observations.len(),
             settings.post_exit_adaptation_history.len(),
         );
-        snapshot
+        (position_inputs, post_exit_observations, post_exit_history)
     };
+    let position_snapshot = snapshot_activity_positions_from_inputs(position_inputs);
+    let pending_post_exit_counts = post_exit_observations
+        .iter()
+        .filter_map(|observation| {
+            let trade_id = observation["trade_id"].as_str()?;
+            Some((
+                trade_id.to_owned(),
+                observation["sample_count"].as_u64().unwrap_or_default(),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut extended_observations = post_exit_history
+        .iter()
+        .filter_map(|observation| {
+            Some((
+                observation["trade_id"].as_str()?.to_owned(),
+                observation.clone(),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
+    for observation in &post_exit_observations {
+        let Some(trade_id) = observation["trade_id"].as_str() else {
+            continue;
+        };
+        let mut live = observation.clone();
+        let elapsed = current_time_ms().saturating_sub(
+            observation["exit_timestamp_ms"]
+                .as_u64()
+                .unwrap_or_default(),
+        );
+        let horizon = observation["target_horizon_ms"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                observation["observe_at_ms"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_sub(
+                        observation["exit_timestamp_ms"]
+                            .as_u64()
+                            .unwrap_or_default(),
+                    )
+            });
+        live["elapsed_observation_ms"] = serde_json::json!(elapsed);
+        live["target_horizon_ms"] = serde_json::json!(horizon);
+        live["collection_progress_percent"] = serde_json::json!(if horizon > 0 {
+            (elapsed as f64 / horizon as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        });
+        live["collection_status"] = serde_json::json!(if observation["restart_interrupted"]
+            .as_bool()
+            == Some(true)
+        {
+            "interrupted"
+        } else if observation["resource_limit_exceeded"].as_bool() == Some(true) {
+            "interrupted"
+        } else if observation["sample_count"].as_u64().unwrap_or_default() == 0 {
+            "pending"
+        } else {
+            "collecting"
+        });
+        let mut live_missing_reasons = Vec::new();
+        if observation["missed_checkpoint_offsets_ms"]
+            .as_array()
+            .is_some_and(|offsets| !offsets.is_empty())
+        {
+            live_missing_reasons.push(serde_json::json!("required_immediate_checkpoint_missed"));
+        }
+        if observation["restart_interrupted"].as_bool() == Some(true) {
+            live_missing_reasons.push(serde_json::json!("process_restart_interrupted"));
+        }
+        if observation["resource_limit_exceeded"].as_bool() == Some(true) {
+            live_missing_reasons.push(serde_json::json!(
+                observation["last_collection_status"]
+                    .as_str()
+                    .unwrap_or("post_exit_observation_resource_limit_exceeded")
+            ));
+        }
+        if let Some(collection_status) = observation["last_collection_status"].as_str()
+            && !matches!(collection_status, "sampled" | "completion_pending_durable")
+        {
+            live_missing_reasons.push(serde_json::json!(collection_status));
+        }
+        live["observation_coverage"] = serde_json::json!({
+            "missing_reasons":live_missing_reasons,
+            "restart_interrupted":observation["restart_interrupted"]
+        });
+        if let Some(evidence) = extended_observations
+            .get(trade_id)
+            .filter(|event| event["candle_history_evidence"].is_object())
+            .map(|event| event["candle_history_evidence"].clone())
+        {
+            live["candle_history_evidence"] = evidence;
+        }
+        extended_observations.insert(trade_id.to_owned(), live);
+    }
     eprintln!(
         "activity_snapshot_stage stage=settings_position_snapshot elapsed_ms={:.1}",
         snapshot_started.elapsed().as_secs_f64() * 1_000.0
