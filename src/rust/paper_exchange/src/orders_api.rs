@@ -891,14 +891,14 @@ fn read_settled_execution_evidence(
     )?;
     let observed_max_cursor = u64::try_from(observed_max_cursor)?;
     let mut executions = Vec::with_capacity(execution_ids.len());
+    let mut statement = transaction.prepare(
+        "SELECT source_cursor, event_type, source_system, source_epoch, provider_cursor,
+                source_record_id, source_timestamp_utc_ms, event_json
+         FROM financial_evidence_events
+         WHERE source_record_id=?1
+         ORDER BY source_cursor LIMIT 2",
+    )?;
     for execution_id in execution_ids {
-        let mut statement = transaction.prepare(
-            "SELECT source_cursor, event_type, source_system, source_epoch, provider_cursor,
-                    source_record_id, source_timestamp_utc_ms, event_json
-             FROM financial_evidence_events
-             WHERE source_record_id=?1
-             ORDER BY source_cursor LIMIT 2",
-        )?;
         let rows = statement
             .query_map([execution_id], |row| {
                 Ok((
@@ -1098,6 +1098,7 @@ fn read_settled_execution_evidence(
             fee_schedule,
         });
     }
+    drop(statement);
     transaction.commit()?;
     Ok(SettledExecutionEvidenceSnapshot {
         schema_version: FINANCIAL_EVIDENCE_SCHEMA_VERSION,
