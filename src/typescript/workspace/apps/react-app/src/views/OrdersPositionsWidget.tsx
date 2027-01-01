@@ -1738,13 +1738,20 @@ function OrderTable({
               <td>
                 <strong>{value(order.symbol)}</strong>
                 <br />
-                {value(order.side).toUpperCase()}
+                {value(order.side ?? linked?.side).toUpperCase()}
               </td>
               <td>{value(linked?.order_type ?? order.order_type)}</td>
-              <td>{number(order.limit_price, 6)}</td>
               <td>
-                {number(linked?.filled_quantity, 6)} /{' '}
-                {number(order.quantity, 6)}
+                {number(
+                  order.limit_price ??
+                    linked?.limit_price ??
+                    linked?.submitted_limit_price,
+                  6,
+                )}
+              </td>
+              <td>
+                {number(linked?.filled_quantity ?? order.filled_quantity, 6)} /{' '}
+                {number(order.quantity ?? linked?.quantity, 6)}
               </td>
               <td
                 className={statusTone(

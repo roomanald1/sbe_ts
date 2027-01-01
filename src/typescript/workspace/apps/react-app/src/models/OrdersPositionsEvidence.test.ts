@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildActivityOnlyActiveOrders,
   exactActivityStrategyForOrderId,
+  parseAutoTraderAuditOrderIdentities,
   parsePaperExchangeFillEvidence,
 } from './OrdersPositionsWidgetModel';
 
@@ -96,6 +97,105 @@ describe('paper execution evidence', () => {
     assert.equal(rows[1].id, 'paper-order-1');
     assert.equal(rows[1].status, 'resting');
     assert.equal(rows[1].lifecycle?.source, 'auto_trader_activity');
+  });
+
+  it('preserves order-side, type, quantity and price fields from audit payloads', () => {
+    const rows = parseAutoTraderAuditOrderIdentities({
+      items: [
+        {
+          timestamp: 1_700,
+          symbol: 'ADA-USDT',
+          side: 'buy',
+          exchange_order_id: 'order-1',
+          client_order_id: 'client-1',
+          order_type: 'PostOnlyLimit',
+          submitted_limit_price: 0.42,
+          quantity: 12.5,
+          filled_quantity: 2.5,
+          average_price: 0.419,
+          status: 'resting',
+        },
+        {
+          timestamp: 1_701,
+          stage: 'exit:stop:1701',
+          symbol: 'ADA-USDT',
+          status: 'filled',
+        },
+      ],
+    });
+
+    assert.equal(rows?.length, 1);
+    assert.equal(rows?.[0].side, 'buy');
+    assert.equal(rows?.[0].order_type, 'PostOnlyLimit');
+    assert.equal(rows?.[0].submitted_limit_price, 0.42);
+    assert.equal(rows?.[0].quantity, 12.5);
+    assert.equal(rows?.[0].filled_quantity, 2.5);
+    assert.equal(rows?.[0].average_price, 0.419);
+  });
+
+  it('coalesces exchange and execution IDs through terminal transitions without merging distinct children', () => {
+    const activeSubmission = {
+      timestamp: 100,
+      symbol: 'ADA-USDT',
+      exchange_order_id: 'order-1',
+      client_order_id: 'client-1',
+      parent_order_id: 'parent-1',
+      status: 'resting',
+    } as const;
+    const terminalTransition = {
+      timestamp: 101,
+      symbol: 'ADA-USDT',
+      execution_order_id: 'order-1',
+      parent_order_id: 'parent-1',
+      side: 'buy',
+      order_type: 'PostOnlyLimit',
+      submitted_limit_price: 0.42,
+      quantity: 12.5,
+      filled_quantity: 0,
+      status: 'expired_or_cancelled',
+    } as const;
+    assert.deepEqual(
+      buildActivityOnlyActiveOrders([activeSubmission, terminalTransition], []),
+      [],
+    );
+
+    const distinctChildren = buildActivityOnlyActiveOrders(
+      [
+        {
+          ...activeSubmission,
+          exchange_order_id: 'order-2',
+          client_order_id: 'client-2',
+        },
+        {
+          ...activeSubmission,
+          exchange_order_id: 'order-3',
+          client_order_id: 'client-3',
+        },
+      ],
+      [],
+    );
+    assert.deepEqual(distinctChildren.map((order) => order.id).sort(), [
+      'order-2',
+      'order-3',
+    ]);
+  });
+
+  it('does not count repeated protection fills as pending orders', () => {
+    const protectionEvents = [
+      {
+        timestamp: 200,
+        stage: 'exit:stop:200',
+        exchange_order_id: 'stop-1',
+        status: 'filled',
+      },
+      {
+        timestamp: 201,
+        stage: 'exit:stop:201',
+        exchange_order_id: 'stop-2',
+        status: 'filled',
+      },
+    ];
+    assert.deepEqual(buildActivityOnlyActiveOrders(protectionEvents, []), []);
   });
 
   it('parses complete and partial Paper Exchange fill evidence without fabricating totals', () => {

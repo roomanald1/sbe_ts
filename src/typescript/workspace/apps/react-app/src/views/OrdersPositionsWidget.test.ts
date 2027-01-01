@@ -113,6 +113,45 @@ function render(
 }
 
 describe('OrdersPositionsPanel compact operator redesign', () => {
+  it('renders exact order identity details in the active-order columns', () => {
+    const html = render(
+      {
+        ...emptyState,
+        history: {
+          ...emptyState.history,
+          activeOrders: [
+            {
+              id: 'order-1',
+              symbol: 'ADA-USDT',
+              status: 'resting',
+              timestamp: 1_000,
+            },
+          ],
+        },
+        activityOrders: [
+          {
+            timestamp: 1_000,
+            symbol: 'ADA-USDT',
+            execution_order_id: 'order-1',
+            side: 'buy',
+            order_type: 'PostOnlyLimit',
+            submitted_limit_price: 0.42,
+            quantity: 12.5,
+            filled_quantity: 2.5,
+            status: 'resting',
+          },
+        ],
+      },
+      'active',
+    );
+
+    assert.match(html, /ADA-USDT[\s\S]*?BUY/);
+    assert.match(html, /PostOnlyLimit/);
+    assert.match(html, />0\.42</);
+    assert.match(html, /2\.5 \/ 12\.5/);
+    assert.match(html, /resting/);
+  });
+
   it('labels persisted structure markers with decision-time lifecycle and hindsight provenance', () => {
     const html = renderToStaticMarkup(
       createElement(ClosedTradeStructureEvidence, {

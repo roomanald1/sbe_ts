@@ -122,6 +122,8 @@ export type ActivityOrderIdentity = {
   decision_id?: string | null;
   strategy?: string | null;
   order_type?: string | null;
+  limit_price?: number | null;
+  submitted_limit_price?: number | null;
   purpose?: string | null;
   quantity?: number | null;
   filled_quantity?: number | null;
@@ -156,22 +158,67 @@ export function exactActivityStrategyForOrderId(
 function mergeActivityOrderIdentities(
   orders: readonly ActivityOrderIdentity[],
 ): ActivityOrderIdentity[] {
-  const unique = new Map<string, ActivityOrderIdentity>();
+  const parents = orders.map((_, index) => index);
+  const root = (index: number): number => {
+    let current = index;
+    while (parents[current] !== current) {
+      parents[current] = parents[parents[current]];
+      current = parents[current];
+    }
+    return current;
+  };
+  const union = (left: number, right: number) => {
+    const leftRoot = root(left);
+    const rightRoot = root(right);
+    if (leftRoot !== rightRoot) parents[rightRoot] = leftRoot;
+  };
+  const identityOwners = new Map<string, number>();
   orders.forEach((order, index) => {
     const identities = [
-      order.execution_order_id,
-      order.exchange_order_id,
-      order.client_order_id,
+      order.execution_order_id && `order:${order.execution_order_id}`,
+      order.exchange_order_id && `order:${order.exchange_order_id}`,
+      order.client_order_id && `client:${order.client_order_id}`,
+      // Parent IDs identify a lineage, not necessarily one child order. Use
+      // them only when no child/submission identity is available.
+      !order.execution_order_id &&
+        !order.exchange_order_id &&
+        !order.client_order_id &&
+        order.parent_order_id &&
+        `parent:${order.parent_order_id}`,
     ].filter((identity): identity is string => Boolean(identity));
-    const key = identities.sort().join('|') || `unidentified:${index}`;
-    const previous = unique.get(key);
-    if ((previous?.timestamp ?? 0) <= (order.timestamp ?? 0))
-      unique.set(key, order);
+    for (const identity of identities) {
+      const owner = identityOwners.get(identity);
+      if (owner === undefined) identityOwners.set(identity, index);
+      else union(owner, index);
+    }
   });
-  return [...unique.values()];
+
+  const groups = new Map<number, ActivityOrderIdentity[]>();
+  orders.forEach((order, index) => {
+    const key = root(index);
+    const group = groups.get(key) ?? [];
+    group.push(order);
+    groups.set(key, group);
+  });
+  return [...groups.values()].map((group) => {
+    const chronological = [...group].sort(
+      (left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0),
+    );
+    const merged: ActivityOrderIdentity = {};
+    for (const order of chronological) {
+      for (const [key, value] of Object.entries(order)) {
+        if (value !== undefined && value !== null && value !== '')
+          (merged as Record<string, unknown>)[key] = value;
+      }
+    }
+    const terminal = chronological.filter(hasTerminalActivityStatus).at(-1);
+    if (terminal?.status) merged.status = terminal.status;
+    merged.timestamp = Math.max(...group.map((order) => order.timestamp ?? 0));
+    return merged;
+  });
 }
 
-function parseAutoTraderAuditOrderIdentities(
+export function parseAutoTraderAuditOrderIdentities(
   payload: unknown,
 ): ActivityOrderIdentity[] | null {
   if (!payload || typeof payload !== 'object' || !('items' in payload))
@@ -190,6 +237,7 @@ function parseAutoTraderAuditOrderIdentities(
       {
         timestamp: finiteNumber(row.timestamp) ? row.timestamp : null,
         symbol: typeof row.symbol === 'string' ? row.symbol : null,
+        side: typeof row.side === 'string' ? row.side : null,
         execution_order_id:
           typeof row.execution_order_id === 'string'
             ? row.execution_order_id
@@ -205,6 +253,18 @@ function parseAutoTraderAuditOrderIdentities(
         decision_id:
           typeof row.decision_id === 'string' ? row.decision_id : null,
         strategy: typeof row.strategy === 'string' ? row.strategy : null,
+        order_type: typeof row.order_type === 'string' ? row.order_type : null,
+        limit_price: finiteNumber(row.limit_price) ? row.limit_price : null,
+        submitted_limit_price: finiteNumber(row.submitted_limit_price)
+          ? row.submitted_limit_price
+          : null,
+        quantity: finiteNumber(row.quantity) ? row.quantity : null,
+        filled_quantity: finiteNumber(row.filled_quantity)
+          ? row.filled_quantity
+          : null,
+        average_price: finiteNumber(row.average_price)
+          ? row.average_price
+          : null,
         status: typeof row.status === 'string' ? row.status : null,
       },
     ];
@@ -1144,6 +1204,9 @@ function activityOrderIds(order: ActivityOrderIdentity): Set<string> {
       client: order.client_order_id,
       parent: order.parent_order_id,
     },
+    {
+      execution: order.exchange_order_id,
+    },
   ]);
 }
 
@@ -1151,28 +1214,12 @@ function activityHasUniquePmRecord(
   activity: ActivityOrderIdentity,
   pmOrders: readonly LifecycleOrder[],
 ): boolean {
-  const identities: Array<{ matches: (order: LifecycleOrder) => boolean }> = [];
-  if (activity.execution_order_id)
-    identities.push({
-      matches: (order) =>
-        pmOrderIds(order).has(`execution:${activity.execution_order_id}`),
-    });
-  if (activity.client_order_id)
-    identities.push({
-      matches: (order) =>
-        pmOrderIds(order).has(`client:${activity.client_order_id}`),
-    });
-  if (activity.parent_order_id)
-    identities.push({
-      matches: (order) =>
-        pmOrderIds(order).has(`parent:${activity.parent_order_id}`),
-    });
-  for (const identity of identities) {
-    const matches = pmOrders.filter(identity.matches);
-    if (matches.length === 1) return true;
-    if (matches.length > 1) return false;
-  }
-  return false;
+  const activityIds = activityOrderIds(activity);
+  return (
+    pmOrders.filter((order) =>
+      [...activityIds].some((id) => pmOrderIds(order).has(id)),
+    ).length === 1
+  );
 }
 
 export function linkActivityOrder(
@@ -1190,7 +1237,7 @@ export function linkActivityOrder(
 function hasTerminalActivityStatus(order: ActivityOrderIdentity): boolean {
   const status =
     typeof order.status === 'string' ? order.status.trim().toLowerCase() : '';
-  return /^(filled|complete|completed|closed|expired|expired_without_full_fill|cancelled|canceled|rejected|failed|terminated)$/.test(
+  return /^(filled|complete|completed|closed|expired|expired_without_full_fill|expired_or_cancelled|partially_filled_closed|cancelled|canceled|rejected|failed|terminated)$/.test(
     status,
   );
 }
@@ -1242,9 +1289,10 @@ export function buildActivityOnlyActiveOrders(
   pmOrders: readonly LifecycleOrder[],
 ): LifecycleOrder[] {
   const latestByIdentity = new Map<string, ActivityOrderIdentity>();
-  for (const activity of activityOrders) {
+  for (const activity of mergeActivityOrderIdentities(activityOrders)) {
     const identity =
       activity.execution_order_id ??
+      activity.exchange_order_id ??
       activity.client_order_id ??
       activity.parent_order_id;
     if (!identity) continue;
@@ -1265,13 +1313,22 @@ export function buildActivityOnlyActiveOrders(
     .map((activity) => ({
       id:
         activity.execution_order_id ??
+        activity.exchange_order_id ??
         activity.client_order_id ??
         activity.parent_order_id,
+      execution_order_id:
+        activity.execution_order_id ?? activity.exchange_order_id,
+      exchange_order_id:
+        activity.exchange_order_id ?? activity.execution_order_id,
       client_order_id: activity.client_order_id,
       parent_order_id: activity.parent_order_id,
       symbol: activity.symbol,
       side: activity.side,
+      order_type: activity.order_type,
+      limit_price:
+        activity.limit_price ?? activity.submitted_limit_price ?? null,
       quantity: activity.quantity,
+      filled_quantity: activity.filled_quantity,
       timestamp: activity.timestamp,
       status: activity.status,
       lifecycle: { source: 'auto_trader_activity', execution_mode: 'paper' },
