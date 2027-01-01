@@ -1,7 +1,9 @@
 async fn get_monitoring_metrics(State(state): State<AutoTraderState>) -> Json<serde_json::Value> {
     let today_start = utc_day_start_ms();
     let today = utc_day();
+    let settings_lock_wait_started = std::time::Instant::now();
     let settings = state.settings.lock().await;
+    let settings_lock_acquired = std::time::Instant::now();
     let snapshot = snapshot_activity_positions(&settings, today_start);
     let learning = calculate_activity_learning_metrics(&settings, today_start);
     let mut pnl_by_strategy = BTreeMap::<String, (f64, usize)>::new();
@@ -23,6 +25,16 @@ async fn get_monitoring_metrics(State(state): State<AutoTraderState>) -> Json<se
         0.0
     };
     drop(settings);
+    eprintln!(
+        "autotrader_settings_lock route=monitoring_metrics wait_ms={:.1} hold_ms={:.1} orders={} closed_trade_samples={}",
+        settings_lock_acquired
+            .duration_since(settings_lock_wait_started)
+            .as_secs_f64()
+            * 1_000.0,
+        settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+        snapshot.orders.len(),
+        learning.exit_learning_samples,
+    );
 
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     // Keep the lightweight monitoring endpoint responsive when market inputs

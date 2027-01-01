@@ -1,7 +1,16 @@
 async fn get_status(State(state): State<AutoTraderState>) -> Json<StatusResponse> {
+    let lock_wait_started = std::time::Instant::now();
     let mut settings = state.settings.lock().await;
+    let lock_acquired = std::time::Instant::now();
     reset_daily_budget(&mut settings);
-    Json(status(&state, &settings))
+    let response = status(&state, &settings);
+    drop(settings);
+    eprintln!(
+        "autotrader_settings_lock route=status wait_ms={:.1} hold_ms={:.1}",
+        lock_acquired.duration_since(lock_wait_started).as_secs_f64() * 1_000.0,
+        lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+    );
+    Json(response)
 }
 
 async fn get_strategy_open_position_counts(
@@ -24,12 +33,32 @@ async fn strategy_open_position_counts_from_locks(
     // while deciding whether an entry is allowed. Never await the carry lock
     // while holding Settings or the two paths can deadlock and stall every
     // AutoTrader route that reads Settings, including activity refresh.
+    let settings_lock_started = std::time::Instant::now();
     let mut counts = {
         let settings = settings.lock().await;
-        strategy_open_position_counts(&settings, 0)
+        let settings_lock_acquired = std::time::Instant::now();
+        let counts = strategy_open_position_counts(&settings, 0);
+        eprintln!(
+            "autotrader_settings_lock route=open_position_counts wait_ms={:.1} hold_ms={:.1}",
+            settings_lock_acquired
+                .duration_since(settings_lock_started)
+                .as_secs_f64()
+                * 1_000.0,
+            settings_lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+        );
+        counts
     };
+    let carry_lock_started = std::time::Instant::now();
     let open_carry_count = {
         let carry_positions = dated_carry.lock().await;
+        let carry_lock_acquired = std::time::Instant::now();
+        eprintln!(
+            "autotrader_carry_lock route=open_position_counts wait_ms={:.1}",
+            carry_lock_acquired
+                .duration_since(carry_lock_started)
+                .as_secs_f64()
+                * 1_000.0,
+        );
         carry_positions
             .positions
             .iter()
@@ -1301,7 +1330,9 @@ struct DailyStrategyParametersResponse {
 async fn get_daily_strategy_parameters(
     State(state): State<AutoTraderState>,
 ) -> Json<DailyStrategyParametersResponse> {
+    let lock_wait_started = std::time::Instant::now();
     let settings = state.settings.lock().await;
+    let lock_acquired = std::time::Instant::now();
     let mut strategy_profiles = daily_strategy_parameter_profiles(&settings);
     for profile in &mut strategy_profiles {
         let profile_strategy = Strategy::from_name(&profile.strategy).unwrap_or_default();
@@ -1317,6 +1348,14 @@ async fn get_daily_strategy_parameters(
             profile.profile_version.unwrap_or_default(),
         );
     }
+    let profile_count = strategy_profiles.len();
+    drop(settings);
+    eprintln!(
+        "autotrader_settings_lock route=daily_scan_parameters wait_ms={:.1} hold_ms={:.1} profiles={}",
+        lock_acquired.duration_since(lock_wait_started).as_secs_f64() * 1_000.0,
+        lock_acquired.elapsed().as_secs_f64() * 1_000.0,
+        profile_count,
+    );
     Json(DailyStrategyParametersResponse { strategy_profiles })
 }
 
