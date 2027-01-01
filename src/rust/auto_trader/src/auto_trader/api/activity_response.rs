@@ -411,6 +411,10 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             extended,
         )
     };
+    eprintln!(
+        "activity_snapshot_stage stage=settings_position_snapshot elapsed_ms={:.1}",
+        snapshot_started.elapsed().as_secs_f64() * 1_000.0
+    );
     let ActivityPositionSnapshot {
         mut orders,
         lifecycle_links,
@@ -419,10 +423,11 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         open_position_symbols,
         position_exit_policies,
     } = position_snapshot;
+    let barriers_started = std::time::Instant::now();
     attach_activity_protective_barriers(state, &mut strategy_positions).await;
     eprintln!(
-        "activity_snapshot_stage stage=positions_and_barriers elapsed_ms={:.1}",
-        snapshot_started.elapsed().as_secs_f64() * 1_000.0
+        "activity_snapshot_stage stage=barrier_fetch elapsed_ms={:.1}",
+        barriers_started.elapsed().as_secs_f64() * 1_000.0
     );
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     strategy_positions.extend(
@@ -467,7 +472,12 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 running_excursion_evidence: None,
             }),
     );
+    let protection_reasons_started = std::time::Instant::now();
     apply_protection_order_failure_reasons(state, &mut orders, &open_position_symbols).await;
+    eprintln!(
+        "activity_snapshot_stage stage=protection_reason_attribution elapsed_ms={:.1}",
+        protection_reasons_started.elapsed().as_secs_f64() * 1_000.0
+    );
     // Read the fill ledger and realized P&L once per background snapshot. The
     // browser route serves the cached JSON and never opens ledger queries.
     let fills_started = std::time::Instant::now();
