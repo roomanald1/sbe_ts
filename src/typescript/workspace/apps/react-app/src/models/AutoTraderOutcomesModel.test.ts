@@ -471,6 +471,26 @@ describe('AutoTraderOutcomesModel', () => {
     );
   });
 
+  it('does not project a fallback take-profit when the position marks TP inactive', () => {
+    assert.deepEqual(
+      projectCurrentEffectiveThresholds(
+        {
+          exit_control_mode: 'protective_stop_only',
+          take_profit_active: false,
+          stop_loss_percent: 0.5,
+          take_profit_percent: null,
+          effective_stop_loss_percent: 0.5,
+          effective_take_profit_percent: null,
+        },
+        { stop_loss_percent: 0.5, take_profit_percent: 0.75 },
+      ),
+      {
+        currentEffectiveStopLossPercent: 0.5,
+        currentEffectiveTakeProfitPercent: undefined,
+      },
+    );
+  });
+
   it('uses entry audit values only as selected-threshold values with audit provenance', () => {
     assert.deepEqual(
       projectSelectedExitParameters(

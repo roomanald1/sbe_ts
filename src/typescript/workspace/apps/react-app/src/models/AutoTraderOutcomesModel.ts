@@ -2022,6 +2022,7 @@ export function projectCurrentEffectiveThresholds(
   position: Pick<
     OpenStrategyPosition,
     | 'exit_control_mode'
+    | 'take_profit_active'
     | 'effective_stop_loss_percent'
     | 'effective_take_profit_percent'
     | 'stop_loss_percent'
@@ -2050,16 +2051,18 @@ export function projectCurrentEffectiveThresholds(
             ? exitPolicy.stop_loss_percent
             : undefined,
     currentEffectiveTakeProfitPercent:
-      typeof position.effective_take_profit_percent === 'number' &&
-      Number.isFinite(position.effective_take_profit_percent)
-        ? position.effective_take_profit_percent
-        : typeof position.take_profit_percent === 'number' &&
-            Number.isFinite(position.take_profit_percent)
-          ? position.take_profit_percent
-          : typeof exitPolicy?.take_profit_percent === 'number' &&
-              Number.isFinite(exitPolicy.take_profit_percent)
-            ? exitPolicy.take_profit_percent
-            : undefined,
+      position.take_profit_active === false
+        ? undefined
+        : typeof position.effective_take_profit_percent === 'number' &&
+            Number.isFinite(position.effective_take_profit_percent)
+          ? position.effective_take_profit_percent
+          : typeof position.take_profit_percent === 'number' &&
+              Number.isFinite(position.take_profit_percent)
+            ? position.take_profit_percent
+            : typeof exitPolicy?.take_profit_percent === 'number' &&
+                Number.isFinite(exitPolicy.take_profit_percent)
+              ? exitPolicy.take_profit_percent
+              : undefined,
   };
 }
 

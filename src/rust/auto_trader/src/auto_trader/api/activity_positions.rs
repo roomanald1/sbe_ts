@@ -1431,7 +1431,9 @@ mod closed_ledger_rows_tests {
         assert!(row.get("price_path_evidence").is_none());
         assert_eq!(row["stop_loss_source"], "unknown");
         assert_eq!(row["selected_stop_loss_percent"], serde_json::Value::Null);
-        assert_eq!(row["exit_control_mode"], "protective_stop_and_target");
+        assert_eq!(row["take_profit_active"], false);
+        assert_eq!(row["effective_take_profit_percent"], serde_json::Value::Null);
+        assert_eq!(row["exit_control_mode"], "protective_stop_only");
 
         settings.canonical_lifecycle_links.clear();
         let legacy = snapshot_activity_positions(&settings, 0);
@@ -2169,8 +2171,9 @@ fn snapshot_activity_positions_from_inputs(
                     let strategy_kind = Strategy::from_name(strategy);
                     let stop_loss_active =
                         strategy_kind.map_or(true, Strategy::uses_protective_stops);
-                    let take_profit_active =
-                        strategy_kind.map_or(true, Strategy::uses_fixed_take_profit);
+                    let take_profit_active = strategy_kind
+                        .map_or(true, Strategy::uses_fixed_take_profit)
+                        && !strategy_kind.is_some_and(Strategy::is_live_insight);
                     let effective_stop_loss =
                         position.stop_loss_percent.unwrap_or(stop_loss_percent);
                     let effective_take_profit = if take_profit_active {
