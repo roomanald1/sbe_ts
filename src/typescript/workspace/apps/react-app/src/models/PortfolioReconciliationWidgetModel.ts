@@ -25,6 +25,7 @@ export type PortfolioInterval = {
   independentStatus: EvidenceStatus;
   returnPercent: number | null;
   netPnlUsd: number | null;
+  rawEquityUsd?: number | null;
   reasons: string[];
 };
 
@@ -123,6 +124,26 @@ function independentStatus(raw: JsonObject): EvidenceStatus {
   return 'unavailable';
 }
 
+function rawEquityUsd(raw: JsonObject): number | null {
+  if (
+    raw.complete !== true ||
+    raw.open_position_valuation_complete !== true ||
+    raw.all_symbols_covered !== true
+  )
+    return null;
+  const closingCashUsd = finite(raw.closing_cash_total_usd);
+  if (closingCashUsd === null || !Array.isArray(raw.position_valuations))
+    return null;
+  let equityUsd = closingCashUsd;
+  for (const positionValue of raw.position_valuations) {
+    const position = object(positionValue);
+    const signedCloseValueUsd = finite(position?.signed_close_value_usd);
+    if (signedCloseValueUsd === null) return null;
+    equityUsd += signedCloseValueUsd;
+  }
+  return finite(equityUsd);
+}
+
 export function projectPortfolioIntervals(payload: unknown): {
   coverage: string | null;
   intervals: PortfolioInterval[];
@@ -163,6 +184,7 @@ export function projectPortfolioIntervals(payload: unknown): {
         netPnlUsd: returnComplete
           ? finite(raw.flat_cash_period_net_pnl_usd)
           : null,
+        rawEquityUsd: rawEquityUsd(raw),
         reasons,
       },
     ];
@@ -185,7 +207,7 @@ async function fetchPortfolioIntervals(
   for (let pageIndex = 0; pageIndex < MAX_INTERVAL_PAGES; pageIndex += 1) {
     const cursorQuery = cursor === null ? '' : `&after_cursor=${cursor}`;
     const response = await fetcher(
-      `/positions/portfolio-evidence/intervals?limit=${INTERVAL_LIMIT}${cursorQuery}`,
+      `/positions/portfolio-evidence/intervals?latest=true&limit=${INTERVAL_LIMIT}${cursorQuery}`,
       signal,
     );
     if (!response.ok)
@@ -210,7 +232,11 @@ async function fetchPortfolioIntervals(
         payload: { ...page, coverage, truncated: false, intervals },
       };
     const nextCursor = finite(page.next_cursor);
-    if (nextCursor === null || nextCursor <= (cursor ?? 0))
+    if (
+      nextCursor === null ||
+      nextCursor <= 0 ||
+      (cursor !== null && nextCursor >= cursor)
+    )
       return {
         payload: { ...page, coverage: 'truncated', truncated: true, intervals },
       };

@@ -83,69 +83,147 @@ function statusClass(
   return 'is-unavailable';
 }
 
-function reportedEquityCurve(intervals: PortfolioInterval[]) {
-  const points = intervals
+function reportedEquityCurve(
+  intervals: PortfolioInterval[],
+  snapshot: PortfolioReconciliationState['snapshot'],
+) {
+  const intervalPoints = intervals
     .filter(
-      (interval) =>
+      (
+        interval,
+      ): interval is PortfolioInterval & {
+        endMs: number;
+        rawEquityUsd: number;
+      } =>
         interval.completeness === 'complete' &&
-        interval.returnPercent !== null &&
+        typeof interval.rawEquityUsd === 'number' &&
         interval.endMs !== null &&
-        interval.returnPercent >= -100,
+        Number.isFinite(interval.rawEquityUsd),
     )
-    .sort((a, b) => (a.endMs ?? 0) - (b.endMs ?? 0))
+    .sort((a, b) => a.endMs - b.endMs);
+  const snapshotAccount = financialSnapshotValue(snapshot, 'account');
+  const currentEquity =
+    financialSnapshotValue(snapshotAccount, 'equity_available') === true
+      ? financialSnapshotValue(snapshotAccount, 'equity')
+      : null;
+  const currentAt = financialSnapshotValue(snapshot, 'captured_at_ms');
+  const currentPoint =
+    typeof currentEquity === 'number' &&
+    Number.isFinite(currentEquity) &&
+    typeof currentAt === 'number' &&
+    Number.isFinite(currentAt)
+      ? { endMs: currentAt, value: currentEquity }
+      : null;
+  const combinedPoints = [
+    ...intervalPoints.map((point) => ({
+      endMs: point.endMs,
+      value: point.rawEquityUsd,
+      source: 'interval' as const,
+      startMs: point.startMs,
+    })),
+    ...(currentPoint
+      ? [
+          {
+            endMs: currentPoint.endMs,
+            value: currentPoint.value,
+            source: 'snapshot' as const,
+            startMs: null,
+          },
+        ]
+      : []),
+  ]
+    .sort((a, b) => a.endMs - b.endMs)
     .slice(-40);
-  if (points.length < 2)
+  if (combinedPoints.length === 0)
     return (
       <p>
-        Complete PM interval history is not yet sufficient to show an equity
-        curve.
+        Complete PM cash and position valuations are not yet sufficient to show
+        raw equity.
       </p>
     );
-  const indexed: Array<{ endMs: number; value: number; segment: number }> = [];
+  const rawEquity = combinedPoints.map((point) => point.value);
+  const firstEnd = combinedPoints[0].endMs;
+  const lastEnd = combinedPoints[combinedPoints.length - 1].endMs;
+  const elapsed = lastEnd - firstEnd;
+  const equityPoints: Array<{
+    endMs: number;
+    value: number;
+    segment: number;
+    source: 'interval' | 'snapshot';
+  }> = [];
   let previousEnd: number | null = null;
-  let value = 100;
+  let previousSource: 'interval' | 'snapshot' | null = null;
   let segment = 0;
-  for (const point of points) {
-    const contiguous =
+  for (const point of combinedPoints) {
+    const contiguousInterval =
+      point.source === 'interval' &&
+      previousSource === 'interval' &&
       typeof point.startMs === 'number' &&
       previousEnd !== null &&
-      point.startMs === previousEnd;
-    if (!contiguous) {
+      // Interval boundaries can differ by a small amount after timestamp
+      // precision conversion. Keep genuine gaps, but don't turn every adjacent
+      // complete observation into a one-point segment because of that rounding.
+      point.startMs <= previousEnd + 1_000;
+    const contiguousSnapshot =
+      point.source === 'snapshot' &&
+      previousSource === 'snapshot' &&
+      previousEnd !== null &&
+      point.endMs - previousEnd <= 120_000;
+    if (!contiguousInterval && !contiguousSnapshot) {
       segment += 1;
-      value = 100;
     }
-    value *= 1 + (point.returnPercent as number) / 100;
-    indexed.push({ endMs: point.endMs as number, value, segment });
+    equityPoints.push({
+      endMs: point.endMs,
+      value: point.value,
+      segment,
+      source: point.source,
+    });
     previousEnd = point.endMs;
+    previousSource = point.source;
   }
-  const values = indexed.map((point) => point.value);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const min = Math.min(...rawEquity);
+  const max = Math.max(...rawEquity);
   const rawSpan = max - min;
-  const span = Math.max(rawSpan, Math.abs(max) * 0.02, 1);
-  const domainMin = min - (span - rawSpan) / 2;
-  const domainMax = max + (span - rawSpan) / 2;
-  const coordinates = indexed.map((point, index) => {
-    const x = 8 + (index / (values.length - 1)) * 284;
-    const y = 88 - ((point.value - domainMin) / (domainMax - domainMin)) * 76;
-    return { segment: point.segment, coordinate: `${x},${y}` };
+  const padding = Math.max(rawSpan * 0.1, 0.01);
+  const domainMin = min - padding;
+  const domainMax = max + padding;
+  const coordinates = equityPoints.map((point) => {
+    const x =
+      60 + (elapsed > 0 ? (point.endMs - firstEnd) / elapsed : 0.5) * 232;
+    const y = 84 - ((point.value - domainMin) / (domainMax - domainMin)) * 68;
+    return { ...point, x, y };
   });
-  const baselineY = 88 - ((100 - domainMin) / (domainMax - domainMin)) * 76;
   const lineBySegment = new Map<number, string[]>();
   for (const point of coordinates) {
     const line = lineBySegment.get(point.segment) ?? [];
-    line.push(point.coordinate);
+    line.push(`${point.x},${point.y}`);
     lineBySegment.set(point.segment, line);
   }
-  const range = `${new Date(points[0].endMs as number).toLocaleDateString()} – ${new Date(points[points.length - 1].endMs as number).toLocaleDateString()}`;
+  const range = `${new Date(firstEnd).toLocaleDateString()} – ${new Date(lastEnd).toLocaleDateString()}`;
+  const currency = new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const exactCurrency = new Intl.NumberFormat(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const hasOneContiguousRun =
+    new Set(equityPoints.map((point) => point.segment)).size === 1;
+  const unchanged = rawEquity.every((value) => value === rawEquity[0]);
+  const visibleIntervalCount = combinedPoints.filter(
+    (point) => point.source === 'interval',
+  ).length;
+  const visibleSnapshotCount = currentPoint ? 1 : 0;
   return (
-    <figure
-      aria-label="Portfolio indexed equity curve"
-      style={{ margin: '8px 0' }}
-    >
+    <figure aria-label="Portfolio equity in USD" style={{ margin: '8px 0' }}>
       <svg
         role="img"
-        aria-label="Authoritative complete interval returns shown as indexed equity"
+        aria-label={`Raw portfolio equity in USD from ${visibleIntervalCount} complete intervals and ${visibleSnapshotCount} live account snapshots`}
         viewBox="0 0 300 100"
         width="100%"
         height="190"
@@ -155,15 +233,32 @@ function reportedEquityCurve(intervals: PortfolioInterval[]) {
           borderRadius: 5,
         }}
       >
-        <line
-          x1="8"
-          y1={baselineY}
-          x2="292"
-          y2={baselineY}
-          stroke="var(--muted)"
-          strokeWidth="1"
-          strokeDasharray="3 4"
-        />
+        {[domainMax, (domainMin + domainMax) / 2, domainMin].map(
+          (tick, index) => {
+            const y = 16 + index * 34;
+            return (
+              <g key={index}>
+                <line
+                  x1="60"
+                  y1={y}
+                  x2="292"
+                  y2={y}
+                  stroke="var(--muted)"
+                  strokeOpacity="0.2"
+                />
+                <text
+                  x="56"
+                  y={y + 3}
+                  textAnchor="end"
+                  fontSize="8"
+                  fill="currentColor"
+                >
+                  {currency.format(tick)}
+                </text>
+              </g>
+            );
+          },
+        )}
         {[...lineBySegment].map(([key, line]) => (
           <polyline
             key={key}
@@ -175,12 +270,40 @@ function reportedEquityCurve(intervals: PortfolioInterval[]) {
             strokeLinecap="round"
           />
         ))}
+        {currentPoint &&
+          coordinates
+            .filter(
+              (point) =>
+                point.source === 'snapshot' &&
+                point.endMs === currentPoint.endMs,
+            )
+            .map((point) => (
+              <circle
+                key={`current-${point.endMs}`}
+                cx={point.x}
+                cy={point.y}
+                r="3.2"
+                fill="var(--amber)"
+                stroke="var(--surface)"
+                strokeWidth="0.8"
+              >
+                <title>
+                  {`${new Date(point.endMs).toLocaleString()}: current account snapshot ${exactCurrency.format(point.value)}`}
+                </title>
+              </circle>
+            ))}
       </svg>
       <figcaption style={mutedStyle}>
-        {range} · indexed to 100 at the start of each contiguous complete
-        PM-return run; {points.length} intervals. Gaps restart the index. This
-        is not account-currency equity, and incomplete intervals are not
-        inferred.
+        {range} · Raw equity in USD; {visibleIntervalCount} complete intervals
+        and {visibleSnapshotCount} live account snapshots.{' '}
+        {unchanged && hasOneContiguousRun && visibleSnapshotCount < 2
+          ? `No equity change across this contiguous run (${exactCurrency.format(rawEquity[0])}). `
+          : ''}
+        Gaps split the line; incomplete cash or position valuations are omitted.
+        No missing history is interpolated.
+        {visibleSnapshotCount > 0
+          ? ' PM interval history is persisted across browser and service restarts; the latest live account snapshot is a current marker only and is not retained as historical data.'
+          : ''}
       </figcaption>
     </figure>
   );
@@ -764,13 +887,13 @@ export function PortfolioReconciliationPanel({
           </section>
           <section
             className="portfolio-overview-chart"
-            aria-label="Portfolio indexed equity curve"
+            aria-label="Portfolio equity curve"
           >
             <header>
-              <strong>Equity curve (indexed)</strong>
-              <span>Last 40 complete intervals</span>
+              <strong>Portfolio equity (USD)</strong>
+              <span>Last 40 raw equity observations</span>
             </header>
-            {reportedEquityCurve(state.intervals)}
+            {reportedEquityCurve(state.intervals, state.snapshot)}
           </section>
 
           <section
@@ -1039,7 +1162,10 @@ export function PortfolioReconciliationPanel({
             </span>
           </div>
 
-          {reportedEquityCurve(visiblePortfolioIntervals(state))}
+          {reportedEquityCurve(
+            visiblePortfolioIntervals(state),
+            state.snapshot,
+          )}
 
           {visiblePortfolioIntervals(state).length > 0 ? (
             <CompactTable label="Portfolio valuation interval reconciliation">

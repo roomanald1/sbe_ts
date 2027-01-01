@@ -162,6 +162,7 @@ struct FinancialSnapshotResponse {
 struct PortfolioEvidenceIntervalsQuery {
     after_ms: Option<u64>,
     after_cursor: Option<i64>,
+    latest: Option<bool>,
     limit: Option<usize>,
 }
 
@@ -203,17 +204,31 @@ async fn get_portfolio_evidence_intervals(
             return Ok(Vec::new());
         }
         let after_cursor = query.after_cursor;
-        let mut statement = if after_cursor.is_some() {
+        let latest = query.latest.unwrap_or(false);
+        let mut statement = if latest && after_cursor.is_some() {
+            db.prepare("SELECT rowid,payload FROM portfolio_evidence_intervals WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2")?
+        } else if latest {
+            db.prepare("SELECT rowid,payload FROM portfolio_evidence_intervals ORDER BY rowid DESC LIMIT ?1")?
+        } else if after_cursor.is_some() {
             db.prepare("SELECT rowid,payload FROM portfolio_evidence_intervals WHERE rowid > ?1 ORDER BY rowid LIMIT ?2")?
         } else {
             db.prepare("SELECT rowid,payload FROM portfolio_evidence_intervals WHERE observed_at_ms > ?1 ORDER BY rowid LIMIT ?2")?
         };
-        let rows = statement.query_map(
-            rusqlite::params![after_cursor.unwrap_or(i64::try_from(after_ms)?), i64::try_from(query_limit)?],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-        )?;
-        rows.map(|row| {
-            let (cursor, payload) = row?;
+        let rows: Vec<(i64, String)> = if latest && after_cursor.is_none() {
+            statement
+                .query_map([i64::try_from(query_limit)?], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            statement
+                .query_map(
+                    rusqlite::params![after_cursor.unwrap_or(i64::try_from(after_ms)?), i64::try_from(query_limit)?],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        rows.into_iter().map(|(cursor, payload)| {
             Ok((cursor, serde_json::from_str::<PortfolioEvidenceIntervalV1>(&payload)?))
         }).collect()
     })
@@ -5335,6 +5350,7 @@ mod financial_snapshot_tests {
             Query(PortfolioEvidenceIntervalsQuery {
                 after_ms: None,
                 after_cursor: None,
+                latest: None,
                 limit: Some(1),
             }),
         )
@@ -5345,10 +5361,11 @@ mod financial_snapshot_tests {
         let cursor = first["next_cursor"].as_i64().unwrap();
 
         let Json(second) = get_portfolio_evidence_intervals(
-            State(store),
+            State(store.clone()),
             Query(PortfolioEvidenceIntervalsQuery {
                 after_ms: None,
                 after_cursor: Some(cursor),
+                latest: None,
                 limit: Some(1),
             }),
         )
@@ -5357,6 +5374,34 @@ mod financial_snapshot_tests {
         assert_eq!(second["truncated"], false);
         assert_ne!(second["intervals"][0]["evidence_id"], first_id);
         assert_eq!(second["intervals"][0]["interval_end_utc_ms"], 1_000);
+
+        let Json(latest) = get_portfolio_evidence_intervals(
+            State(store.clone()),
+            Query(PortfolioEvidenceIntervalsQuery {
+                after_ms: None,
+                after_cursor: None,
+                latest: Some(true),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(latest["truncated"], true);
+        let latest_id = latest["intervals"][0]["evidence_id"].as_str().unwrap();
+        let older_cursor = latest["next_cursor"].as_i64().unwrap();
+        let Json(older) = get_portfolio_evidence_intervals(
+            State(store),
+            Query(PortfolioEvidenceIntervalsQuery {
+                after_ms: None,
+                after_cursor: Some(older_cursor),
+                latest: Some(true),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(older["truncated"], false);
+        assert_ne!(older["intervals"][0]["evidence_id"], latest_id);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -5447,6 +5492,7 @@ mod financial_snapshot_tests {
             Query(PortfolioEvidenceIntervalsQuery {
                 after_ms: None,
                 after_cursor: None,
+                latest: None,
                 limit: Some(10),
             }),
         )

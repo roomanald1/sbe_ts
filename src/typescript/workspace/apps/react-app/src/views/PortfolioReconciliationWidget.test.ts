@@ -25,6 +25,44 @@ after(async () => {
 });
 
 describe('PortfolioReconciliationPanel', () => {
+  it('renders durable PM observations as a connected line with only a current marker', () => {
+    const firstAt = 1_800_000_000_000;
+    const state: PortfolioReconciliationState = {
+      loading: false,
+      stale: false,
+      dataStatus: 'available',
+      tab: 'summary',
+      intervalFilter: 'all',
+      snapshot: {
+        captured_at_ms: firstAt + 30_000,
+        account: { equity_available: true, equity: 10_004 },
+      },
+      intervalCoverage: 'pm_internal_complete',
+      intervals: [0, 1, 2].map((index) => ({
+        raw: { evidence_id: `durable-${index}` },
+        evidenceId: `durable-${index}`,
+        startMs: firstAt + index * 10_000,
+        endMs: firstAt + (index + 1) * 10_000,
+        completeness: 'complete' as const,
+        independentStatus: 'not_evaluated' as const,
+        rawEquityUsd: 10_000 + index * 2,
+        returnPercent: 0.02,
+        netPnlUsd: 2,
+        reasons: [],
+      })),
+      truncated: false,
+      allocation: null,
+      refreshedAtMs: firstAt + 30_000,
+    };
+
+    const html = renderToStaticMarkup(createElement(Panel, { state }));
+    const linePoints = html.match(/<polyline[^>]*points="([^"]+)"/)?.[1];
+    assert.ok(linePoints);
+    assert.equal(linePoints.trim().split(/\s+/).length, 3);
+    assert.equal((html.match(/<circle\b/g) ?? []).length, 1);
+    assert.match(html, /persisted across browser and service restarts/);
+  });
+
   it('renders unavailable values, cash zero, and independent evidence limitations honestly', () => {
     const state: PortfolioReconciliationState = {
       loading: false,
@@ -142,7 +180,10 @@ describe('PortfolioReconciliationPanel', () => {
       dataStatus: 'available',
       tab: 'intervals',
       intervalFilter: 'all',
-      snapshot: null,
+      snapshot: {
+        captured_at_ms: 1_800_000_000_100,
+        account: { equity_available: true, equity: 9_985.43 },
+      },
       intervalCoverage: 'pm_internal_complete',
       intervals: [1, 2].map((index) => ({
         raw: { evidence_id: `complete-${index}` },
@@ -150,6 +191,7 @@ describe('PortfolioReconciliationPanel', () => {
         endMs: 1_800_000_000_000 + index,
         completeness: 'complete' as const,
         independentStatus: 'not_evaluated' as const,
+        rawEquityUsd: 1_000 + index * 2.5,
         returnPercent: 0.25,
         netPnlUsd: 2.5,
         reasons: [],
@@ -160,7 +202,10 @@ describe('PortfolioReconciliationPanel', () => {
     };
     const html = renderToStaticMarkup(createElement(Panel, { state }));
     assert.match(html, /complete-1/);
-    assert.match(html, /Authoritative complete interval returns/);
+    assert.match(html, /Raw portfolio equity in USD/);
+    assert.match(html, /Portfolio equity in USD/);
+    assert.match(html, /current account snapshot \$9,985\.43/);
+    assert.match(html, /No missing history is interpolated/);
     assert.match(html, /0\.2500%/);
     assert.match(
       html,

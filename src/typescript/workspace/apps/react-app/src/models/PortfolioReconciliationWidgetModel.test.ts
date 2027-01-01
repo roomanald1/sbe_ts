@@ -77,7 +77,7 @@ describe('PortfolioReconciliationWidgetModel', () => {
     assert.ok(requestedPaths.includes('/positions/financial-snapshot'));
     assert.ok(
       requestedPaths.includes(
-        '/positions/portfolio-evidence/intervals?limit=250',
+        '/positions/portfolio-evidence/intervals?latest=true&limit=250',
       ),
     );
     assert.ok(
@@ -100,36 +100,97 @@ describe('PortfolioReconciliationWidgetModel', () => {
     model.stop();
   });
 
+  it('reloads durable interval history without treating transient snapshots as equity history', async () => {
+    let capturedAtMs = 10;
+    const fetcher = async (path: string) =>
+      path.includes('financial-snapshot')
+        ? response({
+            captured_at_ms: capturedAtMs,
+            ledger_snapshot_key: `pm-ledger-v1:${capturedAtMs}`,
+            account: { equity_available: true, equity: 10_000 - capturedAtMs },
+          })
+        : response({
+            coverage: 'pm_internal_complete',
+            truncated: false,
+            intervals: [
+              {
+                evidence_id: 'durable-interval-1',
+                interval_end_utc_ms: 5,
+                interval_start_utc_ms: 0,
+                complete: true,
+                open_position_valuation_complete: true,
+                all_symbols_covered: true,
+                closing_cash_total_usd: 10_000,
+                position_valuations: [],
+              },
+            ],
+          });
+
+    const beforeRestart = new PortfolioReconciliationWidgetModel(fetcher);
+    await beforeRestart.refresh();
+    beforeRestart.stop();
+
+    capturedAtMs = 20;
+    const afterRestart = new PortfolioReconciliationWidgetModel(fetcher);
+    await afterRestart.refresh();
+    assert.equal(
+      afterRestart.state$.value.intervals[0]?.evidenceId,
+      'durable-interval-1',
+    );
+    assert.equal(
+      financialSnapshotValue(
+        afterRestart.state$.value.snapshot,
+        'account',
+        'equity',
+      ),
+      9_980,
+    );
+    assert.equal('equitySnapshots' in afterRestart.state$.value, false);
+    afterRestart.stop();
+  });
+
   it('follows interval cursors until complete history is returned', async () => {
     const requestedPaths: string[] = [];
     const model = new PortfolioReconciliationWidgetModel(async (path) => {
       requestedPaths.push(path);
       if (path.includes('financial-snapshot'))
         return response({ account: { cash: 1 } });
-      if (path.includes('after_cursor=250'))
+      if (path.includes('after_cursor=300'))
+        return response({
+          coverage: 'truncated',
+          truncated: true,
+          next_cursor: 200,
+          intervals: [{ evidence_id: 'second' }],
+        });
+      if (path.includes('after_cursor=200'))
         return response({
           coverage: 'pm_internal_complete',
           truncated: false,
-          next_cursor: 300,
-          intervals: [{ evidence_id: 'second' }],
+          next_cursor: 100,
+          intervals: [{ evidence_id: 'third' }],
         });
       return response({
         coverage: 'truncated',
         truncated: true,
-        next_cursor: 250,
+        next_cursor: 300,
         intervals: [{ evidence_id: 'first' }],
       });
     });
     await model.refresh();
-    assert.equal(requestedPaths.length, 4);
+    assert.equal(requestedPaths.length, 5);
     assert.ok(
       requestedPaths.includes(
-        '/positions/portfolio-evidence/intervals?limit=250&after_cursor=250',
+        '/positions/portfolio-evidence/intervals?latest=true&limit=250&after_cursor=300',
+      ),
+    );
+    assert.ok(
+      requestedPaths.includes(
+        '/positions/portfolio-evidence/intervals?latest=true&limit=250&after_cursor=200',
       ),
     );
     assert.deepEqual(
       model.state$.value.intervals.map(({ evidenceId }) => evidenceId),
-      ['first', 'second'],
+      ['first', 'second', 'third'],
     );
     assert.equal(model.state$.value.intervalCoverage, 'pm_internal_complete');
     assert.equal(model.state$.value.truncated, false);
@@ -205,6 +266,10 @@ describe('PortfolioReconciliationWidgetModel', () => {
           interval_end_utc_ms: 10,
           complete: true,
           valuation_status: 'complete',
+          open_position_valuation_complete: true,
+          all_symbols_covered: true,
+          closing_cash_total_usd: 10_000,
+          position_valuations: [],
           portfolio_return_complete: true,
           flat_cash_period_return_pct: 0,
           flat_cash_period_net_pnl_usd: 0,
@@ -219,6 +284,7 @@ describe('PortfolioReconciliationWidgetModel', () => {
     assert.equal(result.intervals[0].independentStatus, 'not_evaluated');
     assert.equal(result.intervals[0].returnPercent, 0);
     assert.equal(result.intervals[0].netPnlUsd, 0);
+    assert.equal(result.intervals[0].rawEquityUsd, 10_000);
     assert.equal(result.intervals[0].evidenceId, 'interval-1');
   });
 
@@ -229,6 +295,10 @@ describe('PortfolioReconciliationWidgetModel', () => {
         {
           evidence_id: 'interval-incomplete',
           complete: false,
+          open_position_valuation_complete: false,
+          all_symbols_covered: false,
+          closing_cash_total_usd: 10_000,
+          position_valuations: [],
           portfolio_return_complete: false,
           flat_cash_period_return_pct: 4.2,
           flat_cash_period_net_pnl_usd: 8,
@@ -239,6 +309,7 @@ describe('PortfolioReconciliationWidgetModel', () => {
     });
     assert.equal(result.intervals[0].returnPercent, null);
     assert.equal(result.intervals[0].netPnlUsd, null);
+    assert.equal(result.intervals[0].rawEquityUsd, null);
     assert.equal(result.intervals[0].independentStatus, 'unavailable');
     assert.equal(result.intervals.length, 1);
     assert.equal(result.intervals[0].raw.execution_origin, undefined);
