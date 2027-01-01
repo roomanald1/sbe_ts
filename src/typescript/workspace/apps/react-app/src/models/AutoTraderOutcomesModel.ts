@@ -21,7 +21,9 @@ import { uiReadRpc } from '../ui_read_api';
 
 const AUTO_TRADER_REFRESH_MS = 10_000;
 const ENTRY_AUDIT_URL_PREFIX = '/autotrader/audit?execution=true&decision_ids=';
-const MAX_ENTRY_AUDIT_URL_LENGTH = 8_000;
+// Leave headroom for request-line and intermediary limits. The previous
+// 8-KiB URL budget still produced HTTP 431 responses before routing.
+const MAX_ENTRY_AUDIT_URL_LENGTH = 4_000;
 
 export function chunkEntryAuditDecisionIds(
   decisionIds: string[],

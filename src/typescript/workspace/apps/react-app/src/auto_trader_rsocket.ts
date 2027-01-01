@@ -10,6 +10,13 @@ const AUTO_TRADER_RPC_TIMEOUT_MS = 5_000;
 const AUTO_TRADER_SNAPSHOT_TIMEOUT_MS = 10_000;
 const AUTO_TRADER_CONNECT_TIMEOUT_MS = 8_000;
 
+class AutoTraderRpcTimeoutError extends Error {
+  constructor(method: string, path: string, timeoutMs: number) {
+    super(`AutoTrader ${method} ${path} timed out after ${timeoutMs} ms`);
+    this.name = 'AutoTraderRpcTimeoutError';
+  }
+}
+
 const BufferDataEncoder: Encoder<Buffer> = {
   ...BufferEncoder,
   encode: (value, buffer, start, end) => {
@@ -182,16 +189,19 @@ async function performAutoTraderRpc(
         if (settled) return;
         settled = true;
         cancelRequest?.();
-        reject(
-          new Error(
-            `AutoTrader ${method} ${path} timed out after ${timeoutMs} ms`,
-          ),
-        );
+        reject(new AutoTraderRpcTimeoutError(method, path, timeoutMs));
       }, timeoutMs);
     });
   } catch (error) {
-    if (sharedSocket === socket) sharedSocket = undefined;
-    closeAutoTraderSocket(client);
+    // Cancel a timed-out request without destroying the shared transport.
+    // The request stream is cancelled above; closing the socket here amplifies
+    // one slow response into failures for every concurrent caller and leaves
+    // server-side in-flight handlers holding their connections open. Actual
+    // transport errors still invalidate the socket via connection status.
+    if (!(error instanceof AutoTraderRpcTimeoutError)) {
+      if (sharedSocket === socket) sharedSocket = undefined;
+      closeAutoTraderSocket(client);
+    }
     throw error;
   }
   const response = JSON.parse(Buffer.from(reply).toString()) as {
@@ -246,11 +256,13 @@ export async function autoTraderRequestStream(
   let pollTimeout: ReturnType<typeof setTimeout> | undefined;
   let socketPromise: Promise<AutoTraderSocket> | undefined;
   let connectedClient: AutoTraderSocket | undefined;
-  const fail = (error: Error) => {
+  const fail = (error: Error, invalidateSocket = true) => {
     if (cancelled) return;
     cancelled = true;
-    if (sharedSocket === socketPromise) sharedSocket = undefined;
-    closeAutoTraderSocket(connectedClient);
+    if (invalidateSocket) {
+      if (sharedSocket === socketPromise) sharedSocket = undefined;
+      closeAutoTraderSocket(connectedClient);
+    }
     if (pollTimer !== undefined) clearTimeout(pollTimer);
     if (pollTimeout !== undefined) clearTimeout(pollTimeout);
     cancelRequest?.();
@@ -282,7 +294,10 @@ export async function autoTraderRequestStream(
       if (cancelled) return;
       try {
         pollTimeout = setTimeout(() => {
-          fail(new Error('AutoTrader snapshot request timed out'));
+          // A single response timeout is not proof that the RSocket transport
+          // is dead. Cancel that request and let the stream retry on the
+          // existing shared connection instead of creating another socket.
+          fail(new Error('AutoTrader snapshot request timed out'), false);
         }, AUTO_TRADER_SNAPSHOT_TIMEOUT_MS);
         client
           .requestResponse({ data: Buffer.from(JSON.stringify({ route })) })

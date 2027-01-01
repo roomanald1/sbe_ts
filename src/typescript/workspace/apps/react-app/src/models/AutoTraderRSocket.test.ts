@@ -205,36 +205,51 @@ describe('AutoTrader RSocket API client', () => {
 
   it('times out and cancels an AutoTrader RPC that never responds', async () => {
     let cancelled = false;
-    setAutoTraderSocketFactoryForTests(async () => ({
-      connectionStatus: () => ({
-        subscribe: (observer: {
-          onSubscribe: (subscription: {
-            cancel: () => void;
-            request: (count: number) => void;
-          }) => void;
-        }) =>
-          observer.onSubscribe({
-            cancel: () => undefined,
-            request: () => undefined,
-          }),
-      }),
-      requestResponse: () => ({
-        subscribe: (observer: {
-          onSubscribe: (cancel: () => void) => void;
-        }) => {
-          observer.onSubscribe(() => {
-            cancelled = true;
-          });
+    let connectionAttempts = 0;
+    let requestAttempts = 0;
+    let closeCount = 0;
+    setAutoTraderSocketFactoryForTests(async () => {
+      connectionAttempts += 1;
+      return {
+        connectionStatus: () => ({
+          subscribe: (observer: {
+            onSubscribe: (subscription: {
+              cancel: () => void;
+              request: (count: number) => void;
+            }) => void;
+          }) =>
+            observer.onSubscribe({
+              cancel: () => undefined,
+              request: () => undefined,
+            }),
+        }),
+        requestResponse: () => {
+          requestAttempts += 1;
+          return {
+            subscribe: (observer: {
+              onSubscribe: (cancel: () => void) => void;
+            }) => {
+              observer.onSubscribe(() => {
+                cancelled = true;
+              });
+            },
+          };
         },
-      }),
-    }));
+        close: () => {
+          closeCount += 1;
+        },
+      };
+    });
 
     try {
       await assert.rejects(
-        autoTraderRpc('GET', '/positions/auto-trader'),
-        /AutoTrader GET \/positions\/auto-trader timed out after 5000 ms/,
+        autoTraderRpc('GET', '/positions/auto-trader', undefined, 10),
+        /AutoTrader GET \/positions\/auto-trader timed out after 10 ms/,
       );
       assert.equal(cancelled, true);
+      assert.equal(connectionAttempts, 1);
+      assert.equal(requestAttempts, 2);
+      assert.equal(closeCount, 0);
     } finally {
       setAutoTraderSocketFactoryForTests();
     }

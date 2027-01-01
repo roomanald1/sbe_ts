@@ -35,9 +35,9 @@ describe('AutoTraderOutcomesModel', () => {
       (_, index) =>
         `decision:${'x'.repeat(72)}:${index.toString().padStart(3, '0')}`,
     );
-    const urls = chunkEntryAuditDecisionIds([...ids, ids[0]], 2_000);
+    const urls = chunkEntryAuditDecisionIds([...ids, ids[0]]);
     assert.ok(urls.length > 1);
-    assert.ok(urls.every((url) => url.length <= 2_000));
+    assert.ok(urls.every((url) => url.length <= 4_000));
     const recovered = urls.flatMap((url) =>
       decodeURIComponent(url.split('decision_ids=')[1]).split(','),
     );
