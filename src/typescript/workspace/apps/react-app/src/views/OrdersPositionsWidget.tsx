@@ -17,7 +17,6 @@ import {
   projectOpenPositionBreakevenMove,
   projectOpenPositionCurrentMove,
   projectOpenPositionPnlMarkers,
-  projectPositionStructureOverlay,
   terminalPathForOrder,
   OrdersPositionsWidgetModel,
   sortClosedPositions,
@@ -114,11 +113,6 @@ function duration(from: unknown, to: number): string {
     : seconds >= 60
       ? `${Math.floor(seconds / 60)}m`
       : `${seconds}s`;
-}
-function elapsedDuration(milliseconds: unknown): string {
-  return finite(milliseconds) && milliseconds >= 0
-    ? duration(1, milliseconds + 1)
-    : unavailable;
 }
 function underlyingQuantity(position: AutoTraderOutcome): string {
   const quantity =
@@ -1103,7 +1097,6 @@ function ClosedRowDetails({
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const lifecycle = identity(position.ledgerTrade?.lifecycle);
   const risk = position.initialRiskEvidence;
   const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
   const direction = tradeDirection === 'Long' ? 1 : -1;
