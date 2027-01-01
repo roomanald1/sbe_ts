@@ -328,6 +328,76 @@ describe('OrdersPositionsWidgetModel', () => {
     assert.equal(entryOnly.exitExecutionPrice, undefined);
   });
 
+  it('keeps unattributed realized parent rows in the full newest-first Closed population', () => {
+    const targetRows = [
+      {
+        parent: '1798724821194',
+        symbol: 'BTC-USDT',
+        pnl: 0.03610649979117797,
+        closedAt: 1_798_724_821_211,
+      },
+      {
+        parent: '1798723966214',
+        symbol: 'ETH-USDT',
+        pnl: 0.004855808064569533,
+        closedAt: 1_798_723_966_226,
+      },
+      {
+        parent: '1798723964894',
+        symbol: 'AVAX-USDT',
+        pnl: 0.1197133704964859,
+        closedAt: 1_798_723_964_911,
+      },
+    ];
+    const newerRows = Array.from({ length: 29 }, (_, index) =>
+      outcome({
+        rowId: `ledger-summary:newer-${index}`,
+        status: 'Closed',
+        closedAt: targetRows[0].closedAt + 1 + index,
+        strategy: 'live-momentum',
+      }),
+    );
+    const orphanedParentRows = targetRows.map((target) =>
+      outcome({
+        rowId: `ledger-summary:unattributed-auto-parent:${target.parent}`,
+        decisionId: `unattributed-auto-parent:${target.parent}`,
+        strategyInstanceId: `unattributed-auto-parent:${target.parent}`,
+        status: 'Closed',
+        symbol: target.symbol,
+        strategy: 'unattributed-auto',
+        direction: 'UNATTRIBUTED',
+        side: 'unattributed',
+        pnl: target.pnl,
+        pnlQuoteCurrency: 'USDT',
+        openedAt: target.closedAt,
+        closedAt: target.closedAt,
+        provenance: {
+          parentOrderId: target.parent,
+          attributionStatus: 'order_history_unavailable',
+        },
+      }),
+    );
+
+    const closed = groupClosedPositionRows([
+      ...newerRows,
+      ...orphanedParentRows,
+    ]);
+    const sorted = sortClosedPositions(closed, {
+      key: 'closedAt',
+      direction: 'desc',
+    });
+
+    assert.equal(sorted.length, 32);
+    for (const [index, target] of targetRows.entries()) {
+      const rank = sorted.findIndex(
+        (row) => row.provenance?.parentOrderId === target.parent,
+      );
+      assert.equal(rank, 29 + index);
+      assert.equal(sorted[rank].strategy, 'unattributed-auto');
+      assert.equal(sorted[rank].pnl, target.pnl);
+    }
+  });
+
   it('parses PM history without defaulting missing contracts or numeric fields', () => {
     assert.equal(parseLifecycleHistory({ orders: [] }), null);
     const parsed = parseLifecycleHistory({
